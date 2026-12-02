@@ -21,6 +21,7 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                 },
             )
             .await;
@@ -361,6 +362,30 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
             "SessionServiceRuntimeExt::list_active_inputs",
             |result| match result {
                 MeerkatMachineCommandResult::ActiveInputs(inputs) => Ok(inputs),
+                other => Err(Box::new(other)),
+            },
+        )
+    }
+
+    async fn list_session_inputs(
+        &self,
+        session_id: &SessionId,
+        ended_tail: usize,
+    ) -> Result<crate::session_inputs::SessionInputsRead, RuntimeDriverError> {
+        let result = self
+            .execute_meerkat_machine_command(
+                None,
+                MeerkatMachineCommand::ListSessionInputs {
+                    session_id: session_id.clone(),
+                    ended_tail,
+                },
+            )
+            .await;
+        MeerkatMachine::driver_command_answer(
+            result,
+            "SessionServiceRuntimeExt::list_session_inputs",
+            |result| match result {
+                MeerkatMachineCommandResult::SessionInputs(read) => Ok(read),
                 other => Err(Box::new(other)),
             },
         )
@@ -3062,6 +3087,12 @@ impl MeerkatMachine {
         // for it.
         self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
             .await;
+        // The pass went on at its bound and nothing was cut: a claimed
+        // answer's send may still be with its transport, in work the
+        // runtime owns. The retire does not wait for it: a retire always
+        // answers. A caller that takes the wire to the session's peers away
+        // next waits for the session's sends in flight first, with a bound
+        // of its own (`wait_owed_peer_end_answer_sends`).
         if let Some(error) = first_error {
             return Err(error);
         }

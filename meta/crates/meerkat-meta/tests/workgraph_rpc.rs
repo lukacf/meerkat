@@ -412,6 +412,143 @@ async fn item_lifecycle_end_to_end() {
     runtime.mob_handle().stop().await.expect("stop");
 }
 
+/// A finish-by target through Meta's methods. The answer of each call says
+/// what was kept: the item is answered with `finish_by` beside its own
+/// members while it has a target, and without the key when it has none. A
+/// verb that does not name the target keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn finish_by_rides_the_item_through_meta_methods() {
+    const FINISH: &str = "2030-01-02T03:04:05Z";
+    const LATER: &str = "2030-01-03T03:04:05Z";
+    let runtime = build_runtime().await;
+
+    // create: the answer of the one call carries the committed item's id,
+    // revision and target.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/create",
+        json!({ "title": "with a target", "finish_by": FINISH }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH), "{item}");
+    let item_id = item["id"].as_str().expect("item id").to_string();
+    let revision = item["revision"].as_u64().expect("revision");
+
+    // A read by that id, a list and a snapshot answer the same target.
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+    assert_eq!(result(&response)["item"]["revision"], json!(revision));
+    let response = rpc(&runtime, "meta/workgraph/list", json!({})).await;
+    let listed = result(&response)["items"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1, "one item, created once: {listed:?}");
+    assert_eq!(listed[0]["finish_by"], json!(FINISH));
+    let response = rpc(&runtime, "meta/workgraph/snapshot", json!({})).await;
+    assert_eq!(result(&response)["items"][0]["finish_by"], json!(FINISH));
+
+    // The target gates nothing: the item is ready now.
+    let response = rpc(&runtime, "meta/workgraph/ready", json!({})).await;
+    let ready = result(&response)["items"].as_array().unwrap().clone();
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    assert_eq!(ready[0]["finish_by"], json!(FINISH));
+
+    // An update that names no target keeps it; so does a released verb.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({ "id": item_id, "expected_revision": revision, "description": "kept" }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH));
+    let revision = item["revision"].as_u64().expect("revision");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/evidence/add",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "evidence": { "kind": "note", "id": "note-1", "summary": "kept" },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH));
+    let revision = item["revision"].as_u64().expect("revision");
+
+    // A malformed operation is refused as invalid params and writes nothing.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "clear", "value": null },
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&response), -32602, "{response:#?}");
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert_eq!(result(&response)["item"]["revision"], json!(revision));
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+
+    // set, then clear: each answers what the item then holds.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "set", "value": LATER },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(LATER));
+    let revision = item["revision"].as_u64().expect("revision");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "clear" },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert!(item.get("finish_by").is_none(), "{item}");
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert!(result(&response)["item"].get("finish_by").is_none());
+
+    // A goal takes its target in its own create, and its status answers it.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "a goal with a target",
+            "target": { "kind": "identity", "identity": "helper" },
+            "finish_by": FINISH,
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert_eq!(goal["item"]["finish_by"], json!(FINISH), "{goal}");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/status",
+        json!({ "binding_id": goal["attention"]["binding_id"] }),
+    )
+    .await;
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+    assert_eq!(result(&response)["item"]["id"], goal["item"]["id"]);
+
+    // An item created without a target is answered without the key.
+    let plain = create_item(&runtime, "no target").await;
+    assert!(plain.get("finish_by").is_none(), "{plain}");
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claim_accepts_flat_owner_wire_form() {
     let runtime = build_runtime().await;

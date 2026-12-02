@@ -6491,7 +6491,10 @@ mod tests {
             "misfire_policy": { "type": "skip" },
             "overlap_policy": "skip_if_running",
             "missing_target_policy": "mark_misfired",
-            "planning_horizon_occurrences": 1
+            "planning_horizon_occurrences": 1,
+            // The stored target is read out of the answer of an agent's
+            // write, which answers a receipt otherwise.
+            "answer": "full"
         });
         let raw = serde_json::value::RawValue::from_string(request.to_string())
             .expect("encode tool arguments");

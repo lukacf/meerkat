@@ -105,6 +105,9 @@ impl ShellTool {
         config: ShellConfig,
         job_manager: Arc<super::job_manager::JobManager>,
     ) -> Self {
+        // The manager's queue of waiting jobs reaches the manager through
+        // its shared handle when a slot may be free.
+        job_manager.bind_shared_handle();
         Self {
             resolved_shell_path: Arc::new(Mutex::new(Self::pre_resolved_shell_path(&config))),
             config,
@@ -521,16 +524,28 @@ impl ShellTool {
                 .await
                 .map_err(BuiltinToolError::from)?;
 
-            return Ok(ToolOutput::Json(serde_json::json!({
+            // A job that a limit on running processes holds back says so in
+            // its receipt: which limit, and where the job stands.
+            let waits = self.job_manager.job_queue(&job_id).await.ok().flatten();
+            let mut receipt = serde_json::json!({
                 "job_id": job_id.to_string(),
                 "status": "queued",
                 "restart_class": "non_resumable",
                 "awaitable": true,
                 "message": format!("Durable shell job submitted with ID: {job_id}")
-            })));
+            });
+            if let Some(waits) = waits {
+                receipt["message"] = serde_json::Value::String(format!(
+                    "Durable shell job submitted with ID: {job_id}. It has not started: {}",
+                    waits.render_for_model()
+                ));
+                receipt["queue"] = serde_json::to_value(&waits)
+                    .map_err(|error| BuiltinToolError::execution_failed(error.to_string()))?;
+            }
+            return Ok(ToolOutput::Json(receipt));
         }
 
-        let output = self
+        let executed = self
             .execute_command_for_call(
                 &input.command,
                 working_dir.as_deref(),
@@ -540,11 +555,14 @@ impl ShellTool {
                 stdin,
                 entry,
             )
-            .await
-            .map_err(|error| {
-                warn!(%error, "Command execution failed");
-                BuiltinToolError::from(error)
-            })?;
+            .await;
+        // The call's slot is free again, whatever the call's outcome: a
+        // background job of this session that waited for it starts.
+        self.job_manager.foreground_slot_released().await;
+        let output = executed.map_err(|error| {
+            warn!(%error, "Command execution failed");
+            BuiltinToolError::from(error)
+        })?;
         // Completion metadata only (never the command or its output): with
         // the start line it attributes a slow tool round to its call.
         tracing::debug!(

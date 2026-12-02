@@ -27,7 +27,12 @@ name: Cargo CI
 #   int-rest (x2)   - direct singleton crate-group integration lanes
 #   e2e-fast        — deterministic end-to-end lane (real binaries)
 #   ratchets        — version/schema/SDK/surface generation ratchets
-#   machine-verify  — canonical bounded TLC lane; machine-authority changes
+#   machine-verify  - the canonical TLC lane's machine-verify part (the
+#                     bounded adaptive witness and the `machine-verify
+#                     --all` sweep); machine-authority changes
+#   tlc-audits      - the lane's hand-written TLC audits, one job per
+#                     audit shard, the shards read from the lane script;
+#                     machine-authority changes
 #   wasm-check      — wasm32 cargo check (every code change)
 #   wasm-contract   — wasm-pack browser contract test in headless Chrome;
 #                     only when wasm contract surfaces changed
@@ -100,6 +105,7 @@ jobs:
       sdk_changed: ${{ steps.classify.outputs.sdk_changed }}
       wasm_changed: ${{ steps.classify.outputs.wasm_changed }}
       machine_authority_changed: ${{ steps.classify.outputs.machine_authority_changed }}
+      tlc_audit_shards: ${{ steps.tlc-shards.outputs.shards }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -158,6 +164,34 @@ jobs:
           echo "wasm_changed=${wasm_changed}" >> "$GITHUB_OUTPUT"
           echo "machine_authority_changed=${machine_authority_changed}" >> "$GITHUB_OUTPUT"
           echo "code_changed=${code_changed} sdk_changed=${sdk_changed} wasm_changed=${wasm_changed} machine_authority_changed=${machine_authority_changed}"
+
+      # The audit shards of the canonical TLC lane as the lane itself lists
+      # them (the one line of its audit_shard() function), for the
+      # tlc-audits matrix. Read on every run, so the matrix expression
+      # always has a list; that job's own condition decides whether it runs.
+      - name: List the TLC audit shards
+        id: tlc-shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          lane=crates/xtask/tests/machine_verify_all_tlc_test.sh
+          names="$(sed -nE 's/^[[:space:]]*((audits-[^|)[:space:]]+\|)*audits-[^|)[:space:]]+)\) return 0 ;;$/\1/p' "${lane}")"
+          if [[ -z "${names}" || "$(grep -c '' <<<"${names}")" != "1" ]]; then
+            echo "::error::expected exactly one shard list line in the audit_shard() function of ${lane}"
+            exit 1
+          fi
+          IFS='|' read -r -a shards <<<"${names}"
+          json='['
+          for shard in "${shards[@]}"; do
+            if ! [[ "${shard}" =~ ^audits-[a-z0-9]+$ ]]; then
+              echo "::error::unexpected shard name '${shard}' in ${lane}"
+              exit 1
+            fi
+            json+="\"${shard}\","
+          done
+          json="${json%,}]"
+          echo "shards=${json}" >> "$GITHUB_OUTPUT"
+          echo "${#shards[@]} audit shards: ${json}"
 
   fmt-governance:
     name: Format + governance gates
@@ -228,6 +262,9 @@ jobs:
 
       - name: Storage ambient-resolution gate
         run: make storage-ambient-gate
+
+      - name: Wrapper forwarding gate
+        run: make wrapper-forwarding-gate
 
       - name: Machine authority docs gate
         run: make machine-authority-docs-gate
@@ -829,6 +866,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
+    # nightly.yml's limit for the same step (its machine-verify job).
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -837,6 +876,11 @@ jobs:
       # The generated adaptive composition is large enough that Java's
       # container-selected ~3.5 GiB heap OOMs during semantic processing.
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # nightly.yml's per-run TLC cap for the same sweep, for the reason it
+      # gives there: the checker's default of 900 s ended the sweep's
+      # longest run early on the slower kind of hosted runner. A run that
+      # reaches the cap still fails as TLC INCOMPLETE, never as a pass.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -877,8 +921,55 @@ jobs:
         with:
           setup-java: "false"
 
+      # Only the lane's machine-verify part: the bounded adaptive witness,
+      # then `machine-verify --all`. The lane's audit shards run in
+      # tlc-audits, one per job. The whole lane in this one job (`make
+      # machine-verify` without a part) ran under no limit of its own,
+      # takes several hours on a 4-vCPU runner (nightly.yml gives the
+      # estimate) and longer with every shard, and gave no shard a limit or
+      # a result of its own.
       - name: Canonical bounded machine verification
-        run: make machine-verify
+        run: make machine-verify MACHINE_VERIFY_PART=machine-verify
+
+  # The lane's hand-written audits, one shard per job, as ci.yml's
+  # tlc-audits job runs them: a shard needs only a JDK and the TLC jar (the
+  # audit parts never run xtask) and runs under that job's 30-minute limit.
+  # The matrix is the lane's own shard list, which the changes job reads
+  # from the lane script: this workflow names no shard, and a new shard
+  # needs no edit here. A run over a machine-authority change starts one
+  # job per shard; they take their turn in the account's limit of
+  # concurrent hosted jobs.
+  tlc-audits:
+    name: Bounded TLC audits (${{ matrix.part }})
+    needs: changes
+    if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.changes.outputs.tlc_audit_shards) }}
+    env:
+      # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
+      # the runner.
+      TLC_WORKERS: "4"
+      JAVA_TOOL_OPTIONS: -Xmx8g
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup TLC
+        uses: ./.github/actions/setup-tlc-ci
+
+      - name: Run the audit shard
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          # The audit parts never execute xtask, so they take no xtask
+          # argument; the lane rejects an unknown part.
+          bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part "${PART}"
 
   wasm-check:
     name: wasm32 check
@@ -1160,6 +1251,7 @@ jobs:
       - e2e-fast
       - ratchets
       - machine-verify
+      - tlc-audits
       - wasm-check
       - wasm-contract
       - sdk-host
@@ -1185,6 +1277,7 @@ jobs:
             ${{ needs.e2e-fast.result }}
             ${{ needs.ratchets.result }}
             ${{ needs.machine-verify.result }}
+            ${{ needs.tlc-audits.result }}
             ${{ needs.wasm-check.result }}
             ${{ needs.wasm-contract.result }}
             ${{ needs.sdk-host.result }}

@@ -5084,6 +5084,21 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Let listeners that were bound with their accept held begin to accept.
+    ///
+    /// A host that restores a session's trust rows after the session is built
+    /// asks the build to hold the accept of the session's comms listeners
+    /// ([`crate::SessionRuntimeBindings::request_peer_listener_hold`]): the
+    /// listeners are bound, so the address is the session's, and a connection
+    /// made meanwhile waits in the listener's queue. The host calls this once
+    /// the rows are in, and the waiting connections are served. An envelope
+    /// served before that would be judged against an empty trust store and
+    /// dropped, though its sender is trusted a moment later.
+    ///
+    /// Calling it again does nothing, and so does calling it on a runtime
+    /// whose listeners were never held or that has none: the default.
+    fn release_held_listeners(&self) {}
+
     /// Register a peer for admission-only trust without listing it in the
     /// directory.
     ///
@@ -5165,6 +5180,33 @@ pub trait CommsRuntime: Send + Sync {
         self.send(cmd).await
     }
 
+    /// Dispatch a peer message command together with its optional delivery
+    /// marks ([`crate::comms::PeerMessageMarks`]: a brief, its attachments)
+    /// and the origin of the governed work that sends it, if any. A runtime
+    /// that carries marks sends them signed in the message's envelope, and
+    /// its receipt says, for each mark, what the sender knows of its
+    /// delivery.
+    ///
+    /// With no mark this is [`Self::send_with_governed_origin`]. The default
+    /// refuses a marked send as unsupported, so a runtime that does not carry
+    /// marks never sends a marked message without them.
+    async fn send_marked(
+        &self,
+        cmd: CommsCommand,
+        marks: crate::comms::PeerMessageMarks,
+        origin: Option<crate::GovernedSendOrigin>,
+    ) -> Result<crate::comms::MarkedSendReceipt, SendError> {
+        if marks.is_empty() {
+            return self
+                .send_with_governed_origin(cmd, origin)
+                .await
+                .map(crate::comms::MarkedSendReceipt::unmarked);
+        }
+        Err(SendError::Unsupported(
+            "delivery marks not supported by this CommsRuntime".to_string(),
+        ))
+    }
+
     #[doc(hidden)]
     fn stream(&self, scope: StreamScope) -> Result<EventStream, StreamError> {
         let scope_desc = match scope {
@@ -5227,6 +5269,32 @@ pub trait CommsRuntime: Send + Sync {
         _id: &crate::interaction::InteractionId,
     ) -> Option<tokio::sync::mpsc::Sender<crate::event::AgentEvent>> {
         None
+    }
+
+    /// Give back a sender that [`Self::interaction_subscriber`] took, for a
+    /// delivery that was not admitted and is kept.
+    ///
+    /// The lookup removes the sender. A caller that takes it and then cannot
+    /// admit the delivery would leave the admission of the kept delivery
+    /// without one, and the stream would end without the terminal event of a
+    /// run that completed. A runtime that keeps interaction streams puts the
+    /// sender back while the stream still stands, so the lookup made for the
+    /// kept delivery finds it; a stream that ended meanwhile gets nothing
+    /// back. A runtime that hands out an event injector also puts back the
+    /// sender of a subscription that injector made without a stream, while
+    /// the subscription's receiver still listens. The default drops the
+    /// sender, which is right for a runtime that keeps no streams. A runtime
+    /// that hands out stream senders from the lookup implements this method:
+    /// with the default the sender is dropped, and nothing in the drain then
+    /// ends the stream of a kept delivery, since a completion that arrives
+    /// with no sender to carry it ends no stream; how that stream ends is the
+    /// runtime's own. A runtime that wraps another forwards this method as it
+    /// forwards the lookup.
+    fn return_interaction_subscriber(
+        &self,
+        _id: &crate::interaction::InteractionId,
+        _subscriber: tokio::sync::mpsc::Sender<crate::event::AgentEvent>,
+    ) {
     }
 
     /// Take and clear the one-shot sender for an interaction-scoped stream.
@@ -5363,6 +5431,22 @@ pub trait CommsRuntime: Send + Sync {
     ) -> Result<crate::interaction::PeerIngressQueueSnapshot, CommsCapabilityError> {
         Err(CommsCapabilityError::Unsupported(
             "peer_ingress_queue_snapshot".to_string(),
+        ))
+    }
+
+    /// Snapshot the peer-ingress queue with when each queued item entered
+    /// it and what it handed off, in one reading, without draining it.
+    ///
+    /// This is the read to use for a member's inbox: its answer holds the
+    /// queued surface exactly as [`Self::peer_ingress_queue_snapshot`]
+    /// answers it, and beside it the clocks, the queue's bound and the
+    /// delivered record. It is a read-only projection: nothing in it can
+    /// authorize queue mutation.
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<crate::interaction::PeerIngressInboxSnapshot, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_ingress_inbox_snapshot".to_string(),
         ))
     }
 
@@ -5830,6 +5914,11 @@ where
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,
+    /// The declaration of no action a resumed run's cursor carried from the
+    /// commit after its last round's tools, set when the run's cursor is
+    /// restored and consumed before the run's first model boundary: the run
+    /// ends as declared there. Run-local.
+    pub(crate) pending_resumed_no_action: Option<crate::no_action::KnownNoActionReason>,
     pub(crate) tool_application_observations:
         crate::tool_application::ToolApplicationInvocationOwner,
     /// Rows `[0, floor)` are committed in the durable store exactly as they
@@ -6044,6 +6133,11 @@ where
     /// the choice for the run's `k`-th provider call, `Auto` once exhausted.
     /// Set and cleared with the overlay, so it is run-local by construction.
     pub(crate) turn_tool_choice_plan: Vec<crate::lifecycle::run_primitive::ToolChoice>,
+    /// Whether the host that started the current turn said it owes an
+    /// answer in a required form
+    /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_output_form_required: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to
@@ -6499,6 +6593,51 @@ mod tests {
         let result =
             <NoopCommsRuntime as CommsRuntime>::add_private_trusted_peer(&runtime, peer).await;
         assert!(matches!(result, Err(SendError::Unsupported(_))));
+    }
+
+    /// A runtime that does not carry delivery marks refuses a marked send:
+    /// it never sends the message without them. Without a mark the marked
+    /// send is the plain send.
+    #[tokio::test]
+    async fn test_comms_runtime_default_refuses_a_marked_send_and_never_sends_it_unmarked() {
+        let runtime = NoopCommsRuntime {
+            notify: Arc::new(Notify::new()),
+        };
+        let command = || crate::comms::CommsCommand::PeerMessage {
+            to: crate::comms::PeerRoute::new(PeerId::new()),
+            body: "status".to_string(),
+            blocks: None,
+            content_taint: None,
+            handling_mode: crate::types::HandlingMode::Queue,
+            objective_id: None,
+            in_reply_to: None,
+        };
+        let marks = crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief {
+            topic: crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+        });
+
+        let marked =
+            <NoopCommsRuntime as CommsRuntime>::send_marked(&runtime, command(), marks, None).await;
+        let Err(SendError::Unsupported(reason)) = marked else {
+            panic!("a marked send must be refused as unsupported: {marked:?}");
+        };
+        assert!(reason.contains("delivery marks"), "{reason}");
+
+        // Without a mark it answers exactly as the plain send does.
+        let plain = <NoopCommsRuntime as CommsRuntime>::send(&runtime, command()).await;
+        let unmarked = <NoopCommsRuntime as CommsRuntime>::send_marked(
+            &runtime,
+            command(),
+            crate::comms::PeerMessageMarks::default(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            unmarked
+                .map(|marked| marked.receipt)
+                .map_err(|e| e.to_string()),
+            plain.map_err(|e| e.to_string())
+        );
     }
 
     /// T-12: bridge-reply waiter + declared-reply-endpoint trait defaults.

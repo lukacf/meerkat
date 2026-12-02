@@ -37,7 +37,27 @@ pub struct IdentityRefusal {
     /// refusal's source gave one (Core's commit path does). `None` leaves
     /// [`Self::detail`] to describe the kind.
     pub detail: Option<String>,
+    /// The sentence for a caller that is not given lists, when
+    /// [`Self::detail`] names what such a caller is not told
+    /// ([`Self::with_unlisted_detail`]).
+    unlisted_detail: Option<String>,
+    /// Whether an operator must act before the same request can succeed,
+    /// for a refusal of a kind whose requests otherwise may succeed later
+    /// unchanged ([`Self::needing_an_operator`]).
+    needs_an_operator: bool,
+    /// Whether this is an `owns_mobs` given without the list of its mobs:
+    /// its data and its sentence then say that the count may be incomplete
+    /// ([`Self::without_mob_list`]).
+    count_may_be_incomplete: bool,
 }
+
+/// What an `owns_mobs` says after its sentence to a caller that is not given
+/// the list of the mobs. It is said every time, whatever else the launch
+/// knows of other mobs, so that the answer tells such a caller nothing of a
+/// mob that could not be read or reached: not that there is one, not how
+/// many there are, not why.
+const COUNT_MAY_BE_INCOMPLETE: &str = "The count may be incomplete: this answer does not say \
+                                       whether other mobs could not be read or reached.";
 
 impl IdentityRefusal {
     /// A refusal of the request as a whole.
@@ -46,6 +66,9 @@ impl IdentityRefusal {
             kind,
             field: None,
             detail: None,
+            unlisted_detail: None,
+            needs_an_operator: false,
+            count_may_be_incomplete: false,
         }
     }
 
@@ -64,14 +87,49 @@ impl IdentityRefusal {
         self
     }
 
-    /// This refusal for a caller that is not given lists: an `owns_mobs`
-    /// says how many mobs there are and names none. Every other refusal is
-    /// as it was.
+    /// This refusal, whose detail tells of mobs what a caller that is not
+    /// given lists is not told, with `detail` as the sentence for such a
+    /// caller ([`Self::without_mob_list`]).
+    #[must_use]
+    pub(crate) fn with_unlisted_detail(mut self, detail: impl Into<String>) -> Self {
+        self.unlisted_detail = Some(detail.into());
+        self
+    }
+
+    /// This refusal for a caller that is not given lists (an agent, a
+    /// person who does not administer the runtime).
+    ///
+    /// An `owns_mobs` says how many mobs the agent can be told to destroy
+    /// and names none. It also says, in its data (`may_be_incomplete`) and
+    /// in one sentence that is the same every time, that this count may be
+    /// incomplete, and nothing else of any other mob: its answer is the
+    /// same whether or not mobs stand in the way that could not be read or
+    /// reached. A refusal whose detail tells of such mobs says its sentence
+    /// for this caller ([`Self::with_unlisted_detail`]), which holds no
+    /// count of them and no cause. Every other refusal is as it was.
     #[must_use]
     pub(crate) fn without_mob_list(mut self) -> Self {
         if let IdentityRefusalKind::OwnsMobs { mobs, .. } = &mut self.kind {
             *mobs = None;
+            self.count_may_be_incomplete = true;
+            self.unlisted_detail = None;
+            self.detail = Some(format!(
+                "{} {COUNT_MAY_BE_INCOMPLETE}",
+                self.kind.describe()
+            ));
+        } else if let Some(unlisted) = self.unlisted_detail.take() {
+            self.detail = Some(unlisted);
         }
+        self
+    }
+
+    /// This refusal, of a kind the same request may outlive, for a cause
+    /// that stays until an operator resolves it: asking the same request
+    /// again does not help before that, so the refusal is not retryable
+    /// ([`Self::is_retryable`]).
+    #[must_use]
+    pub(crate) fn needing_an_operator(mut self) -> Self {
+        self.needs_an_operator = true;
         self
     }
 
@@ -80,11 +138,14 @@ impl IdentityRefusal {
         self.kind.token()
     }
 
-    /// Whether the same request may succeed later unchanged
-    /// ([`IdentityRefusalKind::is_retryable`]). Every other kind is
-    /// permanent.
+    /// Whether the same request may succeed later unchanged, with nobody
+    /// acting in between: the refusal is of a kind that settles by itself
+    /// ([`IdentityRefusalKind::is_retryable`]), and its cause is not one
+    /// that stays until an operator resolves it. An `admission_unsettled`
+    /// for mobs whose stores an operator must resolve is the one refusal of
+    /// such a kind that is not retryable. Every other kind is permanent.
     pub fn is_retryable(&self) -> bool {
-        self.kind.is_retryable()
+        self.kind.is_retryable() && !self.needs_an_operator
     }
 
     /// What was wrong and what to send instead: the sentence the refusal's
@@ -108,13 +169,18 @@ impl IdentityRefusal {
     }
 
     /// The refusal as the wire's `error.data`: `kind`, the kind's details,
-    /// and `field` when the refusal concerns one field.
+    /// and `field` when the refusal concerns one field. An `owns_mobs`
+    /// given without the list of its mobs also holds `may_be_incomplete`,
+    /// always `true`.
     pub fn to_data(&self) -> Value {
         let mut data = self.kind.details();
         if let Value::Object(map) = &mut data {
             map.insert("kind".to_owned(), Value::from(self.kind.token()));
             if let Some(field) = &self.field {
                 map.insert("field".to_owned(), Value::from(field.as_str()));
+            }
+            if self.count_may_be_incomplete {
+                map.insert("may_be_incomplete".to_owned(), Value::from(true));
             }
         }
         data
@@ -432,11 +498,13 @@ pub enum IdentityRefusalKind {
     NotArchived,
     /// An archive or a removal of an agent whose session still owns mobs
     /// the agent created. Both retire the agent's member, and those mobs
-    /// end with the session's archive: at the host's next start each is
-    /// removed with its store, and an unarchive does not bring it back.
+    /// end with the session's archive: each is removed with its store at
+    /// its next load, at the latest the next start of the host, and an
+    /// unarchive does not bring it back.
     /// `count` is how many there are; `mobs` names them, in order, for a
     /// caller that is given the list (the host and an administrator), and
-    /// is `None` for every other caller.
+    /// is `None` for every other caller, whose answer says that the count
+    /// may be incomplete.
     OwnsMobs {
         count: u64,
         mobs: Option<Vec<String>>,

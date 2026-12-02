@@ -1188,10 +1188,10 @@ pub(super) fn compose_external_tools_for_profile(
 /// `force_cancel_member`, `wire_members`, `unwire_members`,
 /// `list_members`, `spawn_member` and `spawn_many_members` (the source of
 /// a fork launch, and the member a resumed session is bound to), and the
-/// mob tools' `mob_check_member`, `mob_retire_member`, `mob_wire`,
-/// `mob_unwire`, `mob_list_members`, `council` and `mob_destroy` (the
-/// members its report names). A member the audience hides from the calling
-/// member is
+/// mob tools' `mob_check_member`, `mob_member_inbox`, `mob_retire_member`,
+/// `mob_wire`, `mob_unwire`, `mob_list_members`, `council` and `mob_destroy`
+/// (the members its report names). A member the audience hides from the
+/// calling member is
 /// answered exactly as a member the mob does not hold, before any check
 /// that answers differently for a member the mob holds: nothing tells the
 /// caller it exists, nothing is done to it, and a list leaves it out.
@@ -1224,6 +1224,25 @@ pub trait MemberToolAudience: Send + Sync {
         target: &AgentIdentity,
         target_labels: Option<&BTreeMap<String, String>>,
     ) -> bool;
+
+    /// Whether `caller` is entitled to see every member of mob `mob_id`,
+    /// whoever they are or will be: the rule hides nobody from this caller.
+    ///
+    /// A read that leaves out what the audience hides asks this to say
+    /// whether its answer may be incomplete. The answer depends on the
+    /// caller alone, never on which members the mob holds: a rule that would
+    /// answer from the members there are would tell a caller that a hidden
+    /// one exists. The default says no: a host that installs an audience and
+    /// does not answer this is taken to hide someone from everyone, so every
+    /// such read says that it may be incomplete.
+    fn shows_every_member_to(
+        &self,
+        _mob_id: &MobId,
+        _caller: Option<&AgentIdentity>,
+        _caller_labels: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        false
+    }
 }
 
 pub(crate) struct MobOperatorToolDispatcher {
@@ -1923,6 +1942,7 @@ pub const AGENT_MOB_TOOL_NAMES: &[&str] = &[
     "mob_spawn_member",
     "mob_retire_member",
     "mob_check_member",
+    "mob_member_inbox",
     "mob_list_members",
     "mob_list",
     "mob_wire",

@@ -299,15 +299,82 @@ pub enum InboundIdClaim {
 /// # What is not promised
 ///
 /// An owed answer is held in memory. It stops being owed when the runtime
-/// claims it to send it, before the transport is tried: when the input's
-/// own end is observed, or in the pass an end of the session runs. Nothing
-/// else sends it: a claimed answer's send is tried once, no timer sends
-/// what stays owed, and no store holds it. Its delivery is not promised.
+/// claims it to send it, before the transport is tried: when the exact
+/// cancel of a queued input has ended it, when the input's own end is
+/// observed, or in the pass an end of the session runs. Nothing else sends
+/// it: a claimed answer's send is tried once, no timer sends what stays
+/// owed, and no store holds it. Its delivery is not promised.
 ///
-/// - The pass is bounded. An answer whose send is in flight when the bound
-///   is reached is already claimed: it is not owed any more and its send is
-///   not repeated. The send is cut where it stands, and the runtime that
-///   owed the answer does not learn whether it reached the peer. An answer
+/// The exact cancel of a queued input sends what the session owes before it
+/// resolves the input's waiter, and a retire sends what it made owed before
+/// it answers. They and every other end of a session (a stop, an
+/// unregister, a destroy, the sweep of a retired runtime) send in work the
+/// runtime owns, and their sends are not
+/// cut: a pass waits for its sends for its bound and starts no further send
+/// after that, so an answer it had not claimed stays owed, while a send it
+/// has started stays with its transport until the transport answers: a
+/// send to a peer on a socket ends at the send budget of its route (none
+/// where the acknowledgement timeout is configured as zero), and a
+/// response handed to a peer in the same process waits for room in that
+/// peer's queue without a bound of its own, so one waiting task per claimed
+/// answer stays while such a peer neither drains its queue nor goes. The
+/// bound of a pass is counted from where the pass starts to wait for the
+/// session's gate. Every one of these ends
+/// answers its caller at the bound of its pass (where the runtime's
+/// cleanup runtime could not be started at all, the sends of a pass run in
+/// its caller, to their end; the exact cancel, which needs that runtime,
+/// fails before any pass, and the send a caller asks for before it takes
+/// the wire away does nothing: it ends no marked record and claims no
+/// answer, so what is owed stays owed), and a caller that is
+/// about to take the wire to the session's peers away has the runtime send
+/// what the session still owes and waits for the
+/// session's sends in flight first, under a bound of its own: a mob's
+/// retirement of a member whose runtime the retiring process itself holds
+/// cancels the member's queued inputs this way, detaches the member's
+/// ingress, cancels what the member accepted in between, has the runtime
+/// send what the session still owes,
+/// waits once, both for one bound of its own (a third of a retire's
+/// budget), and then
+/// removes it from its peers' trust. So an answer is handed to its
+/// transport while its sender still accepts the member's frames, unless its
+/// send outlasts that wait: it may then meet a peer that drops it, and it
+/// is not sent again. A placed member, whose runtime another host holds, is
+/// not yet covered: its queued inputs are ended only when its host releases
+/// it at the archive, after the trust is removed, and their answers can
+/// still reach nobody. The observer of an input's own
+/// end is a task nothing waits for, and it claims before it sends. Its send
+/// is counted for the session from before its claim until it returns, as
+/// the sends of a pass are, so a caller's wait for the sends in flight
+/// covers it. No pass of an end sends the answer for an input that a run
+/// had taken when that run was cancelled, or for a recalled input (the
+/// run's terminal and the recall end them): the observer does, and it may
+/// not have got to them when a caller is about to take the wire away. Such
+/// a caller therefore has the
+/// runtime send what the session still owes first, through the session's
+/// comms runtime, which the caller hands it: the pass of an exact cancel and
+/// of a retire sends through the comms runtime the session's comms drain
+/// serves, and that drain serves none once the session's peer ingress is
+/// detached, so after a detach such a pass sends nothing. What the observer
+/// has not claimed is claimed and sent by the caller's pass, and what it
+/// has claimed is waited for. The same call first ends the session for the
+/// records held marked, so that their answers are owed and sent while the
+/// wire stands; it is for a caller that ends the session, and the retire
+/// that follows finds no marked record left to end. It never reads what is
+/// marked or owed without the session's gate: it waits for a holder of the
+/// gate within its caller's bound and, for its pass, within the bound of a
+/// pass, and on a session that needs a durability reload such a wait can
+/// end at once. Its sends run in work the runtime owns, never in the
+/// caller, so a caller's bound drops no claimed send.
+///
+/// - The pass of a stop, of an unregister, of a destroy and of the sweep of
+///   a retired runtime sends in work the runtime owns as well, and its
+///   sends are not cut. The end waits for them for up to the bound of a pass
+///   and goes on. An answer whose send is in flight then is already claimed:
+///   it is not owed any more, its send is not repeated, and the end does not
+///   learn whether it reached the peer. Such a send stays with its transport
+///   until the transport answers: a send to a peer in the same process whose
+///   queue is full waits for room in that queue or for the peer to go, and
+///   the end is not held by it. An answer
 ///   the pass had not reached stays owed and is sent at the next end of the
 ///   same registration, if one comes. The wait for a change to the session
 ///   that is under way when the pass starts counts in the bound: a pass

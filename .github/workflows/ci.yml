@@ -32,7 +32,7 @@ name: CI
 #                     when machine authority or a dogma document changed
 #   governance-docs-gate - the machine-authority docs gate, on the same
 #                     changes, in parallel with governance-gates
-#   tlc-audits      - (x27) the hand-written TLC audit shards on a
+#   tlc-audits      - (x29) the hand-written TLC audit shards on a
 #                     machine-authority change
 #   clippy (xN)     - one lane per shard of directly changed packages:
 #                     clippy --no-deps --all-features over every target; in a
@@ -966,6 +966,18 @@ jobs:
         if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
         run: make runtime-authority-bypass
 
+      # The wrapper forwarding gate reads the declared traits and every
+      # production impl of them: a provided method added to a declared trait
+      # fails here until each declared wrapper forwards it or lists it with a
+      # reason in ci/trait-wrapper-forwarding.toml. Any crate can add such an
+      # impl, so it runs with the audit above, on the same condition, and
+      # reuses its xtask build. A change to the declaration file alone runs
+      # the gate's own unit row through the reader inventory.
+      # `make wrapper-forwarding-gate` is the same command locally.
+      - name: Wrapper forwarding gate
+        if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
+        run: make wrapper-forwarding-gate
+
   # The typed governance gates over the live workspace: the effect-authority,
   # ownership-ledger and strict RMAT audits, the strict seam inventory and
   # the machine-authority docs alignment test (the runtime authority bypass
@@ -1065,8 +1077,8 @@ jobs:
   # in `ratchets` only proves the artifacts match the DSL). Each shard of
   # the canonical TLC lane needs only a JDK and the TLC jar
   # (setup-tlc-ci; the audit parts never run xtask), runs in parallel, and
-  # fits the PR budget: twenty-seven shards, which took 146-751 s each on the
-  # hosted runners of the 0.9.9 release pushes and up to 776 s on its pull
+  # fits the PR budget: twenty-nine shards. Those of the 0.9.9 release pushes
+  # took 146-751 s each on the hosted runners and up to 776 s on its pull
   # requests, audits-f aside (1020 s, then its 20-minute timeout, before
   # two of its audits moved out). machine_verify_all_tlc_test.sh lists
   # every audit's and shard's hosted seconds; its assignment keeps each
@@ -1082,6 +1094,12 @@ jobs:
   # shards (audits-aa and audits-ab) take five whole audits from audits-r,
   # audits-h, audits-u and audits-s, which took up to 1271 s, 1089 s,
   # 1152 s and 1049 s on those pull requests.
+  # One more (audits-at) runs the MobMachine member residency audit's seeded
+  # defects, which no shard ran before; it has not run on a hosted runner,
+  # and its time in the lane's sizing notes is an estimate from a local run.
+  # Another (audits-av) runs the session machine's no-action declaration audit
+  # with its seeded defects; it has not run on a hosted runner either, and
+  # its time in the sizing notes is an estimate from a local run.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:
@@ -1110,7 +1128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab]
+        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-at, audits-av]
     env:
       # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
       # the runner.

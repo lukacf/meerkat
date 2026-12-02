@@ -533,6 +533,71 @@ rust_test(
 )
 
 rust_test(
+    name = "schedule_acts_as_it_is_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-store",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "schedule_acts_as_it_is",
+    crate_root = "tests/schedule_acts_as_it_is.rs",
+    crate_features = [
+        "jsonl",
+        "memory",
+        "sqlite",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/approval_file_store.rs",
+        "src/blob.rs",
+        "src/migrate.rs",
+        "src/realm.rs",
+        "tests/fixtures/v0_8_10_released_corpus/sessions.sqlite3",
+        "tests/fixtures/v0_8_50_rotated_anchor_live_tail/expected.json",
+        "tests/fixtures/v0_8_50_rotated_anchor_live_tail/sessions.sqlite3",
+        "tests/fixtures/v0_9_3_realtime_voice_session/session.json",
+    ],
+    srcs = [
+        "tests/schedule_acts_as_it_is.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "schedule_acts_as_it_is",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-store",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-store",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-schedule:meerkat_schedule",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+        "//crates/meerkat-store-conformance:meerkat_store_conformance",
+        "//crates/meerkat-store:meerkat_store",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-store",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "schedule_atomic_mutation_test",
     aliases = aliases(
         package_name = "crates/meerkat-store",
@@ -633,6 +698,71 @@ rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.9.19",
         "CARGO_BIN_NAME": "schedule_live_waiter_gate",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-store",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-store",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-schedule:meerkat_schedule",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+        "//crates/meerkat-store-conformance:meerkat_store_conformance",
+        "//crates/meerkat-store:meerkat_store",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-store",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "schedule_lost_precondition_class_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-store",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "schedule_lost_precondition_class",
+    crate_root = "tests/schedule_lost_precondition_class.rs",
+    crate_features = [
+        "jsonl",
+        "memory",
+        "sqlite",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/approval_file_store.rs",
+        "src/blob.rs",
+        "src/migrate.rs",
+        "src/realm.rs",
+        "tests/fixtures/v0_8_10_released_corpus/sessions.sqlite3",
+        "tests/fixtures/v0_8_50_rotated_anchor_live_tail/expected.json",
+        "tests/fixtures/v0_8_50_rotated_anchor_live_tail/sessions.sqlite3",
+        "tests/fixtures/v0_9_3_realtime_voice_session/session.json",
+    ],
+    srcs = [
+        "tests/schedule_lost_precondition_class.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "schedule_lost_precondition_class",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-store",
     },
     tags = [
@@ -1061,8 +1191,10 @@ test_suite(
         ":model_routing_handoff_resume_test",
         ":rct_contracts_test",
         ":released_0810_corpus_copy_test",
+        ":schedule_acts_as_it_is_test",
         ":schedule_atomic_mutation_test",
         ":schedule_live_waiter_gate_test",
+        ":schedule_lost_precondition_class_test",
         ":schedule_machine_state_projection_test",
         ":schedule_occurrence_list_pushdown_test",
         ":schedule_receipt_projection_test",

@@ -163,7 +163,7 @@ rkat workgraph show <ID> [--namespace <NS>] [--json]
 rkat workgraph ready [--namespace <NS>] [--label <LABEL>] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph snapshot [--namespace <NS>] [--all-namespaces] [--status <STATUS>] [--label <LABEL>] [--include-terminal] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph events [--namespace <NS>] [--all-namespaces] [--after-seq <N>] [--limit <N>] [--json]
-rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
+rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--finish-by <RFC3339>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
 rkat workgraph goal-status <BINDING_ID> [--namespace <NS>] [--json]
 rkat workgraph goal-confirm <BINDING_ID> --expected-revision <N> --kind <KIND> --id <ID> [--namespace <NS>] [--label <TEXT>] [--summary <TEXT>] [--json]
 rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--status completed|cancelled|failed] [--json]
@@ -750,6 +750,14 @@ WorkGraph tools (no `meerkat_` prefix): `workgraph_create`, `workgraph_get`,
 attention-scoped `workgraph_attention_reassign` and `workgraph_policy_escalate`
 are not on this unscoped surface.
 
+`finish_by` is an optional item time beside the existing `due_at`. `due_at` is
+"Available from": before it an item is not ready and takes no claim. `finish_by`
+is "Finish by", the target time; nothing is held back when it passes. An update
+keeps it when the field is absent or null, sets it with
+`{"op":"set","value":<RFC3339>}` and clears it with `{"op":"clear"}`. A keyed
+create's identity covers it: a changed value is refused without a write.
+Setting or clearing it makes an older projection stale.
+
 Comms tools (feature-gated):
 
 - `meerkat_comms_send` / `meerkat_comms_peers`
@@ -1253,7 +1261,7 @@ request `{"all_pass": boolean}` output; see the complete
 
 ### Agent-facing delegation tools
 
-With generated authority, `AgentMobToolSurface` exposes thirteen base
+With generated authority, `AgentMobToolSurface` exposes fourteen base
 agent-internal tool definitions; visibility does not bypass per-call scope or
 objective/durable-fork prerequisites:
 
@@ -1268,6 +1276,7 @@ objective/durable-fork prerequisites:
 | `council` | Take a `topic` and existing `{mob_id, member_id, role}` participants; fork them into a bounded temporary discussion mob and clean up; the sealed outcome is recorded once in the convener's transcript as a durable `BackgroundJob` system notice (blocks on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
+| `mob_member_inbox` | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. A caller the host does not entitle to see every member is answered `may_be_incomplete` and is not shown the hand-off history or the ended inputs; manage scope, or the caller owns the member |
 | `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a local mob member to a local or typed external peer |

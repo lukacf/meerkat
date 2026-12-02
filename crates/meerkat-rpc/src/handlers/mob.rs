@@ -2741,8 +2741,24 @@ pub async fn handle_member_status(
                 meerkat_contracts::WireMemberRef::encode(mob_id.as_str(), agent_identity.as_str());
             match snapshot.to_member_status_result(member_ref) {
                 Ok(mut result) => {
-                    if let (Some(raw_session_id), Some(realm_id)) =
-                        (result.current_session_id.as_deref(), runtime.realm_id())
+                    // A member's jobs sit under two realm tags. Its background
+                    // shell jobs are recorded under its mob's realm tag (the
+                    // tag its sessions are built under), which the host
+                    // derives from the mob id. Its detached callback jobs are
+                    // recorded under the host's own realm tag, where the host
+                    // has one. The member's jobs are those of its session
+                    // under either tag.
+                    let mut realm_tags: Vec<String> = Vec::new();
+                    if let Ok(mob_realm) = meerkat_core::mob_realm_id(mob_id.as_str()) {
+                        realm_tags.push(mob_realm.as_str().to_string());
+                    }
+                    if let Some(host_realm) = runtime.realm_id()
+                        && !realm_tags.iter().any(|tag| tag == host_realm.as_str())
+                    {
+                        realm_tags.push(host_realm.as_str().to_string());
+                    }
+                    if let Some(raw_session_id) = result.current_session_id.as_deref()
+                        && !realm_tags.is_empty()
                     {
                         let session_id = match meerkat_core::SessionId::parse(raw_session_id) {
                             Ok(session_id) => session_id,
@@ -2756,22 +2772,25 @@ pub async fn handle_member_status(
                                 );
                             }
                         };
-                        let jobs = match runtime
-                            .detached_job_service()
-                            .list_descriptions_for_origin(realm_id.as_str(), &session_id, 10_000)
-                            .await
-                        {
-                            Ok(jobs) => jobs,
-                            Err(error) => {
-                                return RpcResponse::error(
-                                    id,
-                                    error::INTERNAL_ERROR,
-                                    format!(
-                                        "failed to project detached jobs for member status: {error}"
-                                    ),
-                                );
+                        let mut jobs = Vec::new();
+                        for realm_tag in &realm_tags {
+                            match runtime
+                                .detached_job_service()
+                                .list_descriptions_for_origin(realm_tag, &session_id, 10_000)
+                                .await
+                            {
+                                Ok(listed) => jobs.extend(listed),
+                                Err(error) => {
+                                    return RpcResponse::error(
+                                        id,
+                                        error::INTERNAL_ERROR,
+                                        format!(
+                                            "failed to project detached jobs for member status: {error}"
+                                        ),
+                                    );
+                                }
                             }
-                        };
+                        }
                         let active = jobs
                             .iter()
                             .filter(|job| {
@@ -2829,6 +2848,49 @@ pub async fn handle_member_status(
                 ),
             }
         }
+        Err(err) => mob_call_error(id, &err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mob/member_inbox
+// ---------------------------------------------------------------------------
+
+/// `mob/member_inbox`: what a member was sent, read with no caller member.
+/// The mob's member tool audience is asked as for any call made by no
+/// member; this handler decides nothing about sight. A member the audience
+/// hides and a member the mob does not hold take the same error arm with
+/// the same error.
+pub async fn handle_member_inbox(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    state: &Arc<MobMcpState>,
+) -> RpcResponse {
+    let params: meerkat_contracts::MobMemberInboxParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(resp) => return resp.with_id(id),
+    };
+    let mob_id = match parse_mob_id(id.clone(), &params.mob_id) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let agent_identity = AgentIdentity::from(params.agent_identity.as_str());
+    let ended_tail = params.ended_tail.map_or(
+        meerkat_mob_mcp::member_inbox_wire::MEMBER_INBOX_DEFAULT_ENDED_TAIL,
+        |tail| usize::try_from(tail).unwrap_or(usize::MAX),
+    );
+    match state
+        .mob_member_inbox(&mob_id, &agent_identity, ended_tail)
+        .await
+    {
+        Ok(read) => match meerkat_mob_mcp::member_inbox_wire::member_inbox_result(&mob_id, &read) {
+            Ok(result) => RpcResponse::success(id, result),
+            Err(projection_error) => RpcResponse::error(
+                id,
+                error::INTERNAL_ERROR,
+                format!("failed to project mob member inbox: {projection_error}"),
+            ),
+        },
         Err(err) => mob_call_error(id, &err),
     }
 }

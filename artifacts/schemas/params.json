@@ -35396,6 +35396,59 @@
     "title": "MobMemberHistoryParams",
     "type": "object"
   },
+  "MobMemberInboxParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/member_inbox`.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "ended_tail": {
+        "description": "How many of the most recently ended inputs to read. Absent reads 16;\nthe read never gives more than the runtime's maximum of 512.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mob_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity"
+    ],
+    "title": "MobMemberInboxParams",
+    "type": "object"
+  },
+  "MobMemberJobParams": {
+    "$defs": {
+      "WireMemberRef": {
+        "description": "Server-resolved opaque handle for a mob member.\n\nEncodes `{mob_id, agent_identity}` as a single base64url-encoded token\nthat callers treat as opaque. The server resolves the current\n`AgentRuntimeId` and fence token against the live mob roster on every\ndispatch — clients never reason about `generation` or `fence_token`\ndirectly.\n\nUse [`WireMemberRef::encode`] to produce a token and\n[`WireMemberRef::decode`] inside an RPC handler to recover the\n`(mob_id, agent_identity)` pair before resolving against the runtime.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/member_job`: one durable job of one mob member,\nread by member.\n\n`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and\nits identity) and `job_id` the job's id, as a retirement names it or a\njob read returned it. The answer is the result of `jobs/get`. A job is\nanswered only when the mob's own records hold its origin session as a\nsession of that member; every other case (an unknown job, a job of\nanother member or another mob, a member or a mob that does not exist, a\ncaller the mob does not let read the member's history) is answered\nexactly as `jobs/get` answers an unknown job id.",
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "member_ref": {
+        "$ref": "#/$defs/WireMemberRef"
+      }
+    },
+    "required": [
+      "member_ref",
+      "job_id"
+    ],
+    "title": "MobMemberJobParams",
+    "type": "object"
+  },
   "MobMemberLiveChannelParams": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
@@ -47879,6 +47932,28 @@
       "session_id"
     ],
     "title": "SessionInstructionStatusParams",
+    "type": "object"
+  },
+  "SessionNoActionRecordParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `session/no_action_record`.",
+    "properties": {
+      "run_id": {
+        "description": "The run the caller asks about. When given, the record is answered\nonly if it is that run's: a record of another run, an earlier one\nincluded, is answered as `record: null`.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "SessionNoActionRecordParams",
     "type": "object"
   },
   "SessionPeerResponseTerminalParams": {

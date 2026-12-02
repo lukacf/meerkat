@@ -5789,6 +5789,18 @@ impl EphemeralRuntimeDriver {
         Ok(abandoned)
     }
 
+    /// End the session, for the records the machine holds marked, ahead of
+    /// its retire: for a caller that ends the session and takes the wire to
+    /// its peers away before the retire itself runs. A marked record's
+    /// answer becomes owed only when the session ends, and a retire that
+    /// runs after the wire is gone would make it owed too late to be sent.
+    /// The machine decides as it does at a retire
+    /// ([`Self::report_session_end_for_marked_peer_inputs`]); the retire
+    /// that follows ([`Self::finalize_retire`]) finds no mark left.
+    pub(crate) fn end_session_for_marked_peer_inputs_ahead_of_retire(&mut self) {
+        self.report_session_end_for_marked_peer_inputs(&InputAbandonReason::Retired);
+    }
+
     pub(crate) fn finalize_retire(&mut self) -> RetireReport {
         // A retire that sweeps nothing still ends the session for the
         // records the machine holds marked.
@@ -6911,6 +6923,9 @@ impl EphemeralRuntimeDriver {
         // The host-supplied requester is a row fact: it outlives the
         // retired payload (see `InputState::requester`).
         state.requester = input.header().requester.clone();
+        // The delivery marks of a peer message are a row fact too: the
+        // drain took them from the claim it accepted the message under.
+        state.message_marks = resolved.peer_message_marks().clone();
         state.prompt_replay_identity =
             crate::input_state::PromptReplayIdentity::from_input(&input)?;
         state.external_event_replay_identity =
@@ -7192,6 +7207,9 @@ impl EphemeralRuntimeDriver {
         // The host-supplied requester is a row fact: it outlives the
         // retired payload (see `InputState::requester`).
         state.requester = input.header().requester.clone();
+        // The delivery marks of a peer message are a row fact too: the
+        // drain took them from the claim it accepted the message under.
+        state.message_marks = resolved.peer_message_marks().clone();
         state.policy = Some(PolicySnapshot {
             version: resolved.policy().policy_version,
             decision: resolved.policy().clone(),

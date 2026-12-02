@@ -4998,7 +4998,10 @@ impl meerkat_core::AgentToolDispatcher for OwnedMemberTools {
                 meerkat_core::types::ToolResult::new(call.id.to_string(), "{}".to_string(), false),
             ))
         };
-        if call.name != "mob_check_member" && call.name != "mob_retire_member" {
+        if !matches!(
+            call.name,
+            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+        ) {
             return done();
         }
         let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
@@ -5145,7 +5148,7 @@ async fn mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one() -
         member_session(&runtime, "alpha").await?,
     );
     let mut absent_answers = BTreeMap::new();
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
         let hidden = answer(
             agent_tool_call(&shared, tool, check("alpha-side")).await,
             "alpha-side",
@@ -5174,6 +5177,161 @@ async fn mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one() -
     assert_ne!(
         own, absent_answers["mob_check_member"],
         "the owner's own private member checks it as an existing member"
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_inbox` that names a member in Meta's reserved
+/// internal spelling is refused as invalid arguments before meerkat's tool
+/// runs, as `member_status` and `mob_retire_member` are: a rule written
+/// against a member's public name is not passed by its encoded spelling. A
+/// public name reaches the tool.
+#[tokio::test]
+async fn mob_member_inbox_refuses_a_member_named_in_the_reserved_spelling() -> TestResult {
+    const MOB: &str = "reserved-inbox-name";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    for reserved in ["rt:beta:1", "mk--beta"] {
+        let refused = agent_tool_call(
+            &shared,
+            "mob_member_inbox",
+            json!({ "mob_id": MOB, "member_id": reserved }),
+        )
+        .await;
+        match refused {
+            Err(meerkat_core::ToolError::InvalidArguments { reason, .. }) => assert!(
+                reason.contains("reserved"),
+                "{reserved}: the refusal says the name is reserved: {reason}"
+            ),
+            other => panic!("{reserved}: refused as invalid arguments: {other:?}"),
+        }
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tool never ran for a reserved name: {:?}",
+        tools.calls()
+    );
+
+    let _ = agent_tool_call(
+        &shared,
+        "mob_member_inbox",
+        json!({ "mob_id": MOB, "member_id": "beta" }),
+    )
+    .await;
+    assert_eq!(
+        tools.calls(),
+        vec!["mob_member_inbox".to_string()],
+        "a public name reaches the tool"
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_inbox` answers a reserved spelling the same way
+/// in the two set-ups this row builds: the roster's encoded spelling of a
+/// side chat of a member whose name holds `:`, private to a person the
+/// calling agent does not act for, and a spelling of the same form that no
+/// member holds. Both are refused as a reserved name, in the same words,
+/// and Meerkat's tool runs for neither.
+#[tokio::test]
+async fn mob_member_inbox_answers_a_reserved_spelling_alike_whoever_holds_it() -> TestResult {
+    const MOB: &str = "reserved-inbox-private";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(
+        &runtime,
+        "worker",
+        crate::member_comms_id::mob_member_id("router:main").as_str(),
+        &[],
+    )
+    .await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(
+        &app,
+        Some(&bearer(alice_claims())),
+        "router:main",
+        "router:main-side",
+    )
+    .await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let held = crate::member_comms_id::mob_member_id("router:main-side");
+    let unheld = crate::member_comms_id::mob_member_id("router:nobody-side");
+    let row = runtime
+        .handle()
+        .get_member(&held)
+        .await?
+        .ok_or("the side chat is seated under the roster's encoded spelling")?;
+    assert!(
+        crate::access::private_owner(&row.labels).is_some(),
+        "the side chat is private to a person: {:?}",
+        row.labels
+    );
+    assert!(
+        runtime.handle().get_member(&unheld).await?.is_none(),
+        "no member holds the other spelling"
+    );
+    for spelling in [&held, &unheld] {
+        assert!(
+            crate::member_comms_id::uses_reserved_roster_marker(spelling.as_str()),
+            "{} is a reserved spelling",
+            spelling.as_str()
+        );
+    }
+
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let mut answers = Vec::new();
+    for (spelling, public) in [
+        (held.as_str(), "router:main-side"),
+        (unheld.as_str(), "router:nobody-side"),
+    ] {
+        let outcome = agent_tool_call(
+            &shared,
+            "mob_member_inbox",
+            json!({ "mob_id": MOB, "member_id": spelling }),
+        )
+        .await;
+        let text = match outcome {
+            Ok(outcome) => format!("ok: {outcome:?}"),
+            Err(error) => format!("error: {error:?}"),
+        };
+        answers.push(text.replace(spelling, "<member>").replace(public, "<name>"));
+    }
+    let [of_held, of_unheld] = answers.as_slice() else {
+        panic!("two answers: {answers:?}");
+    };
+    assert_eq!(
+        of_held, of_unheld,
+        "a reserved spelling a private member holds answers as one no member holds"
+    );
+    assert!(
+        of_held.contains("InvalidArguments") && of_held.contains("reserved"),
+        "both are refused as a reserved name: {of_held}"
+    );
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tool ran for neither: {:?}",
+        tools.calls()
     );
     Ok(())
 }
@@ -5228,7 +5386,7 @@ async fn per_member_tools_hide_a_private_member_this_process_has_not_built() -> 
         member_session(&runtime, "alpha").await?,
         unread.clone(),
     );
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
         let hidden = answer(
             agent_tool_call(&shared, tool, check("alpha-side")).await,
             "alpha-side",
@@ -5574,7 +5732,7 @@ async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_on
     let (tools, _session) = agent_mob_tools_of(&runtime, "alpha").await?;
     let member = |member: &str| json!({ "mob_id": MOB, "member_id": member });
 
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
         let absent = masked_tool_answer(
             agent_tool_call(&tools, tool, member("alpha-gone")),
             "alpha-gone",
@@ -6075,9 +6233,25 @@ async fn a_private_member_schedules_only_into_itself() -> TestResult {
         json!({ "schedule_id": own_id, "name": "the salary review" }),
     )
     .await?;
+    // The update answers a short receipt that names the changed field, not
+    // the schedule: the new name is read from the schedule itself.
+    let renamed: serde_json::Value = serde_json::from_str(&renamed)?;
     assert!(
-        renamed.contains("the salary review"),
+        renamed["changed"]["kind"] == "updated"
+            && renamed["changed"]["fields"] == json!(["name"])
+            && renamed["schedule_id"] == json!(own_id),
         "the private member renames its own schedule: {renamed}"
+    );
+    let renamed_read = schedule_tool_call(
+        &tools,
+        &private,
+        "meerkat_schedule_get",
+        json!({ "schedule_id": own_id }),
+    )
+    .await?;
+    assert!(
+        renamed_read.contains("the salary review"),
+        "the private member's schedule holds its new name: {renamed_read}"
     );
     let shared_id = created_schedule_id(
         &schedule_tool_call(

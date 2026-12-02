@@ -4226,6 +4226,18 @@ pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 256;
 #[cfg(test)]
 pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 8;
 
+/// The limits in force on a mob's per-member admission lanes, for a reader
+/// that shows a lane's depth beside its bound
+/// ([`MobHandle::member_admission_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemberAdmissionLimits {
+    /// The most deliveries one member's lane parks
+    /// ([`MEMBER_ADMISSION_LANE_CAPACITY`]); a delivery past it is refused
+    /// with [`MobError::MemberAdmissionBacklogFull`].
+    pub lane_capacity: usize,
+}
+
 /// Observation bound for [`MobHandle::reload_member_registration`], including
 /// lane queueing, durable authority probe, discard, revival and readiness.
 /// [`MobError::MemberReloadTimedOut`] names the unfinished stage; started
@@ -11299,6 +11311,51 @@ impl MobHandle {
         })?
     }
 
+    /// Where `identity` stands in this mob's member lifecycle, as MobMachine
+    /// holds it now: active, retiring, broken, completed (its retirement is
+    /// recorded and it holds no runtime binding) or unknown (the mob has no
+    /// record of the identity). A completed member is told apart from an
+    /// identity the mob never held. Read as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_lifecycle_status(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MobMemberStatus, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            match state.member_lifecycle_for_identity(&dsl_identity).status {
+                mob_dsl::MobMemberLifecycleStatus::Active => MobMemberStatus::Active,
+                mob_dsl::MobMemberLifecycleStatus::Retiring => MobMemberStatus::Retiring,
+                mob_dsl::MobMemberLifecycleStatus::Broken => MobMemberStatus::Broken,
+                mob_dsl::MobMemberLifecycleStatus::Completed => MobMemberStatus::Completed,
+                mob_dsl::MobMemberLifecycleStatus::Unknown => MobMemberStatus::Unknown,
+            }
+        })
+    }
+
+    /// Whether MobMachine records that `identity`'s life in this mob ended
+    /// and nothing follows it: its retirement is complete, it holds no
+    /// runtime binding, no lifecycle operation of it is in flight (a spawn,
+    /// a wake, a retirement, an entry's removal, archive or construction),
+    /// and no respawn holds a successor owed to it. A worker's respawn is a
+    /// retirement followed by a spawn, and the mob answers other commands
+    /// between the two: in that window the identity reads completed and is
+    /// not ended, because MobMachine holds its respawn. An identity the mob
+    /// never held is not ended either.
+    ///
+    /// One read of one published state, as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_life_ended(&self, identity: &AgentIdentity) -> Result<bool, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            state.member_lifecycle_for_identity(&dsl_identity).status
+                == mob_dsl::MobMemberLifecycleStatus::Completed
+                && !state.identity_to_runtime.contains_key(&dsl_identity)
+                && !state.pending_respawn_topology.contains(&dsl_identity)
+                && !state.member_lifecycle_in_flight_for_identity(&dsl_identity)
+        })
+    }
+
     /// One page of the mob's removed names, of either custody, in identity
     /// order: the names after `after` (from the first with `None`), at most
     /// `limit` of them, clamped to 1..=[`super::IDENTITY_ENTRY_PAGE_MAX`].
@@ -11598,7 +11655,14 @@ impl MobHandle {
     /// retirements (with the session, the entry, the cause and the rotation
     /// that ended the incarnation), member resets and mob resets. Each fact
     /// is one MobMachine decided in the step that wrote its row
-    /// ([`super::MemberLifecycleEvent`]). The page's `next` is the cursor to
+    /// ([`super::MemberLifecycleEvent`]). A retirement also says what is
+    /// known of the background shell jobs its session left not ended, which
+    /// is the session service's answer recorded beside the machine's facts:
+    /// `Some` with the list when the retirement's read answered (an empty
+    /// list is that read's word that none was left), `None` when it is not
+    /// known (no session was archived, the service could not say or refused
+    /// the read, or the row is an earlier release's). `None` is never "no
+    /// job survived". The page's `next` is the cursor to
     /// read the next page after; a page that read nothing answers the cursor
     /// it was asked for.
     ///
@@ -11880,8 +11944,9 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_retire_member`, `mob_wire`, `mob_unwire`, `mob_list_members`,
-    /// `council` and `mob_destroy` (the members its report names).
+    /// `mob_member_inbox`, `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_list_members`, `council` and `mob_destroy` (the members its
+    /// report names).
     ///
     /// A hidden member is one the caller's tools answer exactly as a member
     /// the mob does not hold: a tool that names it answers member not
@@ -18810,6 +18875,102 @@ impl MobHandle {
     /// [`MemberAdmissionBacklogSnapshot`].
     pub fn member_admission_backlog(&self) -> MemberAdmissionBacklogSnapshot {
         self.member_admission_backlog.snapshot()
+    }
+
+    /// The limits in force on this mob's per-member admission lanes.
+    #[must_use]
+    pub const fn member_admission_limits(&self) -> MemberAdmissionLimits {
+        MemberAdmissionLimits {
+            lane_capacity: MEMBER_ADMISSION_LANE_CAPACITY,
+        }
+    }
+
+    /// The member's progress as MobMachine last recorded it, read from the
+    /// published machine state: it enters no actor queue, reads no session
+    /// and wakes no member, so it answers for every member of a large mob at
+    /// the cost of one roster read and one borrow.
+    ///
+    /// MobMachine records a member's progress when the member's status is
+    /// read ([`Self::member_status`]), so this is as fresh as the last such
+    /// read; `last_progress_at_ms` says when the member last advanced. `None`
+    /// when the machine holds no observation of the member: it was never
+    /// read, or the mob holds no member under the name. The machine keeps a
+    /// retired member's last record under its name until a member is next
+    /// spawned under it, so the record is answered only for a member the
+    /// roster lists: a retired member's name reads `None`. The roster read
+    /// is waited for, so `None` never stands for a roster that could not be
+    /// read. The wait is the roster lock's, so it can last as long as a
+    /// roster write does: the apply of a member wake holds the roster while
+    /// it restores the member, and a read that meets it answers after it.
+    /// A member the machine holds Dormant has no
+    /// run open here and reads as [`Self::member_status`] reads it, with no
+    /// observation needed.
+    ///
+    /// Observation only: nothing that decides routing, admission or
+    /// membership reads this.
+    #[must_use]
+    pub async fn member_recorded_progress(
+        &self,
+        member: &AgentIdentity,
+    ) -> Option<MemberProgressSnapshot> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(member);
+        // MobMachine keeps the last record under a name until a member is
+        // next spawned, recovered, seated or rotated under it, so a retired
+        // member's name still holds the retired member's record. Only a
+        // member the roster lists is answered. The roster read is waited
+        // for, as the member listing waits for it: a read that could not be
+        // made is never answered as "no record".
+        let listed = self.roster.read().await.get(member).is_some();
+        // Watch-borrow discipline: the guard is taken after the roster read
+        // and never crosses an await.
+        let state = self.machine_state_watch_rx.borrow();
+        if super::boot_plan::member_is_dormant(&state, &dsl_identity) {
+            return Some(super::actor::dormant_member_progress(&state, &dsl_identity));
+        }
+        state.member_last_observed_at_ms.get(&dsl_identity)?;
+        if !listed {
+            return None;
+        }
+        let run_state = if state
+            .member_run_open
+            .get(&dsl_identity)
+            .copied()
+            .unwrap_or(false)
+        {
+            MemberRunState::RunOpen
+        } else {
+            MemberRunState::Idle
+        };
+        let last_progress_event = match state.member_last_progress_event.get(&dsl_identity) {
+            Some(mob_dsl::MemberProgressEventKind::ExecutionAdvanced) => {
+                MemberProgressEvent::ExecutionAdvanced
+            }
+            Some(mob_dsl::MemberProgressEventKind::BecameIdle) => MemberProgressEvent::BecameIdle,
+            Some(mob_dsl::MemberProgressEventKind::Unchanged) | None => {
+                MemberProgressEvent::Unchanged
+            }
+        };
+        let health = match state.member_health_class.get(&dsl_identity) {
+            Some(mob_dsl::MemberHealthClass::Healthy) => MemberHealthClass::Healthy,
+            Some(mob_dsl::MemberHealthClass::Degraded) => MemberHealthClass::Degraded,
+            Some(mob_dsl::MemberHealthClass::Wedged) => MemberHealthClass::Wedged,
+            Some(mob_dsl::MemberHealthClass::Unknown) | None => MemberHealthClass::Unknown,
+        };
+        Some(MemberProgressSnapshot {
+            run_state,
+            in_flight_work: state
+                .member_in_flight_work
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_at_ms: state
+                .member_last_progress_at_ms
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_event,
+            health,
+        })
     }
 
     /// Always refused: per-unit cancellation is unsupported and nothing is cancelled.

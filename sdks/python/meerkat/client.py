@@ -63,6 +63,8 @@ from .instructions import (
     parse_session_instruction_status,
     parse_session_instruction_write_result,
 )
+from .member_inbox import parse_member_inbox
+from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
@@ -98,6 +100,7 @@ from .generated.types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     ToolDispatchAdmissionSource,
     ToolDispatchSettlementFailure,
     ToolDispatchTerminalErrorKind,
@@ -152,6 +155,7 @@ from .generated.types import (
     MobStopMemberRunResult,
     MobCompactMemberParams,
     MobCompactMemberResult,
+    MobMemberInboxResult,
     MobHostStatus,
     MobIdParams,
     MobIngressInteractionParams,
@@ -164,6 +168,7 @@ from .generated.types import (
     MetaJobProgressParams,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -374,6 +379,7 @@ from .types import (
     TurnAuthBindingOverride,
     WorkGraphEvent,
     WorkGraphEventFilter,
+    WorkGraphFeedPage,
     WorkGraphIdParams,
     WorkGraphSnapshot,
     WorkGraphSnapshotFilter,
@@ -2127,6 +2133,43 @@ class MeerkatClient:
         state = result.get("state")
         return state if isinstance(state, dict) else None
 
+    async def no_action_record(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> WireNoActionRecord | None:
+        """Read the session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None``. With ``run_id`` given, the
+        record is answered only if it is that run's; another run's record is
+        never answered in its place. Without it, the answer is the one
+        record the session's stored document holds, and its ``run_id`` says
+        which run that is: compare it with the run you mean. A later run
+        that has stored nothing and that the answering server does not host
+        is not known to the read, so the record can name an earlier run
+        than the session's newest.
+
+        ``None`` means that nothing is on record for the question asked: the
+        run did not declare, or the session holds no record for that run.
+        The answer does not tell the two apart. A session whose first turn
+        has not run answers ``None``; an unknown session is refused as any
+        other read of it.
+
+        ``reason`` is the word the server sent, unchanged. The words this
+        SDK knows are :data:`~meerkat.NO_ACTION_REASONS`; a word outside
+        them is a reason a later server added, not an error. The record
+        shows the session's stored document; it does not say who wrote it.
+        """
+        params: dict[str, Any] = {"session_id": session_id}
+        if run_id is not None:
+            params["run_id"] = run_id
+        result = await self._request("session/no_action_record", params)
+        return parse_no_action_record(
+            result.get("record"), "Invalid session/no_action_record response"
+        )
+
     async def read_session_history(
         self,
         session_id: str,
@@ -3446,6 +3489,23 @@ class MeerkatClient:
             ]
         )
 
+    async def list_workgraph_event_records(
+        self,
+        filter: WorkGraphEventFilter | None = None,
+    ) -> WorkGraphFeedPage:
+        """Read WorkGraph events with what the store recorded beside each.
+
+        The same ``workgraph/events`` method that
+        :meth:`list_workgraph_events` reads, answered as a page of
+        :class:`WorkGraphEventRecord`: an event's own members with its
+        ``actor`` (the host's key of the caller whose call wrote it) and,
+        for an update that changed the item's labels, its
+        ``previous_labels``. Both are ``None`` where nothing was recorded,
+        and on every event of a server that predates them.
+        """
+        raw = await self._request("workgraph/events", _wire_params(filter or {}))
+        return WorkGraphFeedPage.from_wire(raw)
+
     async def get_workgraph_goal_status(
         self, params: GoalStatusRequest
     ) -> GoalStatusResult:
@@ -4456,6 +4516,30 @@ class MeerkatClient:
         result = await self._request("mob/member_history", _wire_params(params))
         return self._parse_mob_member_history_result(result)
 
+    async def mob_member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> JobsGetResult:
+        """Read one durable job of a mob member by member.
+
+        ``member_ref`` is the opaque handle returned by spawn and member-list
+        responses. A mob member's background shell jobs are recorded under
+        its mob's realm tag, which :meth:`jobs_get` does not read; this call
+        reads one such job, also after the member is retired. It answers
+        only a job whose origin session the mob's own records hold for that
+        member. Every other case (an unknown job, a job of another member or
+        another mob, a member or a mob that does not exist, a caller the mob
+        does not let read the member's history) raises the same
+        ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
+        The caller's principal must hold the mob's ``ReadHistory`` and
+        ``SubscribeEvents`` scopes.
+        A server of an earlier release answers it as an unknown method.
+        """
+        params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
+        return self._parse_job_get_result(
+            await self._request("mob/member_job", _wire_params(params)),
+            "Invalid mob/member_job response",
+        )
+
     async def mob_hosts(self, mob_id: str) -> list[MobHostStatus]:
         """List tracked member hosts with committed authority facts."""
         params = MobIdParams(mob_id=mob_id)
@@ -4787,6 +4871,23 @@ class MeerkatClient:
             wire["reasoning_effort"] = reasoning_effort
         self._opt_out_of_turn_session_events(wire)
         return await self._request("mob/turn_start", wire)
+
+    async def mob_member_inbox(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        *,
+        ended_tail: int | None = None,
+    ) -> MobMemberInboxResult:
+        """Read what a mob member was sent (``mob/member_inbox``).
+
+        See :meth:`meerkat.Mob.member_inbox`.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if ended_tail is not None:
+            params["ended_tail"] = ended_tail
+        result = await self._request("mob/member_inbox", params)
+        return parse_member_inbox(result, "Invalid mob/member_inbox response")
 
     async def mob_member_status(
         self, mob_id: str, agent_identity: str

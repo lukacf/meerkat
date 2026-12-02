@@ -752,6 +752,10 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                     "NeedsAttention",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "DetachedJobCapacityWait",
+                &["NotWaiting", "Session", "Mob", "Realm"],
+            ),
         ],
         vec![],
     )
@@ -3089,6 +3093,16 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 ],
             ),
             NamedTypeBinding::string_enum("TurnCancellationReason", &["Observed"]),
+            NamedTypeBinding::string_enum(
+                "NoActionReason",
+                &[
+                    "NothingToDo",
+                    "AlreadyDone",
+                    "NotAddressedToMe",
+                    "WaitingOnAnother",
+                    "Superseded",
+                ],
+            ),
             NamedTypeBinding::type_path_field_presence_set(
                 "ToolVisibilityWitness",
                 "crate::catalog::dsl::meerkat_machine::ToolVisibilityWitness",
@@ -3652,6 +3666,16 @@ runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+        // A failed live-context bootstrap forgoes its reserved history
+        // prefix: the channel's context drain applies it before the rows
+        // queued during the call. No caller can ask for it.
+        ForgoLiveContextBootstrap,
+        // An agent's declaration that it takes no action, applied by the
+        // session's turn-state handle: the record for the running turn, and
+        // a resumed run that had declared going to its boundary without a
+        // model request. No caller can ask for either.
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
     ]
 );
 
@@ -6385,6 +6409,74 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "CloseIfPolicyAllows",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingRecord",
+                &[
+                    "NoRecord",
+                    "NeverWeighed",
+                    "Baselined",
+                    "Weighed",
+                    "Started",
+                    "Unresolved",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingVerdict",
+                &[
+                    "NoRecord",
+                    "Owed",
+                    "UpToDate",
+                    "NotActive",
+                    "Started",
+                    "ClaimLost",
+                    "ClaimChanged",
+                    "Untrusted",
+                    "Unresolved",
+                    "OptedOut",
+                    "ContinuityNotCarried",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingOrigin",
+                &["BindingCreated", "EarlierStartUnresolved"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationGrant",
+                &["NotGranted", "HostOperator"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionAttemptVerdict",
+                &[
+                    "NotThisAttempt",
+                    "AnotherTarget",
+                    "DoNotResubmit",
+                    "HandOverAgain",
+                    "ClaimLost",
+                    "Closed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationScope",
+                &["NamedRecord", "RecordsBehindTheBoundary"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionBindingCreator",
+                &["NotStated", "Target", "AnotherThanTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionHandoverDeduplication",
+                &["NotStated", "DurableForTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionRunTerminal",
+                &["NoneOnRecord", "Completed", "EndedWithoutCompleting"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWriteAttribution",
+                &["NotStated", "AnotherThanAPursuer"],
+            ),
         ],
         vec![],
     )
@@ -6498,6 +6590,8 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "BackingStoreUnavailable",
                     "UnpairedAdmissionIdentity",
                     "SchemaMismatch",
+                    "AttentionMarkNotMade",
+                    "CommitNotKnown",
                 ],
             ),
             NamedTypeBinding::string_enum(

@@ -4282,8 +4282,9 @@ async fn an_agents_update_keeps_a_reserved_label_and_is_refused_a_change_of_it()
 /// An agent's `identity_archive` of an agent whose session still owns a mob
 /// answers the family's refusal: `refused`, `owns_mobs`, about `name`, with
 /// how many mobs there are and no list of them (the mobs are the other
-/// agent's). Nothing is archived. Once the mob is destroyed the same call
-/// archives the agent.
+/// agent's), and that the count may be incomplete, which a caller that is
+/// not given the list is told every time. Nothing is archived. Once the mob
+/// is destroyed the same call archives the agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_identity_archive_of_an_agent_that_owns_a_mob_is_refused_owns_mobs() {
     let state = tempfile::tempdir().unwrap();
@@ -4339,23 +4340,24 @@ comms = true
         .tool(LEAD, "owner-archive", IDENTITY_ARCHIVE, archive.clone())
         .await;
     assert!(refused.is_error, "{refused:?}");
-    let mut answer = refused.content.clone();
-    let detail = answer
-        .as_object_mut()
-        .and_then(|answer| answer.remove("detail"))
-        .unwrap_or_default();
+    // The agent's whole answer: how many mobs, no list of them, and the
+    // word that goes with every count given without its list.
     assert_eq!(
-        answer,
-        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1, "field": "name",
-               "retryable": false}),
+        refused.content,
+        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1,
+               "may_be_incomplete": true, "field": "name", "retryable": false,
+               "detail": "The agent still owns mobs it created, and an archive or a removal \
+                          would remove them: have the agent destroy its mobs first, or keep \
+                          the agent. Nothing was changed. The count may be incomplete: this \
+                          answer does not say whether other mobs could not be read or \
+                          reached."}),
         "{}",
         refused.content
     );
     assert!(
-        detail
-            .as_str()
-            .is_some_and(|detail| detail.contains("destroy") && !detail.contains(&child)),
-        "the sentence says what to do and names no mob: {detail}"
+        !refused.content.to_string().contains(&child),
+        "the answer names no mob: {}",
+        refused.content
     );
     let listed = rig.tool(LEAD, "owner-list", IDENTITY_LIST, json!({})).await;
     assert!(
@@ -4439,8 +4441,8 @@ comms = true
     }
     assert_eq!(
         answer,
-        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1, "field": "name",
-               "retryable": false}),
+        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1,
+               "may_be_incomplete": true, "field": "name", "retryable": false}),
         "{}",
         refused.content
     );

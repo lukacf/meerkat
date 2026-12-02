@@ -15,8 +15,12 @@ pub mod tokio {
 #[cfg(not(target_arch = "wasm32"))]
 pub use ::tokio;
 
+mod attention_ledger_opt_in;
+mod attention_start_pass;
+mod attention_weighing_view;
 mod error;
 mod execution_machine;
+mod feed;
 mod generated;
 mod machine;
 pub(crate) mod machines;
@@ -30,10 +34,23 @@ mod rest_contract;
 mod service;
 mod store;
 mod surface;
+mod targets;
 mod tool_surface;
 mod tools;
 mod types;
 
+pub use attention_ledger_opt_in::{AttentionLedgerHost, AttentionLedgerOptIn};
+pub use attention_start_pass::{
+    AttentionStartPass, AttentionStartPassDecision, AttentionStartPassNotRunReason,
+    AttentionStartPassSource,
+};
+pub use attention_weighing_view::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionTurnStarts, AttentionWeighingReading,
+    AttentionWeighingRecordValue, AttentionWeighingVerdictValue, AttentionWeighingView,
+    AttentionWitnessView, GoalAttentionStatus,
+};
 pub use error::WorkGraphError;
 pub use execution_machine::{
     WorkExecutionBindCommit, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
@@ -45,7 +62,10 @@ pub use machine::{
 };
 #[cfg(test)]
 mod admission_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod feed_actor_tests;
 
+pub use feed::{WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage};
 pub use rest_contract::{
     WORKGRAPH_REST_PATHS, WorkGraphRestOperationDescriptor, WorkGraphRestPathDescriptor,
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
@@ -53,12 +73,20 @@ pub use rest_contract::{
 };
 pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphService};
 pub use store::{
-    DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence, WorkGraphEventFilter,
-    WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
+    AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
+    AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
+    AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
+    WorkGraphAttributedStore, WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore,
+    WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};
 pub use surface::wire_workgraph_tools;
+pub use targets::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
 pub use tool_surface::{
     WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,
     validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,

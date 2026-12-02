@@ -1694,12 +1694,79 @@ async fn a_child_root_with_no_children_is_released_for_a_successor() {
     stand_down_released(successor, 0).await;
 }
 
+/// Every entry under `root`, for a failure text: its path under `root`, its
+/// kind and size, and when it was created and last written, in milliseconds
+/// relative to `since` (`?` where the platform does not say). The first entry
+/// is `root` itself.
+fn state_dir_entries(root: &Path, since: std::time::SystemTime) -> String {
+    fn offset_ms(
+        at: std::io::Result<std::time::SystemTime>,
+        since: std::time::SystemTime,
+    ) -> String {
+        match at {
+            Ok(at) => match at.duration_since(since) {
+                Ok(after) => format!("+{}", after.as_millis()),
+                Err(before) => format!("-{}", before.duration().as_millis()),
+            },
+            Err(_) => String::from("?"),
+        }
+    }
+    fn described(name: &str, metadata: &std::fs::Metadata, since: std::time::SystemTime) -> String {
+        format!(
+            "{name} ({}, {} bytes, created {} ms, written {} ms)",
+            if metadata.is_dir() { "dir" } else { "file" },
+            metadata.len(),
+            offset_ms(metadata.created(), since),
+            offset_ms(metadata.modified(), since),
+        )
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            found.push(format!("{} (unreadable)", directory.display()));
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            match entry.metadata() {
+                Ok(metadata) => {
+                    found.push(described(&name, &metadata, since));
+                    if metadata.is_dir() {
+                        pending.push(path);
+                    }
+                }
+                Err(error) => found.push(format!("{name} (no metadata: {error})")),
+            }
+        }
+    }
+    found.sort();
+    let itself = match std::fs::metadata(root) {
+        Ok(metadata) => described(".", &metadata, since),
+        Err(error) => format!(". (no metadata: {error})"),
+    };
+    found.insert(0, itself);
+    found.join("; ")
+}
+
 /// A stand-down is terminal for the runtime's delivery owner as well: a
 /// runtime torn down without `UnifiedRuntime` (the root mob shut down, then
 /// the child stand-down) stops it, as `UnifiedRuntime`'s shutdown does. The
 /// owner kept running after the root was released, held by the composition
 /// the dropped runtime left behind, and an owner pass in flight when the
 /// state directory was removed recreated it with an empty runtime store.
+///
+/// The last fact reads the removed directory, so it holds for everything the
+/// stood-down runtime leaves behind, not for the owner alone: a council store
+/// operation of the state's aborted recovery sweep made the directory again,
+/// with an empty council store in it, while that store's operations still
+/// opened it through a door that creates. A directory that comes back is
+/// named entry by entry in the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stand_down_stops_the_runtime_delivery_owner() {
     let dir = tempfile::tempdir().expect("state dir");
@@ -1724,32 +1791,55 @@ async fn a_stand_down_stops_the_runtime_delivery_owner() {
         .as_ref()
         .map(|delivery| (delivery.is_stopped(), delivery.owner_task_ended()));
     drop(runtime);
+    let dropped_at = std::time::SystemTime::now();
+    let before_removal = state_dir_entries(dir.path(), dropped_at);
     // Work the dropped runtime still finishes may close files in the
     // directory while it goes: remove it again until it is gone.
     let removal_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut removal_refusals = Vec::new();
     loop {
         match std::fs::remove_dir_all(dir.path()) {
             Ok(()) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => assert!(
-                std::time::Instant::now() < removal_deadline,
-                "remove the state dir: {error}"
-            ),
+            Err(error) => {
+                assert!(
+                    std::time::Instant::now() < removal_deadline,
+                    "remove the state dir: {error}"
+                );
+                removal_refusals.push(error.to_string());
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let removed_at = std::time::SystemTime::now();
     // The delivery owner sweeps its store every 5 s by default.
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
     while !dir.path().exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // What came back is named, at first sight and once more after its writer
+    // had time to finish: the entry names say which store, claim or lock was
+    // opened after the removal.
+    let came_back = if dir.path().exists() {
+        let first_sight = state_dir_entries(dir.path(), removed_at);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        format!(
+            "the removed state directory came back; at first sight [{first_sight}]; 500 ms \
+             later [{}]; before the removal, relative to the drop [{before_removal}]; removal \
+             refusals {removal_refusals:?}",
+            state_dir_entries(dir.path(), removed_at)
+        )
+    } else {
+        String::new()
+    };
     assert_eq!(
         (released, stopped, dir.path().exists()),
         (
             crate::child_mob_storage::ChildMobStandDownOutcome::Released { child_mobs: 0 },
             Some((true, true)),
             false
-        )
+        ),
+        "{came_back}"
     );
 }
 
@@ -4224,6 +4314,9 @@ const DENY_NAME_COMMS_TOOLS: [&str; 5] = [
     "send_response",
 ];
 const DENY_NAME_CATALOG_TOOLS: [&str; 2] = ["tool_catalog_load", "tool_catalog_search"];
+/// The handover tool, which every member has: a member's session can be
+/// compacted.
+const DENY_NAME_HANDOVER_TOOL: &str = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
 
 /// A host's own tool named `ask_user`, as a host puts one among a member
 /// build's external tools.
@@ -4405,6 +4498,7 @@ fn deny_name_tools(built: &DenyNameBuilt, with_ask_user: bool) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect();
+    tools.push(DENY_NAME_HANDOVER_TOOL.to_string());
     if !built.hosts_own_tool {
         tools.extend(DENY_NAME_CATALOG_TOOLS.iter().map(ToString::to_string));
     }

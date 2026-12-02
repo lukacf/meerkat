@@ -34,6 +34,10 @@ pub(super) struct Found {
     pub(super) issued: Vec<String>,
     /// From the hold to the first Find's result reaching the model.
     pub(super) answered_after: Duration,
+    /// For each probe site reached before the hold, the time from its last
+    /// hit before the hold to the first Find's result reaching the model
+    /// ([`Self::answered_after_last`]).
+    answered_after_sites: Vec<(Site, Duration)>,
     /// The first Find's helper source row and its work effect, read after
     /// the hold ended and before any fresh Find.
     pub(super) first_row: Option<toolkit_store::StoredRecord>,
@@ -48,6 +52,32 @@ pub(super) struct Found {
     pub(super) turn_completed: bool,
     /// Every "not now" a binder answered (its site and key), in order.
     pub(super) not_now: Vec<(Site, String)>,
+}
+
+impl Found {
+    /// From the last hit of `site` before the hold to the first Find's
+    /// result reaching the model; `None` when `site` was not reached before
+    /// the hold.
+    ///
+    /// A step passes such a site before it arms the one budget its waits
+    /// share, so a refusal for that budget comes no sooner than the whole
+    /// bound after this instant, however long the step then took to reach
+    /// the hold's site: a retention resolves its lineage (`Site::Resolve`)
+    /// before it arms its bind's budget; the work step prepares its helper
+    /// (`Site::PrepareBind`) before its grant issuance arms its deadline;
+    /// and its fenced admission (`Site::FencedAfter`) comes before the
+    /// helper preparation arms its own.
+    ///
+    /// The instant is the last hit of `site` of any key before the hold: it
+    /// is the holding step's own only while no other step reaches that site
+    /// in between, as in a row whose one Find makes each step once before
+    /// the hold.
+    pub(super) fn answered_after_last(&self, site: Site) -> Option<Duration> {
+        self.answered_after_sites
+            .iter()
+            .find(|(reached, _)| *reached == site)
+            .map(|(_, after)| *after)
+    }
 }
 
 fn helper_scope(fixture: &Fixture) -> toolkit_store::StoreScope {
@@ -119,11 +149,13 @@ async fn finds_with_hold_at_publication_source(hold: Hold, fresh_finds: usize) -
 }
 
 /// A control's hits of its site so far, and, once the chosen hit came, the
-/// hold's start with the owner's helper admission events then.
+/// hold's start with the owner's helper admission events then. Until the
+/// hold starts, also when each probe site was last reached.
 #[derive(Default)]
 struct Reached {
     hits: usize,
     start: Option<(Instant, usize)>,
+    before_hold: Vec<(Site, Instant)>,
 }
 
 /// How long the Finds have to settle: the hold they must outlast, then the
@@ -164,6 +196,22 @@ pub(super) async fn finds_with_hold_at(
     fresh_finds: usize,
     concurrent_change: bool,
 ) -> Found {
+    finds_with_hold_and_pause_at(site, nth, hold, fresh_finds, concurrent_change, None).await
+}
+
+/// [`finds_with_hold_at`], with the product's own thread paused for the
+/// `pause`'s duration at each hit of the `pause`'s site that comes before the
+/// hold: a step made slow between two sites, as a loaded host makes it. The
+/// `pause`'s site may be the hold's own: the pause is then made at the hit
+/// that begins the hold, before the hold's start is stamped.
+pub(super) async fn finds_with_hold_and_pause_at(
+    site: Site,
+    nth: usize,
+    hold: Hold,
+    fresh_finds: usize,
+    concurrent_change: bool,
+    pause: Option<(Site, Duration)>,
+) -> Found {
     let script = acquisition_denial::Script::for_approved();
     script.arm_fresh_finds(fresh_finds);
     let report = Report::new(script.tools().result_tool());
@@ -195,6 +243,32 @@ pub(super) async fn finds_with_hold_at(
         if matches!(at, Site::OriginalNotNow | Site::HelperNotNow) {
             answered_not_now.lock().unwrap().push((at, key.to_owned()));
             return None;
+        }
+        // A site reached before the hold: its instant is kept (the last one
+        // of each site), and the control's pause is made with nothing of the
+        // row held. The hold's own hit is such a site too: its instant is
+        // kept and its pause is made before the hold's start is stamped.
+        let before_hold = {
+            let mut seen = seen.lock().unwrap();
+            let before_hold = seen.start.is_none();
+            if before_hold {
+                let now = Instant::now();
+                match seen
+                    .before_hold
+                    .iter_mut()
+                    .find(|(reached, _)| *reached == at)
+                {
+                    Some(reached) => reached.1 = now,
+                    None => seen.before_hold.push((at, now)),
+                }
+            }
+            before_hold
+        };
+        if before_hold
+            && let Some((paused, pause)) = pause
+            && at == paused
+        {
+            std::thread::sleep(pause);
         }
         if at != site {
             return None;
@@ -267,11 +341,11 @@ pub(super) async fn finds_with_hold_at(
                 tokio::join!(fixture.finish_within(&first, deadline), answered, fresh);
             let turn_completed = finished.is_ok();
             let (feedback, _, _) = script.observations();
-            let (start, from) = reached
-                .lock()
-                .unwrap()
-                .start
-                .expect("the Find reached the hold's site");
+            let (start, from, before_hold) = {
+                let reached = reached.lock().unwrap();
+                let (start, from) = reached.start.expect("the Find reached the hold's site");
+                (start, from, reached.before_hold.clone())
+            };
             let reads = fixture.source.owner.helper_admission_events_for_test()[from..]
                 .iter()
                 .filter(|event| **event == "publication_source_read")
@@ -287,6 +361,10 @@ pub(super) async fn finds_with_hold_at(
                 reads,
                 issued: issued.lock().unwrap().clone(),
                 answered_after: answered.duration_since(start),
+                answered_after_sites: before_hold
+                    .into_iter()
+                    .map(|(site, reached)| (site, answered.duration_since(reached)))
+                    .collect(),
                 first_row,
                 first_effect,
                 rows,

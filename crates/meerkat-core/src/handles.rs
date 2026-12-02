@@ -1423,6 +1423,60 @@ pub trait TurnStateHandle: Send + Sync {
         ))
     }
 
+    /// Whether this authority records an agent's declaration that it takes
+    /// no action ([`Self::declare_no_action`]). `false`, the default, for an
+    /// authority with no machine field for it: the loop then answers a
+    /// declaring call with the typed refusal
+    /// [`crate::no_action::NoActionRefusal::NotSupported`] and the turn goes
+    /// on.
+    fn records_no_action(&self) -> bool {
+        false
+    }
+
+    /// The agent declared that it takes no action. The machine records the
+    /// reason on the open turn while the declaring tool batch is in flight,
+    /// refuses to continue the turn past its next boundary, and keeps the
+    /// reason beside the completed terminal. The default rejects: an
+    /// authority that records nothing ([`Self::records_no_action`]) is never
+    /// asked.
+    fn declare_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (run_id, reason);
+        Err(DslTransitionError::guard_rejected(
+            "TurnStateHandle::declare_no_action",
+            "this turn-state authority does not record a declaration of no action",
+        ))
+    }
+
+    /// The run is resumed after a restart, and the round it committed last
+    /// carried the agent's declaration of no action. The machine records the
+    /// reason again and takes the turn from its model boundary to its turn
+    /// boundary, without a model request; only the completed boundary leads
+    /// on from there. The default rejects.
+    fn resume_declared_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (run_id, reason);
+        Err(DslTransitionError::guard_rejected(
+            "TurnStateHandle::resume_declared_no_action",
+            "this turn-state authority does not record a declaration of no action",
+        ))
+    }
+
+    /// The reason the agent declared for taking no action in this turn, as
+    /// the machine holds it: set by [`Self::declare_no_action`] and
+    /// [`Self::resume_declared_no_action`], cleared on run start and by
+    /// every terminal other than a completed one. `None` when nothing is
+    /// recorded, which is also the default.
+    fn no_action_reason(&self) -> Option<crate::no_action::KnownNoActionReason> {
+        None
+    }
+
     /// Apply one typed turn-execution input and return the generated
     /// turn-authority effects emitted by that transition.
     fn apply_turn_input(

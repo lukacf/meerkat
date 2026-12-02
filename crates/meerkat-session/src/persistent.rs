@@ -19737,6 +19737,39 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
+    /// The background work of the archived session `id` that has not ended,
+    /// as the builder reads it for the session the store holds
+    /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]):
+    /// each a name its own read takes (a background shell job's job id).
+    ///
+    /// `None` says nothing is known: the store holds no such session, its
+    /// own authority does not say the session is archived (a session that is
+    /// not archived keeps its work, and none of it was asked to end), or
+    /// the builder did not look (its default, and the answer of a wrapping
+    /// builder that does not forward the call). `Some` of an empty list
+    /// says the session is archived, the builder looked, and none of its
+    /// work is left. It reads and ends nothing, and work it names may end a
+    /// moment later.
+    ///
+    /// # Errors
+    ///
+    /// The session, its archive state or the record of its work could not be
+    /// read.
+    pub async fn archived_session_background_work_not_ended(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let Some(session) = self.load_persisted_session_for_archive(id).await? else {
+            return Ok(None);
+        };
+        if !self.session_archived_by_authority(id, &session).await? {
+            return Ok(None);
+        }
+        self.inner
+            .archived_session_background_work_not_ended(&session)
+            .await
+    }
+
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.
     ///
     /// Public session-service control paths are blocked below so user-visible
@@ -20133,6 +20166,40 @@ impl crate::ephemeral::SessionEventTailSource for EventStoreStreamTail {
 
 #[async_trait]
 impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionService<B> {
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The record is read from the committed snapshot the history read
+        // observes, and a run does not change that snapshot until its
+        // boundary commit. A record is answered only while its run is the
+        // last thing the session holds, so two reads that wait on no turn
+        // are taken BEFORE the snapshot: an answer then holds as of that
+        // moment whatever commits meanwhile.
+        //
+        // The run this service hosts for the session right now: a later run
+        // has started, whether or not it has stored anything yet.
+        let hosted_run = self.inner.live_active_run_id(id).await;
+        // A run's round commits standing ahead of the committed snapshot:
+        // something was stored after any record that snapshot holds. The
+        // tail record is in the store, so every service over it sees it.
+        let stored_after = self.provisional_tail_stands(id).await?;
+        let session = self
+            .load_authoritative_session_base_for_observation(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        let Some(record) = session.no_action_record() else {
+            return Ok(None);
+        };
+        if stored_after {
+            return Ok(None);
+        }
+        if hosted_run.is_some_and(|run| run != record.run_id) {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &SessionId,
@@ -25164,6 +25231,66 @@ mod tests {
             owner.asked.load(Ordering::SeqCst),
             1,
             "the owner's own settle never asks the owner"
+        );
+        assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
+    }
+
+    /// A cold attach of a session whose owner refuses its wake for now (a
+    /// mob that is stopped, a mob set whose launch has not served the
+    /// session's mob yet) is refused with the owner's retryable answer and
+    /// materializes nothing: the attach never goes on as if no owner held
+    /// the session.
+    #[tokio::test]
+    async fn a_cold_attach_of_a_session_whose_owner_refuses_for_now_attaches_nothing() {
+        use meerkat_core::session_owner_wake::{
+            SessionOwnerWakeFuture, SessionOwnerWakeRegistry, SessionOwnerWaker,
+        };
+
+        struct RefusingOwner {
+            asked: AtomicUsize,
+        }
+
+        impl SessionOwnerWaker for RefusingOwner {
+            fn wake_session_owner(&self, session_id: &SessionId) -> SessionOwnerWakeFuture {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let id = session_id.clone();
+                Box::pin(async move { Err(SessionError::Busy { id }) })
+            }
+        }
+
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        );
+        let session_id = SessionId::new();
+        let owner = Arc::new(RefusingOwner {
+            asked: AtomicUsize::new(0),
+        });
+        let owner_entry: Arc<dyn SessionOwnerWaker> = owner.clone();
+        let registry = SessionOwnerWakeRegistry::global();
+        registry.publish(session_id.clone(), Arc::downgrade(&owner_entry));
+
+        let claim = service
+            .grant_session_hosting(&session_id)
+            .expect("the service's hosting claim");
+        let refused = service
+            .prepare_cold_attach_reporting(&session_id, claim)
+            .await;
+        assert!(
+            matches!(&refused, Err(SessionError::Busy { id }) if id == &session_id),
+            "the owner's refusal for now is the attach's answer: {refused:?}"
+        );
+        assert_eq!(owner.asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !service
+                .inner
+                .has_live_session(&session_id)
+                .await
+                .expect("the live session read"),
+            "the refused attach materialized nothing"
         );
         assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
     }
@@ -50486,6 +50613,34 @@ mod tests {
         );
     }
 
+    /// A builder that does not say what an archived session's background
+    /// work left (the trait's default, which is also what a wrapping builder
+    /// that does not forward the call answers) makes the service say "not
+    /// known" for the archived session, never "none is left".
+    ///
+    /// RED (while the builder's answer was a plain list with an empty
+    /// default): the service answers `Some` of an empty list.
+    #[tokio::test]
+    async fn a_builder_that_does_not_say_what_is_left_makes_the_service_say_not_known() {
+        let (service, machine, id, _asked) =
+            a_session_whose_archive_asks_for_its_background_work(BackgroundWorkAnswer::Ends).await;
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("archive the session");
+        assert_eq!(
+            service
+                .archived_session_background_work_not_ended(&id)
+                .await
+                .expect("the service answers"),
+            None,
+            "an archived session whose builder did not look is not known, never an empty list"
+        );
+    }
+
     /// A builder that refuses to end the background work leaves the
     /// archive's answer as it was: the session is archived and the archive
     /// answers success.
@@ -55600,6 +55755,249 @@ mod tests {
                 .count(),
             1,
             "duplicate archive must not duplicate the exact interaction terminal"
+        );
+    }
+
+    /// An archive that starts from a runtime an earlier stop left with its
+    /// directed terminal unpublished. The first attempt cannot publish the
+    /// terminal: it fails with the retirement in progress, archives nothing
+    /// and asks nothing, and it leaves the store saying the runtime is
+    /// retired. The retry, here in the SAME process, finds no registration
+    /// (the failed attempt kept none), recovers one from the store's retired
+    /// lifecycle, goes through the archive's ordinary end, which turns its
+    /// answer into not found (the duplicate-archive contract), and asks the
+    /// builder to end the session's background work, once.
+    ///
+    /// It shows neither of the archive's two early returns ("found committed
+    /// before"): with the step taken out of both, this row and the next stay
+    /// green. Those returns need the recovered lease to hold a committed
+    /// terminal carrier of a recovery (not this stop's own terminal batch),
+    /// which this rig does not produce. That the step is called on them is
+    /// by reading only.
+    #[tokio::test]
+    async fn an_archive_of_a_runtime_retired_before_it_asks_for_the_background_work() {
+        an_archive_of_a_runtime_retired_before_asks_once(false).await;
+    }
+
+    /// The same retry in a NEW process (a fresh runtime authority over the
+    /// same store): it too recovers a registration from the store's retired
+    /// lifecycle, answers not found through the ordinary end and asks once.
+    /// An earlier attempt that left the runtime retired and stopped before
+    /// it asked is healed by a retry after a restart. Like the row above it
+    /// reaches neither early return.
+    #[tokio::test]
+    async fn an_archive_that_finds_a_retired_runtime_in_a_new_process_asks_for_the_background_work()
+    {
+        an_archive_of_a_runtime_retired_before_asks_once(true).await;
+    }
+
+    /// The rig of the row above (a runtime stopped with its directed
+    /// terminal unpublished, no live session), with a builder that records
+    /// what it is asked: a first archive attempt that cannot publish the
+    /// terminal, then the retry, in the same process or in a new one.
+    async fn an_archive_of_a_runtime_retired_before_asks_once(retry_in_a_new_process: bool) {
+        struct InvalidReceiptArchiveTerminalPublisher;
+
+        #[async_trait::async_trait]
+        impl CoreExecutorPublicationHandle for InvalidReceiptArchiveTerminalPublisher {
+            async fn publish_interaction_terminals(
+                &self,
+                _events: &[AgentEvent],
+            ) -> Result<
+                Vec<CoreInteractionTerminalPublicationReceipt>,
+                meerkat_core::lifecycle::CoreExecutorError,
+            > {
+                // As in the row above: a receipt set that does not match
+                // leaves the committed outbox pending.
+                Ok(Vec::new())
+            }
+        }
+
+        struct ArchiveFixtureExecutor {
+            publisher: Arc<InvalidReceiptArchiveTerminalPublisher>,
+        }
+
+        #[async_trait::async_trait]
+        impl meerkat_core::lifecycle::CoreExecutor for ArchiveFixtureExecutor {
+            fn publication_handle(&self) -> Option<Arc<dyn CoreExecutorPublicationHandle>> {
+                Some(Arc::clone(&self.publisher) as Arc<_>)
+            }
+
+            async fn apply(
+                &mut self,
+                _run_id: RunId,
+                _primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+            ) -> Result<
+                meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+                meerkat_core::lifecycle::CoreExecutorError,
+            > {
+                Err(meerkat_core::lifecycle::CoreExecutorError::Internal(
+                    "archive fixture input must remain queued until stop".to_string(),
+                ))
+            }
+
+            async fn cancel_after_boundary(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+
+            async fn stop_runtime_executor(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+        }
+
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let recording_event_store = Arc::new(RecordingEventStore::default());
+        let event_store: Arc<dyn EventStore> = recording_event_store.clone();
+        let projection_dir = tempfile::tempdir().expect("projection tempdir");
+        let service = PersistentSessionService::new(
+            BackgroundWorkProbeBuilder {
+                asked: Arc::clone(&asked),
+                answer: BackgroundWorkAnswer::Ends,
+            },
+            4,
+            Arc::clone(&store),
+            Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store,
+            Arc::new(SessionProjector::new(projection_dir.path().join(".rkat"))),
+        );
+        let session = Session::new();
+        let id = session.id().clone();
+        let runtime_id =
+            PersistentSessionService::<BackgroundWorkProbeBuilder>::runtime_id_for_session(&id);
+        runtime_store
+            .commit_session_snapshot(
+                &runtime_id,
+                SerializedSessionSnapshot {
+                    session_snapshot: serde_json::to_vec(&session)
+                        .expect("serialize RuntimeStore body")
+                        .into(),
+                },
+            )
+            .await
+            .expect("seed RuntimeStore body");
+
+        let before_restart = Arc::new(
+            meerkat_runtime::MeerkatMachine::persistent(
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .expect("construct runtime authority"),
+        );
+        before_restart
+            .prepare_bindings(id.clone())
+            .await
+            .expect("prepare durable runtime authority");
+        before_restart
+            .ensure_session_with_executor(
+                id.clone(),
+                Box::new(ArchiveFixtureExecutor {
+                    publisher: Arc::new(InvalidReceiptArchiveTerminalPublisher),
+                }),
+            )
+            .await
+            .expect("attach the publication capability before directed admission");
+        let directed = meerkat_runtime::mob_adapter::create_tracked_flow_step_input(
+            "archive-terminal-step",
+            ContentInput::Text("pending directed archive work".to_string()),
+            "archive-terminal-flow",
+            None,
+            &InputId::new().0.to_string(),
+        )
+        .expect("build tracked directed input");
+        assert!(
+            before_restart
+                .accept_input_without_wake(&id, directed)
+                .await
+                .expect("admit the directed input")
+                .is_accepted(),
+            "staging: the directed input is queued"
+        );
+        before_restart
+            .stop_runtime_executor(&id, "archive fixture stop")
+            .await
+            .expect_err("staging: the stop leaves its terminal pending");
+        drop(before_restart);
+        assert!(
+            asked_sessions(&asked).is_empty(),
+            "staging: nothing asked for the session's background work yet"
+        );
+
+        let lifecycle_after_the_stop =
+            meerkat_runtime::store::load_runtime_state(runtime_store.as_ref(), &runtime_id)
+                .await
+                .expect("load the lifecycle the stop left");
+        let after_restart = meerkat_runtime::MeerkatMachine::persistent(
+            Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("construct runtime authority");
+        // The first attempt cannot publish the pending terminal and fails
+        // with its retirement in progress: nothing is archived by it, and
+        // nothing is asked.
+        recording_event_store.fail_appends();
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&after_restart),
+            )
+            .await
+            .expect_err("staging: the first attempt fails at the terminal's publication");
+        assert!(
+            asked_sessions(&asked).is_empty(),
+            "an attempt that archived nothing asks for no background work"
+        );
+        let lifecycle_after_the_first_attempt =
+            meerkat_runtime::store::load_runtime_state(runtime_store.as_ref(), &runtime_id)
+                .await
+                .expect("load the lifecycle the first attempt left");
+        assert_eq!(
+            lifecycle_after_the_first_attempt,
+            Some(RuntimeState::Retired),
+            "staging: the store says the runtime is retired while its terminal is unpublished \
+             (after the stop alone it said {lifecycle_after_the_stop:?})"
+        );
+
+        recording_event_store.allow_appends();
+        // The retry, with the same runtime authority or with a fresh one (a
+        // new process). Either way no registration is left for the session,
+        // and the archive recovers one from the store's retired lifecycle.
+        let retry_machine = if retry_in_a_new_process {
+            drop(after_restart);
+            meerkat_runtime::MeerkatMachine::persistent(
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .expect("construct runtime authority")
+        } else {
+            after_restart
+        };
+        let converged = service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&retry_machine),
+            )
+            .await;
+        assert!(
+            matches!(converged, Err(SessionError::NotFound { id: ref missing }) if missing == &id),
+            "the archive that converges the pending terminal answers not found: {converged:?}"
+        );
+        assert_eq!(
+            asked_sessions(&asked),
+            vec![id],
+            "the archive of the already retired runtime asks for the session's background work, \
+             once (retry in a new process: {retry_in_a_new_process}; the lifecycle after the stop \
+             alone was {lifecycle_after_the_stop:?})"
         );
     }
 

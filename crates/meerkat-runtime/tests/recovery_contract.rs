@@ -1930,6 +1930,506 @@ async fn whole_blob_interrupted_recovery_installs_one_sealed_repair_artifact() {
     );
 }
 
+/// A stored WholeBlob tail of one run over a committed prompt: one assistant
+/// row under `label`, holding the call `stored-call` when `with_call`, and
+/// that call's result when `with_result`. Answers the store, the session,
+/// the run and the session's rows as stored.
+async fn a_stored_tail_whose_assistant_row_is_labelled(
+    label: meerkat_core::types::StopReason,
+    with_call: bool,
+    with_result: bool,
+) -> (
+    InMemoryRuntimeStore,
+    SessionId,
+    RunId,
+    Vec<meerkat_core::types::Message>,
+) {
+    a_stored_tail_of_one_round(label, with_call, with_result, false).await
+}
+
+/// [`a_stored_tail_whose_assistant_row_is_labelled`], followed when
+/// `with_final_reply` by the run's final reply: an assistant row with text,
+/// no call and an end-of-turn label.
+async fn a_stored_tail_of_one_round(
+    label: meerkat_core::types::StopReason,
+    with_call: bool,
+    with_result: bool,
+    with_final_reply: bool,
+) -> (
+    InMemoryRuntimeStore,
+    SessionId,
+    RunId,
+    Vec<meerkat_core::types::Message>,
+) {
+    use meerkat_core::lifecycle::core_executor::BoundSessionCommit;
+    use meerkat_core::types::{
+        AssistantBlock, BlockAssistantMessage, Message, ToolResult, TranscriptMessageIdentity,
+        UserMessage,
+    };
+    use meerkat_runtime::store::{PreparedRuntimeSessionCommit, PreparedWholeBlobProvisionalTail};
+
+    let store = InMemoryRuntimeStore::new();
+    let run_id = RunId::new();
+    let mut committed = meerkat_core::Session::new();
+    committed.push(Message::User(UserMessage::text("invoke a tool")));
+    let session_id = committed.id().clone();
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    let committed_authority = store
+        .commit_prepared_session_boundary(
+            &runtime_id,
+            PreparedRuntimeSessionCommit::snapshot_only(
+                BoundSessionCommit::sealed(Arc::new(committed.clone())).unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .authority()
+        .and_then(|authority| authority.whole_blob())
+        .cloned()
+        .expect("initial boundary returns WholeBlob store authority");
+
+    let mut stored = committed;
+    let blocks = if with_call {
+        vec![AssistantBlock::ToolUse {
+            id: "stored-call".to_string(),
+            name: "durable_tool".to_string(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+            meta: None,
+        }]
+    } else {
+        vec![AssistantBlock::Text {
+            text: "a reply with no call".to_string(),
+            meta: None,
+        }]
+    };
+    stored.push(Message::BlockAssistant(BlockAssistantMessage {
+        blocks,
+        stop_reason: Some(label),
+        identity: TranscriptMessageIdentity::default().with_run_id(run_id.clone()),
+        created_at: meerkat_core::types::message_timestamp_now(),
+        assistant_message_id: None,
+    }));
+    if with_result {
+        stored.push(Message::tool_results(vec![ToolResult::new(
+            "stored-call".to_string(),
+            "durable result".to_string(),
+            false,
+        )]));
+    }
+    if with_final_reply {
+        stored.push(Message::BlockAssistant(BlockAssistantMessage {
+            blocks: vec![AssistantBlock::Text {
+                text: "the run's final reply".to_string(),
+                meta: None,
+            }],
+            stop_reason: Some(meerkat_core::types::StopReason::EndTurn),
+            identity: TranscriptMessageIdentity::default().with_run_id(run_id.clone()),
+            created_at: meerkat_core::types::message_timestamp_now(),
+            assistant_message_id: None,
+        }));
+    }
+    let rows = stored.messages().to_vec();
+    let candidate = BoundSessionCommit::sealed(Arc::new(stored)).unwrap();
+    store
+        .write_prepared_whole_blob_provisional_tail(
+            &runtime_id,
+            PreparedWholeBlobProvisionalTail::prepare(
+                committed_authority,
+                run_id.clone(),
+                1,
+                &candidate,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    (store, session_id, run_id, rows)
+}
+
+/// The live loop runs the calls of every assistant row it commits, whatever
+/// stop label the provider gave the row, so a stored row that holds calls and
+/// their results is a tool boundary of its run. Ordinary recovery commits the
+/// tail as an interrupted run: every stored row is kept as written and one
+/// interruption notice follows.
+async fn a_stored_row_with_calls_and_their_results_recovers_as_a_tool_boundary(
+    label: meerkat_core::types::StopReason,
+) {
+    use meerkat_core::types::Message;
+    use meerkat_runtime::recovery::{DurableTailRecoveryOutcome, recover_durable_tail};
+
+    let (store, session_id, _run_id, stored_rows) =
+        a_stored_tail_whose_assistant_row_is_labelled(label, true, true).await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+
+    let outcome = recover_durable_tail(&store, &session_id)
+        .await
+        .expect("ordinary recovery reads the stored tail");
+    let DurableTailRecoveryOutcome::Committed { recovered, .. } = outcome else {
+        panic!(
+            "a row with calls and their results under {label:?} is a tool boundary, \
+             but ordinary recovery did not commit it"
+        );
+    };
+    assert_eq!(
+        &recovered.messages()[..stored_rows.len()],
+        stored_rows.as_slice(),
+        "every stored row is kept as written, its label included"
+    );
+    assert_eq!(recovered.messages().len(), stored_rows.len() + 1);
+    assert!(
+        matches!(recovered.messages().last(), Some(Message::SystemNotice(_))),
+        "the repair appends exactly one interruption notice"
+    );
+    assert!(
+        store
+            .load_whole_blob_provisional_tail(&runtime_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the recovery consumes the exact stored tail"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_row_with_calls_under_an_end_of_turn_label_and_their_results_is_recovered() {
+    a_stored_row_with_calls_and_their_results_recovers_as_a_tool_boundary(
+        meerkat_core::types::StopReason::EndTurn,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_row_with_calls_under_a_cut_off_label_and_their_results_is_recovered() {
+    a_stored_row_with_calls_and_their_results_recovers_as_a_tool_boundary(
+        meerkat_core::types::StopReason::MaxTokens,
+    )
+    .await;
+}
+
+/// A stored row that holds calls and no result is an incomplete tool round:
+/// whether a call ran is unknown, so ordinary recovery holds the tail and
+/// writes nothing, whatever the row's label. The operator's dry run reports
+/// the row as the tool boundary it is, with its unanswered call.
+async fn a_stored_row_with_calls_and_no_result_is_still_held(
+    label: meerkat_core::types::StopReason,
+) {
+    use meerkat_runtime::recovery::{
+        DurableTailRecoveryOutcome, HeldTailResolution, recover_durable_tail,
+        resolve_held_durable_tail,
+    };
+
+    let (store, session_id, run_id, stored_rows) =
+        a_stored_tail_whose_assistant_row_is_labelled(label, true, false).await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+
+    assert!(
+        matches!(
+            recover_durable_tail(&store, &session_id).await.unwrap(),
+            DurableTailRecoveryOutcome::Held
+        ),
+        "ordinary recovery holds a row with calls and no result under {label:?}"
+    );
+    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, false)
+        .await
+        .expect("the dry run reads the held tail")
+    else {
+        panic!("a row with calls and no result is held as ambiguous");
+    };
+    assert_eq!(plan.run_id, run_id);
+    assert_eq!(plan.facts.dangling_calls, vec!["stored-call".to_string()]);
+    assert!(!plan.facts.rows_after_terminal_reply);
+    assert_eq!(plan.messages_before, stored_rows.len());
+    assert_eq!(
+        plan.facts.last_stop, "tool_use",
+        "the report names a row with calls as a tool boundary, whatever its label"
+    );
+    assert!(
+        store
+            .load_whole_blob_provisional_tail(&runtime_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "neither ordinary recovery nor the dry run writes anything"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_row_with_calls_under_an_end_of_turn_label_and_no_result_is_still_held() {
+    a_stored_row_with_calls_and_no_result_is_still_held(meerkat_core::types::StopReason::EndTurn)
+        .await;
+}
+
+#[tokio::test]
+async fn a_stored_row_with_calls_under_a_cut_off_label_and_no_result_is_still_held() {
+    a_stored_row_with_calls_and_no_result_is_still_held(meerkat_core::types::StopReason::MaxTokens)
+        .await;
+}
+
+/// A row without calls reads as before: under a cut-off label it ended its
+/// run in a way recovery does not classify, so the tail is held and the
+/// report names the label's class.
+#[tokio::test]
+async fn a_stored_row_without_calls_under_a_cut_off_label_is_held_as_before() {
+    use meerkat_runtime::recovery::{
+        DurableTailRecoveryOutcome, HeldTailResolution, recover_durable_tail,
+        resolve_held_durable_tail,
+    };
+
+    let (store, session_id, _run_id, _stored_rows) = a_stored_tail_whose_assistant_row_is_labelled(
+        meerkat_core::types::StopReason::MaxTokens,
+        false,
+        false,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            recover_durable_tail(&store, &session_id).await.unwrap(),
+            DurableTailRecoveryOutcome::Held
+        ),
+        "ordinary recovery holds a cut-off reply with no call"
+    );
+    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, false)
+        .await
+        .expect("the dry run reads the held tail")
+    else {
+        panic!("a cut-off reply with no call is held as ambiguous");
+    };
+    assert_eq!(plan.facts.last_stop, "other");
+    assert!(plan.facts.dangling_calls.is_empty());
+}
+
+/// A run that went on after such a round and gave its final reply is a
+/// completed run: the round's row is a tool boundary inside it, so the final
+/// reply is the tail's one terminal row. Ordinary recovery commits the run as
+/// complete, with every stored row kept as written and nothing added.
+#[tokio::test]
+async fn a_final_reply_after_a_round_labelled_end_of_turn_completes_the_run() {
+    use meerkat_runtime::recovery::{DurableTailRecoveryOutcome, recover_durable_tail};
+
+    let (store, session_id, _run_id, stored_rows) =
+        a_stored_tail_of_one_round(meerkat_core::types::StopReason::EndTurn, true, true, true)
+            .await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+
+    let outcome = recover_durable_tail(&store, &session_id)
+        .await
+        .expect("ordinary recovery reads the stored tail");
+    let DurableTailRecoveryOutcome::Committed {
+        disposition,
+        recovered,
+        ..
+    } = &outcome
+    else {
+        panic!("a final reply after a round with calls and their results commits: {outcome:?}");
+    };
+    assert_eq!(format!("{disposition:?}"), "CommitCompleted");
+    assert_eq!(
+        recovered.messages(),
+        stored_rows.as_slice(),
+        "every stored row is kept as written and nothing is added"
+    );
+    assert!(
+        store
+            .load_whole_blob_provisional_tail(&runtime_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the recovery consumes the exact stored tail"
+    );
+}
+
+/// The live loop refuses a response under a refusal, a content filter or a
+/// filled context window whole: it commits no row of it and runs none of its
+/// calls, because such a stop can cut a call mid-input. A stored row with
+/// calls under one of these labels is therefore no tool round of this loop,
+/// and recovery reads it as before: it ended its run in a way recovery does
+/// not classify, its results are rows after a terminal reply, and the tail is
+/// held with nothing written.
+#[tokio::test]
+async fn a_stored_row_with_calls_under_a_label_the_loop_refuses_whole_is_held_as_before() {
+    use meerkat_core::types::StopReason;
+    use meerkat_runtime::recovery::{
+        DurableTailRecoveryOutcome, HeldTailResolution, recover_durable_tail,
+        resolve_held_durable_tail,
+    };
+
+    for label in [
+        StopReason::Refusal,
+        StopReason::ContentFilter,
+        StopReason::ContextWindowExceeded,
+    ] {
+        let (store, session_id, _run_id, _stored_rows) =
+            a_stored_tail_whose_assistant_row_is_labelled(label, true, true).await;
+        let runtime_id = LogicalRuntimeId::for_session(&session_id);
+
+        assert!(
+            matches!(
+                recover_durable_tail(&store, &session_id).await.unwrap(),
+                DurableTailRecoveryOutcome::Held
+            ),
+            "ordinary recovery holds a row with calls under {label:?}"
+        );
+        let HeldTailResolution::Ambiguous(plan) =
+            resolve_held_durable_tail(&store, &session_id, false)
+                .await
+                .expect("the dry run reads the held tail")
+        else {
+            panic!("a row with calls under {label:?} is held as ambiguous");
+        };
+        assert_eq!(plan.facts.last_stop, "other", "{label:?}");
+        assert!(plan.facts.rows_after_terminal_reply, "{label:?}");
+        assert!(plan.facts.dangling_calls.is_empty(), "{label:?}");
+        assert!(
+            store
+                .load_whole_blob_provisional_tail(&runtime_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "{label:?}: neither ordinary recovery nor the dry run writes anything"
+        );
+    }
+}
+
+/// What a kill after a round's second commit leaves in `store` when the
+/// round's assistant row holds its call under `label`: the row and its result
+/// in the run's tail, the run cursor awaiting the model and binding the run's
+/// input, and that input applied and bound to the run. Answers the session,
+/// the run, the run's input and the session's rows as stored.
+async fn a_kept_run_whose_committed_round_is_labelled(
+    store: &InMemoryRuntimeStore,
+    label: meerkat_core::types::StopReason,
+) -> (SessionId, RunId, Input, Vec<meerkat_core::types::Message>) {
+    use meerkat_core::lifecycle::core_executor::BoundSessionCommit;
+    use meerkat_core::types::{
+        AssistantBlock, BlockAssistantMessage, Message, ToolResult, TranscriptMessageIdentity,
+        UserMessage,
+    };
+    use meerkat_runtime::store::{PreparedRuntimeSessionCommit, PreparedWholeBlobProvisionalTail};
+
+    let input = make_prompt("the run's prompt");
+    let run_id = RunId::new();
+    let mut committed = meerkat_core::Session::new();
+    committed.push(Message::User(UserMessage::text("the run's prompt")));
+    let session_id = committed.id().clone();
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    let committed_authority = store
+        .commit_prepared_session_boundary(
+            &runtime_id,
+            PreparedRuntimeSessionCommit::snapshot_only(
+                BoundSessionCommit::sealed(Arc::new(committed.clone())).unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .authority()
+        .and_then(|authority| authority.whole_blob())
+        .cloned()
+        .expect("initial boundary returns WholeBlob store authority");
+
+    let mut round = committed;
+    round.push(Message::BlockAssistant(BlockAssistantMessage {
+        blocks: vec![AssistantBlock::ToolUse {
+            id: "round-call".to_string(),
+            name: "durable_tool".to_string(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+            meta: None,
+        }],
+        stop_reason: Some(label),
+        identity: TranscriptMessageIdentity::default().with_run_id(run_id.clone()),
+        created_at: meerkat_core::types::message_timestamp_now(),
+        assistant_message_id: Some(
+            serde_json::from_value(serde_json::Value::String(Uuid::now_v7().to_string())).unwrap(),
+        ),
+    }));
+    round.push(Message::tool_results(vec![ToolResult::new(
+        "round-call".to_string(),
+        "round result".to_string(),
+        false,
+    )]));
+    let rows = round.messages().to_vec();
+    round
+        .set_run_cursor(&meerkat_core::SessionRunCursor::new(
+            run_id.clone(),
+            vec![input.id().clone()],
+            0,
+            meerkat_core::RunResumePoint::AwaitingModel,
+        ))
+        .unwrap();
+    store
+        .write_prepared_whole_blob_provisional_tail(
+            &runtime_id,
+            PreparedWholeBlobProvisionalTail::prepare(
+                committed_authority,
+                run_id.clone(),
+                1,
+                &BoundSessionCommit::sealed(Arc::new(round)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .persist_input_state(
+            &runtime_id,
+            &kept_row(
+                &input,
+                &run_id,
+                InputLifecycleState::AppliedPendingConsumption,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    (session_id, run_id, input, rows)
+}
+
+/// A durable run killed after a round whose assistant row holds its call
+/// under an end-of-turn label is the open run it was: ordinary recovery
+/// continues it and writes nothing, every stored row is kept as written, and
+/// the next registration resumes the run once, with its input.
+#[tokio::test]
+async fn a_kept_run_whose_committed_round_was_labelled_end_of_turn_resumes_at_the_next_start() {
+    use meerkat_runtime::recovery::{DurableTailRecoveryOutcome, recover_durable_tail};
+
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let (session_id, run_id, input, stored_rows) = a_kept_run_whose_committed_round_is_labelled(
+        &store,
+        meerkat_core::types::StopReason::EndTurn,
+    )
+    .await;
+
+    let outcome = recover_durable_tail(&*store, &session_id)
+        .await
+        .expect("ordinary recovery reads the stored tail");
+    let DurableTailRecoveryOutcome::Continue {
+        candidate,
+        run_id: continued,
+        ..
+    } = outcome
+    else {
+        panic!(
+            "a committed round with calls and their results under an end-of-turn label is an \
+             open run, but ordinary recovery did not continue it"
+        );
+    };
+    assert_eq!(continued, run_id);
+    assert_eq!(
+        candidate.messages(),
+        stored_rows.as_slice(),
+        "every stored row is kept as written, its label included"
+    );
+
+    let (_machine, admission, runs) =
+        a_runtime_held_at_the_kept_runs_resume(&store, &session_id, &run_id).await;
+    admission.release();
+    assert_eq!(
+        wait_for_applied(&runs, 1).await,
+        vec![input.id().clone()],
+        "the resumed run takes its input once"
+    );
+}
+
 /// A WholeBlob run whose final boundary compacts saves its end as a
 /// cursor-less re-base: the committed base and the tail are one document. A
 /// crash before the boundary commit leaves that tail. Recovery reads it as a
@@ -5744,6 +6244,103 @@ impl TailStore {
     }
 }
 
+/// [`interrupted_round`] whose assistant row holds its call under an
+/// end-of-turn label, as a provider that finishes a tool round like a final
+/// answer leaves it.
+#[cfg(feature = "sqlite-store")]
+fn a_round_labelled_end_of_turn(
+    committed: &meerkat_core::Session,
+    run_id: &RunId,
+    cursor_inputs: Vec<InputId>,
+) -> meerkat_core::Session {
+    use meerkat_core::types::{
+        AssistantBlock, BlockAssistantMessage, Message, StopReason, ToolResult,
+        TranscriptMessageIdentity,
+    };
+    let mut round = committed.clone();
+    round.push(Message::BlockAssistant(BlockAssistantMessage {
+        blocks: vec![AssistantBlock::ToolUse {
+            id: "round-call".to_string(),
+            name: "durable_tool".to_string(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+            meta: None,
+        }],
+        stop_reason: Some(StopReason::EndTurn),
+        identity: TranscriptMessageIdentity::default().with_run_id(run_id.clone()),
+        created_at: meerkat_core::types::message_timestamp_now(),
+        assistant_message_id: Some(
+            serde_json::from_value(serde_json::Value::String(Uuid::now_v7().to_string())).unwrap(),
+        ),
+    }));
+    round.push(Message::tool_results(vec![ToolResult::new(
+        "round-call".to_string(),
+        "round result".to_string(),
+        false,
+    )]));
+    round
+        .set_run_cursor(&meerkat_core::SessionRunCursor::new(
+            run_id.clone(),
+            cursor_inputs,
+            0,
+            meerkat_core::RunResumePoint::AwaitingModel,
+        ))
+        .unwrap();
+    round
+}
+
+/// The same reading on the HeadCanonical profile: a committed round whose
+/// assistant row holds its call under an end-of-turn label, with a run cursor
+/// that binds no input, is closed as an interrupted run. The stored row is
+/// kept with its label and its result, and one notice follows.
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn head_canonical_recovery_commits_a_round_labelled_end_of_turn_as_interrupted() {
+    use meerkat_core::types::{Message, StopReason};
+    use meerkat_runtime::recovery::{DurableTailRecoveryOutcome, recover_durable_tail};
+
+    let tails = TailStore::head_canonical();
+    let run_id = RunId::new();
+    let session_id = tails
+        .cursor_tail(
+            a_round_labelled_end_of_turn,
+            &run_id,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+
+    let outcome = recover_durable_tail(tails.store(), &session_id)
+        .await
+        .expect("ordinary recovery reads the stored tail");
+    let DurableTailRecoveryOutcome::Committed {
+        disposition,
+        recovered,
+        ..
+    } = &outcome
+    else {
+        panic!(
+            "a round with calls and their results under an end-of-turn label commits: {outcome:?}"
+        );
+    };
+    assert_eq!(format!("{disposition:?}"), "RepairAndCommitInterrupted");
+    let rows = recovered.messages();
+    assert_eq!(
+        rows.len(),
+        4,
+        "the committed row, the round's two rows and one notice"
+    );
+    assert!(
+        matches!(
+            &rows[1],
+            Message::BlockAssistant(row)
+                if row.stop_reason == Some(StopReason::EndTurn) && row.has_tool_calls()
+        ),
+        "the stored row is kept with its label"
+    );
+    assert!(matches!(rows[2], Message::ToolResults { .. }));
+    assert!(matches!(rows[3], Message::SystemNotice(_)));
+}
+
 /// An operator's repair of a tail whose run cursor disagrees with it
 /// consumes, with the tail, an input that names the tail's run though the
 /// cursor does not bind it.
@@ -8750,6 +9347,87 @@ async fn a_host_settle_ends_a_held_kept_run_without_running_it() {
         stored_terminal(&store, &runtime_id, input.id()).await,
         SETTLED_ROW,
         "nothing ends the input a second time"
+    );
+}
+
+/// What is read of a recycle asked for beside a kept run, and again once the
+/// run was settled.
+#[derive(Debug, PartialEq, Eq)]
+struct RecycleAroundTheSettle {
+    /// Whether the recycle beside the kept run was refused with a text that
+    /// names the cause and the run.
+    refused_naming_the_run: bool,
+    /// Whether the settle answered that it settled the kept run.
+    settled_the_kept_run: bool,
+    /// The run the registration keeps resumable after the settle.
+    marked_run: Option<RunId>,
+    /// The inputs the recycle asked for after the settle carried over, when
+    /// it was taken.
+    carried_over: Option<usize>,
+    /// How the kept run's input ended.
+    input: Option<(InputLifecycleState, Option<InputTerminalOutcome>)>,
+    /// Whether the executor was asked to run nothing.
+    nothing_ran: bool,
+}
+
+/// A recycle asked for beside a kept run is refused, and its text names the
+/// run and three ways on; this row takes the settle. Once the host's settle
+/// has ended the kept run, the recycle asked for again is taken. The run's
+/// input ended with the settle (`Abandoned { Cancelled }`), so the recycle
+/// carries nothing over and nothing of the run runs.
+#[tokio::test]
+async fn a_recycle_refused_beside_a_kept_run_is_taken_once_the_run_is_settled() {
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let (session_id, run_id, input) = a_kept_run(&store, InputLifecycleState::Staged).await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    let (machine, executor) = a_runtime_held_for_recovery(&store, &session_id, &run_id).await;
+
+    let beside_the_kept_run =
+        meerkat_runtime::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id).await;
+    let refused_naming_the_run = match &beside_the_kept_run {
+        Err(meerkat_runtime::RuntimeControlPlaneError::Internal(text)) => {
+            text.contains("is marked resumable") && text.contains(&run_id.to_string())
+        }
+        _ => false,
+    };
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        machine.settle_retained_run(&session_id),
+    )
+    .await
+    .expect("the settle answers once the run's input has ended")
+    .expect("the settle is accepted");
+    let settled_the_kept_run = matches!(
+        &settled,
+        meerkat_runtime::RetainedRunSettlement::Settled { run_id: settled_run, .. }
+            if *settled_run == run_id
+    );
+    let marked_run = machine.resumable_run_id(&session_id).await;
+    let after_the_settle =
+        meerkat_runtime::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id).await;
+    assert_eq!(
+        RecycleAroundTheSettle {
+            refused_naming_the_run,
+            settled_the_kept_run,
+            marked_run,
+            carried_over: after_the_settle
+                .as_ref()
+                .ok()
+                .map(|report| report.inputs_transferred),
+            input: stored_terminal(&store, &runtime_id, input.id()).await,
+            nothing_ran: executor.runs.applied().is_empty(),
+        },
+        RecycleAroundTheSettle {
+            refused_naming_the_run: true,
+            settled_the_kept_run: true,
+            marked_run: None,
+            carried_over: Some(0),
+            input: SETTLED_ROW,
+            nothing_ran: true,
+        },
+        "the recycle is refused beside the kept run and taken once the run is settled (beside \
+         the run it answered {beside_the_kept_run:?}, after the settle {after_the_settle:?}, and \
+         the settle answered {settled:?})"
     );
 }
 

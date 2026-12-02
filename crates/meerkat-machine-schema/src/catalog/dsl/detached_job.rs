@@ -21,6 +21,17 @@ pub enum DetachedJobTerminalKind {
     NeedsAttention,
 }
 
+/// Why a queued job has not been claimed: the scope whose limit on running
+/// jobs held it at its last capacity judgement. Only a queued job waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum DetachedJobCapacityWait {
+    #[default]
+    NotWaiting,
+    Session,
+    Mob,
+    Realm,
+}
+
 machine! {
     machine DetachedJobMachine {
         version: 1,
@@ -52,6 +63,7 @@ machine! {
             terminal_kind: Option<Enum<DetachedJobTerminalKind>>,
             terminal_delivery_sequence: u64,
             terminal_delivery_applied: bool,
+            capacity_wait: Enum<DetachedJobCapacityWait>,
         }
 
         init(Unsubmitted) {
@@ -79,6 +91,7 @@ machine! {
             terminal_kind = None,
             terminal_delivery_sequence = 0,
             terminal_delivery_applied = false,
+            capacity_wait = DetachedJobCapacityWait::NotWaiting,
         }
 
         terminal [Succeeded, Failed, Cancelled, WorkerLost, NeedsAttention]
@@ -180,6 +193,9 @@ machine! {
                 delivery_id: String,
                 delivery_sequence: u64,
             },
+            HoldForCapacity {
+                scope: Enum<DetachedJobCapacityWait>,
+            },
         }
 
         effect DetachedJobEffect {
@@ -227,6 +243,9 @@ machine! {
             DeliveryApplied {
                 delivery_id: String,
                 delivery_sequence: u64,
+            },
+            CapacityHoldRecorded {
+                scope: Enum<DetachedJobCapacityWait>,
             },
         }
 
@@ -316,6 +335,13 @@ machine! {
                     self.notification_sequences.get_cloned(id).get("value") < self.terminal_delivery_sequence)
         }
 
+        // Only a queued job waits for capacity: every transition that leaves
+        // the queue clears the scope it waited on.
+        invariant capacity_wait_only_while_queued {
+            self.capacity_wait == DetachedJobCapacityWait::NotWaiting
+                || self.lifecycle_phase == Phase::Queued
+        }
+
         disposition JobSubmitted => local seam SurfaceResultAlignment,
         disposition AttemptClaimed => local seam SurfaceResultAlignment,
         disposition LeaseRenewed => local seam SurfaceResultAlignment,
@@ -330,6 +356,7 @@ machine! {
         disposition RetryScheduled => local seam SurfaceResultAlignment,
         disposition TerminalCommitted => routed [RuntimeDeliveryMachine] seam NoOwnerRealization,
         disposition DeliveryApplied => local seam SurfaceResultAlignment,
+        disposition CapacityHoldRecorded => local seam SurfaceResultAlignment,
 
         transition SubmitQueued {
             on input Submit { job_id, restart_class }
@@ -371,6 +398,7 @@ machine! {
                 self.lease_expired = false;
                 self.retry_due_at_ms = None;
                 self.cancel_requested = false;
+                self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
             }
             to Running
             emit AttemptClaimed {
@@ -812,6 +840,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1089,6 +1118,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::NeedsAttention);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1564,6 +1594,21 @@ machine! {
             update {}
             to NeedsAttention
             emit DeliveryApplied { delivery_id: delivery_id, delivery_sequence: delivery_sequence }
+        }
+
+        // A queued job that a limit on running jobs holds back records the
+        // scope of that limit. The job stays queued; the claim clears it.
+        transition HoldQueuedForCapacity {
+            on input HoldForCapacity { scope }
+            guard {
+                self.lifecycle_phase == Phase::Queued
+                && scope != DetachedJobCapacityWait::NotWaiting
+            }
+            update {
+                self.capacity_wait = scope;
+            }
+            to Queued
+            emit CapacityHoldRecorded { scope: scope }
         }
     }
 }

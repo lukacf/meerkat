@@ -366,7 +366,8 @@ Returns a JSON array of result objects:
   {
     "content": "The text content of the memory entry",
     "score": 0.85,
-    "source_range": { "start": 3, "end": 4 }
+    "source_range": { "start": 3, "end": 4 },
+    "indexed_at": "2026-11-30T18:02:36.123456789+00:00"
   }
 ]
 ```
@@ -381,9 +382,148 @@ Returns a JSON array of result objects:
 
 <ResponseField name="source_range" type="object">
   The half-open `[start, end)` offset range of the source message(s) the entry
-  was indexed from. Memory is scoped to a single session; results do not carry a
+  was indexed from. The offsets count in the transcript as it was at the
+  compaction that indexed the entry; the next compaction replaces that
+  transcript, so the same range can come back for a message of a later
+  compaction. Memory is scoped to a single session; results do not carry a
   `session_id`, and there is no cross-session recall.
 </ResponseField>
+
+<ResponseField name="indexed_at" type="string">
+  The time of the compaction that indexed the entry, as the store holds it
+  (RFC 3339, UTC). Every entry of one compaction carries the same time, so a
+  `source_range` together with `indexed_at` names one message: two results
+  with the same range and different times are different messages.
+</ResponseField>
+
+## The `memory_handover` tool
+
+A compaction's summary is written for the agent: by a summarization call, by a
+host curator, or by the mechanical fallback. It is prose. What the agent
+itself must not lose across a compaction, it writes down with
+`memory_handover`. A session that can be compacted has the tool, whether or
+not it has a memory store and `memory_search`, unless its host names the native
+tools the build keeps (`ToolSurfaceGate::mounted_native_tools`, or
+`select_member_native_tools` for a mob member) and does not name
+`memory_handover`: that session is built without it. The tool's name belongs to
+the memory family's vocabulary, so a tool selection names or denies it there.
+
+A tool selection that is a list of names without `memory_handover` leaves the
+tool mounted and hidden: the model is not offered it and is not told that a
+compaction is near, so it writes no handover. Its compactions carry the
+summary, and with it only a handover the session already recorded.
+A list written before the tool existed (a child's or a helper's short list) is
+such a selection until it names the tool: add `memory_handover` to the list to
+give it.
+
+Governed work: a stock governed realm maps neither the write the
+`memory_handover` tool declares nor the read the `memory_search` tool
+declares, and it hides neither tool. A governed session there is offered
+`memory_handover` (and `memory_search` where it has a memory store), a call of
+either is refused (the model gets the refusal as that call's result and the
+turn continues), and the notice that a compaction is near is still given; it
+says that a refused call records nothing. A
+refused handover call records nothing: such a session's compactions carry the
+summary, and with it only a handover the session already recorded. Which owner
+refuses a handover call depends on the grants: under the per-target grants
+that stock issuance records, the grant owner denies it (`operation_refused`,
+kind `denied`), since no grant is selected for the session's memory scope;
+where the grant owner does not refuse first (work under an older single worker
+grant), the stock policy, which maps no such operation, refuses it
+(`operation_authorization_unavailable`).
+
+Read-only tool access (a member of a read-only profile) stands the same way.
+`memory_handover` declares no read-only class, so it stays visible and the
+notice is given, and the execution gate refuses the call (`access_denied`).
+
+### Parameters
+
+<ParamField path="obligations" type="string[]">
+  What the agent owes, to whom, and until when.
+</ParamField>
+
+<ParamField path="decisions" type="string[]">
+  What was decided, and by whom.
+</ParamField>
+
+<ParamField path="ids" type="object[]">
+  The ids the agent will need again. Each entry has a `label` (what the id
+  names) and the `id`, exactly as it was issued.
+</ParamField>
+
+<ParamField path="next_actions" type="string[]">
+  What the agent does next, in order.
+</ParamField>
+
+A call names at least one field. A field it names replaces that field of the
+handover; a field it does not name stays; an empty list clears a field. Each
+field holds at most 32 entries and 4096 bytes, so the handover an agent writes
+with this tool is bounded. The tool answers an accepted call with a structured
+receipt, `{"recorded": {...}}`, of the fields it took.
+
+### What a compaction does with it
+
+The compaction that folds the rows holding the agent's calls puts the handover
+on the summary row it inserts, as a structured content block beside the
+summary's text:
+
+```json
+{
+  "handover": {
+    "obligations": ["Answer the release owner once the candidate is green."],
+    "decisions": ["The fix lands in this release, not the next."],
+    "ids": [{ "label": "work item", "id": "work_01a22cbd" }],
+    "next_actions": ["Run the candidate's legs."]
+  }
+}
+```
+
+- The handover is what the tool recorded, field for field. No summarizer
+  writes it, and nothing is read out of the summary's prose or out of the
+  model's tool arguments: the compaction reads the tool's own receipts.
+- Every later compaction carries it on from the summary row it replaces,
+  edited by the calls it folds. A resumed session reads the stored row; nothing
+  is written again.
+- A call the tool refused (invalid arguments, or governed work without that
+  write) is not carried.
+- The block is read tolerantly and carried as it was read. A member this
+  version does not know (of the block, of the handover or of an id), or one it
+  knows in a shape it does not read, does not make the block unreadable: a
+  block no folded call changed is on the next summary row as it stood, and a
+  folded call replaces the members it names and leaves the rest. So a session
+  that a later version wrote a handover for keeps it here; the bounds above
+  are the tool's, and a handover that came from elsewhere is carried as it is.
+- Rust hosts read it typed with `CompactionHandover::of_summary_row`; members
+  this version does not read are in its `other`.
+
+### The notice that a compaction is near
+
+A compaction runs at a boundary before a model request, so the agent gets no
+turn in which to be asked for its handover. It is told beforehand instead. At
+a compaction check that does not compact, when a measure the trigger reads
+(the last answered request's input tokens, the history estimate, the
+projected input, or the request's bytes) has reached three quarters of its
+line, the model gets one system notice that names `memory_handover`. No second
+notice follows until a compaction has run; after it, the next turn that is
+close again is told again. The notice is given only to a session that is
+offered the tool: where a tool filter hides `memory_handover` or the session
+has no such tool, the model is told nothing. A compaction a host asks for
+directly comes without the notice.
+
+The notice ends by saying what a refused call leaves: "A call that is refused
+(where the host has not permitted it, or its arguments are invalid) records
+nothing, and nothing of it is carried over." Every notice says so, whatever
+the run; it does not predict whether a call will be permitted.
+
+The notice is a `Generic` system notice holding a runtime-notice block of
+category `compaction_near`. Its payload, which is stored and not sent to the
+model, records the tool and the boundary the notice was given at
+(`CompactionNearNotice`). A custom `Compactor` decides when a compaction is
+near with `compaction_is_near`; the default implementation never says so.
+
+The handover is the agent's note to itself within one session. Work other
+agents or people depend on belongs in WorkGraph or a schedule; the handover
+holds its id.
 
 ## Memory store implementations
 

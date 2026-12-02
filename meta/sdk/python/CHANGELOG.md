@@ -4,6 +4,43 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- Agent memory: `record_id`, the id that names a record across its updates
+  (`memory_id` names one version and changes with every update). With a
+  gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,
+  `AgentMemoryRecordMeta`, `AgentMemoryUpdateResult` and
+  `AgentMemoryForgetResult` carry `record_id` (`None` when the gateway does
+  not answer it). `MobHandle.update_agent_memory`, `forget_agent_memory` and
+  `recall_agent_memory` take `record_id=`: an update edits the record's
+  active version and a forget forgets the record, whichever version's id is
+  given; a recall reads that one record. Pass `None` as the `memory_id`
+  argument to name the record by `record_id` alone; a call that names
+  neither raises `ValueError` before anything is sent. A call that names two
+  different records is refused by the gateway (`-32602`, `data.kind`
+  `memory_target_mismatch`), which arrives as the SDK's RPC error. Calls
+  that pass `memory_id` as before are sent and answered as before.
+- `runtime.mobs.standing(mob_id)` (`meta/mobs/standing`): whether a mob of
+  the host is idle, busy, or not known to be either, as a `MobStanding`
+  (`mob_id`, `standing`, `reason`, `causes`, `counts`, `composed`, and the
+  properties `is_idle` and `known_standing`). `is_idle` is true for the word
+  `idle` and for no other; an `unknown` names its `causes`. A standing word
+  or a cause this SDK does not list is kept as it was sent and is never
+  idle. `composed` (`MobStandingComposed`: `own_standing`, `own_causes`) is
+  present when the host composed the answer over the mobs the mob's members
+  own, and holds what the mob said by itself; its causes are not causes of
+  the answer.
+  `MOB_UNKNOWN_CAUSES` lists `members_not_visible`: the one cause of the
+  answer a Console gives, for a loaded mob, a caller who is no administrator
+  of its access configuration (`unknown`, no counts). New names:
+  `MobStanding`, `MobStandingCounts`, `MobStandingComposed`, `MOB_STANDINGS`,
+  `MOB_STANDING_REASONS`, `MOB_UNKNOWN_CAUSES`, `MOB_STANDING` and
+  `supports_mob_standing`. The call needs a gateway that lists the feature
+  capabilities `hosted_mobs` and `mob_standing` (a gateway of this release),
+  as the
+  stdio gateway does where it serves the hosting calls; without either the call raises
+  `CapabilityUnavailableError` and sends nothing.
+
 ### Changed
 
 - `MetaRuntime.on_decision_notice(handler)`: with a stdio gateway of this

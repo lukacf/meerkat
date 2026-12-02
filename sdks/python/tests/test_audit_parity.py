@@ -74,6 +74,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "session/inject_context": (MeerkatClient, "inject_context"),
     "session/input_status": (MeerkatClient, "input_state"),
     "session/recall_input": (Session, "recall_input"),
+    "session/no_action_record": (MeerkatClient, "no_action_record"),
     "session/compact": (Session, "compact"),
     "turn/start": (Session, "turn"),
     "turn/interrupt": (Session, "interrupt"),
@@ -182,10 +183,12 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/fork_member": (Mob, "fork_member"),
     "mob/force_cancel": (Mob, "force_cancel"),
     "mob/member_status": (Mob, "member_status"),
+    "mob/member_inbox": (Mob, "member_inbox"),
     "mob/grant_scopes": (Mob, "grant_scopes"),
     "mob/revoke_scopes": (Mob, "revoke_scopes"),
     "mob/grants": (Mob, "grants"),
     "mob/member_history": (Mob, "member_history"),
+    "mob/member_job": (Mob, "member_job"),
     "mob/hosts": (Mob, "hosts"),
     "mob/route_installs": (Mob, "route_installs"),
     "mob/bind_host": (Mob, "bind_host"),
@@ -344,6 +347,8 @@ def test_rpc_wrapper_route_check_is_method_specific():
     )
     assert _wrapper_routes_rpc(Mob, "member_history", "mob/member_history")
     assert not _wrapper_routes_rpc(Mob, "member_history", "mob/hosts")
+    assert _wrapper_routes_rpc(Mob, "member_job", "mob/member_job")
+    assert not _wrapper_routes_rpc(Mob, "member_job", "jobs/get")
 
 
 def test_rpc_inventory_is_loaded_from_authoritative_artifact():

@@ -12,7 +12,7 @@
 //!
 //! | Journal fact | Side effects |
 //! |---|---|
-//! | the seat of an identity's member, while Core still holds that incarnation | the customizer's `after_create`, with the session the seat names |
+//! | the seat of an identity's member, while Core still holds that incarnation | the identity's entry of the bootstrap status raised to active (below), then the customizer's `after_create`, with the session the seat names |
 //! | a retirement the roster's unlisting asked for, or Core's seal unlisted, or one an archive or a removal of an identity whose record is its row in the mob's identity store ended | the harvest of the compactions the retired session holds, the distillation of the retired session, the exit interview (`retire`), the retirement hook (`unlisted`) |
 //! | a reset's rotation onto a fresh session (online, or a first-boot `Fresh` row's) | the harvest of the compactions the retired session holds and the distillation of the retired session, both behind its reset boundary, the retirement hook (`reset`) |
 //! | a delete's rotation onto a fresh session | the harvest of the compactions the retired session holds, then the drop of its semantic-memory scope, the exit interview (`delete`), the retirement hook (`delete`) |
@@ -25,6 +25,28 @@
 //! its retirement hook stays the verb's own, called before the verb answers.
 //! A seat whose incarnation has ended by the time the projection reaches it
 //! is told nothing: its retirement's side effects stand for it.
+//!
+//! # The bootstrap status
+//!
+//! A roster pass settles an identity Core holds no member of (it awaits its
+//! host's preparation, its held creation or its seat) as broken, and the
+//! seat Core makes later, in a step of its own, tells that pass's snapshot
+//! nothing. So a seat the projection finds current also raises the
+//! identity's entry of the bootstrap status to active
+//! (`IdentityRuntime::raise_bootstrap_entry_at_core_seat`), when all of this
+//! holds. Core journaled the seat after the reads of the pass that published
+//! the snapshot, in the journal whose head that pass read: an earlier seat
+//! told that pass nothing new, and must not undo what the pass settled for a
+//! wake it met refused; while a pass is pending, or failed before it
+//! published, no seat raises. Core's entry of the
+//! identity, read at the side effect, can be read and does not read broken
+//! (Core holds the member Broken, or refused the identity's declaration for
+//! good); an entry that shows no member yet is Core's published state
+//! trailing the journal's seat, and raises. And the entry does not read
+//! warming, which an explicit materialization still running owns. A seat on
+//! a host that composes no customizer raises too, and so does the seat of a
+//! member with no session of its own: such a seat is read only while the
+//! identity's entry does not read active.
 //!
 //! # At least once, and bounded
 //!
@@ -1213,13 +1235,17 @@ impl EffectKey {
 
 /// One side effect a journal fact owes an identity.
 enum Effect {
-    /// The customizer's `after_create` for the seat of the incarnation
-    /// `generation` Core bound to `session` under `role`; `labels` are
-    /// Core's binding's, for a context derived without the build's own.
+    /// What the seat of the incarnation `generation` owes, which Core bound
+    /// to `session` (none for a member with no session of its own) under
+    /// `role`: the identity's bootstrap entry raised
+    /// ([`IdentityRuntime::raise_bootstrap_entry_at_core_seat`]), then the
+    /// customizer's `after_create` when the host composes one and the seat
+    /// names a session; `labels` are Core's binding's, for a context derived
+    /// without the build's own.
     Told {
         member: meerkat_mob::AgentIdentity,
         generation: u64,
-        session: SessionId,
+        session: Option<SessionId>,
         role: meerkat_mob::ProfileName,
         labels: BTreeMap<String, String>,
     },
@@ -1441,16 +1467,18 @@ fn predecessor_cause(verb: LifecycleEffectVerb) -> Option<RetiredIdentityCause> 
     }
 }
 
-/// A seat whose `after_create` waits for the page's reads: Core's member
+/// A seat whose side effects wait for the page's reads: Core's member
 /// history (whether the member is the identity's), and Core's standing of
 /// the identity's member (whether the incarnation is still Core's).
+/// `session` is the session the seat names, none for a member with no
+/// session of its own.
 struct PendingSeat {
     cursor: u64,
     identity: AgentIdentity,
     member: meerkat_mob::AgentIdentity,
     generation: u64,
     role: meerkat_mob::ProfileName,
-    session: SessionId,
+    session: Option<SessionId>,
 }
 
 /// A retirement that owes its side effects only when the retired
@@ -3687,11 +3715,16 @@ impl IdentityRuntime {
                         // nothing.
                         None => {}
                     }
-                    // Nothing to tell without a customizer, nor for a member
-                    // bound to no session of its own (a peer-only member).
-                    let (Some(_), Some(session)) = (customizer.as_ref(), session) else {
+                    // A seat owes its `after_create` when the host composes
+                    // a customizer and the seat names a session (a peer-only
+                    // member has none of its own), and it may raise the
+                    // identity's bootstrap entry while that entry does not
+                    // read active. A seat that owes neither is passed over
+                    // with no read of Core.
+                    let tells = customizer.is_some() && session.is_some();
+                    if !tells && !self.bootstrap_entry_may_be_raised(&identity) {
                         continue;
-                    };
+                    }
                     pending.seats.push(PendingSeat {
                         cursor: record.cursor,
                         identity,
@@ -4250,7 +4283,7 @@ impl IdentityRuntime {
                 &seat.identity,
                 &seat.member,
                 seat.generation,
-                Some(&seat.session),
+                seat.session.as_ref(),
             ) {
                 continue;
             }
@@ -4274,7 +4307,7 @@ impl IdentityRuntime {
             );
         }
         for seat in current {
-            let labels = members.labels(&seat.member, seat.generation, Some(&seat.session));
+            let labels = members.labels(&seat.member, seat.generation, seat.session.as_ref());
             effects.push((
                 EffectKey::own(seat.cursor),
                 seat.identity,
@@ -4344,7 +4377,12 @@ impl IdentityRuntime {
                 role,
                 labels,
             } => {
-                let Some(customizer) = customizer else {
+                // Core's journal holds the seat current: the identity's
+                // bootstrap entry is raised first, whatever the host
+                // composes.
+                self.raise_bootstrap_entry_at_core_seat(identity, owed.incarnation, owed.cursor)
+                    .await;
+                let (Some(customizer), Some(session)) = (customizer, session) else {
                     return Ok(());
                 };
                 let limits = self.lifecycle_projection.limits();

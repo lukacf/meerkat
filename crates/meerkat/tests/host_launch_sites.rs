@@ -1652,8 +1652,44 @@ const NO_COMMITTED_SECTIONS_READ: &[(&str, &str, &str)] = &[
     (
         "crates/meerkat-cli/src/main.rs",
         "RunMobSessionService",
-        "wraps the in-memory service of one `rkat run`, which has no committed store, and \
-         forwards both persisted loads the trait default derives from",
+        "wraps the in-memory service, which has no committed store, and forwards both persisted \
+         loads the trait default derives from; constructed in the CLI's tests only",
+    ),
+];
+
+/// Which background jobs an archived session left not ended: a provided
+/// method of meerkat-mob's `MobSessionService`. A retirement asks it for the
+/// journal row it records.
+const ARCHIVED_WORK_READ: &str = "archived_session_background_work_not_ended";
+
+/// What an impl's own `archived_session_background_work_not_ended` calls to
+/// count as an answer: the same read of the service it wraps (a forward), or
+/// the persistent service's own read of that name.
+const ARCHIVED_WORK_SOURCES: &[&str] = &["archived_session_background_work_not_ended("];
+
+/// The production `MobSessionService` impls of Core and Connect that do not
+/// define `archived_session_background_work_not_ended`, each with the reason
+/// the trait default ("not known") is its answer: file, type, reason. Each
+/// keeps its sessions in memory only, so it has no stored session that a
+/// builder could list jobs for. Never add an entry to silence the guard: a
+/// wrapper over the persistent service forwards the call, or every
+/// retirement behind it records its jobs as not known.
+const NO_ARCHIVED_WORK_READ: &[(&str, &str, &str)] = &[
+    (
+        "crates/meerkat-mob/src/runtime/session_service.rs",
+        "EphemeralSessionService",
+        "keeps its sessions in memory only: no stored session a builder could list jobs for",
+    ),
+    (
+        "crates/meerkat-mob-mcp/src/lib.rs",
+        "LocalSessionService",
+        "keeps its sessions in memory only and builds no agent: it has no job store to list",
+    ),
+    (
+        "crates/meerkat-cli/src/main.rs",
+        "RunMobSessionService",
+        "wraps the in-memory service, which has no stored session a builder could list jobs \
+         for; constructed in the CLI's tests only, no production path builds a mob on it",
     ),
 ];
 
@@ -1688,6 +1724,9 @@ struct SessionServiceImpl {
     /// Whether the impl defines `recorded_build_instructions` with a body
     /// that calls one of `RECORDED_SECTIONS_SOURCES`.
     answers_recorded_sections: bool,
+    /// Whether the impl defines `archived_session_background_work_not_ended`
+    /// with a body that calls one of `ARCHIVED_WORK_SOURCES`.
+    answers_archived_work: bool,
     /// Whether the impl defines `removed_actor_exits_read` at all.
     defines_removed_exits_read: bool,
 }
@@ -1761,33 +1800,97 @@ fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, Stri
         }
         impls.push(SessionServiceImpl {
             target: target.to_string(),
-            answers_recorded_sections: answers_recorded_sections(body),
+            answers_recorded_sections: answers_read(
+                body,
+                RECORDED_SECTIONS_READ,
+                RECORDED_SECTIONS_SOURCES,
+            ),
+            answers_archived_work: answers_read(body, ARCHIVED_WORK_READ, ARCHIVED_WORK_SOURCES),
             defines_removed_exits_read: defines_method(body, REMOVED_EXITS_READ),
         });
     }
     Ok(impls)
 }
 
-/// Whether the body of a `MobSessionService` impl defines
-/// `recorded_build_instructions` and that method calls one of
-/// `RECORDED_SECTIONS_SOURCES`.
-fn answers_recorded_sections(impl_body: &str) -> bool {
-    impl_body
-        .match_indices(RECORDED_SECTIONS_READ)
-        .any(|(at, _)| {
-            let before = impl_body[..at].trim_end();
-            let keyword = &before[before.trim_end_matches(is_identifier_char).len()..];
-            let after = &impl_body[at + RECORDED_SECTIONS_READ.len()..];
-            if keyword != "fn" || before.len() == at || after.starts_with(is_identifier_char) {
-                return false;
-            }
-            block_after(impl_body, at).is_some_and(|method| {
-                let method = compact(method);
-                RECORDED_SECTIONS_SOURCES
-                    .iter()
-                    .any(|source| method.contains(source))
-            })
+/// Whether the body of a `MobSessionService` impl defines the method `read`
+/// and that method calls one of `sources`.
+fn answers_read(impl_body: &str, read: &str, sources: &[&str]) -> bool {
+    impl_body.match_indices(read).any(|(at, _)| {
+        let before = impl_body[..at].trim_end();
+        let keyword = &before[before.trim_end_matches(is_identifier_char).len()..];
+        let after = &impl_body[at + read.len()..];
+        if keyword != "fn" || before.len() == at || after.starts_with(is_identifier_char) {
+            return false;
+        }
+        block_after(impl_body, at).is_some_and(|method| {
+            let method = compact(method);
+            sources.iter().any(|source| method.contains(source))
         })
+    })
+}
+
+/// Every production `MobSessionService` impl of Core and Connect, by file
+/// and target type: the shipped sources of both, test fixtures left out.
+fn production_session_service_impls() -> Vec<(String, SessionServiceImpl)> {
+    const CONNECT_ROOT: &str = "connect";
+    let root = repo_root();
+    for (file, declared_in, declaration) in TEST_SUPPORT_MODULES {
+        let path = root.join(declared_in);
+        let parent = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        assert!(
+            parent.contains(declaration),
+            "{file} is skipped as a test fixture, so {declared_in} must compile its module \
+             only for tests: {declaration:?}"
+        );
+    }
+    let mut paths = walk_rust_sources(&root);
+    paths.extend(rust_sources_under(&root.join(CONNECT_ROOT)));
+    let mut found = Vec::new();
+    let (mut core, mut connect) = (0usize, 0usize);
+    for path in paths {
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let relative = relative.trim_start_matches("./").to_string();
+        let in_product = relative
+            .strip_prefix(CONNECT_ROOT)
+            .and_then(|rest| rest.strip_prefix('/'));
+        if !is_shipped_source(in_product.unwrap_or(relative.as_str()))
+            || TEST_SUPPORT_MODULES
+                .iter()
+                .any(|(file, _, _)| *file == relative)
+        {
+            continue;
+        }
+        if in_product.is_some() {
+            connect += 1;
+        } else {
+            core += 1;
+        }
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let impls = mob_session_service_impls(&shipped_code(&source)).unwrap_or_else(|header| {
+            panic!(
+                "{relative}: `MobSessionService for` in a form this scan cannot read as an \
+                 impl header, so the impl would go unchecked: {header}"
+            )
+        });
+        found.extend(
+            impls
+                .into_iter()
+                .map(|implementation| (relative.clone(), implementation)),
+        );
+    }
+    assert!(
+        core > 100 && connect > 0,
+        "the shipped sources were not found under {} ({core} Core files, {connect} Connect \
+         files)",
+        root.display()
+    );
+    found
 }
 
 /// Whether the body of an impl defines a method named `name` (`fn name`,
@@ -1834,68 +1937,16 @@ fn rust_sources_under(dir: &Path) -> Vec<PathBuf> {
 /// `meta/scripts/verify-session-service-decorators.py`.
 #[test]
 fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
-    const CONNECT_ROOT: &str = "connect";
-    let root = repo_root();
-    for (file, declared_in, declaration) in TEST_SUPPORT_MODULES {
-        let path = root.join(declared_in);
-        let parent = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        assert!(
-            parent.contains(declaration),
-            "{file} is skipped as a test fixture, so {declared_in} must compile its module \
-             only for tests: {declaration:?}"
-        );
-    }
-    let mut paths = walk_rust_sources(&root);
-    paths.extend(rust_sources_under(&root.join(CONNECT_ROOT)));
     let mut found: BTreeMap<(String, String), bool> = BTreeMap::new();
     let mut exits_read: BTreeMap<(String, String), bool> = BTreeMap::new();
-    let (mut core, mut connect) = (0usize, 0usize);
-    for path in paths {
-        let relative = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let relative = relative.trim_start_matches("./").to_string();
-        let in_product = relative
-            .strip_prefix(CONNECT_ROOT)
-            .and_then(|rest| rest.strip_prefix('/'));
-        if !is_shipped_source(in_product.unwrap_or(relative.as_str()))
-            || TEST_SUPPORT_MODULES
-                .iter()
-                .any(|(file, _, _)| *file == relative)
-        {
-            continue;
-        }
-        if in_product.is_some() {
-            connect += 1;
-        } else {
-            core += 1;
-        }
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        let impls = mob_session_service_impls(&shipped_code(&source)).unwrap_or_else(|header| {
-            panic!(
-                "{relative}: `MobSessionService for` in a form this scan cannot read as an \
-                 impl header, so the impl would go unchecked: {header}"
-            )
-        });
-        for implementation in impls {
-            *exits_read
-                .entry((relative.clone(), implementation.target.clone()))
-                .or_insert(true) &= implementation.defines_removed_exits_read;
-            *found
-                .entry((relative.clone(), implementation.target))
-                .or_insert(true) &= implementation.answers_recorded_sections;
-        }
+    for (relative, implementation) in production_session_service_impls() {
+        *exits_read
+            .entry((relative.clone(), implementation.target.clone()))
+            .or_insert(true) &= implementation.defines_removed_exits_read;
+        *found
+            .entry((relative, implementation.target))
+            .or_insert(true) &= implementation.answers_recorded_sections;
     }
-    assert!(
-        core > 100 && connect > 0,
-        "the shipped sources were not found under {} ({core} Core files, {connect} Connect \
-         files)",
-        root.display()
-    );
 
     let listed: BTreeMap<(String, String), &str> = NO_COMMITTED_SECTIONS_READ
         .iter()
@@ -2014,6 +2065,79 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
     }
 }
 
+/// Every production `MobSessionService` impl of Core and Connect answers
+/// itself which jobs an archived session left not ended: its
+/// `archived_session_background_work_not_ended` forwards to the service it
+/// wraps (or is the persistent service's own), or the impl is listed in
+/// `NO_ARCHIVED_WORK_READ` with the reason it has no stored session a builder
+/// could list jobs for. The
+/// method is provided, so an impl without it compiles and answers the trait
+/// default, "not known": every member retired behind such a wrapper then has
+/// a journal row that names no job, whatever its session left. A listed impl
+/// that is gone, or that answers the read now, fails too. Meta's impls are
+/// checked for every trait method by
+/// `meta/scripts/verify-session-service-decorators.py`.
+#[test]
+fn every_mob_session_service_impl_answers_the_archived_work_read() {
+    let mut found: BTreeMap<(String, String), bool> = BTreeMap::new();
+    for (relative, implementation) in production_session_service_impls() {
+        *found
+            .entry((relative, implementation.target))
+            .or_insert(true) &= implementation.answers_archived_work;
+    }
+    let listed: BTreeMap<(String, String), &str> = NO_ARCHIVED_WORK_READ
+        .iter()
+        .map(|(file, target, reason)| (((*file).to_string(), (*target).to_string()), *reason))
+        .collect();
+    assert!(
+        listed.len() == NO_ARCHIVED_WORK_READ.len()
+            && listed.values().all(|reason| !reason.trim().is_empty()),
+        "every NO_ARCHIVED_WORK_READ entry is listed once, with its reason"
+    );
+    let unanswered: Vec<String> = found
+        .iter()
+        .filter(|(site, answers)| !**answers && !listed.contains_key(*site))
+        .map(|((file, target), _)| format!("{target} ({file})"))
+        .collect();
+    assert!(
+        unanswered.is_empty(),
+        "these MobSessionService impls do not answer `{ARCHIVED_WORK_READ}`: {unanswered:?}. \
+         The method is provided, so the impl compiles and answers the trait default, \"not \
+         known\": a member retired behind it has a journal row that names no job. Forward it \
+         to the service the impl wraps; list an impl in NO_ARCHIVED_WORK_READ only when it \
+         keeps no stored session a builder could list jobs for"
+    );
+    let stale: Vec<String> = listed
+        .keys()
+        .filter(|site| found.get(*site) != Some(&false))
+        .map(|(file, target)| format!("{target} ({file})"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "NO_ARCHIVED_WORK_READ lists impls that are gone or that answer the read now: {stale:?}"
+    );
+    // The scan is not passing on nothing: the service that owns the read
+    // and Core's two wrappers of it are found answering.
+    for (file, target) in [
+        (
+            "crates/meerkat-mob/src/runtime/session_service.rs",
+            "PersistentSessionService",
+        ),
+        (
+            "crates/meerkat-rpc/src/session_runtime.rs",
+            "RpcMobSessionService",
+        ),
+        ("crates/meerkat-cli/src/main.rs", "MobCliSessionService"),
+    ] {
+        assert_eq!(
+            found.get(&(file.to_string(), target.to_string())),
+            Some(&true),
+            "the scan finds `impl MobSessionService for {target}` in {file} answering \
+             `{ARCHIVED_WORK_READ}`: {found:?}"
+        );
+    }
+}
+
 /// The impl scan reads every form of an impl header (a path to the trait,
 /// generics with a where clause, a macro's type), tells an impl that
 /// forwards or reads the committed build state from one that omits the
@@ -2025,6 +2149,9 @@ fn the_session_service_scan_reads_every_impl_form() {
 impl MobSessionService for Forwarding {
     async fn recorded_build_instructions(&self, id: &SessionId) -> Sections {
         self.inner.recorded_build_instructions(id).await
+    }
+    async fn archived_session_background_work_not_ended(&self, id: &SessionId) -> Jobs {
+        self.inner.archived_session_background_work_not_ended(id).await
     }
 }
 impl meerkat_mob::MobSessionService for Forgetful {
@@ -2052,6 +2179,7 @@ macro_rules! delegate {
 }
 impl MobSessionService for Hollow {
     async fn recorded_build_instructions(&self, _id: &SessionId) -> Sections { Ok(None) }
+    async fn archived_session_background_work_not_ended(&self, _id: &SessionId) -> Jobs { Ok(None) }
 }
 // impl MobSessionService for InAComment {}
 fn mentions(service: impl MobSessionService, other: &dyn MobSessionService) {
@@ -2062,19 +2190,25 @@ mod tests {
     impl MobSessionService for TestDouble {}
 }
 "#;
-    let found: Vec<(String, bool)> = mob_session_service_impls(&shipped_code(source))
+    let found: Vec<(String, bool, bool)> = mob_session_service_impls(&shipped_code(source))
         .expect("every header is readable")
         .into_iter()
-        .map(|found| (found.target, found.answers_recorded_sections))
+        .map(|found| {
+            (
+                found.target,
+                found.answers_recorded_sections,
+                found.answers_archived_work,
+            )
+        })
         .collect();
     assert_eq!(
         found,
         [
-            ("Forwarding".to_string(), true),
-            ("Forgetful".to_string(), false),
-            ("Committed".to_string(), true),
-            ("$wrapper".to_string(), true),
-            ("Hollow".to_string(), false),
+            ("Forwarding".to_string(), true, true),
+            ("Forgetful".to_string(), false, false),
+            ("Committed".to_string(), true, false),
+            ("$wrapper".to_string(), true, false),
+            ("Hollow".to_string(), false, false),
         ]
     );
     assert_eq!(
@@ -2287,4 +2421,240 @@ mod tests {
     let code = shipped_code(source);
     assert_eq!(uses_of(&code, "ScheduleToolDispatcher::new("), 1);
     assert_eq!(uses_of(&code, SCHEDULE_TOOL_CALL), 2);
+}
+
+/// The file and name of meerkat-runtime's reconfigure host trait.
+const RECONFIGURE_HOST_TRAIT: (&str, &str) = (
+    "crates/meerkat-runtime/src/meerkat_machine_types.rs",
+    "SessionLlmReconfigureHost",
+);
+
+/// The file and name of the facade's private host that keeps an earlier host
+/// and hands each call to the one whose service holds the session.
+const ROUTED_RECONFIGURE_HOST: (&str, &str) = (
+    "crates/meerkat/src/session_runtime/llm_reconfigure.rs",
+    "SessionRoutedLlmReconfigureHost",
+);
+
+/// What a method of the routed host calls to hand its call to the host whose
+/// service holds the session.
+const ROUTED_HOST_ASKS_HOLDER: &str = "ask_holder!(";
+
+/// The methods of the reconfigure host trait that name no session, so the
+/// routed host cannot hand them to a holder: it forwards them without
+/// `ROUTED_HOST_ASKS_HOLDER`. Every other method asks the holder. Never add a
+/// method that names a session: one forwarded past the holder reaches a host
+/// whose service does not hold the session.
+const ROUTED_HOST_SESSIONLESS: &[&str] = &["resolve_target_session_llm_identity"];
+
+/// The methods a trait or impl body (comments and literals blanked) defines
+/// itself, in order: each name with its own body, `None` for a declaration
+/// without one. A function nested in a method's body is not one of them.
+fn methods_of(body: &str) -> Vec<(&str, Option<&str>)> {
+    let bytes = body.as_bytes();
+    let mut methods = Vec::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'f' if depth == 0
+                && body[index..].starts_with("fn")
+                && !body[..index].ends_with(is_identifier_char)
+                && body[index + 2..].starts_with(char::is_whitespace) =>
+            {
+                let rest = body[index + 2..].trim_start();
+                let name_len = rest.len() - rest.trim_start_matches(is_identifier_char).len();
+                let after_name = body.len() - rest.len() + name_len;
+                let method_body = body[after_name..]
+                    .find(['{', ';'])
+                    .map(|offset| after_name + offset)
+                    .filter(|&at| bytes[at] == b'{')
+                    .and_then(|at| block_after(body, at));
+                methods.push((&rest[..name_len], method_body));
+                index = after_name;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    methods
+}
+
+/// What keeps `impl <trait_name> for <impl_type>` in `impl_code` from
+/// forwarding every method of `trait <trait_name>` in `trait_code` to the
+/// holder (both with comments and literals blanked): a method of the trait
+/// the impl does not define; one whose body does not call the method of the
+/// same name on another value; one whose body calls it without `asks_holder`,
+/// unless `sessionless` names the method. An entry of `sessionless` that is
+/// no method of the trait is a gap too. `Err` says the trait or the impl was
+/// not found.
+fn forwarding_gaps(
+    trait_code: &str,
+    trait_name: &str,
+    impl_code: &str,
+    impl_type: &str,
+    asks_holder: &str,
+    sessionless: &[&str],
+) -> Result<Vec<String>, String> {
+    let header = |code: &str, text: &str| {
+        code.match_indices(text).map(|(at, _)| at).find(|&at| {
+            !code[..at].ends_with(is_identifier_char)
+                && !code[at + text.len()..].starts_with(is_identifier_char)
+        })
+    };
+    let trait_header = format!("trait {trait_name}");
+    let declared = header(trait_code, &trait_header)
+        .and_then(|at| block_after(trait_code, at))
+        .ok_or_else(|| format!("no `{trait_header}` with a body"))?;
+    let impl_header = format!("{trait_name} for {impl_type}");
+    let defined = header(impl_code, &impl_header)
+        .and_then(|at| block_after(impl_code, at))
+        .ok_or_else(|| format!("no `impl {impl_header}` with a body"))?;
+    let declared = methods_of(declared);
+    if declared.is_empty() {
+        return Err(format!(
+            "`{trait_header}` declares no method this scan reads"
+        ));
+    }
+    let defined: BTreeMap<&str, Option<&str>> = methods_of(defined).into_iter().collect();
+    let mut gaps: Vec<String> = sessionless
+        .iter()
+        .filter(|listed| !declared.iter().any(|(name, _)| *name == **listed))
+        .map(|listed| format!("{listed}: listed as naming no session, but no method of the trait"))
+        .collect();
+    gaps.extend(declared.into_iter().filter_map(|(name, _)| {
+        let Some(body) = defined.get(name) else {
+            return Some(format!(
+                "{name}: not defined, so it takes the trait default"
+            ));
+        };
+        let body = body.map(compact).unwrap_or_default();
+        let call = format!(".{name}(");
+        if !body.contains(&call) {
+            return Some(format!("{name}: defined, but its body calls no `{call}`"));
+        }
+        (!sessionless.contains(&name) && !body.contains(asks_holder)).then(|| {
+            format!(
+                "{name}: calls `{call}` without `{asks_holder}`, so not on the session's holder"
+            )
+        })
+    }));
+    Ok(gaps)
+}
+
+/// The facade's routed reconfigure host hands every method of
+/// meerkat-runtime's `SessionLlmReconfigureHost` to the host whose service
+/// holds the session, the provided ones too. It stands in the machine's one
+/// host slot in front of the host of each service composed over that
+/// machine. A provided method it does not define compiles and takes the
+/// trait default, which passes by what the host it routes to implements for
+/// that method; a method it forwards without asking for the holder reaches a
+/// host whose service may not hold the session. So a method added to the
+/// trait is handed to the holder there, or this fails. The one method that
+/// names no session is listed in `ROUTED_HOST_SESSIONLESS`.
+#[test]
+fn the_routed_reconfigure_host_forwards_every_method_of_the_host_trait() {
+    let root = repo_root();
+    let read = |file: &str| {
+        let path = root.join(file);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        shipped_code(&source)
+    };
+    let (trait_file, trait_name) = RECONFIGURE_HOST_TRAIT;
+    let (impl_file, impl_type) = ROUTED_RECONFIGURE_HOST;
+    let gaps = forwarding_gaps(
+        &read(trait_file),
+        trait_name,
+        &read(impl_file),
+        impl_type,
+        ROUTED_HOST_ASKS_HOLDER,
+        ROUTED_HOST_SESSIONLESS,
+    )
+    .unwrap_or_else(|missing| {
+        panic!("{missing}: the trait is read from {trait_file}, its impl from {impl_file}")
+    });
+    assert!(
+        gaps.is_empty(),
+        "{impl_type} ({impl_file}) does not hand every method of {trait_name} ({trait_file}) \
+         to the session's holder: {gaps:#?}. Define each there with \
+         `{ROUTED_HOST_ASKS_HOLDER}..)`"
+    );
+}
+
+/// The forwarding scan reads required and provided methods, skips a
+/// function nested in a method's body, and reports a method left to the
+/// trait default, one whose body forwards nothing, one forwarded without
+/// asking for the holder, and a listed exception the trait does not have.
+#[test]
+fn the_forwarding_scan_sees_a_method_left_to_its_default() {
+    let source = r"
+pub trait Host: Send + Sync {
+    async fn required(&self, id: &Id) -> Result<(), Error>;
+    // async fn in_a_comment(&self);
+    async fn provided(&self, id: &Id) -> u8 { fn nested() {} 1 }
+    async fn names_no_session(&self) -> u8 { 2 }
+    async fn answered_locally(&self) -> u8 { 3 }
+    async fn added_later(&self) -> u8 { 4 }
+}
+struct Routed;
+impl Host for Routed {
+    async fn required(&self, id: &Id) -> Result<(), Error> {
+        ask_holder!(self, id, |host| host
+            .required(id))
+    }
+    async fn provided(&self, id: &Id) -> u8 { self.own . provided(id).await }
+    async fn names_no_session(&self) -> u8 { self.own.names_no_session().await }
+    async fn answered_locally(&self) -> u8 { 3 }
+}
+impl Host for Other {}
+";
+    let code = shipped_code(source);
+    let gaps = |impl_type: &str, sessionless: &[&str]| {
+        forwarding_gaps(&code, "Host", &code, impl_type, "ask_holder!(", sessionless)
+    };
+    assert_eq!(
+        gaps("Routed", &["names_no_session"]),
+        Ok(vec![
+            "provided: calls `.provided(` without `ask_holder!(`, so not on the session's holder"
+                .to_string(),
+            "answered_locally: defined, but its body calls no `.answered_locally(`".to_string(),
+            "added_later: not defined, so it takes the trait default".to_string(),
+        ])
+    );
+    assert_eq!(
+        gaps("Routed", &["gone_from_the_trait"]),
+        Ok(vec![
+            "gone_from_the_trait: listed as naming no session, but no method of the trait"
+                .to_string(),
+            "provided: calls `.provided(` without `ask_holder!(`, so not on the session's holder"
+                .to_string(),
+            "names_no_session: calls `.names_no_session(` without `ask_holder!(`, so not on \
+             the session's holder"
+                .to_string(),
+            "answered_locally: defined, but its body calls no `.answered_locally(`".to_string(),
+            "added_later: not defined, so it takes the trait default".to_string(),
+        ])
+    );
+    assert_eq!(
+        gaps("Other", &[]),
+        Ok(vec![
+            "required: not defined, so it takes the trait default".to_string(),
+            "provided: not defined, so it takes the trait default".to_string(),
+            "names_no_session: not defined, so it takes the trait default".to_string(),
+            "answered_locally: not defined, so it takes the trait default".to_string(),
+            "added_later: not defined, so it takes the trait default".to_string(),
+        ])
+    );
+    assert_eq!(
+        gaps("Missing", &[]),
+        Err("no `impl Host for Missing` with a body".to_string())
+    );
+    assert_eq!(
+        forwarding_gaps(&code, "Absent", &code, "Routed", "ask_holder!(", &[]),
+        Err("no `trait Absent` with a body".to_string())
+    );
 }

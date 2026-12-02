@@ -567,11 +567,34 @@ export interface AgentMemoryRecord {
   readonly tags: readonly string[];
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
+  /**
+   * The record's id: it stays the same across updates, while `memoryId`
+   * names one version. Absent with a provider that keeps no record ids.
+   */
+  readonly recordId?: string;
 }
 
 export interface AgentMemoryForgetResult {
   readonly memoryId: string;
   readonly deleted: boolean;
+  /**
+   * The id of the record the withdrawn version belongs to, when one was
+   * withdrawn and the provider keeps record ids.
+   */
+  readonly recordId?: string;
+}
+
+/** The optional `record_id` of an agent memory answer, as a `recordId` member. */
+function recordIdMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly recordId?: string } {
+  const recordId = d.record_id;
+  if (recordId === undefined || recordId === null) return {};
+  if (typeof recordId !== "string") {
+    throw new Error(`${context}.record_id must be a string`);
+  }
+  return { recordId };
 }
 
 export interface AgentMemoryRecallResult {
@@ -596,6 +619,7 @@ export function parseAgentMemoryRecord(raw: unknown): AgentMemoryRecord {
     tags: tags,
     createdAtMs,
     updatedAtMs,
+    ...recordIdMember(d, "agent_memory_record"),
   };
 }
 
@@ -618,6 +642,7 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
   return {
     memoryId,
     deleted: d.deleted,
+    ...recordIdMember(d, "agent_memory_forget_result"),
   };
 }
 
@@ -625,6 +650,11 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
 export interface AgentMemoryUpdateResult {
   readonly memoryId: string;
   readonly supersedes: string;
+  /**
+   * The record's id, which the update leaves as it was. Absent with a
+   * provider that keeps no record ids.
+   */
+  readonly recordId?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */
@@ -635,6 +665,8 @@ export interface AgentMemoryRecordMeta {
   readonly description: string;
   readonly ageDays: number;
   readonly rank: number | null;
+  /** The record's id: `id` names the record's active version. */
+  readonly recordId?: string;
 }
 
 export interface AgentMemoryManifestResult {
@@ -646,6 +678,7 @@ export function parseAgentMemoryUpdateResult(raw: unknown): AgentMemoryUpdateRes
   return {
     memoryId: requiredStringField(d, "memory_id", "agent_memory_update_result"),
     supersedes: requiredStringField(d, "supersedes", "agent_memory_update_result"),
+    ...recordIdMember(d, "agent_memory_update_result"),
   };
 }
 
@@ -663,7 +696,15 @@ export function parseAgentMemoryRecordMeta(raw: unknown): AgentMemoryRecordMeta 
   if (rank !== null && typeof rank !== "number") {
     throw new Error("agent_memory_record_meta.rank must be a number");
   }
-  return { id, kind, title, description, ageDays, rank };
+  return {
+    id,
+    kind,
+    title,
+    description,
+    ageDays,
+    rank,
+    ...recordIdMember(d, "agent_memory_record_meta"),
+  };
 }
 
 export function parseAgentMemoryManifestResult(raw: unknown): AgentMemoryManifestResult {
@@ -4558,6 +4599,8 @@ export interface WorkGraphItem {
   readonly machineState: unknown;
   readonly revision: number;
   readonly dueAt: string | null;
+  /** Nonoperative finish-by target; does not gate readiness. */
+  readonly finishBy?: string | null;
   readonly notBefore: string | null;
   readonly snoozedUntil: string | null;
   readonly createdAt: string;
@@ -4584,6 +4627,7 @@ export function parseWorkGraphItem(raw: unknown): WorkGraphItem {
     machineState: d.machine_state,
     revision: Number(d.revision ?? 0),
     dueAt: typeof d.due_at === "string" ? d.due_at : null,
+    finishBy: typeof d.finish_by === "string" ? d.finish_by : null,
     notBefore: typeof d.not_before === "string" ? d.not_before : null,
     snoozedUntil: typeof d.snoozed_until === "string" ? d.snoozed_until : null,
     createdAt: String(d.created_at ?? ""),
@@ -4859,6 +4903,7 @@ export interface WorkGraphCreateOptions {
   readonly completionPolicy?: unknown;
   readonly labels?: readonly string[];
   readonly dueAt?: string;
+  readonly finishBy?: string | null;
   readonly notBefore?: string;
   readonly snoozedUntil?: string;
   readonly externalRefs?: readonly Record<string, unknown>[];
@@ -4880,6 +4925,7 @@ export function workGraphCreateOptionsToDict(
     result.labels = [...options.labels];
   }
   if (options.dueAt !== undefined) result.due_at = options.dueAt;
+  if (options.finishBy !== undefined) result.finish_by = options.finishBy;
   if (options.notBefore !== undefined) result.not_before = options.notBefore;
   if (options.snoozedUntil !== undefined) {
     result.snoozed_until = options.snoozedUntil;
@@ -4895,6 +4941,11 @@ export function workGraphCreateOptionsToDict(
   return result;
 }
 
+/** Absence/null keeps finish-by. Set and clear are explicit wire operations. */
+export type WorkFinishByUpdate =
+  | { readonly op: "set"; readonly value: string }
+  | { readonly op: "clear" };
+
 /** Options for `workgraphUpdate` beyond `id`/`expectedRevision`. */
 export interface WorkGraphUpdateOptions {
   readonly title?: string;
@@ -4903,6 +4954,7 @@ export interface WorkGraphUpdateOptions {
   /** Explicit `[]` clears labels; omit to leave labels untouched. */
   readonly labels?: readonly string[];
   readonly dueAt?: string;
+  readonly finishBy?: WorkFinishByUpdate | null;
   readonly notBefore?: string;
   readonly snoozedUntil?: string;
   readonly namespace?: string;
@@ -4917,6 +4969,7 @@ export function workGraphUpdateOptionsToDict(
   if (options.priority !== undefined) result.priority = options.priority;
   if (options.labels !== undefined) result.labels = [...options.labels];
   if (options.dueAt !== undefined) result.due_at = options.dueAt;
+  if (options.finishBy !== undefined) result.finish_by = options.finishBy;
   if (options.notBefore !== undefined) result.not_before = options.notBefore;
   if (options.snoozedUntil !== undefined) {
     result.snoozed_until = options.snoozedUntil;
@@ -4984,6 +5037,7 @@ export function workGraphGoalTargetToDict(
 
 export interface WorkGraphGoalCreateOptions {
   readonly description?: string;
+  readonly finishBy?: string | null;
   readonly mode?: string;
   /** Internally-tagged `WorkCompletionPolicy` enum, e.g. `{ kind: "self_attest" }`. */
   readonly completionPolicy?: unknown;
@@ -4996,6 +5050,7 @@ export function workGraphGoalCreateOptionsToDict(
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   if (options.description !== undefined) result.description = options.description;
+  if (options.finishBy !== undefined) result.finish_by = options.finishBy;
   if (options.mode !== undefined) result.mode = options.mode;
   if (options.completionPolicy !== undefined) {
     result.completion_policy = options.completionPolicy;
@@ -6471,6 +6526,261 @@ function hostingReport(value: unknown, owner: string): Readonly<Record<string, u
     throw new ContractMismatchError(`${owner} must be an object`);
   }
   return { ...(value as Record<string, unknown>) };
+}
+
+/**
+ * The `meta/capabilities` feature capability of a gateway whose hosting
+ * calls include `meta/mobs/standing`. It is named beside `hosted_mobs`: a
+ * gateway that serves the hosting calls without it does not know the method.
+ */
+export const MOB_STANDING = "mob_standing" as const;
+
+/**
+ * Whether this gateway answers a mob's standing (`meta/mobs/standing`): its
+ * `featureCapabilities` name `"mob_standing"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`.
+ * `MetaRuntime.mobs.standing` checks it before each call.
+ */
+export function supportsMobStanding(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(MOB_STANDING);
+}
+
+/**
+ * Where a mob stands. The first six are a loaded mob's, from what its actor
+ * observed: `busy` (work is in flight or owed), `idle` (nothing is in flight
+ * and every piece of evidence was read), `finished`, `closed`, `stopped`,
+ * `unknown` (nothing was counted in flight, and the read cannot say that the
+ * mob is idle: `causes` says why). The others say why the mob has no actor
+ * to ask: `unloading`, `held`, `quarantined`, `dormant`, `loading`,
+ * `changed`, `set_incomplete`, `absent`; a mob that is not loaded reads
+ * `stopped` when the host's record keeps its stop. Only `idle` means idle.
+ * An open list: a word newer than this SDK is kept as its text and never
+ * means idle.
+ */
+export const MOB_STANDING_TOKENS = [
+  "busy",
+  "idle",
+  "finished",
+  "closed",
+  "stopped",
+  "unknown",
+  "unloading",
+  "held",
+  "quarantined",
+  "dormant",
+  "loading",
+  "changed",
+  "set_incomplete",
+  "absent",
+] as const;
+/** One standing this SDK lists. */
+export type MobStandingWord = (typeof MOB_STANDING_TOKENS)[number];
+/** The standings this SDK lists, as a set. */
+export const MOB_STANDINGS: ReadonlySet<string> = new Set(MOB_STANDING_TOKENS);
+
+/**
+ * How a mob finished (`completed`, `destroyed`) or why its admission is
+ * closed (the others). An open list.
+ */
+export const MOB_STANDING_REASON_TOKENS = [
+  "completed",
+  "destroyed",
+  "idle_close",
+  "last_owner_released",
+  "stand_down",
+  "shutdown",
+  "durability_fail_stop",
+  "actor_lost",
+  "dispatch_failed",
+] as const;
+/** One standing reason this SDK lists. */
+export type MobStandingReason = (typeof MOB_STANDING_REASON_TOKENS)[number];
+/** The standing reasons this SDK lists, as a set. */
+export const MOB_STANDING_REASONS: ReadonlySet<string> = new Set(MOB_STANDING_REASON_TOKENS);
+
+/**
+ * What an `unknown` standing could not read, could not validate or found
+ * lost, one word per piece of evidence. `observation_timed_out` and
+ * `observation_failed` say that the mob's actor did not answer in time or
+ * could not be asked. `members_not_visible` is the one cause of the answer a
+ * Console gives, for a loaded mob, a caller who is no administrator of its
+ * access configuration; that answer has no counts. An open list.
+ */
+export const MOB_UNKNOWN_CAUSE_TOKENS = [
+  "no_runtime_adapter",
+  "members_placed",
+  "sessions_not_readable",
+  "member_inbox_unread",
+  "peer_delivery_unconfirmed",
+  "unstable",
+  "member_work_unvalidated",
+  "detached_work_lost",
+  "aborted_task_left_work",
+  "session_exit_unread",
+  "live_channel_unread",
+  "remote_turn_intents_unread",
+  "previous_attachment_cleanup",
+  "inputs_owed_to_no_registration",
+  "scan_not_run",
+  "owned_mob_members_unread",
+  "member_operation_missing",
+  "observation_timed_out",
+  "observation_failed",
+  "members_not_visible",
+] as const;
+/** One cause of an unknown standing this SDK lists. */
+export type MobUnknownCause = (typeof MOB_UNKNOWN_CAUSE_TOKENS)[number];
+/** The causes of an unknown standing this SDK lists, as a set. */
+export const MOB_UNKNOWN_CAUSES: ReadonlySet<string> = new Set(MOB_UNKNOWN_CAUSE_TOKENS);
+
+/**
+ * The four counts a mob's actor read with its standing, as diagnostics:
+ * roster changes in flight, member turns and flow runs in flight or
+ * accepted, commands parked before their admission, and foreground owners.
+ * All four at zero is not by itself idle: {@link MobStanding.standing} says.
+ */
+export interface MobStandingCounts {
+  readonly rosterTransitions: number;
+  readonly runs: number;
+  readonly parkedAdmission: number;
+  readonly foregroundOwners: number;
+}
+
+/**
+ * The mark of a standing the host composed over the mobs the mob's members
+ * own, with what the mob said by itself: `ownStanding` and `ownCauses`. It
+ * stands beside a composed `idle` or `busy` and beside no other answer.
+ * `ownCauses` are the causes of the mob's own answer, not of the answer that
+ * carries the mark: a composed answer has no causes. Both keep a word this
+ * SDK does not know as its text.
+ */
+export interface MobStandingComposed {
+  readonly ownStanding: MobStandingWord | (string & {});
+  readonly ownCauses: readonly (MobUnknownCause | (string & {}))[];
+}
+
+/**
+ * Where one mob of a host stands, as `meta/mobs/standing` answers it:
+ * Meerkat's own answer for the mob, handed on by the gateway unchanged. The
+ * stdio gateway this SDK starts answers its host so, and a Console an
+ * administrator of its access configuration. Every other caller of a Console
+ * reads, for a loaded mob, `unknown` with the one cause
+ * `members_not_visible` and no counts, whatever the mob holds and whatever
+ * its members are doing or own.
+ *
+ * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
+ * may send another word, which is kept as its text with `knownStanding`
+ * false. Read `isIdle` to decide that a mob is idle: it is true for the word
+ * `idle` and for no other, so a word this SDK does not know never reads as
+ * idle. `reason` says how a `finished` mob finished or why a `closed` mob's
+ * admission is closed ({@link MOB_STANDING_REASONS}), and is `null`
+ * otherwise. `causes` is not empty exactly when the standing is `unknown`:
+ * each names one piece of evidence the read did not have
+ * ({@link MOB_UNKNOWN_CAUSES}). `counts` is present when the mob's actor
+ * answered, and `null` for a mob that has none to ask.
+ *
+ * `idle` covers the mob's own admission and the mobs its members own, and
+ * nothing outside them: a schedule that is due and a delivery another owner
+ * holds for a member are not part of the answer. A mob whose member owns a
+ * mob with members says `unknown` with `owned_mob_members_unread` by itself:
+ * its own read does not read the members of a mob its members own. A mob
+ * that a member created stays below this mob after that member was retired,
+ * for as long as it exists. The host
+ * serves those mobs too and reads them together: when it could read them all
+ * it answers `idle` when all are quiet, or `busy` when one of them is
+ * working, and the answer then carries `composed`, with what the mob's own
+ * observation said (`unknown` with that cause, or `idle` where its own read
+ * named none: a mob that was loaded again, or one whose member that created
+ * the mob below was retired). `counts` stay the asked mob's own, also in a
+ * composed
+ * answer. When the host could not read them all, the answer is `unknown`
+ * with `owned_mob_members_unread`, and `composed` is `null`. Read the causes
+ * of an answer from
+ * `causes` alone: `composed.ownCauses` are not causes of the answer.
+ *
+ * It is what the gateway said when it was asked: the mob may be busy again
+ * at the next call.
+ */
+export interface MobStanding {
+  readonly mobId: string;
+  readonly standing: MobStandingWord | (string & {});
+  /** Whether the mob stood idle: the word `idle`, and no other. */
+  readonly isIdle: boolean;
+  /** Whether `standing` is one of {@link MOB_STANDINGS}. */
+  readonly knownStanding: boolean;
+  readonly reason: MobStandingReason | (string & {}) | null;
+  readonly causes: readonly (MobUnknownCause | (string & {}))[];
+  readonly counts: MobStandingCounts | null;
+  /** The mark of an answer the host composed; `null` for the mob's own. */
+  readonly composed: MobStandingComposed | null;
+}
+
+function standingCount(counts: Record<string, unknown>, name: string): number {
+  const value = counts[name];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ContractMismatchError(`MobStandingCounts.${name} must be a whole number`);
+  }
+  return value;
+}
+
+/**
+ * Read a `meta/mobs/standing` answer. Throws `ContractMismatchError` for an
+ * answer without its mob or its word, or with a part this SDK cannot read:
+ * the gateway's doing, not a mistake in the caller's arguments.
+ */
+export function parseMobStanding(raw: unknown): MobStanding {
+  const answer = hostingAnswer(raw, "MobStanding");
+  if (typeof answer.mob_id !== "string") {
+    throw new ContractMismatchError("MobStanding.mob_id must be a string");
+  }
+  if (typeof answer.standing !== "string") {
+    throw new ContractMismatchError("MobStanding.standing must be a string");
+  }
+  const reason = answer.reason ?? null;
+  if (reason !== null && typeof reason !== "string") {
+    throw new ContractMismatchError("MobStanding.reason must be a string");
+  }
+  const causes = answer.causes ?? [];
+  if (!Array.isArray(causes) || !causes.every((cause) => typeof cause === "string")) {
+    throw new ContractMismatchError("MobStanding.causes must be a list of strings");
+  }
+  let counts: MobStandingCounts | null = null;
+  if (answer.counts !== undefined && answer.counts !== null) {
+    const read = hostingAnswer(answer.counts, "MobStandingCounts");
+    counts = {
+      rosterTransitions: standingCount(read, "roster_transitions"),
+      runs: standingCount(read, "runs"),
+      parkedAdmission: standingCount(read, "parked_admission"),
+      foregroundOwners: standingCount(read, "foreground_owners"),
+    };
+  }
+  let composed: MobStandingComposed | null = null;
+  if (answer.composed !== undefined && answer.composed !== null) {
+    const mark = hostingAnswer(answer.composed, "MobStandingComposed");
+    if (typeof mark.own_standing !== "string") {
+      throw new ContractMismatchError("MobStandingComposed.own_standing must be a string");
+    }
+    const ownCauses = mark.own_causes ?? [];
+    if (!Array.isArray(ownCauses) || !ownCauses.every((cause) => typeof cause === "string")) {
+      throw new ContractMismatchError("MobStandingComposed.own_causes must be a list of strings");
+    }
+    composed = { ownStanding: mark.own_standing, ownCauses: [...(ownCauses as string[])] };
+  }
+  return {
+    mobId: answer.mob_id,
+    standing: answer.standing,
+    isIdle: answer.standing === "idle",
+    knownStanding: MOB_STANDINGS.has(answer.standing),
+    reason,
+    causes: [...(causes as string[])],
+    counts,
+    composed,
+  };
 }
 
 /**

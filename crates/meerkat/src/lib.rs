@@ -373,6 +373,8 @@ pub use meerkat_schedule::{
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
+// The WorkGraph event feed: an event as its store recorded it, the feed's
+// page and filters, and the store face that records who wrote an event.
 pub use meerkat_workgraph::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionContinueOutcome, AttentionContinueResult,
@@ -412,6 +414,26 @@ pub use meerkat_workgraph::{
     workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
     workgraph_rest_request_response_schema, workgraph_tools_list,
 };
+// A work item's targets, carried beside the released item and request types.
+pub use meerkat_workgraph::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
+pub use meerkat_workgraph::{
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
+};
+// The attention weighing read's view types, in a statement of their own:
+// the list above is rewritten by several lines of this release, and stays
+// as they write it.
+pub use meerkat_workgraph::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionStartPass, AttentionStartPassDecision,
+    AttentionStartPassNotRunReason, AttentionStartPassSource, AttentionTurnStarts,
+    AttentionWeighingReading, AttentionWeighingRecordValue, AttentionWeighingVerdictValue,
+    AttentionWeighingView, AttentionWitnessView, GoalAttentionStatus,
+};
 
 // AgentFactory and build_agent types
 #[cfg(not(target_arch = "wasm32"))]
@@ -435,6 +457,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;
 #[cfg(not(target_arch = "wasm32"))]
@@ -757,6 +780,12 @@ pub use meerkat_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_tools::{FileTaskStore, ensure_rkat_dir, find_project_root};
+// The limits a host sets on its sessions' shell processes, for
+// `AgentFactory::with_shell_limits`.
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_tools::builtin::shell::{
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+};
 
 // Re-export MCP client
 #[cfg(feature = "mcp")]

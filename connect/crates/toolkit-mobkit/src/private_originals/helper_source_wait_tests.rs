@@ -31,7 +31,9 @@
 //! and the bind made again. Past the bounds the refusal is typed
 //! `tool_unavailable`, never a denial. Another actor's owner change begun
 //! while a bind waits is not held up by it.
-use super::publication_source_wait::{Found, finds_with_hold_at, reply};
+use super::publication_source_wait::{
+    Found, finds_with_hold_and_pause_at, finds_with_hold_at, reply,
+};
 
 use crate::source_hold_probe::{Hold, Site};
 use meerkat_core::authorization::OWNER_CHANGE_WAIT_BOUND;
@@ -131,6 +133,53 @@ async fn an_owner_change_begun_while_a_bind_waits_is_not_held_up() {
     );
 }
 
+/// The Find refused typed once the one budget of the step the hold met ran
+/// out, before the hold ended: tool_unavailable, nothing retained.
+///
+/// A step arms its budget at its start, and the hold begins only once the
+/// step reaches the control's site; how long it takes to get there is the
+/// host's, not a constant. So the lower limit is not measured from the hold:
+/// it is measured from the last hit of `before`, a probe site the work step
+/// passes before that budget is armed ([`Found::answered_after_last`]). The
+/// refusal comes no sooner than the whole bound after it, with no allowance.
+fn assert_refused_once_its_budget_ran_out(found: &Found, hold: Duration, before: Site) -> Duration {
+    assert!(found.turn_completed, "the original's turn completed");
+    assert_eq!(found.feedback.len(), 1, "{:?}", found.feedback);
+    let first = &found.feedback[0];
+    assert!(first.is_error, "{}", reply(first));
+    assert_eq!(
+        reply(first)["error"],
+        "tool_unavailable",
+        "{}",
+        reply(first)
+    );
+    assert_eq!(found.helpers, 0, "nothing was retained");
+    let since_before = found
+        .answered_after_last(before)
+        .unwrap_or_else(|| panic!("the work step reached {before:?} before the hold"));
+    assert!(
+        since_before >= OWNER_CHANGE_WAIT_BOUND,
+        "refused once the step's bound ran out, no sooner than the whole bound after \
+         {before:?}: {since_before:?} ({:?} after the hold began)",
+        found.answered_after
+    );
+    assert!(
+        found.answered_after < hold,
+        "refused before the hold ended: {:?}",
+        found.answered_after
+    );
+    since_before
+}
+
+/// [`assert_refused_once_its_budget_ran_out`] for a hold inside a
+/// retention's bind (just before its first binding write, or just after
+/// it): the bind's budget is armed at the bind's start, after the
+/// retention's lineage resolution, so the lower limit is measured from that
+/// resolution (`Site::Resolve`).
+fn assert_retain_refused_once_its_budget_ran_out(found: &Found, hold: Duration) -> Duration {
+    assert_refused_once_its_budget_ran_out(found, hold, Site::Resolve)
+}
+
 // The negative control: the collection held after the binding write past
 // Core's owner-change bound, with no owner change. The bind's one budget
 // (from its start) runs out before the hold ends; the Find answers
@@ -149,21 +198,39 @@ async fn retain_held_past_the_bound_is_refused_typed() {
         false,
     )
     .await;
-    assert!(found.turn_completed, "the original's turn completed");
-    assert_eq!(found.feedback.len(), 1, "{:?}", found.feedback);
-    let first = &found.feedback[0];
-    assert!(first.is_error, "{}", reply(first));
-    assert_eq!(
-        reply(first)["error"],
-        "tool_unavailable",
-        "{}",
-        reply(first)
-    );
-    assert_eq!(found.helpers, 0, "nothing was retained");
+    assert_retain_refused_once_its_budget_ran_out(&found, hold);
+}
+
+// The same control with the bind slow to reach its write: the bind's thread
+// pauses 300 ms at the first binding check, which comes after the budget is
+// armed and before the binding write. The hold then begins at least 300 ms
+// into the budget, and the refusal comes that much sooner after it: about
+// 1.7 s. Measured from the lineage resolution it is still the whole bound.
+//
+// RED with the lower limit measured from the hold and a fixed allowance
+// (`answered_after >= OWNER_CHANGE_WAIT_BOUND - 100 ms`), the form a loaded
+// host failed once with no pause seeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retain_held_past_the_bound_is_refused_typed_when_the_bind_is_slow_to_its_write() {
+    const PAUSE: Duration = Duration::from_millis(300);
+    let hold = OWNER_CHANGE_WAIT_BOUND + Duration::from_millis(500);
+    let found = finds_with_hold_and_pause_at(
+        Site::Retain,
+        1,
+        Hold {
+            owner_change: false,
+            duration: hold,
+        },
+        0,
+        false,
+        Some((Site::BindingCheck, PAUSE)),
+    )
+    .await;
+    let since_resolve = assert_retain_refused_once_its_budget_ran_out(&found, hold);
     assert!(
-        found.answered_after >= OWNER_CHANGE_WAIT_BOUND - Duration::from_millis(100)
-            && found.answered_after < hold,
-        "refused once the bind's bound ran out, before the hold ended: {:?}",
+        since_resolve.saturating_sub(found.answered_after) >= PAUSE,
+        "the bind reached its write no sooner than its pause after the lineage resolution: \
+         answered {since_resolve:?} after the resolution, {:?} after the hold began",
         found.answered_after
     );
 }
@@ -243,28 +310,6 @@ async fn first_binding_check_past_the_bounds_is_unavailable_never_denied() {
         reply(first)
     );
     assert_eq!(found.helpers, 0, "nothing was retained");
-}
-
-/// The Find refused typed once its step's one deadline ran out, before the
-/// hold ended: tool_unavailable, nothing retained.
-fn assert_refused_at_the_bound(found: &Found, hold: Duration) {
-    assert!(found.turn_completed, "the original's turn completed");
-    assert_eq!(found.feedback.len(), 1, "{:?}", found.feedback);
-    let first = &found.feedback[0];
-    assert!(first.is_error, "{}", reply(first));
-    assert_eq!(
-        reply(first)["error"],
-        "tool_unavailable",
-        "{}",
-        reply(first)
-    );
-    assert_eq!(found.helpers, 0, "nothing was retained");
-    assert!(
-        found.answered_after >= OWNER_CHANGE_WAIT_BOUND - Duration::from_millis(500)
-            && found.answered_after < hold,
-        "refused once the step's deadline ran out, before the hold ended: {:?}",
-        found.answered_after
-    );
 }
 
 fn held_past_the_bound() -> Hold {
@@ -384,26 +429,151 @@ async fn helper_submission_held_at_its_source_check_answers_not_now_once() {
 // Negative controls, held past Core's owner-change bound: each step answers
 // tool_unavailable once its one deadline ran out, before the hold ended, and
 // nothing is retained.
+//
+// The grant issuance's writer: the issuance arms its deadline at its start
+// and waits for the source writer until then. The work step prepares its
+// helper before it issues, so the lower limit is measured from that
+// preparation's bind (`Site::PrepareBind`), which comes before the
+// issuance's deadline is armed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn issuance_writer_held_past_the_bound_is_refused_typed() {
     let hold = held_past_the_bound();
     let found = finds_with_hold_at(Site::IntentsWriter, 1, hold, 0, false).await;
-    assert_refused_at_the_bound(&found, hold.duration);
+    assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::PrepareBind);
     assert!(found.issued.is_empty(), "nothing was issued");
 }
 
+// The same control with the issuance slow to reach its writer: the
+// issuance's thread pauses 700 ms at this site, after the deadline is armed
+// and before the hold begins. The hold then begins at least 700 ms into the
+// budget, and the refusal comes that much sooner after it: about 1.3 s.
+// Measured from the preparation's bind it is still the whole bound.
+//
+// RED with the lower limit measured from the hold and a fixed allowance
+// (`answered_after >= OWNER_CHANGE_WAIT_BOUND - 500 ms`), the form this row
+// had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issuance_writer_held_past_the_bound_is_refused_typed_when_the_issuance_is_slow_to_it() {
+    const PAUSE: Duration = Duration::from_millis(700);
+    let hold = held_past_the_bound();
+    let found = finds_with_hold_and_pause_at(
+        Site::IntentsWriter,
+        1,
+        hold,
+        0,
+        false,
+        Some((Site::IntentsWriter, PAUSE)),
+    )
+    .await;
+    let since_prepare =
+        assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::PrepareBind);
+    assert!(
+        since_prepare.saturating_sub(found.answered_after) >= PAUSE,
+        "the issuance reached its writer no sooner than its pause after the preparation's \
+         bind: answered {since_prepare:?} after that bind, {:?} after the hold began",
+        found.answered_after
+    );
+    assert!(found.issued.is_empty(), "nothing was issued");
+}
+
+// The collection held from just before the first binding write past Core's
+// owner-change bound, with no owner change: the write tries the collection
+// inside its owner change, waits for it outside the change within the bind's
+// one budget, and is refused when that budget ran out. The budget is armed
+// before the bind reaches this site, so the lower limit is measured as the
+// retain rows measure it: from the retention's lineage resolution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_binding_write_held_past_the_bound_is_refused_typed() {
     let hold = held_past_the_bound();
     let found = finds_with_hold_at(Site::FirstWrite, 1, hold, 0, false).await;
-    assert_refused_at_the_bound(&found, hold.duration);
+    assert_retain_refused_once_its_budget_ran_out(&found, hold.duration);
 }
 
+// The same control with the bind slow to reach its write: the bind's thread
+// pauses 700 ms at the first binding check, which comes after the budget is
+// armed and just before this site. The hold then begins at least 700 ms into
+// the budget, and the refusal comes that much sooner after it: about 1.3 s.
+// Measured from the lineage resolution it is still the whole bound.
+//
+// RED with the lower limit measured from the hold and a fixed allowance
+// (`answered_after >= OWNER_CHANGE_WAIT_BOUND - 500 ms`), the form this row
+// had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_binding_write_held_past_the_bound_is_refused_typed_when_the_bind_is_slow_to_it() {
+    const PAUSE: Duration = Duration::from_millis(700);
+    let hold = held_past_the_bound();
+    let found = finds_with_hold_and_pause_at(
+        Site::FirstWrite,
+        1,
+        hold,
+        0,
+        false,
+        Some((Site::BindingCheck, PAUSE)),
+    )
+    .await;
+    let since_resolve = assert_retain_refused_once_its_budget_ran_out(&found, hold.duration);
+    assert!(
+        since_resolve.saturating_sub(found.answered_after) >= PAUSE,
+        "the bind reached its write no sooner than its pause after the lineage resolution: \
+         answered {since_resolve:?} after the resolution, {:?} after the hold began",
+        found.answered_after
+    );
+}
+
+// The helper preparation's capture binder: the preparation arms its one
+// deadline at its start, and a binder that answers "not now" is waited for
+// as long as is left of that deadline when its first bind answered. The work
+// step's fenced admission comes before its helper preparation, so the lower
+// limit is measured from that admission (`Site::FencedAfter`), which comes
+// before the preparation's deadline is armed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn helper_preparation_held_past_the_bound_is_refused_typed() {
     let hold = held_past_the_bound();
     let found = finds_with_hold_at(Site::PrepareBind, 1, hold, 0, false).await;
-    assert_refused_at_the_bound(&found, hold.duration);
+    assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::FencedAfter);
+    assert!(found.issued.is_empty(), "nothing was issued");
+}
+
+// The same control with the preparation's bind slow to reach its capture:
+// the bind's thread pauses 1 s at this site, after the preparation's deadline
+// is armed and before the hold begins, and the collection is then held for
+// 1.5 s only. The hold ends no sooner than half a second after the
+// preparation's deadline (a 1 s pause and a 1.5 s hold against the 2 s
+// bound), so the preparation is refused: what is left of its deadline is
+// read when the bind answered "not now", at most about 1 s, not when its
+// send began.
+//
+// RED with the budget read at the send's start (about 2 s, before the pause):
+// the wait then outlasts the hold, the bind binds again and captures, and
+// the Find is admitted after the hold ended, past the preparation's
+// deadline. That red is by outcome and has one limit: it holds while less
+// than about half a second passes between the preparation's arming and the
+// send's read of the budget. On a host slower than that the old read's wait
+// ends before the hold does, and the old form refuses too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_preparation_slow_to_its_capture_is_refused_at_its_deadline() {
+    const PAUSE: Duration = Duration::from_secs(1);
+    let hold = Hold {
+        owner_change: false,
+        duration: Duration::from_millis(1500),
+    };
+    let found = finds_with_hold_and_pause_at(
+        Site::PrepareBind,
+        1,
+        hold,
+        0,
+        false,
+        Some((Site::PrepareBind, PAUSE)),
+    )
+    .await;
+    let since_fenced =
+        assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::FencedAfter);
+    assert!(
+        since_fenced.saturating_sub(found.answered_after) >= PAUSE,
+        "the bind reached its capture no sooner than its pause after the fenced admission: \
+         answered {since_fenced:?} after that admission, {:?} after the hold began",
+        found.answered_after
+    );
     assert!(found.issued.is_empty(), "nothing was issued");
 }
 

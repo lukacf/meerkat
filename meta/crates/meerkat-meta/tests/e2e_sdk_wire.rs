@@ -12,6 +12,7 @@
     clippy::redundant_clone
 )]
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use meerkat_meta::{
@@ -19,6 +20,10 @@ use meerkat_meta::{
     start_meta_runtime,
 };
 use serde_json::{Value, json};
+
+#[path = "support/identity_runtime_methods.rs"]
+mod identity_runtime_methods;
+use identity_runtime_methods::IDENTITY_RUNTIME_METHODS;
 
 /// Per-test mob id counter: 0.8.23's fail-closed in-proc registration
 /// means concurrently running tests must not share a supervisor route.
@@ -529,6 +534,258 @@ async fn e2e_workgraph_unavailable_returns_minus_32041_shape() {
         "SDKs reify unavailability on data.kind: {resp:#?}"
     );
     rt.mob_handle().stop().await.expect("stop");
+}
+
+// ---------------------------------------------------------------------------
+// The methods that need an identity runtime, on a launch that composed none
+// ---------------------------------------------------------------------------
+
+/// A dispatch that is handed no identity context, as the launch mob of a
+/// gateway that composed none is served, answers each of these methods with
+/// `-32601`, the message `identity-first runtime not configured` and no
+/// `data`, and its `meta/capabilities` lists none of them. The requests carry
+/// empty params.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_identity_runtime_methods_without_one_return_minus_32601_shape() {
+    let (_dir, rt) = runtime_without_workgraph().await;
+
+    let capabilities = unified_rpc(&rt, "caps", "meta/capabilities", json!({})).await;
+    let listed: Vec<&str> = capabilities["result"]["methods"]
+        .as_array()
+        .expect("capabilities list their methods")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        listed.contains(&"meta/send_message"),
+        "the list is the method list: {capabilities:#?}"
+    );
+
+    for method in IDENTITY_RUNTIME_METHODS {
+        assert!(
+            !listed.contains(method),
+            "{method} is listed without an identity context: {listed:?}"
+        );
+        let resp = unified_rpc(&rt, "no-identity", method, json!({})).await;
+        assert_eq!(resp["error"]["code"], json!(-32601), "{method}: {resp:#?}");
+        assert_eq!(
+            resp["error"]["message"],
+            json!("identity-first runtime not configured"),
+            "{method}: {resp:#?}"
+        );
+        assert!(resp["error"]["data"].is_null(), "{method}: {resp:#?}");
+        assert!(resp["result"].is_null(), "{method}: {resp:#?}");
+    }
+    rt.mob_handle().stop().await.expect("stop");
+}
+
+// ---------------------------------------------------------------------------
+// The dispatch arms that refuse without an identity context, read from source
+// ---------------------------------------------------------------------------
+
+/// The dispatch file, as text.
+const RPC_DISPATCH_SOURCE: &str = include_str!("../src/rpc.rs");
+
+/// The call of the refusal helper, as a dispatch arm's body spells it
+/// (`maybe_identity_not_configured(...)` is a call of it too).
+const REFUSAL_CALL: &str = "identity_not_configured(";
+
+/// One match arm with literal method names: the names, the line its pattern
+/// starts on and the line its body ends before.
+struct NamedArm {
+    names: Vec<String>,
+    start: usize,
+    end: usize,
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The method names a pattern line gives, and whether the line ends the
+/// pattern (`=>` follows) or the pattern goes on with the next line. `None`
+/// when the line is not a pattern of `"meta/..."` names joined by `|`.
+fn arm_pattern_line(trimmed: &str) -> Option<(Vec<String>, bool)> {
+    let mut rest = trimmed;
+    let mut names = Vec::new();
+    loop {
+        rest = rest.strip_prefix('|').map_or(rest, str::trim_start);
+        let (name, after) = rest.strip_prefix('"')?.split_once('"')?;
+        if !name.starts_with("meta/") {
+            return None;
+        }
+        names.push(name.to_string());
+        rest = after.trim_start();
+        if rest.is_empty() {
+            return Some((names, false));
+        }
+        if rest.starts_with("=>") {
+            return Some((names, true));
+        }
+        if !rest.starts_with('|') {
+            return None;
+        }
+    }
+}
+
+/// Every match arm of `lines` whose pattern is literal `"meta/..."` names.
+/// An arm's body ends before the first later line that is not indented
+/// deeper than the arm's pattern.
+fn named_arms(lines: &[&str]) -> Vec<NamedArm> {
+    let mut arms = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut start = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let Some((line_names, ends)) = arm_pattern_line(line.trim_start()) else {
+            names.clear();
+            continue;
+        };
+        if names.is_empty() {
+            start = index;
+        }
+        names.extend(line_names);
+        if ends {
+            let pattern_indent = lines.get(start).map_or(0, |first| indent_of(first));
+            let end = lines
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(_, later)| !later.trim().is_empty() && indent_of(later) <= pattern_indent)
+                .map_or(lines.len(), |(later_index, _)| later_index);
+            arms.push(NamedArm {
+                names: std::mem::take(&mut names),
+                start,
+                end,
+            });
+        }
+    }
+    arms
+}
+
+/// What a dispatch source says of the refusal: the method names of every
+/// match arm with literal `"meta/..."` names whose own body calls the
+/// refusal helper, and the number of calls of the helper that sit in no such
+/// arm. The helper's own definitions are passed over.
+fn arms_that_refuse_without_an_identity_context(source: &str) -> (BTreeSet<String>, usize) {
+    let lines: Vec<&str> = source.lines().collect();
+    let arms = named_arms(&lines);
+    let mut names = BTreeSet::new();
+    let mut outside = 0;
+    let mut helper_body: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(helper_indent) = helper_body {
+            if line.trim() == "}" && indent_of(line) == helper_indent {
+                helper_body = None;
+            }
+            continue;
+        }
+        if !line.contains(REFUSAL_CALL) {
+            continue;
+        }
+        if line.trim_start().starts_with("fn ") {
+            helper_body = Some(indent_of(line));
+            continue;
+        }
+        // The innermost named arm that holds the call.
+        let holder = arms
+            .iter()
+            .filter(|arm| arm.start <= index && index < arm.end)
+            .max_by_key(|arm| arm.start);
+        if let Some(arm) = holder {
+            names.extend(arm.names.iter().cloned());
+        } else {
+            outside += 1;
+        }
+    }
+    (names, outside)
+}
+
+/// A dispatch text the scan must read as its docs say: one arm of two
+/// names over two lines that refuses, two arms that do not, and one call of
+/// the helper in an arm without literal names.
+const SEEDED_DISPATCH: &str = r#"
+    match method {
+        "meta/seeded_plain" => plain(),
+        "meta/seeded_a"
+        | "meta/seeded_b" => {
+            let ctx = match identity_ctx {
+                Some(ctx) => ctx,
+                None => return maybe_identity_not_configured(is_notification, response_id),
+            };
+            served(ctx)
+        }
+        "meta/seeded_served" => {
+            served_without()
+        }
+        method if guarded(method) => {
+            return maybe_identity_not_configured(is_notification, response_id);
+        }
+    }
+
+fn maybe_identity_not_configured(is_notification: bool, response_id: Value) -> String {
+    identity_not_configured(response_id)
+}
+"#;
+
+/// The dispatch source and the hand-kept list agree: the match arms of
+/// `src/rpc.rs` whose own body calls the refusal helper are the methods of
+/// `IDENTITY_RUNTIME_METHODS`, both ways. An arm that needs the identity
+/// context and that nobody lists turns this red, and so does a listed name
+/// whose arm no longer refuses.
+///
+/// A red here asks for three edits by hand: the list; the block of
+/// `meta/capabilities` that lists these methods only with an identity
+/// context (the row of `operator_instructions` that reads `meta/capabilities`
+/// then holds the list and that block together); and the lists of the RPC
+/// reference's section "Methods that need an identity runtime"
+/// (`meta/docs/api/rpc.mdx`), which no row reads.
+///
+/// The scan reads source text, and `src/rpc.rs` alone. It sees a call of
+/// the helper in an arm's own body. An arm that reached the refusal through
+/// another function (a child module of `src/rpc/` can call the helper too)
+/// would not be seen, and a call of the helper outside an arm with literal
+/// method names is itself a red. If a listed method's arm comes to refuse
+/// through another function, this row names it as "no dispatch arm of
+/// theirs calls the refusal helper": then the arm is changed back or the
+/// scan is extended, and the list stays.
+#[test]
+fn the_dispatch_arms_that_refuse_without_an_identity_context_are_the_listed_methods() {
+    let (seeded, seeded_outside) = arms_that_refuse_without_an_identity_context(SEEDED_DISPATCH);
+    assert_eq!(
+        seeded.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["meta/seeded_a", "meta/seeded_b"],
+        "the scan reads the seeded text as its docs say"
+    );
+    assert_eq!(
+        seeded_outside, 1,
+        "the scan counts the seeded call outside a named arm"
+    );
+
+    let (refusing, outside) = arms_that_refuse_without_an_identity_context(RPC_DISPATCH_SOURCE);
+    assert_eq!(
+        outside, 0,
+        "src/rpc.rs calls the refusal helper outside a match arm with literal method names: \
+         the scan cannot name that arm's methods"
+    );
+    let refusing: BTreeSet<&str> = refusing.iter().map(String::as_str).collect();
+    let hand_kept: BTreeSet<&str> = IDENTITY_RUNTIME_METHODS.iter().copied().collect();
+    let missing_from_the_list: Vec<&str> = refusing.difference(&hand_kept).copied().collect();
+    assert!(
+        missing_from_the_list.is_empty(),
+        "their dispatch arms refuse without an identity context and IDENTITY_RUNTIME_METHODS \
+         does not name them: add them there, to the block of meta/capabilities that lists these \
+         methods only with an identity context, and to the RPC reference's section \"Methods \
+         that need an identity runtime\": {missing_from_the_list:?}"
+    );
+    let without_a_refusing_arm: Vec<&str> = hand_kept.difference(&refusing).copied().collect();
+    assert!(
+        without_a_refusing_arm.is_empty(),
+        "in IDENTITY_RUNTIME_METHODS, and no dispatch arm of theirs calls the refusal helper: \
+         if the method no longer needs the identity context, take it out there, out of that \
+         block of meta/capabilities and out of the RPC reference's section \"Methods that need \
+         an identity runtime\"; if its arm now refuses through another function, see this \
+         row's doc: {without_a_refusing_arm:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

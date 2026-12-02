@@ -446,14 +446,17 @@ import {
   supportsFlowRunIdempotencyKey,
   HOSTED_MOBS,
   MOB_ADDRESSING,
+  MOB_STANDING,
   parseHostedMob,
   parseMobDestroyResult,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobStanding,
   type HostedMob,
   type MobDestroyResult,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobStanding,
 } from "./types.js";
 
 // -- Request ID counter ---------------------------------------------------
@@ -501,6 +504,40 @@ const ANNOUNCEMENT_METHODS_BEFORE_SOURCES: ReadonlySet<string> = new Set(
 export type AnnouncementMemberParam =
   | AnnouncementMember
   | { readonly mob_id: string; readonly identity: string };
+
+/**
+ * Confirm, by presence and type alone, that the gateway applied a finish-by
+ * request. A gateway that knows the field returns the target it stored; an
+ * older one returns none. The target's text is the gateway's: it is not read
+ * here, and no instant is compared.
+ */
+function verifyFinishBy(requested: unknown, returnedItem: unknown, update = false): void {
+  if (requested === undefined || (update && requested === null)) return;
+  const item = asWireRecord(returnedItem);
+  const returned = item.finish_by;
+  const revision = item.revision;
+  // Preserve only an intact identity pair, without coercion or precision loss.
+  const context = typeof item.id === "string" && item.id.trim().length > 0
+    && typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0
+    ? { returnedItemId: item.id, returnedItemRevision: revision }
+    : undefined;
+  let expected: unknown = requested;
+  if (update) {
+    const operation = asWireRecord(requested);
+    if (operation.op === "clear" && Object.keys(operation).length === 1) expected = null;
+    else if (operation.op === "set" && Object.keys(operation).length === 2 && "value" in operation) expected = operation.value;
+    else throw new ContractMismatchError("WorkGraph finish_by response cannot confirm the requested operation; the operation may already have committed", context);
+  }
+  const matches = expected === null
+    ? returned === undefined || returned === null
+    : typeof expected === "string" && typeof returned === "string";
+  if (!matches) {
+    throw new ContractMismatchError(
+      "WorkGraph finish_by was not confirmed by the gateway response; the operation may already have committed",
+      context,
+    );
+  }
+}
 
 function announcementMemberToWire(member: AnnouncementMemberParam): Record<string, string> {
   return "mobId" in member
@@ -674,10 +711,22 @@ export interface RecallAgentMemoryOptions {
   readonly queryText?: string;
   readonly queryTerms?: readonly string[];
   readonly maxEntries?: number;
+  /**
+   * Read the one record this id names (its active version, or nothing when
+   * it has none); the selection, the query and `maxEntries` are then not
+   * consulted.
+   */
+  readonly recordId?: string;
 }
 
 export interface ForgetAgentMemoryOptions {
   readonly realm?: string;
+  /**
+   * The record to forget, by its record id: its active version is
+   * withdrawn, whichever version's id is given. Pass `null` as the
+   * `memoryId` argument to name the record by this id alone.
+   */
+  readonly recordId?: string;
 }
 
 export interface UpdateAgentMemoryOptions {
@@ -685,6 +734,12 @@ export interface UpdateAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record to edit, by its record id: its active version is edited,
+   * whichever version's id is given. Pass `null` as the `memoryId` argument
+   * to name the record by this id alone.
+   */
+  readonly recordId?: string;
 }
 
 export interface ManifestAgentMemoryOptions {
@@ -883,7 +938,9 @@ export class IdentitiesHandle {
    * memory stay, messages to it are refused, and
    * {@link IdentitiesHandle.unarchive} brings it back. An agent that still
    * owns mobs it created is not archived: the call is refused `owns_mobs`
-   * (`details.count`, and `details.mobs` for the host), and nothing is
+   * (`details.count`, and `details.mobs` for the host, or
+   * `details.may_be_incomplete` for a caller that is not given the mobs),
+   * and nothing is
    * changed; have the agent destroy its mobs first, or keep the agent. Like
    * any agent that
    * leaves, it is owed the harvest and distillation of its last
@@ -1150,8 +1207,8 @@ export class JobsHandle {
  * The mobs of the host this runtime talks to (`meta/mobs/*`).
  *
  * `create` adds a mob to the host, `list` and `get` read what the host has,
- * `lifecycle` stops or resumes one, `redefine` replaces its definition and
- * `destroy` removes it. Each call asks the gateway: nothing is kept between
+ * `standing` says whether one is idle, `lifecycle` stops or resumes one,
+ * `redefine` replaces its definition and `destroy` removes it. Each call asks the gateway: nothing is kept between
  * calls, so an entry is what the gateway said when it was asked. To work
  * with one of the mobs, name it: `runtime.mob(entry.mobId)`.
  *
@@ -1216,6 +1273,50 @@ export class MobsHandle {
     if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
     const raw = await this.call("meta/mobs/get", { mob_id: mobId });
     return parseHostedMob(asWireRecord(raw).mob);
+  }
+
+  /**
+   * Where one mob of the host stands (`meta/mobs/standing`): idle, busy, or
+   * not known to be either, as Meerkat itself answers it for the mob.
+   *
+   * `result.isIdle` is true only for the word `idle`: nothing is in flight
+   * in the mob and every piece of evidence of that was read. `busy` is a mob
+   * with work in flight or owed. `unknown` is a mob with nothing counted in
+   * flight whose evidence was not all read: `result.causes` names each piece
+   * that was missing, and it is never empty for an `unknown`. A mob that is
+   * not loaded is answered from the host's records (`dormant`, `stopped`,
+   * `quarantined`, `held`) without counts, and nothing is loaded for the
+   * call.
+   *
+   * A loaded mob's actor is asked on its own loop, and the gateway bounds
+   * the wait for the answer. A mob whose members own no mob with members is
+   * asked once: the call costs that mob one command. A mob whose members do
+   * is read together with the loaded mobs they own, each asked once or
+   * twice, under the same bound, and the answer may then carry `composed`.
+   * The call speaks to the stdio
+   * gateway as its host, which reads Meerkat's verdict. A Console answers a
+   * caller who is no administrator of its access configuration
+   * `members_not_visible` for a loaded mob, without asking the mob.
+   *
+   * The gateway must advertise the `mob_standing` feature capability beside
+   * `hosted_mobs`; without it the call rejects with
+   * {@link CapabilityUnavailableError} and sends nothing. A mob the host
+   * does not have rejects with `RpcError` (data `kind` `foreign_mob_target`).
+   */
+  async standing(mobId: string): Promise<MobStanding> {
+    if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
+    const method = "meta/mobs/standing";
+    await this.runtime._requireFeature(
+      HOSTED_MOBS,
+      method,
+      "this gateway does not serve the mobs of a host (meta/mobs/*)",
+    );
+    await this.runtime._requireFeature(
+      MOB_STANDING,
+      method,
+      "this gateway does not answer a mob's standing (meta/mobs/standing)",
+    );
+    return parseMobStanding(await this.runtime._rpc(method, { mob_id: mobId }));
   }
 
   /**
@@ -5162,18 +5263,29 @@ export class MobHandle {
     if (options.queryText !== undefined) params.query_text = options.queryText;
     if (options.queryTerms !== undefined) params.query_terms = [...options.queryTerms];
     if (options.maxEntries !== undefined) params.max_entries = options.maxEntries;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     const result = parseAgentMemoryRecallResult(
       await this._runtime._rpc("meta/agent_memory/recall", params),
     );
     return [...result.records];
   }
 
+  /**
+   * Delete a durable memory record. `memoryId` names one version: a version
+   * an update replaced is withdrawn alone and the record stays recalled.
+   * `options.recordId` names the record: its active version is withdrawn.
+   */
   async forgetAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     options: ForgetAgentMemoryOptions = {},
   ): Promise<AgentMemoryForgetResult> {
-    const params: Record<string, unknown> = { identity, memory_id: memoryId };
+    if (memoryId === null && options.recordId === undefined) {
+      throw new Error("forgetAgentMemory needs a memoryId or a recordId");
+    }
+    const params: Record<string, unknown> = { identity };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     if (options.realm !== undefined) params.realm = options.realm;
     return parseAgentMemoryForgetResult(
       await this._runtime._rpc("meta/agent_memory/forget", params),
@@ -5183,19 +5295,32 @@ export class MobHandle {
   /**
    * Supersede a durable memory record within its lineage: the new
    * title/body/tags become the active record; the prior stays retrievable
-   * with provenance and is no longer recalled.
+   * with provenance and is no longer recalled. With the bundled store the
+   * new record keeps what the call cannot name: the kind and the description
+   * of the one it replaces, the tag that records how an agent learned the
+   * fact, and, while the body is unchanged, the evidence and the
+   * verification claim that back it.
+   *
+   * `memoryId` names the active version to replace. `memory.recordId` names
+   * the record: its active version is edited, whichever version's id is
+   * given. The result's `memoryId` is the new version's id and its
+   * `recordId` the record's, which stays the same across updates.
    */
   async updateAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     memory: UpdateAgentMemoryOptions,
   ): Promise<AgentMemoryUpdateResult> {
+    if (memoryId === null && memory.recordId === undefined) {
+      throw new Error("updateAgentMemory needs a memoryId or a recordId");
+    }
     const params: Record<string, unknown> = {
       identity,
-      memory_id: memoryId,
       title: memory.title,
       body: memory.body,
     };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
     return parseAgentMemoryUpdateResult(
@@ -5558,6 +5683,8 @@ export class MobHandle {
     );
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the create may already have committed and must not be blindly repeated. */
   async workgraphCreate(
     title: string,
     options?: WorkGraphCreateOptions,
@@ -5565,9 +5692,16 @@ export class MobHandle {
     const params = workGraphCreateOptionsToDict(options);
     params.title = title;
     const raw = await this._runtime._rpc("meta/workgraph/create", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item);
+    return parseWorkGraphItem(item);
   }
 
+  /** A finish-by mismatch preserves a valid returned item id/revision on the
+   * error; use workgraphGet to inspect the possibly committed update.
+   * The helper checks presence and type only: a target after a set, none
+   * after a clear; it reads no timestamp.
+   * The gateway refuses updates to terminal items before this check. */
   async workgraphUpdate(
     id: string,
     expectedRevision: number,
@@ -5577,7 +5711,9 @@ export class MobHandle {
     params.id = id;
     params.expected_revision = expectedRevision;
     const raw = await this._runtime._rpc("meta/workgraph/update", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item, true);
+    return parseWorkGraphItem(item);
   }
 
   async workgraphClaim(
@@ -5690,6 +5826,8 @@ export class MobHandle {
     return parseWorkGraphItem(asWireRecord(raw).item);
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the item and attention binding may already exist, so do not repeat create. */
   async workgraphGoalCreate(
     title: string,
     target: WorkGraphGoalTarget,
@@ -5698,9 +5836,9 @@ export class MobHandle {
     const params = workGraphGoalCreateOptionsToDict(options);
     params.title = title;
     params.target = workGraphGoalTargetToDict(target);
-    return parseWorkGraphGoalResult(
-      await this._runtime._rpc("meta/workgraph/goal/create", params),
-    );
+    const raw = await this._runtime._rpc("meta/workgraph/goal/create", params);
+    verifyFinishBy(params.finish_by, asWireRecord(raw).item);
+    return parseWorkGraphGoalResult(raw);
   }
 
   async workgraphGoalConfirm(

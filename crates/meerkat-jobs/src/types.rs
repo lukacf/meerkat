@@ -322,6 +322,9 @@ fn validate_bounded_component(
 pub type RestartClass = dsl::DetachedJobRestartClass;
 pub type JobPhase = dsl::DetachedJobPhase;
 pub type JobTerminalKind = dsl::DetachedJobTerminalKind;
+/// Why a queued job has not been claimed: the scope whose limit on running
+/// jobs held it at its last capacity judgement.
+pub type JobCapacityWait = dsl::DetachedJobCapacityWait;
 
 /// Who applies a job's terminal outcome to the runtime that awaits it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

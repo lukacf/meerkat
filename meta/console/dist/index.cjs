@@ -29549,6 +29549,18 @@ function formatAbsoluteTime(value) {
     second: "2-digit"
   });
 }
+function formatLocalDay(value) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const ms = toEpochMs(value);
+  if (ms === null) return "";
+  const date6 = new Date(ms);
+  const pad4 = (part) => String(part).padStart(2, "0");
+  return "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()));
+}
+function isPastTime(value, now3 = Date.now()) {
+  const ms = toEpochMs(value);
+  return ms !== null && ms < now3;
+}
 function formatClockTime(value) {
   const ms = toEpochMs(value);
   if (ms === null) return "";
@@ -48833,15 +48845,13 @@ var ITEM_STATUS_LABEL = {
 };
 var expandedWorkGraphItems = /* @__PURE__ */ new Set();
 var collapsedWorkGraphCards = /* @__PURE__ */ new Set();
+var requestedWorkGraphItemReads = /* @__PURE__ */ new WeakMap();
 function rememberFlag2(registry2, key, value) {
   if (value) registry2.add(key);
   else registry2.delete(key);
 }
 function itemStatusLabel(status) {
   return ITEM_STATUS_LABEL[status] || status.replace(/_/g, " ");
-}
-function formatDay(iso) {
-  return typeof iso === "string" && iso.length >= 10 ? iso.slice(0, 10) : "";
 }
 function formatClock(iso) {
   if (!iso) return "";
@@ -48853,7 +48863,7 @@ function formatClock(iso) {
 }
 function itemRowHasDetail(row) {
   return Boolean(
-    row.description || row.evidence && row.evidence.length > 0 || row.labels && row.labels.length > 0 || row.alsoUnder && row.alsoUnder.length > 0 || row.createdAt || row.updatedAt
+    row.description || row.evidence && row.evidence.length > 0 || row.labels && row.labels.length > 0 || row.alsoUnder && row.alsoUnder.length > 0 || row.createdAt || row.updatedAt || row.detailOwed
   );
 }
 function ItemRow({
@@ -48861,18 +48871,37 @@ function ItemRow({
   actions
 }) {
   const [expanded, setExpandedState] = (0, import_react35.useState)(() => expandedWorkGraphItems.has(row.itemId));
+  const onReadItem = actions?.onReadItem;
   const setExpanded = (update) => {
     setExpandedState((value) => {
       const next = update(value);
       rememberFlag2(expandedWorkGraphItems, row.itemId, next);
+      const asked = onReadItem ? requestedWorkGraphItemReads.get(onReadItem) : void 0;
+      if (!next && asked) {
+        for (const key of [...asked]) {
+          if (key.startsWith("".concat(row.itemId, "@"))) asked.delete(key);
+        }
+      }
       return next;
     });
   };
   const hasDetail = itemRowHasDetail(row);
+  const detailOwed = row.detailOwed === true;
+  (0, import_react35.useEffect)(() => {
+    if (!expanded || !detailOwed || !onReadItem) return;
+    const asked = requestedWorkGraphItemReads.get(onReadItem) ?? /* @__PURE__ */ new Set();
+    requestedWorkGraphItemReads.set(onReadItem, asked);
+    const key = "".concat(row.itemId, "@").concat(row.revision ?? "");
+    if (asked.has(key)) return;
+    asked.add(key);
+    onReadItem({ itemId: row.itemId, revision: row.revision });
+  }, [expanded, detailOwed, onReadItem, row.itemId, row.revision]);
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
   const canClaim = Boolean(actions?.onClaim) && row.status === "open" && !row.ownerLabel;
   const canClose = Boolean(actions?.onClose) && !terminal && row.status !== "blocked";
-  const dueDay = formatDay(row.dueAt);
+  const dueDay = formatLocalDay(row.dueAt);
+  const finishDay = formatLocalDay(row.finishBy);
+  const finishPassed = !terminal && isPastTime(row.finishBy);
   return /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)(
     "li",
     {
@@ -48901,6 +48930,7 @@ function ItemRow({
                   "From ",
                   dueDay
                 ] }) : null,
+                finishDay ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__chip", title: "Target day to finish. Nothing is held back when it passes.", children: "Finish by ".concat(finishDay).concat(finishPassed ? " (passed)" : "") }) : null,
                 hasDetail ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__item-chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }) : /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__item-status", children: itemStatusLabel(row.status) })
               ]
             }
@@ -48936,6 +48966,14 @@ function ItemRow({
         ] }),
         hasDetail && expanded ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("div", { className: "cc-work-graph__item-detail", style: { marginLeft: "".concat(row.depth * 18 + 25, "px") }, children: [
           row.description ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("p", { className: "cc-work-graph__item-description", children: row.description }) : null,
+          detailOwed ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)(
+            "p",
+            {
+              className: "cc-work-graph__item-also-under",
+              "data-testid": "workgraph-item:".concat(row.itemId, ":detail-owed"),
+              children: "The description of this item, and any labels or evidence not shown here, were not read at this version."
+            }
+          ) : null,
           row.alsoUnder && row.alsoUnder.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)(
             "p",
             {
@@ -48957,7 +48995,7 @@ function ItemRow({
             ] }) : null,
             row.updatedAt ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("span", { children: [
               "updated ",
-              formatDay(row.updatedAt),
+              formatLocalDay(row.updatedAt),
               " ",
               formatClock(row.updatedAt)
             ] }) : null
@@ -59519,7 +59557,7 @@ function workGraphEvidenceLines(record12) {
   }).filter(Boolean);
   return lines.length > 0 ? lines : void 0;
 }
-function foldWorkGraphItem(state, value, frameIso) {
+function foldWorkGraphItem(state, value, frameIso, targetsNotRead = false) {
   if (!value || typeof value !== "object") return null;
   const record12 = value;
   const itemId2 = workGraphString(record12.id);
@@ -59538,12 +59576,136 @@ function foldWorkGraphItem(state, value, frameIso) {
     ownerLabel: workGraphOwnerLabel(record12),
     revision,
     dueAt: workGraphString(record12.due_at),
+    finishBy: targetsNotRead ? void 0 : workGraphString(record12.finish_by),
     description: workGraphString(record12.description),
     labels: Array.isArray(record12.labels) ? record12.labels.filter((label2) => typeof label2 === "string") : void 0,
     evidence: workGraphEvidenceLines(record12),
     createdAt: workGraphString(record12.created_at),
     updatedAt: workGraphString(record12.updated_at),
-    lastEventAt: frameIso || existing?.lastEventAt
+    lastEventAt: frameIso || existing?.lastEventAt,
+    ...targetsNotRead ? { detailOwed: true } : {}
+  });
+  return itemId2;
+}
+var WORKGRAPH_HEAD_CHARS = 120;
+function workGraphMayBeHead(value) {
+  return typeof value === "string" && [...value].length >= WORKGRAPH_HEAD_CHARS;
+}
+var WORKGRAPH_RECEIPT_KINDS = /* @__PURE__ */ new Set([
+  "created",
+  "claimed",
+  "released",
+  "updated",
+  "policy_escalated",
+  "blocked",
+  "closed",
+  "evidence_added"
+]);
+function foldWorkGraphReceipt(state, value, frameIso) {
+  if (!value || typeof value !== "object") return null;
+  const record12 = value;
+  const itemId2 = workGraphString(record12.id);
+  if (!itemId2) return null;
+  const revision = typeof record12.revision === "number" ? record12.revision : void 0;
+  const existing = state.items.get(itemId2);
+  if (existing && existing.revision !== void 0 && (revision === void 0 || existing.revision >= revision)) {
+    if (frameIso) existing.lastEventAt = frameIso;
+    return itemId2;
+  }
+  const changed = record12.changed && typeof record12.changed === "object" ? record12.changed : {};
+  const kind = workGraphString(changed.kind);
+  const fields = Array.isArray(changed.fields) ? changed.fields.filter((field) => typeof field === "string") : [];
+  const wrote = (field) => kind === "created" || fields.includes(field);
+  const followed = kind !== void 0 && WORKGRAPH_RECEIPT_KINDS.has(kind) && existing !== void 0 && existing.revision !== void 0 && revision === existing.revision + 1 ? existing : void 0;
+  const owner = record12.owner && typeof record12.owner === "object" ? record12.owner : null;
+  const writtenAt = workGraphString(record12.updated_at);
+  let detailOwed = !followed || followed.detailOwed === true || wrote("description") || wrote("labels") || wrote("title") && workGraphMayBeHead(changed.title);
+  let evidence = followed?.evidence;
+  if (kind === "evidence_added") {
+    const line = [workGraphString(changed.evidence_kind), workGraphString(changed.evidence_id)].filter(Boolean).join(" ");
+    const lines = line ? [...evidence ?? [], line] : evidence ?? [];
+    const count2 = typeof changed.evidence_count === "number" ? changed.evidence_count : void 0;
+    if (count2 === void 0 ? followed !== void 0 : lines.length === count2) {
+      evidence = lines.length > 0 ? lines : void 0;
+    } else {
+      evidence = void 0;
+      detailOwed = true;
+    }
+  }
+  state.items.set(itemId2, {
+    itemId: itemId2,
+    title: (wrote("title") ? workGraphString(changed.title) : void 0) || existing?.title || itemId2,
+    status: workGraphString(record12.status) || existing?.status || "open",
+    priority: (wrote("priority") ? workGraphString(changed.priority) : void 0) ?? followed?.priority,
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : void 0,
+    revision,
+    dueAt: wrote("due_at") ? workGraphString(changed.due_at) : followed?.dueAt,
+    finishBy: wrote("finish_by") ? workGraphString(changed.finish_by) : followed?.finishBy,
+    description: wrote("description") ? void 0 : followed?.description,
+    labels: wrote("labels") ? void 0 : followed?.labels,
+    evidence,
+    createdAt: existing?.createdAt ?? (kind === "created" ? writtenAt : void 0),
+    updatedAt: writtenAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt,
+    ...detailOwed ? { detailOwed: true } : {}
+  });
+  return itemId2;
+}
+function foldWorkGraphSummaryRow(state, value, frameIso) {
+  if (!value || typeof value !== "object") return null;
+  const record12 = value;
+  const itemId2 = workGraphString(record12.id);
+  if (!itemId2) return null;
+  const revision = typeof record12.revision === "number" ? record12.revision : void 0;
+  const existing = state.items.get(itemId2);
+  const owner = record12.owner && typeof record12.owner === "object" ? record12.owner : null;
+  const rowLabels = Array.isArray(record12.labels) ? record12.labels.filter((label2) => typeof label2 === "string") : [];
+  const labelsCut = typeof record12.labels_total === "number";
+  const row = {
+    title: workGraphString(record12.title),
+    status: workGraphString(record12.status),
+    priority: workGraphString(record12.priority),
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : void 0,
+    dueAt: workGraphString(record12.due_at),
+    finishBy: workGraphString(record12.finish_by),
+    labels: !labelsCut && rowLabels.length > 0 ? rowLabels : void 0,
+    createdAt: workGraphString(record12.created_at),
+    updatedAt: workGraphString(record12.updated_at)
+  };
+  if (existing && existing.revision !== void 0) {
+    if (revision === void 0 || existing.revision > revision) {
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId2;
+    }
+    if (existing.revision === revision) {
+      if (existing.title === existing.itemId && row.title) existing.title = row.title;
+      existing.priority = existing.priority ?? row.priority;
+      existing.dueAt = existing.dueAt ?? row.dueAt;
+      existing.finishBy = existing.finishBy ?? row.finishBy;
+      existing.labels = existing.labels ?? row.labels;
+      existing.createdAt = existing.createdAt ?? row.createdAt;
+      existing.updatedAt = existing.updatedAt ?? row.updatedAt;
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId2;
+    }
+  }
+  const evidenceCount = typeof record12.evidence_count === "number" ? record12.evidence_count : void 0;
+  const heldEvidence = existing?.evidence;
+  state.items.set(itemId2, {
+    itemId: itemId2,
+    title: row.title || existing?.title || itemId2,
+    status: row.status || existing?.status || "open",
+    priority: row.priority,
+    ownerLabel: row.ownerLabel,
+    revision,
+    dueAt: row.dueAt,
+    finishBy: row.finishBy,
+    labels: row.labels,
+    evidence: heldEvidence && heldEvidence.length === evidenceCount ? heldEvidence : void 0,
+    createdAt: row.createdAt ?? existing?.createdAt,
+    updatedAt: row.updatedAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt,
+    detailOwed: true
   });
   return itemId2;
 }
@@ -59813,12 +59975,14 @@ function workGraphItemRows(rootId, memberIds, state) {
         ...extraParents && extraParents.size > 0 ? { alsoUnder: [...extraParents].map((parent) => state.items.get(parent)?.title || parent) } : {},
         blocked: draft.status === "blocked",
         dueAt: draft.dueAt ?? null,
+        finishBy: draft.finishBy ?? null,
         lastEventAt: draft.lastEventAt ?? null,
         description: draft.description ?? null,
         ...draft.labels && draft.labels.length > 0 ? { labels: draft.labels } : {},
         ...draft.evidence && draft.evidence.length > 0 ? { evidence: draft.evidence } : {},
         createdAt: draft.createdAt ?? null,
-        updatedAt: draft.updatedAt ?? null
+        updatedAt: draft.updatedAt ?? null,
+        ...draft.detailOwed ? { detailOwed: true } : {}
       });
       childDepth = depth + 1;
     }
@@ -59939,9 +60103,9 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
           const id = value && typeof value === "object" ? workGraphString(value.binding_id) : void 0;
           return Boolean(id && state.bindings.has(id));
         };
-        const foldItem = (value, bulk = false) => {
+        const foldItem = (value, bulk = false, targetsNotRead = false) => {
           if (isRefresh && !knownItem(value)) return;
-          const itemId2 = foldWorkGraphItem(state, value, frameIso);
+          const itemId2 = foldWorkGraphItem(state, value, frameIso, targetsNotRead);
           if (itemId2) {
             contribution.itemIds.push(itemId2);
             if (!bulk && !isRefresh) state.directItemIds.add(itemId2);
@@ -59952,9 +60116,27 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
           const bindingId = foldWorkGraphBinding(state, value, frameIso);
           if (bindingId) contribution.bindingIds.push(bindingId);
         };
-        foldItem(result.item);
+        foldItem(
+          result.item,
+          false,
+          Boolean(result.targets_not_read && typeof result.targets_not_read === "object")
+        );
+        if (!isRefresh) {
+          const receiptItemId = foldWorkGraphReceipt(state, result.receipt, frameIso);
+          if (receiptItemId) {
+            contribution.itemIds.push(receiptItemId);
+            state.directItemIds.add(receiptItemId);
+          }
+        }
         if (Array.isArray(result.items)) {
           for (const value of result.items) foldItem(value, true);
+        }
+        if (Array.isArray(result.rows)) {
+          for (const value of result.rows) {
+            if (isRefresh && !knownItem(value)) continue;
+            const rowItemId = foldWorkGraphSummaryRow(state, value, frameIso);
+            if (rowItemId) contribution.itemIds.push(rowItemId);
+          }
         }
         foldBinding(result.attention);
         foldBinding(result.previous);
@@ -84521,11 +84703,21 @@ function linkMeta(entry, directory) {
 }
 function timing(item) {
   const at = (value, label2, key) => value ? { key, label: label2, value: /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(RelativeTime, { value, title: formatAbsoluteTime(value) }) } : null;
+  const finishDay = formatLocalDay(item.finish_by);
+  const finishBy = finishDay ? {
+    key: "finish-by",
+    label: "Finish by",
+    value: /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_jsx_runtime115.Fragment, { children: [
+      "".concat(finishDay).concat(!isWorkGraphTerminal(item.status) && isPastTime(item.finish_by) ? " (passed)" : "", ", "),
+      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(RelativeTime, { value: item.finish_by, title: formatAbsoluteTime(item.finish_by) })
+    ] })
+  } : null;
   return [
     at(item.created_at, "Created", "created"),
     at(item.claim?.claimed_at, "Claimed", "claimed"),
     at(item.claim?.lease_expires_at, "Lease ends", "lease"),
     at(item.due_at, "Available from", "due"),
+    finishBy,
     at(item.not_before, "Not before", "not-before"),
     at(item.snoozed_until, "Snoozed until", "snoozed"),
     at(item.terminal_at, "Done", "done"),
@@ -95856,7 +96048,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "83ee4fee553f".trim() : "";
+  const named = true ? "6882518d7ac9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -102295,11 +102487,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const workGraphCardActions = import_react107.default.useCallback(
     (cardIdentity) => {
-      if (!canManageWorkGraph) return void 0;
+      const onReadItem = ({ itemId: itemId2 }) => {
+        if (experience?.workgraph?.available !== true) return;
+        if (consoleTransport.mobAddressing?.heldBack(cardIdentity) === true) return;
+        void rereadWorkGraphCard({ id: itemId2 }, cardIdentity);
+      };
+      if (!canManageWorkGraph) return { onReadItem };
       const { onAttentionReassign: _panelOnly, ...cardHandlers } = makeWorkGraphOperatorHandlers(cardIdentity);
-      return cardHandlers;
+      return { ...cardHandlers, onReadItem };
     },
-    [canManageWorkGraph, makeWorkGraphOperatorHandlers]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canManageWorkGraph, makeWorkGraphOperatorHandlers, experience?.workgraph?.available]
   );
   const workGraphCardActionsByIdentity = import_react107.default.useMemo(
     () => /* @__PURE__ */ new Map(),

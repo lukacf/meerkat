@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -114,6 +114,40 @@ pub struct HostAcceptorRegistrationMaterial {
 /// two-layer split the trust seam uses.
 pub struct HostAcceptorIdentityRegistry {
     state: RwLock<HostAcceptorIdentityRegistryState>,
+    /// How many accepted connections the acceptor currently keeps open
+    /// without having answered or refused their envelope.
+    parked: watch::Sender<usize>,
+    /// The span in which peer trust rows may still be owed to an identity
+    /// registered here (see [`Self::register_identity_owing_rows`]).
+    rows_owed: Mutex<RowsOwed>,
+    /// Wakes kept connections when a registration or a trust row landed.
+    rows_wake: Notify,
+}
+
+/// One host-wide span. It names no identity on purpose: what the acceptor
+/// does with an envelope it cannot deliver depends on whether the span is
+/// open, never on whether the addressed key exists here.
+struct RowsOwed {
+    /// How long a span lasts from its last opening: the acceptor's
+    /// per-connection deadline.
+    length: Duration,
+    /// When the open span ends. `None` when none was opened.
+    until: Option<tokio::time::Instant>,
+}
+
+/// One connection kept open while trust rows are owed. Counted from its
+/// creation to its drop, so a connection cut by its own deadline is
+/// uncounted too.
+pub(crate) struct KeptConnection<'a> {
+    registry: &'a HostAcceptorIdentityRegistry,
+}
+
+impl Drop for KeptConnection<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .parked
+            .send_modify(|kept| *kept = kept.saturating_sub(1));
+    }
 }
 
 struct HostAcceptorIdentityRegistryState {
@@ -310,7 +344,128 @@ impl HostAcceptorIdentityRegistry {
                 reservation: None,
                 replacement_reservation: None,
             }),
+            parked: watch::channel(0).0,
+            rows_owed: Mutex::new(RowsOwed {
+                length: DEFAULT_HOST_ACCEPTOR_READ_DEADLINE,
+                until: None,
+            }),
+            rows_wake: Notify::new(),
         }
+    }
+
+    /// Register a member identity whose runtime was just built, so the trust
+    /// rows of its wired peers are still owed by the controller.
+    ///
+    /// One lock section inserts the identity or replaces the entry of the
+    /// same key, so the key never resolves to nothing in between (the member
+    /// keypair is durable while its inbox is per runtime). Registering the
+    /// inbox the key already resolves to changes nothing and opens no span:
+    /// that runtime kept its rows.
+    ///
+    /// Otherwise it opens the host-wide span of one connection deadline. In
+    /// that span the acceptor does not write a refusal for an envelope whose
+    /// sender the addressed identity does not trust, or whose key no identity
+    /// has: it keeps the connection open. What an identity admits without
+    /// that row is still admitted at once. The kept envelope is admitted
+    /// and answered as soon as the row is in (see
+    /// [`Self::trust_rows_changed`]), and refused exactly as before when the
+    /// span or the connection's own deadline ends first. The span is the
+    /// same for every key, so neither the answer nor its timing tells a
+    /// sender whether a key exists here.
+    pub fn register_identity_owing_rows(
+        &self,
+        owner: &Arc<dyn Any + Send + Sync>,
+        pubkey: PubKey,
+        keypair: Arc<Keypair>,
+        inbox_sender: InboxSender,
+    ) -> Result<(), HostAcceptorError> {
+        if keypair.public_key() != pubkey {
+            return Err(HostAcceptorError::IdentityKeypairMismatch {
+                pubkey: pubkey.to_pubkey_string(),
+            });
+        }
+        {
+            let mut state = self.state.write();
+            if Self::reservation_in_progress(&state) {
+                return Err(HostAcceptorError::RegistryReservationInProgress);
+            }
+            Self::validate_owner_state(&state, owner)?;
+            let same_runtime = state
+                .identities
+                .get(&pubkey)
+                .is_some_and(|current| current.inbox_sender.same_inbox(&inbox_sender));
+            state.identities.insert(
+                pubkey,
+                RegisteredAcceptorIdentity {
+                    keypair,
+                    inbox_sender,
+                },
+            );
+            if same_runtime {
+                return Ok(());
+            }
+        }
+        {
+            let mut owed = self.rows_owed.lock();
+            owed.until = Some(tokio::time::Instant::now() + owed.length);
+        }
+        self.rows_wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Tell the acceptor that a trust row landed on an identity registered
+    /// here, so each kept connection looks again. A wake only: what is
+    /// delivered is still decided by the identity's own admission.
+    pub fn trust_rows_changed(&self) {
+        self.rows_wake.notify_waiters();
+    }
+
+    /// Whether the span opened by [`Self::register_identity_owing_rows`] is
+    /// open now. A reading: nothing is decided from it outside the acceptor.
+    pub fn rows_owed(&self) -> bool {
+        self.rows_owed_until().is_some()
+    }
+
+    /// How many identities the acceptor resolves now. A reading.
+    pub fn registered_identity_count(&self) -> usize {
+        self.state.read().identities.len()
+    }
+
+    /// When the open span ends, or `None` when no span is open now.
+    pub(crate) fn rows_owed_until(&self) -> Option<tokio::time::Instant> {
+        let owed = self.rows_owed.lock();
+        owed.until
+            .filter(|until| tokio::time::Instant::now() < *until)
+    }
+
+    /// The acceptor's per-connection deadline is the span's length.
+    fn set_rows_owed_length(&self, length: Duration) {
+        self.rows_owed.lock().length = length;
+    }
+
+    /// The wake a kept connection waits on.
+    pub(crate) fn rows_wake(&self) -> &Notify {
+        &self.rows_wake
+    }
+
+    /// Count one connection as kept open until the returned guard drops.
+    pub(crate) fn keep_connection(&self) -> KeptConnection<'_> {
+        self.parked.send_modify(|kept| *kept += 1);
+        KeptConnection { registry: self }
+    }
+
+    /// End the open span now, as its timer would.
+    #[cfg(test)]
+    fn end_rows_owed_span_for_test(&self) {
+        self.rows_owed.lock().until = None;
+        self.rows_wake.notify_waiters();
+    }
+
+    /// Watch the number of connections the acceptor keeps open with their
+    /// envelope neither answered nor refused. A reading, not an authority:
+    /// nothing is decided from it.
+    pub fn parked_connections(&self) -> watch::Receiver<usize> {
+        self.parked.subscribe()
     }
 
     fn reservation_in_progress(state: &HostAcceptorIdentityRegistryState) -> bool {
@@ -820,6 +975,9 @@ pub async fn spawn_host_acceptor(
     let rate_limiter = Arc::new(PairingRateLimiter::new(bounds.pairing_rate));
     let pairing = Arc::new(pairing);
     let read_deadline = bounds.read_deadline;
+    // A connection kept open while trust rows are owed is cut by this same
+    // deadline, so a span never needs to outlast it.
+    registry.set_rows_owed_length(read_deadline);
 
     let loop_advertised = advertised_address.clone();
     let loop_overflow = overflow_dropped.clone();
@@ -1113,6 +1271,17 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     fn member_trusting(sender_pubkey: &PubKey, require_peer_auth: bool) -> MemberFixture {
+        member_trusting_with_inbox_places(sender_pubkey, require_peer_auth, None)
+    }
+
+    /// [`member_trusting`] with an inbox of `places` entries, or the default
+    /// inbox for `None`.
+    #[cfg(feature = "workspace-tests")]
+    fn member_trusting_with_inbox_places(
+        sender_pubkey: &PubKey,
+        require_peer_auth: bool,
+        places: Option<usize>,
+    ) -> MemberFixture {
         let keypair = Keypair::generate();
         let mut store = TrustStore::new();
         store
@@ -1134,7 +1303,10 @@ mod tests {
             inproc_namespace: None,
             durable_runtime_consumer: true,
         });
-        let (inbox, inbox_sender) = Inbox::new_classified(context);
+        let (inbox, inbox_sender) = match places {
+            Some(places) => Inbox::new_classified_with_capacity_for_test(context, places),
+            None => Inbox::new_classified(context),
+        };
         MemberFixture {
             keypair,
             trusted,
@@ -1895,6 +2067,775 @@ mod tests {
         assert_eq!(candidate.interaction.id.0, original_id);
 
         handle.shutdown().await;
+    }
+
+    // ---- connections kept open while trust rows are owed ----
+
+    /// Bounds whose deadline no row below reaches: a span opened under them
+    /// ends only when the row ends it.
+    #[cfg(feature = "workspace-tests")]
+    fn bounds_with_a_distant_deadline(max_connections: usize) -> HostAcceptorBounds {
+        HostAcceptorBounds {
+            max_connections,
+            read_deadline: Duration::from_mins(10),
+            pairing_rate: PairingRateLimit::default(),
+        }
+    }
+
+    /// A member that trusts nobody the rows below send as.
+    #[cfg(feature = "workspace-tests")]
+    fn member_trusting_somebody_else() -> MemberFixture {
+        member_trusting(&Keypair::generate().public_key(), true)
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    fn register_member_owing_rows(
+        registry: &HostAcceptorIdentityRegistry,
+        owner: &Arc<dyn Any + Send + Sync>,
+        member: &MemberFixture,
+    ) {
+        registry
+            .register_identity_owing_rows(
+                owner,
+                member.keypair.public_key(),
+                Arc::new(member.keypair.clone()),
+                member.inbox_sender.clone(),
+            )
+            .expect("identity registration owing rows");
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    fn trust_sender(member: &MemberFixture, sender_pubkey: &PubKey) {
+        member
+            .trusted
+            .write()
+            .insert(TrustEntry {
+                peer_id: sender_pubkey.to_peer_id(),
+                name: PeerName::new("late-sender").expect("valid peer name"),
+                pubkey: *sender_pubkey,
+                address: PeerAddress::parse("tcp://127.0.0.1:1").expect("valid peer address"),
+                meta: crate::PeerMeta::default(),
+            })
+            .expect("late sender trust insert");
+    }
+
+    /// One signed message frame from `sender` to `to`, with its envelope id.
+    #[cfg(feature = "workspace-tests")]
+    fn signed_message_frame(sender: &Keypair, to: PubKey) -> (Uuid, Vec<u8>) {
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: sender.public_key(),
+            to,
+            kind: test_message(),
+            sig: Signature::new([0u8; 64]),
+        };
+        envelope.sign(sender);
+        (envelope.id, envelope_frame_bytes(&envelope))
+    }
+
+    /// Open a connection and hand over one whole frame.
+    #[cfg(feature = "workspace-tests")]
+    async fn connect_and_write(addr: SocketAddr, frame: &[u8]) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(frame).await.expect("write frame");
+        stream
+    }
+
+    /// Everything the acceptor writes before it closes the connection.
+    #[cfg(feature = "workspace-tests")]
+    async fn bytes_until_close(stream: &mut TcpStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_mins(1), stream.read_to_end(&mut bytes))
+            .await
+            .expect("the acceptor closes the connection")
+            .expect("read until close");
+        bytes
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    async fn wait_for_kept(kept: &mut watch::Receiver<usize>, exactly: usize) {
+        tokio::time::timeout(
+            Duration::from_mins(1),
+            kept.wait_for(|kept_open| *kept_open == exactly),
+        )
+        .await
+        .expect("the acceptor reports its kept connections")
+        .expect("the registry outlives the row");
+    }
+
+    /// Present but not yet trusted: inside the span the envelope is neither
+    /// refused nor answered; once the sender's row is in and the acceptor is
+    /// told, it is taken once and acknowledged by the addressed identity.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_envelope_kept_while_its_row_is_owed_is_taken_once_the_row_lands() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+        assert!(registry.rows_owed(), "the registration opened the span");
+
+        let mut kept = registry.parked_connections();
+        let (envelope_id, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "nothing is admitted while the sender's row is owed"
+        );
+
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+        let finalize = spawn_finalize_next_runtime(&member);
+        let mut framed = FramedRead::new(
+            &mut stream,
+            TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
+            Ok(Some(Ok(frame))) => frame.envelope,
+            other => panic!("expected ack frame once the row landed, got {other:?}"),
+        };
+        match ack.kind {
+            MessageKind::Ack { in_reply_to } => assert_eq!(in_reply_to, envelope_id),
+            _ => panic!("expected Ack"),
+        }
+        assert_eq!(ack.from, member.keypair.public_key());
+        assert!(ack.verify());
+        let candidate = finalize.await.expect("finalizer task");
+        assert_eq!(candidate.interaction.id.0, envelope_id);
+        wait_for_kept(&mut kept, 0).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "the envelope was taken exactly once"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// A message with `marks` that arrives at the host's one listener while
+    /// its sender's row is owed, and is admitted once the row lands: the
+    /// queue entry holds the marks the sender signed, and the
+    /// acknowledgement names `named` as taken, as for a marked message that
+    /// is answered at once.
+    #[cfg(feature = "workspace-tests")]
+    async fn a_kept_marked_message_is_taken_with(
+        marks: meerkat_core::comms::PeerMessageMarks,
+        named: Vec<meerkat_core::comms::PeerMessageMember>,
+    ) {
+        use crate::signed_extras::SignedKindExtras;
+
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let marked = SignedKindExtras::marks(marks.clone())
+            .frame(
+                Envelope {
+                    id: Uuid::new_v4(),
+                    from: sender.public_key(),
+                    to: member.keypair.public_key(),
+                    kind: test_message(),
+                    sig: Signature::new([0u8; 64]),
+                },
+                Some(&sender),
+            )
+            .expect("the marks ride a peer message");
+        let envelope_id = marked.envelope.id;
+        let mut frame = u32::try_from(marked.raw.len())
+            .expect("frame length fits")
+            .to_be_bytes()
+            .to_vec();
+        frame.extend_from_slice(&marked.raw);
+
+        let mut kept = registry.parked_connections();
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "nothing is admitted while the sender's row is owed"
+        );
+
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+        let inbox = Arc::clone(&member.inbox);
+        let finalizer = Arc::clone(&member.runtime_finalizer);
+        let claim = tokio::spawn(async move {
+            let claimed = loop {
+                if let Some(claimed) = inbox.try_claim_one_classified() {
+                    break claimed;
+                }
+                tokio::task::yield_now().await;
+            };
+            let entry_marks = claimed.entry.message_marks.clone();
+            let claim = crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+            let candidate = finalizer
+                .finalize(claim)
+                .await
+                .expect("real test MeerkatMachine must durably finalize the exact host claim");
+            (entry_marks, candidate)
+        });
+        let mut framed = FramedRead::new(
+            &mut stream,
+            TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            other => panic!("expected ack frame once the row landed, got {other:?}"),
+        };
+        assert!(
+            matches!(ack.envelope.kind, MessageKind::Ack { in_reply_to } if in_reply_to == envelope_id),
+            "{:?}",
+            ack.envelope.kind
+        );
+        assert_eq!(ack.envelope.from, member.keypair.public_key());
+        assert!(
+            ack.verify_signature(),
+            "the naming acknowledgement is signed"
+        );
+        assert_eq!(SignedKindExtras::of_received(&ack).took, Some(named));
+        let (entry_marks, candidate) = claim.await.expect("claim task");
+        assert_eq!(
+            entry_marks, marks,
+            "the admission that follows the landed row carries the marks"
+        );
+        assert_eq!(candidate.interaction.id.0, envelope_id);
+        wait_for_kept(&mut kept, 0).await;
+
+        handle.shutdown().await;
+    }
+
+    /// A kept message carries its delivery marks into the admission that
+    /// follows the landed row: a brief and the fact that an attachment was
+    /// too large.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks() {
+        use meerkat_core::comms::{
+            PeerAttachment, PeerBrief, PeerBriefTopic, PeerMessageMarks, PeerMessageMember,
+        };
+
+        a_kept_marked_message_is_taken_with(
+            PeerMessageMarks::default()
+                .with_brief(PeerBrief::new(
+                    PeerBriefTopic::parse("status").expect("a topic"),
+                ))
+                .with_attachments(vec![PeerAttachment::too_large(
+                    Some("report.pdf".to_string()),
+                    "application/pdf",
+                    7_000_000,
+                    1_048_576,
+                )]),
+            vec![PeerMessageMember::Brief, PeerMessageMember::Attachments],
+        )
+        .await;
+    }
+
+    /// A reference to a blob of the sender's store crosses the host's one
+    /// listener as any mark does: the member's queue entry holds the
+    /// reference with its name, media type, size and blob id, and the
+    /// acknowledgement names the attachments as taken.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_reference_to_a_senders_blob_is_taken_through_the_hosts_listener() {
+        use meerkat_core::comms::{PeerAttachment, PeerMessageMarks, PeerMessageMember};
+
+        a_kept_marked_message_is_taken_with(
+            PeerMessageMarks::default().with_attachments(vec![PeerAttachment::blob(
+                Some("report.pdf".to_string()),
+                "application/pdf",
+                5,
+                meerkat_core::BlobId::from("sha256:host-listener-document".to_string()),
+            )]),
+            vec![PeerMessageMember::Attachments],
+        )
+        .await;
+    }
+
+    /// The span, not the key, decides. Inside it an envelope for a key no
+    /// identity has is kept exactly like one for an identity that does not
+    /// trust its sender; one span end releases both, and both close with the
+    /// bytes an absent key and an untrusted sender get at once outside it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn inside_the_span_an_absent_key_is_kept_and_closed_like_an_untrusted_sender() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let absent_key = Keypair::generate().public_key();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let mut kept = registry.parked_connections();
+        let (_, to_absent) = signed_message_frame(&sender, absent_key);
+        let (_, to_untrusting) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut absent_inside = connect_and_write(handle.local_addr(), &to_absent).await;
+        let mut untrusting_inside = connect_and_write(handle.local_addr(), &to_untrusting).await;
+        wait_for_kept(&mut kept, 2).await;
+        assert!(
+            registry.rows_owed(),
+            "both are kept under the one open span"
+        );
+
+        registry.end_rows_owed_span_for_test();
+        let absent_inside_bytes = bytes_until_close(&mut absent_inside).await;
+        let untrusting_inside_bytes = bytes_until_close(&mut untrusting_inside).await;
+        wait_for_kept(&mut kept, 0).await;
+        assert!(!registry.rows_owed());
+
+        // Outside the span: the same two envelopes, refused at once. The
+        // kept count never moves again.
+        kept.borrow_and_update();
+        let (_, to_absent) = signed_message_frame(&sender, absent_key);
+        let (_, to_untrusting) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut absent_outside = connect_and_write(handle.local_addr(), &to_absent).await;
+        let absent_outside_bytes = bytes_until_close(&mut absent_outside).await;
+        let mut untrusting_outside = connect_and_write(handle.local_addr(), &to_untrusting).await;
+        let untrusting_outside_bytes = bytes_until_close(&mut untrusting_outside).await;
+        assert!(
+            !kept.has_changed().expect("the registry outlives the row"),
+            "outside a span no connection is kept"
+        );
+
+        assert_eq!(absent_outside_bytes, Vec::<u8>::new());
+        assert_eq!(absent_inside_bytes, absent_outside_bytes);
+        assert_eq!(untrusting_inside_bytes, absent_outside_bytes);
+        assert_eq!(untrusting_outside_bytes, absent_outside_bytes);
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "nothing from the untrusted sender was admitted"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// A sender the addressed identity already trusts is never kept, span or
+    /// no span: it is acknowledged at once.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn inside_the_span_a_trusted_sender_is_answered_at_once() {
+        let sender = Keypair::generate();
+        let member = member_trusting(&sender.public_key(), true);
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+        assert!(registry.rows_owed());
+
+        let mut kept = registry.parked_connections();
+        kept.borrow_and_update();
+        let (envelope_id, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let finalize = spawn_finalize_next_runtime(&member);
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        let mut framed = FramedRead::new(
+            &mut stream,
+            TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
+            Ok(Some(Ok(frame))) => frame.envelope,
+            other => panic!("expected ack frame, got {other:?}"),
+        };
+        assert!(matches!(ack.kind, MessageKind::Ack { in_reply_to } if in_reply_to == envelope_id));
+        finalize.await.expect("finalizer task");
+        assert!(
+            !kept.has_changed().expect("the registry outlives the row"),
+            "a trusted sender's connection is never kept"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// A sender that hangs up while its envelope is kept has read that its
+    /// message was not acknowledged. Here the sender hangs up and its row
+    /// lands at once, on a current-thread runtime: the host finds the close
+    /// at its look before the second admission, and the envelope is not
+    /// taken. On a runtime with several workers a close that reaches the
+    /// host just as the row lands can go unseen (the row below says when):
+    /// the envelope is then taken, and a sender that sends the message again
+    /// delivers it a second time.
+    /// The contrast, a sender that stays, is
+    /// `an_envelope_kept_while_its_row_is_owed_is_taken_once_the_row_lands`.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let mut kept = registry.parked_connections();
+        let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+
+        // A runtime that takes an envelope the moment the inbox admits it.
+        let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let taker = {
+            let inbox = Arc::clone(&member.inbox);
+            let finalizer = Arc::clone(&member.runtime_finalizer);
+            let taken = Arc::clone(&taken);
+            tokio::spawn(async move {
+                let claimed = loop {
+                    if let Some(claimed) = inbox.try_claim_one_classified() {
+                        break claimed;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                taken.store(true, Ordering::Release);
+                let claim = crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+                let _ = finalizer.finalize(claim).await;
+            })
+        };
+
+        // The sender hangs up, and only then its row lands.
+        drop(stream);
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+        wait_for_kept(&mut kept, 0).await;
+        assert!(
+            !taken.load(Ordering::Acquire),
+            "the envelope of a sender that had hung up was taken"
+        );
+        assert!(member.inbox.test_classified_entries_snapshot().is_empty());
+
+        taker.abort();
+        handle.shutdown().await;
+    }
+
+    /// The same rule on the kind of runtime a host daemon runs: several
+    /// worker threads, the I/O driver turned by whichever of them is idle.
+    /// The sender's hang up and the landing of its row follow each other
+    /// with nothing in between, for a fixed number of rounds, and in no
+    /// round is the envelope taken. The judge is the count of rounds in
+    /// which the inbox admitted the envelope; no pause decides anything.
+    ///
+    /// How hard this row bites, measured once: on this runtime the close is
+    /// usually reported before the landing wakes the connection, so only a
+    /// few rounds in a thousand reach the look that precedes the second
+    /// admission. With that look removed, 6 of 3,300 rounds took the
+    /// envelope (3 of 11 runs red); with the look kept and the yield before
+    /// it removed, 36 of 6,000 (14 of 20 runs red); as written, none of
+    /// 18,600. The two faulty forms were measured under different load and
+    /// their shares are not compared with each other: each shows that its
+    /// fault is seen, not how much the yield adds. One green run says
+    /// little; this row guards over many runs, and the row that is red
+    /// every time without the look is the current-thread one above.
+    ///
+    /// What no count here excludes: the look reads the readiness the I/O
+    /// driver has reported. When another worker thread is inside the
+    /// driver's turn at that instant, a close that has already arrived can
+    /// still be unreported, and the envelope is taken. That interleaving
+    /// did not show in any round, and a test cannot force it without a
+    /// pause.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime() {
+        const ROUNDS: usize = 300;
+
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        let mut kept = registry.parked_connections();
+        let mut taken_in_rounds = Vec::new();
+
+        for round in 0..ROUNDS {
+            let sender = Keypair::generate();
+            let member = member_trusting_somebody_else();
+            register_member_owing_rows(&registry, &owner, &member);
+            let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+            let stream = connect_and_write(handle.local_addr(), &frame).await;
+            wait_for_kept(&mut kept, 1).await;
+
+            // The sender hangs up, and only then its row lands.
+            drop(stream);
+            trust_sender(&member, &sender.public_key());
+            registry.trust_rows_changed();
+
+            // A round ends in one of two facts: the inbox holds the envelope
+            // (taken; the acceptor then waits for a runtime), or the
+            // connection is no longer kept and the inbox is empty (refused).
+            let taken = tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    if !member.inbox.test_classified_entries_snapshot().is_empty() {
+                        break true;
+                    }
+                    if *kept.borrow_and_update() == 0 {
+                        break !member.inbox.test_classified_entries_snapshot().is_empty();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("every round ends taken or refused");
+            if taken {
+                taken_in_rounds.push(round);
+                // Let the acceptor finish the admission it began.
+                if let Some(claimed) = member.inbox.try_claim_one_classified() {
+                    let claim =
+                        crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+                    let _ = member.runtime_finalizer.finalize(claim).await;
+                }
+            }
+            wait_for_kept(&mut kept, 0).await;
+        }
+
+        assert!(
+            taken_in_rounds.is_empty(),
+            "the envelope of a sender that had hung up was taken in {} of {ROUNDS} rounds: {taken_in_rounds:?}",
+            taken_in_rounds.len()
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// Only a refusal that judged nothing but the address and the sender's
+    /// trust row is followed by a second admission. An envelope refused for
+    /// another reason (here: the member's inbox was full) is kept like any
+    /// refusal while its sender is not trusted, and is refused as first
+    /// judged once the sender is: it is never admitted again, although the
+    /// inbox has a place by then.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_refusal_that_is_not_about_trust_is_never_followed_by_a_second_admission() {
+        let sender = Keypair::generate();
+        let first_sender = Keypair::generate();
+        let member = member_trusting_with_inbox_places(&first_sender.public_key(), true, Some(1));
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+        let mut kept = registry.parked_connections();
+
+        // The inbox's one place is taken by a trusted sender's envelope that
+        // no runtime has consumed yet.
+        let (first_id, first_frame) =
+            signed_message_frame(&first_sender, member.keypair.public_key());
+        let _first_stream = connect_and_write(handle.local_addr(), &first_frame).await;
+        tokio::time::timeout(Duration::from_mins(1), async {
+            while member.inbox.test_classified_entries_snapshot().len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the trusted sender's envelope is queued");
+
+        // The untrusted sender's envelope is refused for the full inbox, and
+        // kept, because its sender is not trusted and the span is open.
+        let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+
+        // The place frees, then the sender's row lands.
+        let candidate = spawn_finalize_next_runtime(&member)
+            .await
+            .expect("finalizer task");
+        assert_eq!(candidate.interaction.id.0, first_id);
+        assert!(member.inbox.test_classified_entries_snapshot().is_empty());
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+
+        // Refused as first judged, at once: a trusted sender is never kept.
+        assert_eq!(bytes_until_close(&mut stream).await, Vec::<u8>::new());
+        wait_for_kept(&mut kept, 0).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "the envelope refused for a full inbox was admitted a second time"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// Kept connections are bounded by the acceptor's existing connection
+    /// cap: each holds its accept permit, so one connection over the cap is
+    /// dropped at the accept loop exactly as before, with nothing read.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn kept_connections_count_against_the_connection_cap() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(1))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let mut kept = registry.parked_connections();
+        let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut held = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+
+        let mut over_the_cap = TcpStream::connect(handle.local_addr())
+            .await
+            .expect("connect over the cap");
+        assert_eq!(
+            bytes_until_close(&mut over_the_cap).await,
+            Vec::<u8>::new(),
+            "the connection over the cap is dropped without data"
+        );
+        assert_eq!(handle.overflow_dropped(), 1);
+        assert_eq!(
+            *kept.borrow(),
+            1,
+            "the kept connection is still the only one"
+        );
+
+        registry.end_rows_owed_span_for_test();
+        assert_eq!(bytes_until_close(&mut held).await, Vec::<u8>::new());
+
+        handle.shutdown().await;
+    }
+
+    /// The span ends by itself one connection deadline after it was opened,
+    /// and a connection kept until then closes with nothing written.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn the_span_ends_at_the_connection_deadline_and_closes_what_it_kept() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let bounds = HostAcceptorBounds {
+            max_connections: 8,
+            read_deadline: Duration::from_secs(3),
+            pairing_rate: PairingRateLimit::default(),
+        };
+        let handle = spawn_loopback_acceptor(registry.clone(), None, bounds).await;
+        let mut kept = registry.parked_connections();
+        kept.borrow_and_update();
+        let (_, frame) = signed_message_frame(&sender, Keypair::generate().public_key());
+
+        // The span opens before the connection is accepted, so the span's
+        // end comes before the connection's own deadline.
+        register_member_owing_rows(&registry, &owner, &member);
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        assert_eq!(bytes_until_close(&mut stream).await, Vec::<u8>::new());
+        assert!(
+            kept.has_changed().expect("the registry outlives the row"),
+            "the connection was kept before the span ended"
+        );
+        wait_for_kept(&mut kept, 0).await;
+        assert!(!registry.rows_owed(), "the span ended by its own bound");
+
+        handle.shutdown().await;
+    }
+
+    /// Registering the inbox a key already resolves to opens no span (that
+    /// runtime kept its rows); a new inbox for the key does.
+    #[test]
+    fn registering_the_same_runtime_again_opens_no_span() {
+        let (registry, owner) = registry_with_owner();
+        let keypair = Arc::new(Keypair::generate());
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        assert!(!registry.rows_owed());
+        registry
+            .register_identity_owing_rows(
+                &owner,
+                keypair.public_key(),
+                Arc::clone(&keypair),
+                inbox_sender.clone(),
+            )
+            .expect("first registration");
+        assert!(registry.rows_owed());
+        registry.end_rows_owed_span_for_test();
+
+        registry
+            .register_identity_owing_rows(
+                &owner,
+                keypair.public_key(),
+                Arc::clone(&keypair),
+                inbox_sender.clone(),
+            )
+            .expect("same runtime again");
+        assert!(!registry.rows_owed(), "the same inbox owes no rows");
+        let resolved = registry
+            .resolve(&keypair.public_key())
+            .expect("the key still resolves");
+        assert!(resolved.1.same_inbox(&inbox_sender));
+
+        let (_next_inbox, next_sender) = Inbox::new_transport_only();
+        registry
+            .register_identity_owing_rows(
+                &owner,
+                keypair.public_key(),
+                Arc::clone(&keypair),
+                next_sender.clone(),
+            )
+            .expect("a rebuilt runtime under the same key");
+        assert!(registry.rows_owed(), "a new inbox owes its rows");
+        let resolved = registry
+            .resolve(&keypair.public_key())
+            .expect("the key resolves to the new inbox");
+        assert!(resolved.1.same_inbox(&next_sender));
+    }
+
+    /// Replacing a registered key never leaves a moment in which the key
+    /// resolves to nothing: a reader that resolves without pause while the
+    /// entry is replaced many times always finds an identity.
+    ///
+    /// This row is a search, not a proof. A replacement made in two steps
+    /// (remove, then register) fails it only when a read falls between the
+    /// two, which is by chance: tried once with that form, the reader found
+    /// the key unresolved 868 times in 151407 reads. The one lock section of
+    /// `register_identity_owing_rows` is what holds; the row would notice
+    /// its loss with that likelihood, not with certainty.
+    #[test]
+    fn replacing_a_registered_identity_never_leaves_the_key_unresolved() {
+        let (registry, owner) = registry_with_owner();
+        let keypair = Arc::new(Keypair::generate());
+        let pubkey = keypair.public_key();
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        registry
+            .register_identity_owing_rows(&owner, pubkey, Arc::clone(&keypair), inbox_sender)
+            .expect("first registration");
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader = {
+            let registry = Arc::clone(&registry);
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            std::thread::spawn(move || {
+                let mut unresolved = 0_u64;
+                while !stop.load(Ordering::Acquire) {
+                    if registry.resolve(&pubkey).is_none() {
+                        unresolved += 1;
+                    }
+                    reads.fetch_add(1, Ordering::Release);
+                }
+                unresolved
+            })
+        };
+        // The replacements start only once the reader is reading, and the
+        // reader stops only after the last of them.
+        while reads.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        for _ in 0..200_000 {
+            let (_inbox, replacement) = Inbox::new_transport_only();
+            registry
+                .register_identity_owing_rows(&owner, pubkey, Arc::clone(&keypair), replacement)
+                .expect("replacement");
+        }
+        stop.store(true, Ordering::Release);
+        let unresolved = reader.join().expect("reader thread");
+        let reads = reads.load(Ordering::Acquire);
+        assert_eq!(
+            unresolved, 0,
+            "the key resolved to nothing {unresolved} times in {reads} reads"
+        );
     }
 
     // ---- pre-auth bounds (§21.2) ----

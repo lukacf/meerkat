@@ -1272,9 +1272,20 @@ export type MobStopMemberRunResult = DeepReadonly<Generated.MobStopMemberRunResu
 export type StopRunResult = DeepReadonly<Generated.StopRunResult>;
 export type CompactSessionResult = DeepReadonly<Generated.CompactSessionResult>;
 export type MobCompactMemberResult = DeepReadonly<Generated.MobCompactMemberResult>;
+export type MobMemberInboxResult = DeepReadonly<Generated.MobMemberInboxResult>;
+export type WireMemberInboxSender = DeepReadonly<Generated.WireMemberInboxSender>;
+export type WireMemberInboxQueuedRow = DeepReadonly<Generated.WireMemberInboxQueuedRow>;
+export type WireMemberInboxInputRow = DeepReadonly<Generated.WireMemberInboxInputRow>;
+export type WireMemberInboxDeliveredRow = DeepReadonly<Generated.WireMemberInboxDeliveredRow>;
+export type WireMemberInboxSenderCounts = DeepReadonly<Generated.WireMemberInboxSenderCounts>;
+export type WireMemberInboxQueuedPart = DeepReadonly<Generated.WireMemberInboxQueuedPart>;
+export type WireMemberInboxInputsPart = DeepReadonly<Generated.WireMemberInboxInputsPart>;
+export type WireMemberInboxDeliveredPart = DeepReadonly<Generated.WireMemberInboxDeliveredPart>;
+export type WireMemberInboxCountPart = DeepReadonly<Generated.WireMemberInboxCountPart>;
 export type WireCompactionRequestOutcome = Generated.WireCompactionRequestOutcome;
 export type RecallInputResult = DeepReadonly<Generated.RecallInputResult>;
 export type WireQueuedInputRecall = DeepReadonly<Generated.WireQueuedInputRecall>;
+export type WireNoActionRecord = DeepReadonly<Generated.WireNoActionRecord>;
 export type WireRunStopReceipt = DeepReadonly<Generated.WireRunStopReceipt>;
 export type WireRunStopContributor = DeepReadonly<Generated.WireRunStopContributor>;
 export type LiveOpenTransport = Generated.LiveOpenTransport;
@@ -1512,7 +1523,9 @@ export type {
   WorkGraphEvent,
   WorkGraphEventFilter,
   WorkGraphEventKind,
+  WorkGraphEventRecord,
   WorkGraphEventsResponse,
+  WorkGraphFeedPage,
   WorkGraphIdParams,
   WorkGraphItemsResponse,
   WorkGraphSnapshot,
@@ -1539,6 +1552,7 @@ export type {
   WorkItemExternalRef,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WorkOwnerKey,
   WorkOwnerKind,
 } from "./generated/types.js";
@@ -1549,10 +1563,13 @@ export {
   parseWorkAttentionBinding,
   parseWorkEdge,
   parseWorkGraphEvent,
+  parseWorkGraphEventRecord,
   parseWorkGraphEventsResponse,
+  parseWorkGraphFeedPage,
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./generated/types.js";
 
 export interface WorkGraphItemLookupOptions {

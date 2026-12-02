@@ -35,7 +35,8 @@ supplying filter fields.
 | `claim` | `WorkClaim?` | Active claim owner and optional lease |
 | `machine_state` | object | Generated WorkGraph lifecycle machine state |
 | `revision` | `u64` | CAS revision for write tools |
-| `due_at` | RFC3339 timestamp? | Due time |
+| `due_at` | RFC3339 timestamp? | Activation gate: a future value prevents readiness and claiming |
+| `finish_by` | RFC3339 timestamp? | Informational completion target; omitted when absent |
 | `not_before` | RFC3339 timestamp? | Earliest eligibility time |
 | `snoozed_until` | RFC3339 timestamp? | Snooze gate |
 | `created_at` | RFC3339 timestamp | Creation time |
@@ -43,6 +44,148 @@ supplying filter fields.
 | `terminal_at` | RFC3339 timestamp? | Terminal time |
 | `external_refs` | `ExternalWorkRef[]` | Typed pointers to external objects |
 | `evidence_refs` | `WorkEvidenceRef[]` | Typed evidence pointers |
+
+### Activation And Completion Targets
+
+`due_at`, `not_before`, and `snoozed_until` are activation gates. An item
+cannot become ready or be claimed while any of these timestamps is in the
+future. Passing the gates still requires the machine's other readiness
+conditions, including status, claims, dependencies, and child joins. Ready
+items are ordered by priority, creation time, and id.
+
+`finish_by` records when the work is intended to finish. It gates no
+readiness, claim, order, wake or close; a keyed create's identity covers it,
+as the last paragraph of this section describes. It changes no attention
+authority. An otherwise ready
+item with only a future `finish_by` remains ready. Passing that target does
+not create an overdue fact or close the item. Use Schedule when an agent
+needs a timed wakeup.
+
+Create requests and returned items use an ordinary optional RFC3339 timestamp
+for `finish_by`; returned items omit the field when it is absent. Updates
+use explicit tagged set and clear operations for this field. Omitting
+`finish_by` or supplying `null` in an update keeps the existing value. An
+admitted update advances the revision and emits the existing `updated` event,
+including when it sets the same value or clears an already absent target.
+The revision change makes any older attention projection stale; the attention
+authority and readiness rules stay the same. Malformed update values are refused
+before a write. An item in a terminal status (`completed`, `cancelled`,
+`failed`) takes no update, so its target cannot be set or cleared there.
+
+| `finish_by` in a `workgraph_update` request | Effect |
+|------------------------------------------|--------|
+| Omitted, or `null` | Keep the current target |
+| `{"op":"set","value":"2026-12-04T17:00:00Z"}` | Set the target to that timestamp |
+| `{"op":"clear"}` | Remove the target |
+
+The three activation timestamps cannot be cleared today. Omitting one or
+passing `null` in an update keeps its value; supplying a timestamp replaces
+it. The clear operation applies only to `finish_by`.
+
+The new field requires no store migration or ledger-version change because
+it is item data rather than a lifecycle fact. A 0.9.19 build reads the item and reads
+past `finish_by`, but when it rewrites the item, or rebuilds the item rows from
+the events, it writes the item without the field. A rollback to 0.9.19 therefore
+does not preserve this target through that build's writes. An older server can ignore the new field and
+still report success, so a caller that needs the target compares the returned
+`finish_by` with what it asked for.
+
+Meta SDK create, goal-create, and explicit set/clear helpers compare only the returned `finish_by` with the requested target and raise `ContractMismatchError` if it is not confirmed, without retrying; the mutation may already have committed.
+
+Keyed create includes the encoded `finish_by` in its request identity. Repeating
+the same key and value replays the existing item; changing, adding, or removing
+the value conflicts without a write. A request without this value keeps its
+prior encoding. If an older server ignored the field and admitted the key
+without it, replaying the same field-bearing request to a newer server conflicts.
+The reverse also conflicts after rollback. Pin the server version when replaying
+such keyed requests across an upgrade or rollback.
+
+#### What a caller that asks for a target gets back
+
+The answer of the one call says which of three things happened. Nothing has to
+be sent again to find out.
+
+| Result | The answer | Afterwards |
+|--------|------------|------------|
+| Committed with the target | The item, with `finish_by` | A read by its id shows the target |
+| Refused before any write | An error: the store keeps no targets (`capability_unavailable` from a tool, the unsupported-backend refusal in Rust) | No item exists; a list read shows none |
+| Committed without the target, by a host of 0.9.19 or earlier | The item, by id and revision, without `finish_by` | A read by its id shows the item without a target |
+
+An agent's own tool call answers a receipt in place of the item (see
+[Mutation receipts](#mutation-receipts)). There "the item, with `finish_by`"
+is the receipt with `changed.finish_by`. A host of 0.9.19 or earlier answers
+no receipt: its answer is the item, without the target.
+
+An item is never created with its target refused. The memory and SQLite
+stores commit the item, its target and its event in one write, so no reader
+sees a created item without its target. A store of the host's own that keeps
+no targets refuses a create, a keyed create, a goal create and an update that
+carry one, and takes the same calls without one as before.
+
+A read answers an item and its targets from one store read. `get`, `list`,
+`ready`, `snapshot` and a goal's status take both under one lock on the memory
+store and from the same rows of one transaction on the SQLite store, so a read
+never shows an item beside the target of another revision, and never shows a
+created or updated item without the target that write gave it.
+
+The answer of a write that is no create and no update (a claim, a release, a
+block, a close, added evidence, a policy escalation, a goal's close request or
+confirmation) is the item as that write left it, with its target read after
+the write. A set or a clear that lands between the two is the target that
+answer shows. A create and an update that name a target answer the target
+they wrote. An update that names no target, made through the service's
+`update_with_targets`, answers from its own write as well: the item with the
+target it keeps. Nothing is read after such a write, so its answer never
+fails for a later read.
+
+#### Rust
+
+`finish_by` is not a member of `WorkItem` or of the released request types,
+which are as they were in 0.9.19. It is carried beside them:
+
+| Type | Holds |
+|------|-------|
+| `WorkItemTargets` | The targets of an item (`finish_by`) |
+| `WorkItemTargetsUpdate`, `WorkFinishByUpdate` | What an update does to them: keep, set, clear |
+| `WorkItemView`, `WorkGoalView` | An item with its targets, serialized as one object |
+| `CreateWorkItemWithTargets`, `UpdateWorkItemWithTargets`, `GoalCreateWithTargets`, `PublicGoalCreateWithTargets` | A released request with the targets beside it, read from the same arguments |
+| `WorkGraphItemViewsResponse`, `WorkGraphSnapshotView` | A page and a snapshot of views |
+
+All are non-exhaustive and built by their constructors
+(`WorkItemTargets::none()`, `WorkItemTargets::with_finish_by(..)`,
+`WorkItemTargetsUpdate::keep()`, `WorkItemView::new(..)`).
+
+`WorkGraphService::create_with_targets`, `create_idempotent_with_targets`,
+`create_goal_with_targets` and `update_with_targets` take the released request
+and the targets. `get_view`, `list_page_views`, `ready_page_views`,
+`snapshot_views` and `goal_status_view` answer items with their targets from
+one store read. `item_view`, `item_views`, `goal_view` and `item_targets`
+take items the caller already holds and read the targets they have now.
+`create`, `create_idempotent`, `create_goal` and `update` are unchanged: no
+target on create, and the target an item has is kept on update.
+
+A `WorkGraphStore` keeps targets by overriding the trait's provided methods
+(`keeps_item_targets`, `read_item_targets`, `insert_item_with_targets`,
+`insert_item_admitted_with_targets`, `insert_goal_with_targets`,
+`update_item_with_targets_cas`). A store that does not reads no target and
+refuses one. To answer an item and its targets from one read, a store that
+keeps them also overrides `get_item_with_targets`, `list_items_with_targets`,
+`read_namespace_graph_with_targets` and `read_namespace_snapshot_with_targets`.
+Their defaults run the released read and then `read_item_targets`: such a
+store answers an item written between the two with the target it has at the
+second.
+
+#### SDKs
+
+In Core's Python and TypeScript SDKs `WorkItem` is the released type, and the
+clients' WorkGraph readers answer it as before, without the target.
+`WorkItemView` is generated beside it with its reader
+(`WorkItemView.from_wire`, `parseWorkItemView`) for code that reads an item's
+JSON itself: it holds every member of `WorkItem` and `finish_by`. A client of
+an earlier release reads an answer that carries the target and ignores it.
+
+The Meta SDKs carry the target on their own `WorkGraphItem` (`finish_by`,
+`finishBy`) and take it on create, goal create and update.
 
 ## Statuses
 
@@ -224,6 +367,149 @@ Delegated authority is one of `add_evidence`, `close_own_review_item`,
 carries bounded item/parent context and its exact binding and item revisions.
 Reassignment and policy escalation require that current projection.
 
+On a host that opted in to attention turn starts, a member's own write of an
+item it pursues owes that member no turn. The store takes a binding as the
+writer's own by its target: a lowered owner that is the writer's key, or a
+session the host says is the writer's (the session the call was made in, or
+one the host's session resolver answers with the writer's key). An embedder
+that binds a member by a session the host cannot tie to that member gets one
+attention turn for each of that member's own writes: bind the member by its
+key, or install the resolver (`WorkGraphService::with_attention_realm_resolver`).
+
+Holders of live (active or paused) bindings of one item that have a ledger
+record owe each other a turn for every named write. The store keeps, for
+each record, the depth of its standing start in a chain of such turns and
+the depth its owed turn would start at. The latest marked write of the
+item decides the second: one more than the writing turn's depth for a
+holder's write made while its own start stands, 1 for a holder's write
+made outside any turn, 0 for a write by a named writer that holds no live
+binding of the item and for a write that names nobody. A start past the
+limit is not made: the turn stays owed and the caller is told the depth
+and the limit. The limit is four links in this version; it is a limit of
+the implementation and may change. A start that is withdrawn, or whose run
+staged nothing, gives its depth back to the turn that is owed again; a
+reconciliation leaves nothing owed by a chain. A member bound by a session
+the host cannot tie to it writes as a named writer that holds no binding,
+so no chain is counted through it. A write made while a binding is paused
+never raises the depth its record owes: a paused binding takes part in no
+chain, its turn after a resume starts at most at the depth it owed before the
+pause, and each pass of a chain through it needs that resume, an act from
+outside the chain.
+
+On a host that opted in to attention turn starts, an item write that
+carries a mark for the ledger can answer two errors of its own.
+`AttentionMarkNotMade` (tool code
+`attention_mark_not_made`): the write was valid and was not made; nothing
+was committed and the call may be made again. `CommitNotKnown` (tool code
+`commit_not_known`): the commit call failed and whether the write was
+committed is not known. It is not safe to retry: read the item first, and
+make the write again only if the item shows it was not made.
+
+### Attention Weighing Read
+
+The goal status read on the wire (`workgraph/goal/status`,
+`POST /workgraph/goal/status`) also answers four attention members. In Rust
+they are answered by `WorkGraphService::goal_attention_status`, as a
+`GoalAttentionStatus`; `WorkGraphService::goal_status` and its
+`GoalStatusResult` answer the item and the binding, as before. The
+read has the goal status read's authorization and no other, writes nothing,
+creates no ledger and never fails the goal status.
+
+`attention_turn_starts` is the lifecycle machine's answer to the host's
+switch for the binding: `opted_out` while the host has not opted in to
+starting attention turns (nothing starts, whatever the record says),
+`opted_in`, `not_active` (the binding is not active, which the machine
+answers before the switch) or `unanswered`. It is answered whether or not
+the store has a ledger. The read hands the lifecycle machine the opt-in the
+host put on its service (`WorkGraphService::with_attention_ledger_host`); a
+service whose host put nothing there answers as a host that has not opted
+in.
+
+`attention_weighing` is what the attention weighing ledger holds for the
+binding. The ledger is a record per binding of whether an attention turn is
+owed and what was started. The answer is tagged by `ledger`: `no_ledger`
+(the store has none), `unknown_ledger_version` (a ledger of a `version` this
+binary does not know), `earlier_ledger_version` (a ledger of an earlier
+`version`, which a host's start migrates), `unreadable_ledger`, `no_row` (the binding has no
+row), `unreadable_row`, `unanswered` (the store gave no answer) or `row`.
+Each is an answer of its own: none of
+them is an empty result or an error. A `row` carries the record's value
+(`baselined`, `never_weighed`, `started`, `weighed`, `unresolved`,
+`ended_incomplete`), the count
+of turn `starts`, the `item_revision` it was baselined, weighed or started
+at, `started_claimed_at_utc_ms` (the claim the latest start was made under),
+the `row_revision`, `evidence` (`carried`, `not_carried`, `not_judged`) and
+the lifecycle machine's `verdict` for the row at the read, asked with the
+host's switch on, and `reconciliations`: the receipts of the attributed acts
+that took this binding's record out of an attempt nobody could account for
+(which attempt, from which value, at which item revision, by whom and why).
+`started` says a
+start was attempted; whether the turn ran is not recorded.
+`ended_incomplete` says a started turn's run ended without completing after
+a model request was staged: what it did is not known and its request is
+never sent again. The row then also says what is known since:
+`incomplete_end_starts` (the marker of unknown effects, kept until an
+operator's act acknowledges that end), `marked_item_revision` (the
+revision of a write by another than the pursuer, `0` for none) and
+`marked_by` (who made that write, by name: a member's owner key or the
+host operator's principal). With no
+marked write the verdict is `ended_incomplete` and the goal waits, whether
+or not the item moved (`item.revision` against the row's `item_revision`);
+with one, a single turn is `owed`. This costs availability after a host is
+stopped or killed in the middle of a model request: the goal waits for a
+write by another or for an operator's reconciliation. An acknowledgment
+(`acknowledged_incomplete_end_starts` on a receipt) means seen by its
+principal, never that the effects are known or safe. In Rust,
+`WorkGraphService::attention_incomplete_ends` lists the records of the
+service's realm and namespace that still carry that marker, whatever their
+record says now, so an operator finds them without knowing a binding; no
+JSON-RPC or REST method carries the list. The
+[JSON-RPC reference](/api/rpc) lists every member under
+`workgraph/goal/status`.
+
+`attention_continuity` says whether a turn can start in the store at all:
+the ledger's epoch and its counts of committed starts and resolutions, what
+the host's continuity witness holds (`not_held`, or its own epoch and
+counts as stored; while it names nothing the counts read `0` and are not
+its stored counts), and the lifecycle machine's `verdict` over the two
+(`carried`, `not_carried`). While it is `not_carried` nothing starts in the
+store until a declared restore. `announcement_outstanding` is the witness's
+own word in the place of that verdict: it was told of a resolution it has
+not counted yet, so the answer is not settled. Read again: the store's next
+attention decision (the host's next start pass, or the next offered turn
+start) counts the resolution, and nothing needs a restore. A store with no ledger this
+binary reads answers `no_head`.
+
+`attention_start_pass` says where the host's newest start-time recovery
+pass stands for the binding, tagged by `pass`: `not_run` (with a `reason`:
+`no_pass_began` or `host_does_not_act`), `in_progress` (with the pass's
+`pass_id`; no decision), `complete` (with the `pass_id` and that pass's
+`decision` for this binding, tagged by `kind`: `opted_out`, `not_asked`,
+`handed_over`, `up_to_date` and the other answers of a turn start) or
+`unanswered` (the host reports no passes). A host that runs such passes
+installs an `AttentionStartPassSource` on its service
+(`WorkGraphService::with_attention_start_pass_source`).
+
+A host that has not opted in, whose store has no weighing ledger and that
+reports no pass is answered `"attention_turn_starts": "opted_out"` beside
+`"attention_weighing": {"ledger": "no_ledger"}`,
+`"attention_continuity": {"continuity": "no_head"}` and
+`"attention_start_pass": {"pass": "unanswered"}`: each of the four is
+present, and none is a number or an empty value.
+
+What a host answers: no host puts an opt-in or a source of start-time
+passes on its service yet, and a mob's own copy of the host's service (the
+one a mob member's goals are read through) carries neither. So
+`attention_turn_starts` is `opted_out` (or `not_active`) and
+`attention_start_pass` is `unanswered` on every surface. A Rust host that
+puts both on a service reads them through
+`WorkGraphService::goal_attention_status` of that service. No wire
+method reads a mob realm's work graph: no Core host wire method does, so on
+a Core host `workgraph/goal/status` and `POST /workgraph/goal/status` answer
+for the host realm's goals only, and Meta's mob-addressed
+`meta/workgraph/goal/status` answers the goal status without the four
+attention members.
+
 ## Flow Execution Bindings
 
 `WorkExecutionBinding` durably associates one item with one exact Mob Flow
@@ -298,7 +584,7 @@ launched under an older binding digest.
 | Tool | Purpose |
 |------|---------|
 | `workgraph_create` | Create a work item |
-| `workgraph_get` | Read one item in full, or opt into recent evidence with `evidence_limit` (1 through 20) and continue with `evidence_cursor` |
+| `workgraph_get` | Read one item in full, or opt into a page of its evidence with `evidence_limit` (1 through 20), newest first or with `evidence_order: "oldest_first"` from the first reference on, and continue with `evidence_cursor`; `include_links: true` adds the item's links (for a parent, its checklist) |
 | `workgraph_list` | List items |
 | `workgraph_ready` | List machine-derived ready items |
 | `workgraph_snapshot` | Read items, edges, ready ids, scope, timestamp, and event high-water mark |
@@ -328,6 +614,43 @@ with an explicit `evidence_limit` to continue; a final page has a null cursor.
 Only returned entry count is bounded, not text, bytes, tokens, storage reads or
 encoding; the full stored item is still loaded.
 
+`evidence_order` chooses where the pages begin. `newest_first` is the default
+and the order described above. `oldest_first` pages from the first reference
+the item was given toward the newest: `order` is `append_position_asc`,
+`entries` rise by `position`, and `truncated` means newer positions remain.
+Pass the same `evidence_order` with a cursor: a cursor continues the order it
+was made in, and a cursor of the other order is refused as invalid arguments.
+`evidence_order` without `evidence_limit` is refused; it orders a page.
+
+`include_links: true` adds the item's links to the answer: every edge that
+starts or ends at the item, as `links`. Each link carries the edge's `kind`,
+its `direction` from the item (`outgoing` when the item is the edge's
+`from_id`, `incoming` when it is its `to_id`) and the item at the other end in
+short: `id`, `title` (its first 120 characters), `status`, `owner` (key and
+display name, absent when nobody holds it), `due_at` when set,
+`evidence_count` (withdrawn references included) and `ready`, whether
+`workgraph_ready` would list that item now. `links_total` counts the item's
+links; at most 100 are answered, and `links_truncated: true` says more exist.
+A closed item answers its links the same way, and the option combines with
+the evidence options. The read asks the store for the item's edges and reads
+the linked items by their ids: it reads no list of the namespace's items and
+none of its history. In the SQLite store the edges are found in one pass over
+the namespace's edge rows by their two id columns.
+
+A session confined to one work item (an attention-scoped session) may read no
+other item, and `include_links` answers it nothing of one. Of the item's
+links it is answered only those to the items its attention context names
+(its parents), each as `kind`, `direction` and `id`; a link to any other item
+is neither answered nor counted in `links_total`.
+
+A checklist is a parent item with one child item for each entry: a `parent`
+edge runs from the child to the parent, so the parent's children are its
+`parent` links with direction `incoming`. One `workgraph_get` of the parent
+with `include_links` answers each entry's owner, due time, evidence count and
+readiness. An entry with a `due_at` is not listed by `workgraph_ready` and
+cannot be claimed before that time: a due time is a "not before", not a
+deadline.
+
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and
 namespace, revision and append position. A continuation is refused after any
@@ -339,6 +662,120 @@ The public MCP server serves this same tool definition and handler. The tool's
 description and input schema change for every caller; the full-item default
 answer remains unchanged. These options do not change the stored item, RPC,
 REST, generated schema files or SDKs.
+
+### Mutation receipts
+
+A tool that writes an item (`workgraph_create`, `workgraph_claim`,
+`workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`,
+`workgraph_block`, `workgraph_close` and `workgraph_add_evidence`) answers one
+of two things, and its `answer` argument names which: `receipt`, a receipt of
+the write, or `full`, the whole item as `workgraph_get` returns it
+(`{"item": ...}`). A call that names no `answer` gets the answer of its
+surface: an agent's own tool call gets the receipt, and a host's direct call
+through the MCP server gets the whole item, as before. Any other `answer` is
+refused and nothing is written. The receipt:
+
+```json
+{
+  "receipt": {
+    "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10",
+    "revision": 4,
+    "status": "in_progress",
+    "owner": { "kind": "agent", "id": "review-worker", "display_name": "Review worker" },
+    "updated_at": "2026-11-30T10:00:04Z",
+    "changed": {
+      "kind": "evidence_added",
+      "evidence_id": "e1",
+      "evidence_kind": "finding",
+      "evidence_count": 1
+    },
+    "seq": 44
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The item's id |
+| `revision` | The item's revision after the write: pass it as the next write's `expected_revision` |
+| `status` | The item's status after the write |
+| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
+| `updated_at` | When the write happened. For a create it is the item's `created_at` |
+| `changed` | What the write changed, tagged by `kind` (below) |
+| `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not say which event the committed write appended (it looks only among the newest events) |
+
+| `changed.kind` | Written by | Also carries |
+|----------------|------------|--------------|
+| `created` | `workgraph_create` | `title`, `priority`, `due_at` when set, and `finish_by` when the create gave the item a finish-by target |
+| `claimed` | `workgraph_claim` | `lease_expires_at` when the claim has a lease |
+| `released` | `workgraph_release` | |
+| `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them. An update that set or cleared the finish-by target names `finish_by` in `fields`; `finish_by` is the target after an update that set it, and is absent after one that cleared it |
+| `policy_escalated` | `workgraph_policy_escalate` | |
+| `blocked` | `workgraph_block` | |
+| `closed` | `workgraph_close`, and a `workgraph_claim` of a parent that its failed or cancelled child closes under the parent's child join policy (nothing is claimed) | |
+| `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
+
+A receipt never carries the description, the labels or the reference list.
+Every string in it (a title, an owner id or display name, an evidence id or
+kind) is cut to its first 120 characters, so its size has a ceiling whatever
+the item holds: a few hundred bytes for an ordinary write, under a kibibyte
+for text of one byte a character.
+
+A receipt speaks of the finish-by target only when its write changed it. A
+caller that asked for a target and got a receipt compares `changed.finish_by`
+with what it asked for, as it compares the returned item's `finish_by` in a
+whole answer. `answer: "full"` answers the item with its target for every
+write, a claim, a release or a close included.
+
+A whole answer is the item as the write left it. Its targets are read after
+the write, and a write that committed is never answered as a failure because
+that read failed: the call then succeeds and answers the item with its other
+members and no target, with `targets_not_read` beside it:
+
+```json
+{
+  "item": { "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10", "revision": 5, "status": "in_progress" },
+  "targets_not_read": { "cause": "read_failed_after_write" }
+}
+```
+
+The item there names no `finish_by`, and that does not say the item has none:
+read the item with `workgraph_get`, and do not repeat the write. `cause` is
+that one word whatever made the read fail; a reader takes the member's
+presence as the fact and reads past a `cause` it does not know. A create and an update that sets or
+clears the target answer the target from their own write and never answer
+this. A receipt reads no targets.
+
+On a host that opted in to attention turn starts, an agent's call of a
+WorkGraph tool that changes an item (claim, release, update, policy
+escalation, block, close, add evidence) can also end as a tool error and
+answer no receipt: `attention_mark_not_made` (the write was not made and may
+be asked again) or `commit_not_known` (whether the write was committed is not
+known: read the item with `workgraph_get` before asking again).
+
+Read the whole item with `workgraph_get`. `workgraph_link` and
+`workgraph_attention_reassign` answer as before and take no `answer`.
+
+### Summary rows
+
+`workgraph_list` and `workgraph_ready` answer one of two things, and their
+`answer` argument names which: `summary`, one short row for each item as
+`rows`, or `full`, the whole items as `items`. A call that names no `answer`
+gets the answer of its surface: an agent's own tool call gets the rows, and a
+host's direct call through the MCP server gets the whole items, as before. Any
+other `answer` is refused. `workgraph_snapshot` is unchanged: it answers whole
+items and takes no `answer`.
+
+A row carries the item's `id`, `title` (its first 120 characters), `status`,
+`priority`, `owner` (key and display name, absent when nobody holds it),
+`revision`, `due_at` when set, `finish_by` when the item has a finish-by
+target, `labels` (the first eight; `labels_total` says
+how many the item has when more exist), `evidence_count` (withdrawn
+references included), `created_at` and `updated_at`. It never carries the
+description, the references, the policies or the machine state. The whole
+items of a `full` answer carry `finish_by` as a read does. The page's
+own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the
+same in both answers, and a cursor continues either.
 
 ## RPC
 

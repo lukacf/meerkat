@@ -1499,6 +1499,18 @@ mod shell_family_monitor {
         /// Open the realm under `root` with `shell` switched as given and
         /// `script` as every session's model.
         async fn open(root: &Path, shell: bool, script: Arc<OneCallScript>) -> Self {
+            Self::open_waiting(root, shell, script, false).await
+        }
+
+        /// As [`Self::open`]; with `wait_for_mcp` every agent the lifetime
+        /// builds waits in its build for its MCP servers, as a host that
+        /// asks for that wait does.
+        async fn open_waiting(
+            root: &Path,
+            shell: bool,
+            script: Arc<OneCallScript>,
+            wait_for_mcp: bool,
+        ) -> Self {
             let (_manifest, persistence) = meerkat::open_realm_persistence_in(
                 root,
                 "default",
@@ -1513,6 +1525,7 @@ mod shell_family_monitor {
             let factory = AgentFactory::new(root.join("sessions")).shell(shell);
             let mut builder = FactoryAgentBuilder::new(factory, Config::default());
             builder.default_llm_client = Some(script);
+            builder.wait_for_mcp = wait_for_mcp;
             let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
                 .expect("compose the runtime-backed service");
             Self {
@@ -1528,6 +1541,13 @@ mod shell_family_monitor {
         /// `profile` and run one prompt on it.
         async fn run_session(&self, session: Session, profile: Profile) {
             let session_id = session.id().clone();
+            let blocked = self.build_session(session, profile).await;
+            self.run_prompt(&session_id, &blocked).await;
+        }
+
+        /// Build `session` under `profile` without running it. Answers the
+        /// block list its turns carry.
+        async fn build_session(&self, session: Session, profile: Profile) -> Vec<&'static str> {
             let build = SessionBuildOptions {
                 realm_id: Some(mob_realm()),
                 declared_tool_restriction: profile.restriction,
@@ -1565,13 +1585,17 @@ mod shell_family_monitor {
             ))
             .await
             .expect("materialize session");
+            profile.blocked
+        }
 
-            let turn_metadata = (!profile.blocked.is_empty()).then(|| {
+        /// Run one prompt on the built session `session_id`, its turn
+        /// carrying the block list `blocked`.
+        async fn run_prompt(&self, session_id: &SessionId, blocked: &[&'static str]) {
+            let turn_metadata = (!blocked.is_empty()).then(|| {
                 meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
                     turn_tool_overlay: Some(meerkat_core::TurnToolOverlay {
                         blocked_tools: Some(
-                            profile
-                                .blocked
+                            blocked
                                 .iter()
                                 .map(|name| meerkat_core::ToolName::new(*name))
                                 .collect(),
@@ -1584,7 +1608,7 @@ mod shell_family_monitor {
             let (_outcome, handle) = self
                 .adapter
                 .accept_input_with_completion(
-                    &session_id,
+                    session_id,
                     Input::Prompt(PromptInput::new("go on", turn_metadata)),
                 )
                 .await
@@ -2960,6 +2984,78 @@ mod shell_family_monitor {
         );
     }
 
+    /// The read a member's retirement makes of its archived session: the
+    /// session's shell jobs that have not ended, by job id, through the
+    /// persistent service, this builder and the job store. A session that is
+    /// not archived names nothing (its jobs were not asked to end). Once it
+    /// is archived, the job that is asked and not ended is named (its worker
+    /// is gone while its lease holds, so it stays so); the session's own job
+    /// that had ended and a job the archive cancelled at once are not.
+    #[tokio::test]
+    async fn the_work_an_archived_session_left_not_ended_is_read_by_job_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lifetime, session_id, recorded) = a_session_whose_own_job_ended(temp.path()).await;
+
+        let held =
+            an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "held-lease", None).await;
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past the epoch")
+                .as_millis(),
+        )
+        .expect("the time in milliseconds fits");
+        DetachedJobService::new(lifetime.job_store.clone())
+            .claim_attempt(
+                &held,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("shell-worker:stopped").expect("worker"),
+                    now_ms,
+                    now_ms + 3_600_000,
+                    meerkat::RunnerHandleRef::new("inproc-shell:stopped").expect("handle"),
+                ),
+            )
+            .await
+            .expect("the stopped worker's claim");
+        let unclaimed =
+            an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "unclaimed", None).await;
+
+        assert_eq!(
+            lifetime
+                .service
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("read before the archive"),
+            None,
+            "a session that is not archived names nothing"
+        );
+
+        lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await
+            .expect("archive the session through machine authority");
+
+        let cancelled = ended(&lifetime.job_store, &unclaimed, std::time::Duration::ZERO).await;
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: the archive cancelled the unclaimed job at once"
+        );
+        assert_eq!(
+            lifetime
+                .service
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("read after the archive"),
+            Some(vec![held.to_string()]),
+            "the job that is asked and not ended is named, and no ended job is"
+        );
+    }
+
     /// A copy of the recorded job `recorded` that no worker has claimed,
     /// under an identity of its own (`tag`) and with `origin` as the session
     /// that started it; with `runner`, a job of that runner and not a shell
@@ -3288,5 +3384,547 @@ mod shell_family_monitor {
                 after.terminal_result
             );
         }
+    }
+
+    /// One host lifetime in which a shell session's model starts a
+    /// background shell job, and that leaves a shell job of the session
+    /// running when the host stops: a second job with the recorded job's own
+    /// specification, whose first attempt holds a lease that ran out long
+    /// ago, as an abrupt host stop leaves a running job once its lease ran
+    /// out. (A shell job's lease is its timeout plus a minute, so the row
+    /// plants the lost attempt instead of waiting for a real one.) Answers
+    /// the session and the lost job.
+    async fn a_lifetime_that_loses_a_running_shell_job(root: &Path) -> (SessionId, meerkat::JobId) {
+        a_lifetime_that_leaves_a_shell_job(root, LeftBehind::Running).await
+    }
+
+    /// The same lifetime, leaving a shell job of the session WAITING for a
+    /// slot when the host stops: a second job with the recorded job's own
+    /// specification that a limit holds back, as the session's queue records
+    /// one. No host process of the next lifetime held it.
+    async fn a_lifetime_that_leaves_a_shell_job_waiting(
+        root: &Path,
+    ) -> (SessionId, meerkat::JobId) {
+        a_lifetime_that_leaves_a_shell_job(root, LeftBehind::Waiting).await
+    }
+
+    /// What a host lifetime leaves of a shell job when it stops.
+    #[derive(Clone, Copy)]
+    enum LeftBehind {
+        /// Running, under a lease that ran out long ago.
+        Running,
+        /// Waiting for a slot of its session.
+        Waiting,
+    }
+
+    async fn a_lifetime_that_leaves_a_shell_job(
+        root: &Path,
+        left: LeftBehind,
+    ) -> (SessionId, meerkat::JobId) {
+        let (script, seen) = OneCallScript::new(
+            "shell",
+            serde_json::json!({ "command": "printf done", "background": true }),
+        );
+        let lifetime = Lifetime::open(root, true, script).await;
+        let session = Session::new();
+        let session_id = session.id().clone();
+        lifetime.run_session(session, Profile::open()).await;
+        assert_eq!(
+            seen.lock()
+                .expect("seen")
+                .messages
+                .iter()
+                .find_map(call_answer_is_error),
+            Some(false),
+            "the session's background `shell` call is answered without an error"
+        );
+        let recorded: Vec<_> = lifetime
+            .job_store
+            .list_all(16)
+            .await
+            .expect("list jobs")
+            .into_iter()
+            .filter(|job| job.spec.origin_session_id == session_id)
+            .collect();
+        assert_eq!(recorded.len(), 1, "the call recorded one durable shell job");
+        let recorded = recorded.into_iter().next().expect("the recorded job");
+        assert_eq!(recorded.spec.tool.name(), "shell");
+        assert!(
+            ended(&lifetime.job_store, &recorded.job_id, SETTLE)
+                .await
+                .terminal_result
+                .is_some(),
+            "the session's own background job ends in its lifetime"
+        );
+
+        let jobs = DetachedJobService::new(lifetime.job_store.clone());
+        let mut spec = recorded.spec.clone();
+        spec.execution_intent_id =
+            meerkat::ExecutionIntentId::from_string("shell-call:lost-with-the-host")
+                .expect("intent");
+        spec.submission_key =
+            meerkat::JobSubmissionKey::new(format!("shell:{session_id}:lost-with-the-host"))
+                .expect("submission key");
+        let lost = jobs.submit(spec).await.expect("submit the lost job");
+        match left {
+            LeftBehind::Running => {
+                jobs.claim_attempt(
+                    &lost.job_id,
+                    meerkat::AttemptClaim::new(
+                        meerkat::WorkerId::new("shell-worker:gone").expect("worker"),
+                        1,
+                        10,
+                        meerkat::RunnerHandleRef::new("inproc-shell:gone").expect("handle"),
+                    ),
+                )
+                .await
+                .expect("the lost worker's claim");
+            }
+            LeftBehind::Waiting => {
+                jobs.hold_for_capacity(&lost.job_id, meerkat_jobs::JobCapacityWait::Session)
+                    .await
+                    .expect("the job waits for a slot of its session");
+            }
+        }
+        lifetime.stand_down().await;
+        (session_id, lost.job_id)
+    }
+
+    /// For each request the scripted model was sent, in order: how many
+    /// background job notices that name `job_id` its messages carry. A
+    /// notice stays in the transcript, so every request after the one that
+    /// told the job carries it too; told once is one notice per request.
+    fn notices_of(seen: &Arc<Mutex<Seen>>, job_id: &meerkat::JobId) -> Vec<usize> {
+        let told = format!("Background job `shell background job {job_id}`");
+        seen.lock()
+            .expect("seen")
+            .messages
+            .iter()
+            .map(|messages| messages.to_string().matches(&told).count())
+            .collect()
+    }
+
+    /// The job-end events that name `job_id` and that `events` holds once
+    /// it has been quiet for a moment: each one's status and detail.
+    async fn job_end_events(
+        events: &mut meerkat_core::comms::EventStream,
+        job_id: &meerkat::JobId,
+    ) -> Vec<(meerkat_core::event::BackgroundJobTerminalStatus, String)> {
+        use futures::StreamExt as _;
+        let named = format!("shell background job {job_id}");
+        let mut ends = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), events.next()).await
+        {
+            if let meerkat_core::AgentEvent::BackgroundJobCompleted {
+                display_name,
+                terminal_status,
+                detail,
+                ..
+            } = event.payload
+                && display_name == named
+            {
+                ends.push((terminal_status, detail));
+            }
+        }
+        ends
+    }
+
+    /// What a job-end event says of a shell job whose worker was lost.
+    fn told_as_lost() -> (meerkat_core::event::BackgroundJobTerminalStatus, String) {
+        (
+            meerkat_core::event::BackgroundJobTerminalStatus::Failed,
+            "non-resumable shell worker was lost".to_string(),
+        )
+    }
+
+    /// How the store holds the job `job_id` ended.
+    async fn terminal_of(
+        job_store: &Arc<dyn DetachedJobStore>,
+        job_id: &meerkat::JobId,
+    ) -> Option<JobTerminalResult> {
+        DetachedJobService::new(job_store.clone())
+            .get(job_id)
+            .await
+            .expect("read job")
+            .expect("job")
+            .terminal_result
+    }
+
+    /// A shell job was running when the host stopped. The session's next
+    /// run, in the next host lifetime, calls no shell job tool (its one call
+    /// is a foreground `shell`): its first model call is told the job was
+    /// lost, once, with one job-end event; the end starts no run of its own,
+    /// and a second run is not told again.
+    #[tokio::test]
+    async fn a_run_that_calls_no_shell_job_tool_is_told_once_of_the_job_the_host_lost() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (session_id, lost) = a_lifetime_that_loses_a_running_shell_job(temp.path()).await;
+
+        let (script, seen) = OneCallScript::new("shell", serde_json::json!({ "command": "true" }));
+        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        let stored = lifetime
+            .service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the stored session")
+            .expect("the session survives the restart");
+        let blocked = lifetime.build_session(stored, Profile::open()).await;
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events");
+        lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            Some(JobTerminalResult::WorkerLost),
+            "the run found the job the host lost"
+        );
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "the run made its two model calls"
+        );
+        assert_eq!(
+            notices_of(&seen, &lost),
+            vec![1, 1],
+            "the run's first model call is told the job was lost, once"
+        );
+        assert_eq!(
+            job_end_events(&mut events, &lost).await,
+            vec![told_as_lost()],
+            "one job-end event"
+        );
+
+        // The end starts no run of its own.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "no run starts for the end of the lost job"
+        );
+
+        // A second run is not told again.
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events again");
+        lifetime.run_prompt(&session_id, &blocked).await;
+        assert_eq!(
+            notices_of(&seen, &lost),
+            vec![1, 1, 1],
+            "the second run made its one model call and is not told again"
+        );
+        assert!(
+            job_end_events(&mut events, &lost).await.is_empty(),
+            "the second run emits no job-end event for the lost job"
+        );
+    }
+
+    /// A shell job was WAITING for a slot when the host stopped. It does not
+    /// outlive the host process that held it: the session's next run, in the
+    /// next host lifetime, calls no shell job tool, and its first model call
+    /// is told that the job ended without having run, once, with one job-end
+    /// event. The job is not started, the end starts no run of its own, and
+    /// a second run is not told again.
+    #[tokio::test]
+    async fn a_run_is_told_once_of_the_job_left_waiting_across_a_restart() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (session_id, waiting) = a_lifetime_that_leaves_a_shell_job_waiting(temp.path()).await;
+
+        let (script, seen) = OneCallScript::new("shell", serde_json::json!({ "command": "true" }));
+        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        let stored = lifetime
+            .service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the stored session")
+            .expect("the session survives the restart");
+        let blocked = lifetime.build_session(stored, Profile::open()).await;
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events");
+        lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &waiting).await,
+            Some(JobTerminalResult::NeedsAttention {
+                reason: meerkat_jobs::JobFailureCode::new("shell_job_left_waiting_at_host_restart")
+                    .expect("code"),
+            }),
+            "the run ended the job the earlier process left waiting; it was not started"
+        );
+        assert_eq!(
+            DetachedJobService::new(lifetime.job_store.clone())
+                .get(&waiting)
+                .await
+                .expect("read job")
+                .expect("job")
+                .attempt_count,
+            0,
+            "no attempt of the job was ever claimed"
+        );
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "the run made its two model calls"
+        );
+        assert_eq!(
+            notices_of(&seen, &waiting),
+            vec![1, 1],
+            "the run's first model call is told of the job's end, once"
+        );
+        assert_eq!(
+            job_end_events(&mut events, &waiting).await,
+            vec![(
+                meerkat_core::event::BackgroundJobTerminalStatus::Failed,
+                "the host process that held this shell job in its queue no longer serves this \
+                 session; the job was not started"
+                    .to_string(),
+            )],
+            "one job-end event"
+        );
+
+        // The end starts no run of its own.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "no run starts for the end of the job"
+        );
+
+        // A second run is not told again.
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events again");
+        lifetime.run_prompt(&session_id, &blocked).await;
+        assert_eq!(
+            notices_of(&seen, &waiting),
+            vec![1, 1, 1],
+            "the second run made its one model call and is not told again"
+        );
+        assert!(
+            job_end_events(&mut events, &waiting).await.is_empty(),
+            "the second run emits no job-end event for the job"
+        );
+    }
+
+    /// The same for a run that is a single model call: that call is told.
+    /// (Another session takes the scripted model's one tool call first.)
+    #[tokio::test]
+    async fn a_run_of_a_single_model_call_is_told_of_the_job_the_host_lost_in_that_call() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (session_id, lost) = a_lifetime_that_loses_a_running_shell_job(temp.path()).await;
+
+        let (script, seen) = OneCallScript::new("shell", serde_json::json!({ "command": "true" }));
+        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        lifetime.run_session(Session::new(), Profile::open()).await;
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "the other session's run took the model's one tool call"
+        );
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            None,
+            "another session's run leaves the job as it is"
+        );
+
+        let stored = lifetime
+            .service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the stored session")
+            .expect("the session survives the restart");
+        let blocked = lifetime.build_session(stored, Profile::open()).await;
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events");
+        lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            3,
+            "the session's run is a single model call"
+        );
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            Some(JobTerminalResult::WorkerLost),
+            "the run found the job the host lost"
+        );
+        assert_eq!(
+            notices_of(&seen, &lost),
+            vec![0, 0, 1],
+            "the run's one model call is told the job was lost"
+        );
+        assert_eq!(
+            job_end_events(&mut events, &lost).await,
+            vec![told_as_lost()],
+            "one job-end event"
+        );
+    }
+
+    /// An agent's build that waits for its MCP servers polls the same entry
+    /// before the agent exists. That poll finds nothing: the job the host
+    /// lost is still running in the store after the build, the session left
+    /// idle after it starts no run and keeps serving, and the first model
+    /// call of its next run finds the job and is told, once.
+    #[tokio::test]
+    async fn a_build_that_waits_for_mcp_leaves_the_job_the_host_lost_to_the_first_model_call() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (session_id, lost) = a_lifetime_that_loses_a_running_shell_job(temp.path()).await;
+
+        let (script, seen) = OneCallScript::new("shell", serde_json::json!({ "command": "true" }));
+        let lifetime = Lifetime::open_waiting(temp.path(), true, script, true).await;
+        let stored = lifetime
+            .service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the stored session")
+            .expect("the session survives the restart");
+        let blocked = lifetime.build_session(stored, Profile::open()).await;
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            None,
+            "the build's poll leaves the job as it is"
+        );
+
+        // Left idle after the build: no run starts, and the session serves
+        // its next prompt.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            0,
+            "the build starts no run"
+        );
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("the session is still served after the quiet time");
+        lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            Some(JobTerminalResult::WorkerLost),
+            "the run found the job the host lost"
+        );
+        assert_eq!(
+            notices_of(&seen, &lost),
+            vec![1, 1],
+            "the run's first model call is told the job was lost, once"
+        );
+        assert_eq!(
+            job_end_events(&mut events, &lost).await,
+            vec![told_as_lost()],
+            "one job-end event"
+        );
+    }
+}
+
+/// The job store a host's producers submit through (the bundle's producer
+/// job store, which records a member's delivery address on a new job) judges
+/// a limit on running jobs as the store beneath it does. The trait's two
+/// capacity methods have defaults that judge nothing, so a wrapping store
+/// that left them out would turn a realm's or a mob's limit off without a
+/// word: this row goes through the wrapper itself.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+mod producer_store_capacity {
+    use meerkat::{
+        AttemptClaim, CanonicalArgumentsHash, DetachedJobService, ExecutionIntentId,
+        InteractionLineageId, JobSpec, JobSubmissionKey, RestartClass, RunnerHandleRef,
+        RunnerIdentity, SessionId, ToolIdentity, WorkerId,
+    };
+    use meerkat_jobs::{
+        CapacityAttemptClaim, JobCapacityLimit, JobCapacityRequest, JobCapacityScope,
+    };
+
+    fn shell_job(tag: &str) -> JobSpec {
+        JobSpec::new(
+            "default",
+            SessionId::new(),
+            ExecutionIntentId::new(),
+            InteractionLineageId::new(),
+            ToolIdentity::new("shell", "v1").expect("tool"),
+            RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+            RestartClass::NonResumable,
+            CanonicalArgumentsHash::new("sha256:capacity").expect("hash"),
+            JobSubmissionKey::new(format!("capacity-{tag}")).expect("submission key"),
+        )
+    }
+
+    fn claim(tag: &str) -> AttemptClaim {
+        let now = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_millis(),
+        )
+        .expect("milliseconds fit");
+        AttemptClaim::new(
+            WorkerId::new(format!("worker-{tag}")).expect("worker"),
+            now,
+            now + 600_000,
+            RunnerHandleRef::new(format!("handle-{tag}")).expect("handle"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_producer_job_store_judges_a_limit_as_the_store_beneath_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_manifest, persistence) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "default",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Explicit),
+        )
+        .await
+        .expect("open realm persistence");
+        let producer = persistence.producer_job_store();
+        assert!(
+            producer.judges_capacity(),
+            "the producer store says what the SQLite store beneath it says"
+        );
+
+        let jobs = DetachedJobService::new(producer);
+        let first = jobs.submit(shell_job("first")).await.expect("submit");
+        let second = jobs.submit(shell_job("second")).await.expect("submit");
+        let one_in_the_store = JobCapacityRequest::new(
+            vec!["meerkat.shell".to_string()],
+            vec![JobCapacityLimit::new(JobCapacityScope::Store, 1)],
+        );
+        let claimed = jobs
+            .claim_attempt_within_capacity(&first.job_id, claim("first"), &one_in_the_store)
+            .await
+            .expect("the first claim is judged");
+        assert!(
+            matches!(claimed, CapacityAttemptClaim::Claimed(_)),
+            "the store has room for one: {claimed:?}"
+        );
+        let held = jobs
+            .claim_attempt_within_capacity(&second.job_id, claim("second"), &one_in_the_store)
+            .await
+            .expect("the second claim is judged");
+        assert!(
+            matches!(
+                held,
+                CapacityAttemptClaim::Held {
+                    scope: JobCapacityScope::Store,
+                    limit: 1,
+                    running: 1,
+                    ..
+                }
+            ),
+            "the one place is taken: {held:?}"
+        );
     }
 }

@@ -39,9 +39,16 @@ scratch space and not semantic memory.
 - If a write fails with a stale revision, reload the item with `workgraph_get`
   or `workgraph_snapshot`, reconsider the current state, then retry only if the
   work still makes sense.
-- Every successful mutation advances the item revision. Use the returned item,
-  not an older cached revision, for the next claim, update, evidence, release,
-  block, or close operation.
+- Every successful mutation advances the item revision. A write (create,
+  claim, release, update, policy escalate, block, close, add evidence) answers
+  a short receipt, not the item: the item's `id`, its `revision`, `status` and
+  `owner` after the write, what `changed`, and `seq`, the write's place in the
+  event history. A create or an update that changes the item's `finish_by`
+  target names it in `changed`.
+  Use the receipt's `revision`, not an older cached one, as the next write's
+  `expected_revision`. Read the item with `workgraph_get` when you need its
+  description, labels or evidence; pass `answer: "full"` on a write only when
+  you need the whole item in that answer.
 - Use `workgraph_link` for real dependencies and relationships. Edges are
   permanent; there is no unlink. Use `blocks` (`from_id` blocker, `to_id`
   blocked) only when the target must not be ready until the source is
@@ -86,8 +93,28 @@ scratch space and not semantic memory.
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
   the previous page's `next_after_seq`.
+- `workgraph_list` and `workgraph_ready` answer one short row for each item,
+  as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
+  `due_at`, `finish_by` (when it has that target), labels, `evidence_count`
+  and its two times. That is enough to
+  choose an item and to claim it with the row's `revision`. Read the item
+  with `workgraph_get` for its description and evidence (`include_links:
+  true` adds what it is part of and what blocks it); pass `answer: "full"`
+  on a list only when you need every item whole.
 - Use `workgraph_events` for audit history and `workgraph_snapshot` for a
   graph-wide view. Do not reconstruct either from peer chat or task lists.
+- An event's `actor` is the caller that wrote it, as the host knows it: a
+  member's key, or a session's key. An event that follows from your call
+  names you too: a parent that a failed child ends when you try to claim it
+  is closed with you as its actor. An event with no `actor` was written with
+  no caller known to the host; treat it as nobody's own. To follow what
+  others changed since a sequence number, call `workgraph_events` with
+  `after_seq` and `exclude_own: true`: your own events are left out and
+  events with no actor are kept. `labels` on `workgraph_events` keeps only
+  the events of items that carried every listed label before the event or
+  after it: the event that takes a label off an item is still in that
+  label's feed, so you see the item leave; its later events are not. An
+  event with no item (a link, an attention change) is in no label's feed.
 - `workgraph_policy_escalate` and `workgraph_attention_reassign` are available
   only with a runtime-bound attention authority. Their absence on an unscoped
   surface is intentional.

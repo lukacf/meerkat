@@ -124,6 +124,7 @@ pub mod mob_adapter;
 pub mod mob_operator_authority;
 pub mod ops_lifecycle;
 pub(crate) mod panic_boundary;
+pub(crate) mod peer_attachments;
 pub mod peer_handling_mode;
 pub mod policy;
 pub mod policy_table;
@@ -156,6 +157,7 @@ pub(crate) mod runtime_loop;
 pub mod runtime_state;
 pub mod service_ext;
 pub mod session_hosting;
+pub mod session_inputs;
 pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
@@ -954,6 +956,43 @@ impl TestPeerIngressRuntimeFinalizer {
             .map_err(|error| error.to_string())
     }
 
+    /// Place this finalizer's session as a mob member, and return the
+    /// incarnation an incarnation-fenced peer message must name for this
+    /// session to admit it.
+    #[doc(hidden)]
+    pub async fn place_test_member(
+        &self,
+    ) -> Result<meerkat_core::comms::PeerRecipientIncarnation, String> {
+        let recipient = meerkat_core::comms::PeerRecipientIncarnation {
+            mob_id: "test-mob".to_string(),
+            agent_identity: "test-member".to_string(),
+            host_id: "test-host".to_string(),
+            binding_generation: 1,
+            member_session_id: self.session_id.to_string(),
+            generation: 1,
+            fence_token: 1,
+        };
+        let incarnation = meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation {
+            mob_id: recipient.mob_id.clone(),
+            agent_identity: recipient.agent_identity.clone(),
+            host_id: recipient.host_id.clone(),
+            binding_generation: recipient.binding_generation,
+            member_session_id: recipient.member_session_id.clone(),
+            generation: recipient.generation,
+            fence_token: recipient.fence_token,
+        };
+        let update = self
+            .machine
+            .begin_member_residency_update(self.session_id.clone())
+            .await;
+        let publication = update
+            .commit(incarnation, None)
+            .await
+            .map_err(|error| format!("test member residency was not placed: {error}"))?;
+        drop(publication);
+        Ok(recipient)
+    }
+
     /// Run the exact claimed runtime-bound candidate through real
     /// AcceptWithCompletion, then commit only the machine-minted opaque
     /// receipt to the queue lease.
@@ -969,11 +1008,22 @@ impl TestPeerIngressRuntimeFinalizer {
             .candidate()
             .cloned()
             .ok_or_else(|| "test runtime finalizer requires a runtime candidate".to_string())?;
-        let input = crate::comms_bridge::classified_interaction_to_runtime_input(
+        let mut input = crate::comms_bridge::classified_interaction_to_runtime_input(
             &candidate,
             &self.runtime_id,
         )
         .map_err(|error| format!("test peer-ingress projection failed: {error}"))?;
+        // The delivery marks the claim holds, as the drain takes them: the
+        // lines for what the message attaches, and the marks for the row.
+        let message_marks = claim.message_marks().clone();
+        if claim.class() == meerkat_core::PeerInputClass::ActionableMessage {
+            crate::peer_attachments::attach_notice_lines(
+                self.machine.peer_attachment_blob_store(),
+                &mut input,
+                &message_marks,
+            )
+            .await;
+        }
         let facts = meerkat_core::interaction::PeerIngressClaimCommitFacts {
             claim_id: claim.claim_id(),
             raw_item_id: claim.raw_item_id(),
@@ -1004,12 +1054,18 @@ impl TestPeerIngressRuntimeFinalizer {
                         &self.session_id,
                         input,
                         Some(expected_member),
+                        message_marks,
                     )
                     .await
             }
             None => {
                 self.machine
-                    .accept_peer_ingress_with_completion(facts, &self.session_id, input)
+                    .accept_peer_ingress_with_completion(
+                        facts,
+                        &self.session_id,
+                        input,
+                        message_marks,
+                    )
                     .await
             }
         };
@@ -1027,6 +1083,42 @@ impl TestPeerIngressRuntimeFinalizer {
             }
         }
     }
+
+    /// What this finalizer's machine holds to show before each peer message
+    /// it accepted and that waits for a run, in the machine's backlog order:
+    /// for each message, the text entries of its host context.
+    #[doc(hidden)]
+    pub async fn host_context_of_waiting_peer_messages(&self) -> Result<Vec<Vec<String>>, String> {
+        use crate::service_ext::SessionServiceRuntimeExt;
+        let read = self
+            .machine
+            .list_session_inputs(&self.session_id, 0)
+            .await
+            .map_err(|error| format!("test read of the session's inputs failed: {error}"))?;
+        let mut shown = Vec::new();
+        for row in &read.waiting {
+            let stored = self
+                .machine
+                .input_state(&self.session_id, &row.input_id)
+                .await
+                .map_err(|error| format!("test read of an input's row failed: {error}"))?;
+            let Some(crate::input::Input::Peer(peer)) =
+                stored.and_then(|stored| stored.state.persisted_input)
+            else {
+                continue;
+            };
+            shown.push(
+                peer.injected_context
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        meerkat_core::types::ContentInput::Text(text) => Some(text.clone()),
+                        meerkat_core::types::ContentInput::Blocks(_) => None,
+                    })
+                    .collect(),
+            );
+        }
+        Ok(shown)
+    }
 }
 
 /// Build a generated classification handle and matching durable-admission
@@ -1038,13 +1130,42 @@ pub fn test_peer_comms_handle_and_runtime_finalizer() -> (
     Arc<dyn meerkat_core::handles::PeerCommsHandle>,
     TestPeerIngressRuntimeFinalizer,
 ) {
+    test_peer_ingress_finalizer_over(MeerkatMachine::ephemeral)
+}
+
+/// [`test_peer_comms_handle_and_runtime_finalizer`] over a machine that has
+/// `blob_store` as its own blob store: the store a receiving host asks for
+/// what a peer message attaches.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[doc(hidden)]
+#[allow(clippy::expect_used)]
+pub fn test_peer_comms_handle_and_runtime_finalizer_with_blob_store(
+    blob_store: Arc<dyn meerkat_core::BlobStore>,
+) -> (
+    Arc<dyn meerkat_core::handles::PeerCommsHandle>,
+    TestPeerIngressRuntimeFinalizer,
+) {
+    test_peer_ingress_finalizer_over(move || {
+        MeerkatMachine::persistent(Arc::new(store::InMemoryRuntimeStore::new()), blob_store)
+            .expect("a machine over an in-memory store and a blob store should build")
+    })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[allow(clippy::expect_used)]
+fn test_peer_ingress_finalizer_over(
+    machine: impl FnOnce() -> MeerkatMachine + Send + 'static,
+) -> (
+    Arc<dyn meerkat_core::handles::PeerCommsHandle>,
+    TestPeerIngressRuntimeFinalizer,
+) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test peer-ingress runtime should build");
         runtime.block_on(async move {
-            let machine = Arc::new(MeerkatMachine::ephemeral());
+            let machine = Arc::new(machine());
             let session_id = meerkat_core::SessionId::new();
             let bindings = machine
                 .prepare_bindings(session_id.clone())

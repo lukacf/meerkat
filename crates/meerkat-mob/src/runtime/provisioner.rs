@@ -89,6 +89,17 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one quiesce that follows the
+/// detach of the member's ingress, before it removes the member from its
+/// peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -451,6 +462,61 @@ pub(crate) enum RuntimeRevivalIntent {
     /// prepared comes back typed (`MobError::MemberRegistrationRefused`), and
     /// the transaction's own rollback removes that registration.
     ColdRestore,
+    /// The successor of a respawn, provisioned through a spawn. It is no
+    /// revival: it provisions exactly as `None` does. The spawn's activation
+    /// restores the predecessor's wiring after the build, so the session is
+    /// built with the accept of its comms listeners held (see
+    /// [`hold_restored_member_listeners`]) and the activation releases them
+    /// once that wiring is realized.
+    RespawnRestore,
+}
+
+impl RuntimeRevivalIntent {
+    /// Whether this provision revives or restores a member (a spawn, a
+    /// respawn's included, does not).
+    fn is_revival(self) -> bool {
+        match self {
+            Self::None | Self::RespawnRestore => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+        }
+    }
+
+    /// Whether the caller of this provision restores the member's trust
+    /// rows in a later step of its own (see
+    /// [`hold_restored_member_listeners`]). A spawn that is no respawn does
+    /// not: nothing would release its listeners.
+    #[cfg(feature = "runtime-adapter")]
+    fn restores_trust_rows_after_the_build(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true,
+        }
+    }
+}
+
+/// Whether the member's session is built with the accept of its comms
+/// listeners held. Every restore of a member builds the session first and
+/// restores the trust rows of the edges MobMachine holds afterwards, in a
+/// step that releases the listeners (`CommsRuntime::release_held_listeners`):
+/// a cold restore (a boot resume or a wake) at its topology step, an explicit
+/// Resume's rebuild at the Resume's topology step, a registration reload's
+/// revival once its topology has drained, a respawn's successor once its
+/// spawn's wiring step has realized the restored wiring. An envelope a wired
+/// peer in another process sends in between then waits in the listener's
+/// queue instead of being judged against an empty trust store.
+///
+/// Every provision states it on the bindings it builds from, so a request a
+/// failed build left behind is never taken by a build that does not ask.
+#[cfg(feature = "runtime-adapter")]
+fn hold_restored_member_listeners(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    intent: RuntimeRevivalIntent,
+) {
+    if intent.restores_trust_rows_after_the_build() {
+        bindings.request_peer_listener_hold();
+    } else {
+        let _ = bindings.take_peer_listener_hold_request();
+    }
 }
 
 #[doc(hidden)]
@@ -9573,6 +9639,16 @@ impl PreparedServiceActorTransaction {
                             boundary,
                             &mut teardowns,
                             move |_| {
+                                #[cfg(test)]
+                                if provision_finish_test_hooks::take(
+                                    published_actor.session_id(),
+                                    provision_finish_test_hooks::ProvisionFinishFault::AtAttachmentCommit,
+                                ) {
+                                    return Err(MobError::Internal(format!(
+                                        "injected failure of the provision of '{}' at its attachment commit",
+                                        published_actor.session_id()
+                                    )));
+                                }
                                 // A member held before its publication may
                                 // have been closed through its session service
                                 // meanwhile. Its registry revokes the actor's
@@ -9805,6 +9881,21 @@ impl PreparedServiceActorTransaction {
         pending_attachment_teardowns: PendingAttachmentTeardowns,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        // The comms runtime of the actor this provision built, taken before
+        // anything is cleaned, while that actor is live: B is still held
+        // here (a cleanup that lost B has the live witness alone to go by),
+        // so the session's runtime is this incarnation's. A release below
+        // goes to this runtime and to no other. Looked up by the session's
+        // id after the cleanup, the runtime could be a successor's: two of
+        // the attachment's error ends mean the exact attachment was no
+        // longer current. A provision that built no actor releases nothing.
+        let built_comms = match actor_witness_slot.witness() {
+            Some(actor_witness) if actor_witness.is_live() => session_service
+                .comms_runtime(&session_id)
+                .await
+                .map(|comms| Arc::downgrade(&comms)),
+            _ => None,
+        };
         // Every path inside this call releases B when its future completes.
         let retained = Self::cleanup_retained_parts_under_boundary(
             session_id.clone(),
@@ -9827,6 +9918,22 @@ impl PreparedServiceActorTransaction {
             }
         }
         let outcome = merge_owned_cleanup_outcome(&session_id, retained, teardown_errors);
+        if outcome.is_err()
+            && let Some(comms) = built_comms.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            // This cleanup did not settle, so the session this provision
+            // built may stand: once its executor attachment serves, a
+            // retirement that fails keeps the attachment and its actor, and
+            // no drop ends them. The provision answers an error and no
+            // receipt, so no step of a rebuild is left to release the
+            // listeners it built with their accept held: they are not left
+            // bound and silent (a session built without the hold is left as
+            // it is). This cleanup runs once for its provision. Where the
+            // session is ended all the same (before the attachment is made,
+            // by the prepared claim's drop; while it is pending, by its
+            // teardown), the release changes nothing that lasts.
+            comms.release_held_listeners();
+        }
         record_owned_cleanup_settlement(settlement_ledger.as_ref(), &outcome);
         outcome
     }
@@ -9841,6 +9948,14 @@ impl PreparedServiceActorTransaction {
         committed_runtime_attachment: Option<(Arc<MeerkatMachine>, Arc<RuntimeSessionState>)>,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        if committed_runtime_attachment.is_none()
+            && provision_finish_test_hooks::take_owned_cleanup_fault(&session_id)
+        {
+            return Err(MobError::Internal(format!(
+                "injected failure of the owned cleanup of '{session_id}'"
+            )));
+        }
         let mut boundary = Some(boundary.ok_or_else(|| {
             MobError::Internal(format!(
                 "actor cleanup for '{session_id}' lost its turn-finalization boundary"
@@ -9865,6 +9980,18 @@ impl PreparedServiceActorTransaction {
                     );
                 }
             };
+            // The injected failure takes the same steps as a retirement that
+            // could not be prepared, the last arm below.
+            #[cfg(test)]
+            if provision_finish_test_hooks::take_owned_cleanup_fault(&session_id) {
+                state.mark_retirement_uncertain();
+                drop(boundary.take());
+                let detail = format!(
+                    "injected failure of the owned cleanup of '{session_id}': its exact attachment retirement was not prepared"
+                );
+                retain(detail.clone());
+                return Err(MobError::Internal(detail));
+            }
             match adapter
                 .prepare_executor_attachment_retirement_under_runtime_turn_boundary(
                     &attachment_witness,
@@ -14585,7 +14712,7 @@ impl SessionBackend {
                         .filter(|witness| witness.is_parent_owned(session_id))
                 })
             }
-            RuntimeRevivalIntent::None => None,
+            RuntimeRevivalIntent::None | RuntimeRevivalIntent::RespawnRestore => None,
         };
         let rebind_superseded_ops_binding =
             missing_live_revival || superseded_ops_binding.is_some();
@@ -14782,6 +14909,7 @@ impl SessionBackend {
                 let bindings = prepared.bindings_clone();
                 let ops_registry = Arc::clone(bindings.ops_lifecycle());
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14867,6 +14995,7 @@ impl SessionBackend {
                         requested_materialization.authorize_revival(resume_route, authorization)?;
                 }
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -15114,7 +15243,7 @@ impl SessionBackend {
         req: ProvisionMemberRequest,
     ) -> Result<HeldMemberProvision, MobError> {
         if req.session_origin != ProvisionSessionOrigin::Fresh
-            || req.runtime_revival_intent != RuntimeRevivalIntent::None
+            || req.runtime_revival_intent.is_revival()
             || !matches!(req.binding, RuntimeBinding::Session)
             || self.runtime_adapter.is_none()
             || self.member_runtime_registration_hook.is_none()
@@ -15193,6 +15322,15 @@ impl ProvisionFinish {
         let finalize_result = async {
         #[cfg(test)]
         provision_finish_test_hooks::wait_before_bind(&created_bridge_session_id).await;
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterBindHold,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its bind hold"
+            )));
+        }
         // Runtime-backed paths retain the exact prepared materialization for
         // the subsequent attachment transaction.
         if pre_registered {
@@ -15386,6 +15524,15 @@ impl ProvisionFinish {
             bridge_session_id = %created_bridge_session_id,
             "SessionBackend::provision_member atomically committed attachment and operation"
         );
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterAttachmentServes,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its attachment serves"
+            )));
+        }
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
@@ -15447,6 +15594,18 @@ pub(crate) mod provision_finish_test_hooks {
     pub(crate) enum ProvisionFinishFault {
         /// Right after it bound its generated operation owner.
         AfterGeneratedBind,
+        /// Right after the bind hold, before anything of the finish ran.
+        /// Every provision passes it, whatever it binds: a rebuild of a
+        /// session that rebinds its registry never reaches the generated
+        /// bind.
+        AfterBindHold,
+        /// At the serving commit of its executor attachment, inside the
+        /// commit's own callback: the attachment is made and pending, and
+        /// the refused commit leaves it to its teardown.
+        AtAttachmentCommit,
+        /// Right before it disarms its committed operation, the last step
+        /// before the receipt: its executor attachment serves.
+        AfterAttachmentServes,
     }
 
     static FAULTS: Mutex<Vec<(SessionId, ProvisionFinishFault)>> = Mutex::new(Vec::new());
@@ -15480,6 +15639,66 @@ pub(crate) mod provision_finish_test_hooks {
             }
             None => false,
         }
+    }
+
+    static OWNED_CLEANUP_FAULTS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    /// The next owned cleanup of a failed or cancelled provision of
+    /// `session` does not settle, once: it cleans nothing and answers an
+    /// error. Where the provision's executor attachment serves, it fails as
+    /// a retirement of that attachment that could not be prepared does: the
+    /// retirement is marked uncertain and the attachment is recorded as
+    /// retained. The pending attachments the provision handed to their
+    /// teardown are joined all the same.
+    pub(crate) fn fail_owned_cleanup(session: &SessionId) {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// Whether the cleanup failure armed for `session` has not fired yet.
+    pub(crate) fn owned_cleanup_fault_armed(session: &SessionId) -> bool {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|armed| armed == session)
+    }
+
+    pub(super) fn take_owned_cleanup_fault(session: &SessionId) -> bool {
+        let mut faults = OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match faults.iter().position(|armed| armed == session) {
+            Some(index) => {
+                faults.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run the owned cleanup of a provision of `session` that built no
+    /// actor and lost its turn boundary: the cleanup has nothing of its own
+    /// to clean and answers an error. A row uses it to show what such a
+    /// cleanup leaves alone on a session of that id it did not build.
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) async fn owned_cleanup_of_a_provision_that_built_no_actor(
+        session_service: std::sync::Arc<dyn super::MobSessionService>,
+        session: &SessionId,
+    ) -> Result<(), crate::error::MobError> {
+        super::PreparedServiceActorTransaction::cleanup_owned_parts(
+            session.clone(),
+            session_service,
+            None,
+            None,
+            meerkat_session::LiveSessionActorWitnessSlot::default(),
+            None,
+            super::PendingAttachmentTeardowns::new(),
+            None,
+        )
+        .await
     }
 
     /// A provision held before it binds its operation owner: its session and

@@ -3134,11 +3134,26 @@ impl AutoWireParentMobToolDispatcher {
             // own future, whose layout every member build computes.
             return Box::pin(self.dispatch_identity_tool(call, context)).await;
         }
+        // The inbox read checks its member argument for Meta's reserved
+        // spelling first, before any member is looked up.
+        if call.name == "mob_member_inbox" {
+            let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
+                meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
+            })?;
+            if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
+                return Err(meerkat_core::ToolError::invalid_arguments(
+                    call.name,
+                    reserved_member_namespace_refusal(field, &alias),
+                ));
+            }
+        }
         // A member private to a person the caller is not private to is
-        // checked and retired as a name no member holds: nothing tells the
-        // caller it exists, and nothing is done to it.
-        if matches!(call.name, "mob_check_member" | "mob_retire_member")
-            && let Some(caller) = self.caller.as_ref()
+        // checked, read and retired as a name no member holds: nothing tells
+        // the caller it exists, and nothing is done to it.
+        if matches!(
+            call.name,
+            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+        ) && let Some(caller) = self.caller.as_ref()
         {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
@@ -3178,9 +3193,7 @@ impl AutoWireParentMobToolDispatcher {
             if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
                 return Err(meerkat_core::ToolError::invalid_arguments(
                     call.name,
-                    format!(
-                        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
-                    ),
+                    reserved_member_namespace_refusal(field, &alias),
                 ));
             }
             // Which identity a member is, is never a caller's to say: an
@@ -3350,6 +3363,14 @@ impl AutoWireParentMobToolDispatcher {
     }
 }
 
+/// The refusal of a mob tool argument `field` that names a member in
+/// Meta's reserved spelling, whose public form is `alias`.
+fn reserved_member_namespace_refusal(field: &str, alias: &str) -> String {
+    format!(
+        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
+    )
+}
+
 /// Return the first raw mob-tool argument that attempts to create or mutate
 /// an identity-runtime alias. Agent tools dispatch directly to meerkat-mob's
 /// lower plane, so permitting either the public or encoded form here would
@@ -3378,6 +3399,7 @@ fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str
         "delegate"
         | "mob_spawn_member"
         | "mob_retire_member"
+        | "mob_member_inbox"
         | "spawn_member"
         | "retire_member"
         | "force_cancel_member"
@@ -5044,6 +5066,13 @@ macro_rules! delegate_mob_session_service {
     ($wrapper:ty) => {
         #[async_trait]
         impl meerkat_core::service::SessionService for $wrapper {
+            async fn read_no_action_record(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+                self.inner.read_no_action_record(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -6658,6 +6687,14 @@ macro_rules! delegate_mob_session_service {
             async fn rearm_all_checkpointers(&self) {
                 self.inner.rearm_all_checkpointers().await;
             }
+            async fn archived_session_background_work_not_ended(
+                &self,
+                session_id: &meerkat_core::types::SessionId,
+            ) -> Result<Option<Vec<String>>, SessionError> {
+                self.inner
+                    .archived_session_background_work_not_ended(session_id)
+                    .await
+            }
         }
     };
 }
@@ -6699,6 +6736,13 @@ impl AfterCreateMobSessionService {
 
 #[async_trait]
 impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        self.inner.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -8011,6 +8055,14 @@ impl MobSessionService for AfterCreateMobSessionService {
     }
     async fn rearm_all_checkpointers(&self) {
         self.inner.rearm_all_checkpointers().await;
+    }
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session_id)
+            .await
     }
 }
 
@@ -14254,9 +14306,15 @@ impl MobRuntime {
         deadline: std::time::Instant,
     ) -> crate::child_mob_storage::ChildMobStandDownOutcome {
         let outcome = self.stand_down_child_mob_root(deadline).await;
-        // A clean stand-down with its delivery owner retired leaves nothing of
-        // this runtime using the state directory. Retiring again only reads
-        // the owner the stand-down already stopped.
+        // A clean stand-down with its delivery owner retired has ended this
+        // runtime's own use of the state directory. The mob-tool state's
+        // stand-down waits, inside the deadline, for the blocking work of
+        // the mob crate's stores that a task it aborted was awaiting, and
+        // for the file work it runs under its persistent root. Not counted
+        // there: blocking work behind the session service, the runtime
+        // machine and the continuation owner that such a task had called
+        // into. Retiring again only reads the owner the stand-down already
+        // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();
         }
@@ -16274,6 +16332,64 @@ where
             let (runtime_id, fence_token) = read_binding().await?;
             submit(runtime_id, fence_token).await
         }
+        other => other,
+    }
+}
+
+/// Deliver `content` to `member` through the mob's raw member door behind
+/// `context`: host rows the member's model reads right before the content,
+/// each in the injected-context transcript role, which no sender's content
+/// takes. It is the same external-origin work a plain member send submits,
+/// bound to the member's current roster binding.
+///
+/// A delivery that takes no injected context (Core refuses it before
+/// admission, as for an autonomous member's inbox delivery) is sent without
+/// the rows: the refused attempt delivered nothing, so the plain send is no
+/// second delivery.
+pub(crate) async fn send_with_host_context_on_mob(
+    handle: &MobHandle,
+    member: &meerkat_mob::ids::AgentIdentity,
+    content: meerkat_core::ContentInput,
+    context: Vec<meerkat_core::ContentInput>,
+) -> Result<(), MobError> {
+    let handling_mode = meerkat_core::types::HandlingMode::Queue;
+    let spec = meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::External)
+        .with_injected_context(context);
+    let work_ref = meerkat_mob::WorkRef::new();
+    let submitted = submit_on_current_binding_with_stale_fence_retry(
+        || async move {
+            match handle.get_member(member).await? {
+                Some(entry) => Ok((entry.agent_runtime_id, entry.fence_token)),
+                None => {
+                    // A member the roster no longer lists may still carry a
+                    // restore-failure diagnostic, which only `member()`
+                    // reports.
+                    handle.member(member).await?;
+                    Err(MobError::MemberNotFound(member.clone()))
+                }
+            }
+        },
+        |runtime_id, fence_token| {
+            let work_ref = work_ref.clone();
+            let spec = spec.clone();
+            async move {
+                handle
+                    .submit_work_with_mode(runtime_id, fence_token, work_ref, spec, handling_mode)
+                    .await
+                    .map(|_receipt| ())
+            }
+        },
+    )
+    .await;
+    match submitted {
+        Err(
+            MobError::InjectedContextUndeliverable { .. } | MobError::UnsupportedForMode { .. },
+        ) => handle
+            .member(member)
+            .await?
+            .send(content, handling_mode)
+            .await
+            .map(|_receipt| ()),
         other => other,
     }
 }
@@ -20327,6 +20443,8 @@ shell = true
             .iter()
             .copied()
             .chain(external_names)
+            // The session can be compacted, so it has the handover tool.
+            .chain([meerkat_core::COMPACTION_HANDOVER_TOOL_NAME])
             .map(String::from)
             .collect::<std::collections::BTreeSet<_>>();
 
@@ -22628,6 +22746,14 @@ comms = true
             )
         }
 
+        async fn read_no_action_record(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+            self.record("read_no_action_record");
+            Ok(None)
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -22889,6 +23015,15 @@ comms = true
             self.record("provisional_tail_stands");
             // The trait default never answers that a tail stands.
             Ok(true)
+        }
+
+        async fn archived_session_background_work_not_ended(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<Vec<String>>, SessionError> {
+            self.record("archived_session_background_work_not_ended");
+            // The trait default answers that it is not known.
+            Ok(Some(vec!["job-1".to_string()]))
         }
 
         async fn predecessor_tool_restrictions(
@@ -23887,6 +24022,35 @@ comms = true
         }
     }
 
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward a session's no-action record read to the service
+    /// they wrap. Without the forward the trait default answers that the
+    /// read is unavailable, so a record read through a Meta-hosted session
+    /// service would fail where the record stands.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_no_action_record_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_no_action_record(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert!(
+                read.is_none(),
+                "{shape}: the inner service's answer comes back: {read:?}"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
+            );
+        }
+    }
+
     /// The read of the instruction sections a session's build state records
     /// reaches the wrapped service through each of Meta's decorated shapes:
     /// the trait default would load the persisted session with its
@@ -24256,6 +24420,120 @@ comms = true
                 "{shape}: the inner service answers, exactly once"
             );
         }
+    }
+
+    /// Both decorators, alone and stacked as the builder stacks them, forward
+    /// a retirement's question which background jobs an archived session
+    /// left not ended to the inner service. Without the forward the trait
+    /// default answers that it is not known, so the journal row of a member
+    /// retired behind them names no job, whatever its session left.
+    ///
+    /// RED (before the forwards): every shape answers that it is not known
+    /// and the inner service is never asked.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_jobs_an_archived_session_left_not_ended() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        let mut observed = Vec::new();
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let answer = wrapper
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("an answer");
+            observed.push((shape, answer, probe.calls()));
+        }
+        let named = || Some(vec!["job-1".to_string()]);
+        let asked = || vec!["archived_session_background_work_not_ended"];
+        assert_eq!(
+            observed,
+            vec![
+                ("pre-build", named(), asked()),
+                ("after-create", named(), asked()),
+                ("after-create over pre-build", named(), asked()),
+            ],
+            "each shape hands on the inner service's answer, from exactly one inner call"
+        );
+    }
+
+    /// A member retired on a persistent mob whose session service is layered
+    /// as the gateway layers it (an after-create hook over the bootstrap's
+    /// pre-build layer) has a journal row that says what its archived
+    /// session left not ended. The session ran no background job, the
+    /// factory's builder lists the job store, and so the row holds the
+    /// answer that none was left: an empty list. A layer that kept the trait
+    /// default answered that it is not known, and the row said so whatever
+    /// the session left.
+    ///
+    /// RED (before the forwards): the row says it is not known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_retired_through_the_persistent_layers_records_what_its_session_left() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let definition = MobDefinition::from_toml(
+            "[mob]\nid = \"persistent-layers-retired-jobs\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.worker.tools]\ncomms = true\n",
+        )
+        .expect("mob definition");
+        let (storage, provenance) =
+            crate::mob_composition_manifest::persistent_mob_storage(dir.path().join("mob.sqlite3"))
+                .expect("mob storage");
+        let spec = MobBootstrapSpec::persistent(
+            definition,
+            storage,
+            provenance,
+            dir.path().to_path_buf(),
+            4,
+        )
+        .await
+        .expect("persistent spec")
+        .with_options(MobBootstrapOptions {
+            allow_ephemeral_sessions: true,
+            notify_orchestrator_on_resume: true,
+            default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+        })
+        .with_after_create_hook(Arc::new(|_session_id, _context| Box::pin(async {})));
+        let runtime = Box::pin(MobRuntime::bootstrap(spec))
+            .await
+            .expect("bootstrap the mob runtime");
+        let handle = runtime.handle();
+        let member = meerkat_mob::AgentIdentity::from("worker-1");
+        handle
+            .ensure_member(SpawnMemberSpec::new(
+                ProfileName::from("worker"),
+                member.clone(),
+            ))
+            .await
+            .expect("the member joins the mob");
+        handle
+            .retire(member.clone())
+            .await
+            .expect("retire the member");
+
+        let page = handle
+            .member_lifecycle_events(
+                meerkat_mob::MobJournalCursor::START,
+                meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+            )
+            .await
+            .expect("the member lifecycle journal");
+        let recorded = page
+            .records
+            .iter()
+            .find_map(|record| match &record.event {
+                meerkat_mob::MemberLifecycleEvent::Retired {
+                    agent_identity,
+                    jobs_not_ended,
+                    ..
+                } if agent_identity == &member => Some(jobs_not_ended.clone()),
+                _ => None,
+            })
+            .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind both layers: none was left"
+        );
+        handle.shutdown().await.expect("shutdown");
     }
 
     /// Both decorators, alone and stacked as the builder stacks them, forward

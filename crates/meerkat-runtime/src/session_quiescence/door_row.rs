@@ -352,6 +352,14 @@ const ALLOWLIST: &[Listed] = &[
         Reason::LocalAuthority("preview_dsl_input_on_authority: a preview taken by value"),
     ),
     listed(
+        "meerkat_machine/mod.rs",
+        "dsl::MeerkatMachineMutator::apply(",
+        2,
+        Reason::LocalAuthority(
+            "recycle_refused_for_marked_run: a fork of the session authority, applied to and dropped",
+        ),
+    ),
+    listed(
         "mob_operator_authority.rs",
         "dsl::MeerkatMachineMutator::apply(authority, input)",
         0,
@@ -509,13 +517,13 @@ const ALLOWLIST: &[Listed] = &[
     listed(
         "meerkat_machine/mod.rs",
         "dsl::MeerkatMachineMutator::apply(",
-        2,
+        3,
         Reason::StaticVariant("AbortCancelAfterBoundaryDispatch"),
     ),
     listed(
         "meerkat_machine/mod.rs",
         "dsl::MeerkatMachineMutator::apply(",
-        3,
+        4,
         Reason::StaticVariant("ClaimCompositionResidency"),
     ),
     listed(

@@ -6,6 +6,7 @@ code for Python and TypeScript SDKs.
 """
 
 import argparse
+import ast
 import copy
 import datetime as _dt
 import json
@@ -205,6 +206,9 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobForceCancelResult",
     "MobTurnStartParams",
     "MobMemberStatusResult",
+    # The member inbox read (`mob/member_inbox`).
+    "MobMemberInboxParams",
+    "MobMemberInboxResult",
     "MobSnapshotResult",
     "MobDestroyResult",
     "SupervisorRotationReportWire",
@@ -244,6 +248,7 @@ MOB_RPC_CONTRACT_TYPES = [
     # Phase 7 (DEC-P7A-1/W-A8): the multi-host console verb contracts.
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
+    "MobMemberJobParams",
     "WireMemberHistoryPageBody",
     "MobHostsResult",
     "MobHostStatus",
@@ -517,6 +522,11 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "MobInstructionStatusParams",
     "MobInstructionWriteResult",
     "MobInstructionStatusResult",
+    # The no-action record read (`session/no_action_record`). The record
+    # precedes the result that carries it.
+    "WireNoActionRecord",
+    "SessionNoActionRecordParams",
+    "SessionNoActionRecordResult",
     # Durable decisions (`decision/*`). The records precede the params and
     # results that carry them.
     "WireCanonicalPart",
@@ -685,6 +695,7 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkAttentionBinding",
     "WorkGraphEventFilter",
     "WorkGraphEventsResponse",
+    "WorkGraphFeedPage",
     "WorkGraphIdParams",
     "WorkGraphItemsResponse",
     "WorkGraphSnapshot",
@@ -692,10 +703,25 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkItem",
     "WorkItemFilter",
     "WorkItemRef",
+    # A work item answered with its targets beside its released members: the
+    # released WorkItem above keeps the members it was released with.
+    "WorkItemView",
 ]
 
 WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "AttentionDelegatedAuthority",
+    "AttentionContinuityVerdict",
+    "AttentionContinuityView",
+    "AttentionLedgerEvidence",
+    "AttentionWitnessView",
+    "AttentionMarkedByView",
+    "AttentionStartPass",
+    "AttentionStartPassDecision",
+    "AttentionStartPassNotRunReason",
+    "AttentionTurnStarts",
+    "AttentionWeighingRecordValue",
+    "AttentionWeighingVerdictValue",
+    "AttentionWeighingView",
     "GoalAttentionTarget",
     "WorkAttentionMode",
     "WorkAttentionStatus",
@@ -709,9 +735,11 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
 ]
 
 WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
+    "AttentionReconciliationView",
     "WorkEdge",
     "WorkEvidenceRef",
     "WorkGraphEvent",
+    "WorkGraphEventRecord",
     "WorkOwnerKey",
 ]
 
@@ -770,6 +798,19 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobStanding",
     "WireMobStandingReason",
     "WireMobUnknownCause",
+    # The member inbox read (`mob/member_inbox`): three vocabularies that may
+    # grow, who sent a row, how a hand-off left the queue, and the four
+    # parts, each a union on `state` (observed, not observed with its cause,
+    # hidden). Every alias a union names precedes it.
+    "WireMemberInboxCompleteness",
+    "WireMemberInboxUnreadCause",
+    "WireMemberInboxItemKind",
+    "WireMemberInboxSender",
+    "WireMemberInboxDeliveredOutcome",
+    "WireMemberInboxQueuedPart",
+    "WireMemberInboxInputsPart",
+    "WireMemberInboxDeliveredPart",
+    "WireMemberInboxCountPart",
     "WireMobRunStatus",
     # Closed usage-attribution vocabulary on the run-result accounting block.
     # An alias, not a contract type: the object emitter would turn a
@@ -883,6 +924,15 @@ MOB_RPC_CONTRACT_HELPER_TYPES = [
     "WireProviderParamsOverride",
     # `MobStreamOpenParams.cursor`: the member stream resume position.
     "MobStreamCursor",
+    # The rows and the per-sender counts of a `mob/member_inbox` answer:
+    # schema-local `$defs` of the parts that carry them. An input's outcome
+    # (`WireMemberInboxInputOutcome`) is left out on purpose: it is the
+    # runtime's own open form, and an unpromoted `$defs` entry stays an open
+    # map in the SDKs, which keeps every member it is sent with.
+    "WireMemberInboxQueuedRow",
+    "WireMemberInboxInputRow",
+    "WireMemberInboxDeliveredRow",
+    "WireMemberInboxSenderCounts",
 ]
 
 # Item 6 / K20 pattern: the `skills/list` RPC result is catalog-typed
@@ -1004,6 +1054,133 @@ MOB_RPC_PROMOTED_SCHEMA_DEFS = frozenset(
         "PublicTurnToolOverlay",
     ]
 )
+
+
+class GeneratedNameCollision(RuntimeError):
+    """A generated module would declare one name twice. Nothing is written."""
+
+
+def _comment_above(lines: list[str], line_number: int, marker: str) -> str:
+    """The comment block directly above a declaration, as one line."""
+
+    above: list[str] = []
+    index = line_number - 2
+    while index >= 0 and lines[index].lstrip().startswith(marker):
+        above.append(lines[index].lstrip()[len(marker):].strip())
+        index -= 1
+    return " ".join(reversed(above))
+
+
+def _python_top_level_declarations(text: str) -> list[tuple[str, int]]:
+    """Every top-level name a generated Python module binds, with its line."""
+
+    declared: list[tuple[str, int]] = []
+    for node in ast.parse(text).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            declared.append((node.name, node.lineno))
+        elif isinstance(node, ast.Assign):
+            declared.extend(
+                (target.id, node.lineno)
+                for target in node.targets
+                if isinstance(target, ast.Name)
+            )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            declared.append((node.target.id, node.lineno))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            declared.extend(
+                ((alias.asname or alias.name).split(".")[0], node.lineno)
+                for alias in node.names
+                if alias.name != "*"
+            )
+    return declared
+
+
+_TS_EXPORT_DECLARATION = re.compile(
+    r"^export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+    r"(interface|type|enum|class|const|let|var|function)\s+(\w+)",
+    re.M,
+)
+# TypeScript keeps types and values apart: `export const X` beside
+# `export type X` is one name in each space and is legal. A class and an enum
+# are in both.
+_TS_TYPE_SPACE = {"interface", "type", "enum", "class"}
+_TS_VALUE_SPACE = {"const", "let", "var", "function", "enum", "class"}
+
+
+def _typescript_exported_declarations(text: str) -> list[tuple[str, str, int]]:
+    """Every exported identifier of a generated TypeScript module, as
+    (space, name, line): once per declaration space it is declared in."""
+
+    declared: list[tuple[str, str, int]] = []
+    for match in _TS_EXPORT_DECLARATION.finditer(text):
+        kind, name = match.group(1), match.group(2)
+        line_number = text.count("\n", 0, match.start()) + 1
+        if kind == "function":
+            # An overload signature ends its line with `;`: only the
+            # implementation declares the name.
+            line_end = text.find("\n", match.start())
+            line = text[match.start() : len(text) if line_end == -1 else line_end]
+            if line.rstrip().endswith(";"):
+                continue
+        if kind in _TS_TYPE_SPACE:
+            declared.append(("type", name, line_number))
+        if kind in _TS_VALUE_SPACE:
+            declared.append(("value", name, line_number))
+    return declared
+
+
+def _duplicate_declaration_errors(path: Path, text: str) -> list[str]:
+    """One error per name a generated module would declare twice, naming
+    every declaration of it: its line, its text and the comment above it
+    (which carries the schema description the declaration was made from)."""
+
+    lines = text.split("\n")
+    by_name: dict[tuple[str, str], list[int]] = {}
+    if path.suffix == ".py":
+        marker = "#"
+        for name, line_number in _python_top_level_declarations(text):
+            by_name.setdefault(("name", name), []).append(line_number)
+    elif path.suffix == ".ts":
+        marker = "//"
+        for space, name, line_number in _typescript_exported_declarations(text):
+            by_name.setdefault((space, name), []).append(line_number)
+    else:
+        return []
+    errors: list[str] = []
+    for (space, name), line_numbers in sorted(by_name.items()):
+        if len(line_numbers) < 2:
+            continue
+        where = "top-level name" if space == "name" else f"exported {space}"
+        error = [f"{path.name} would declare the {where} `{name}` {len(line_numbers)} times:"]
+        for line_number in line_numbers:
+            error.append(f"  line {line_number}: {lines[line_number - 1].strip()}")
+            comment = _comment_above(lines, line_number, marker)
+            if comment:
+                error.append(f"    declared under: {comment}")
+        errors.append("\n".join(error))
+    return errors
+
+
+def _write_generated(path: Path, content: str) -> None:
+    """Write one generated module, or refuse to when it would declare a name
+    twice. TypeScript rejects such a module and Python lets the second
+    declaration shadow the first without a word, so the generator fails
+    closed: nothing is written for that module, and the run ends in an
+    error that names both declarations. A tagged union's variant type is
+    named `<Union><Variant>`, so a schema type of that same name is the
+    usual cause: rename the schema type or the variant."""
+
+    errors = _duplicate_declaration_errors(path, content)
+    if errors:
+        raise GeneratedNameCollision(
+            "refusing to write "
+            + str(path)
+            + ": a generated name is declared twice\n"
+            + "\n".join(errors)
+            + "\nA tagged union's variant type is named <Union><Variant>: rename the"
+            " schema type or the variant so that the two names differ."
+        )
+    path.write_text(content)
 
 
 def load_schemas(artifacts_dir: Path) -> dict:
@@ -1954,16 +2131,67 @@ def _sdk_contract_type_roster() -> list[str]:
 
 WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkItem",
+    "WorkItemView",
     "WorkEdge",
     "WorkGraphEvent",
     "WorkGraphItemsResponse",
     "WorkGraphEventsResponse",
+    "WorkGraphFeedPage",
     "WorkGraphSnapshot",
     "WorkItemsResult",
     "WorkEventsResult",
     "GoalStatusResult",
     "AttentionListResult",
 ]
+
+# Tagged unions of the WorkGraph reads whose tag vocabulary may grow: they are
+# status answers of a read, and a later host may send a tag this SDK does not
+# know. The parser of a union named here keeps an object with such a tag as
+# it came (the tag must still be there and be a string) and parses a variant
+# it knows as strictly as any other parser. A string vocabulary that may grow
+# says so in its schema (the known words and any other string,
+# `_open_string_vocabulary_values`) and needs no entry here.
+WORKGRAPH_TOLERANT_UNION_TYPES = frozenset(
+    {
+        "AttentionContinuityView",
+        "AttentionMarkedByView",
+        "AttentionStartPass",
+        "AttentionStartPassDecision",
+        "AttentionWeighingView",
+        "AttentionWitnessView",
+    }
+)
+
+
+def _open_string_vocabulary_values(schema: Any) -> list[str] | None:
+    """The known words of an open string vocabulary, or None for another shape.
+
+    The open form lists the words this version knows and one more
+    alternative, any string: a reader keeps a word it does not know.
+    """
+    if not isinstance(schema, dict):
+        return None
+    for key in ("anyOf", "oneOf"):
+        variants = schema.get(key)
+        if not isinstance(variants, list) or not variants:
+            continue
+        known: list[str] = []
+        any_string = False
+        for variant in variants:
+            if not isinstance(variant, dict):
+                return None
+            if isinstance(variant.get("const"), str):
+                known.append(variant["const"])
+            elif variant.get("type") == "string" and isinstance(variant.get("enum"), list):
+                if not all(isinstance(v, str) for v in variant["enum"]):
+                    return None
+                known.extend(variant["enum"])
+            elif variant.get("type") == "string" and "const" not in variant:
+                any_string = True
+            else:
+                return None
+        return known if any_string else None
+    return None
 
 
 def _flat_string_enum_values(schema: Any) -> list[str] | None:
@@ -2135,6 +2363,9 @@ def _py_wire_expr(
             if values is not None:
                 joined = ", ".join(repr(v) for v in values)
                 return f"_expect_wire_enum({value}, ({joined},), {ctx!r})"
+            if _open_string_vocabulary_values(field_schema) is not None:
+                # A vocabulary that may grow: any string is kept as it came.
+                return f"_expect_wire_str({value}, {ctx!r})"
             raise KeyError(f"cannot emit fail-closed Python parser for untagged union at {ctx}")
     if "$ref" in field_schema:
         ref = str(field_schema["$ref"])
@@ -2262,9 +2493,16 @@ def _python_alias_parsers(
         if typed is None or typed[0] == UNTAGGED_UNION_DISCRIMINATOR:
             raise KeyError(f"cannot emit fail-closed Python parser for union `{name}`")
         discriminator, variants = typed
+        tolerant = name in WORKGRAPH_TOLERANT_UNION_TYPES
         lines = [
             f'def {fn}(value: Any) -> "{name}":',
-            f'    """Fail-closed wire parser for {name} (K21)."""',
+            (
+                f'    """Wire parser for {name} (K21): a variant this SDK knows is parsed\n'
+                f"    fail-closed; an object whose `{discriminator}` it does not know is kept as it came.\n"
+                '    """'
+                if tolerant
+                else f'    """Fail-closed wire parser for {name} (K21)."""'
+            ),
             f"    data = _expect_wire_object(value, {name!r})",
             (
                 f"    tag = _expect_wire_str(_require_wire_field(data, {discriminator!r}, {name!r}), "
@@ -2306,9 +2544,13 @@ def _python_alias_parsers(
                         f"            parsed_{discriminator_value}[{field_name!r}] = {inner}"
                     )
             lines.append(f"        return parsed_{discriminator_value}")
-        lines.append(
-            f"    raise _wire_parse_error({name!r}, f\"unknown `{discriminator}` value `{{tag}}`\")"
-        )
+        if tolerant:
+            lines.append(f"    # A `{discriminator}` this SDK does not know: kept as it came.")
+            lines.append("    return dict(data)")
+        else:
+            lines.append(
+                f"    raise _wire_parse_error({name!r}, f\"unknown `{discriminator}` value `{{tag}}`\")"
+            )
         blocks.append("\n".join(lines) + "\n")
     return "\n\n".join(blocks)
 
@@ -2405,6 +2647,9 @@ def _ts_wire_expr(
                 joined = ", ".join(json.dumps(v) for v in values)
                 cast = " | ".join(json.dumps(v) for v in values)
                 return f"expectWireEnum({value}, [{joined}], {json.dumps(ctx)}) as {cast}"
+            if _open_string_vocabulary_values(field_schema) is not None:
+                # A vocabulary that may grow: any string is kept as it came.
+                return f"expectWireString({value}, {json.dumps(ctx)})"
             raise KeyError(f"cannot emit fail-closed TypeScript parser for untagged union at {ctx}")
     if "$ref" in field_schema:
         ref = str(field_schema["$ref"])
@@ -2529,8 +2774,15 @@ def _typescript_alias_parser(
     if typed is None or typed[0] == UNTAGGED_UNION_DISCRIMINATOR:
         raise KeyError(f"cannot emit fail-closed TypeScript parser for union `{name}`")
     discriminator, variants = typed
+    tolerant = name in WORKGRAPH_TOLERANT_UNION_TYPES
     lines = [
-        f"/** Fail-closed wire parser for {name} (K21): throws MeerkatError(INVALID_RESPONSE). */",
+        (
+            f"/** Wire parser for {name} (K21): a variant this SDK knows is parsed fail-closed"
+            f" (MeerkatError(INVALID_RESPONSE)); an object whose `{discriminator}` it does not"
+            " know is kept as it came. */"
+            if tolerant
+            else f"/** Fail-closed wire parser for {name} (K21): throws MeerkatError(INVALID_RESPONSE). */"
+        ),
         f"export function {fn}(value: unknown): {name} {{",
         f"  const data = expectWireObject(value, {json.dumps(name)});",
         (
@@ -2575,10 +2827,14 @@ def _typescript_alias_parser(
                 )
         lines.append("      };")
     lines.append("    default:")
-    lines.append(
-        f"      throw wireParseError({json.dumps(name)}, "
-        f"`unknown \\`{discriminator}\\` value \\`${{tag}}\\``);"
-    )
+    if tolerant:
+        lines.append(f"      // A `{discriminator}` this SDK does not know: kept as it came.")
+        lines.append(f"      return data as unknown as {name};")
+    else:
+        lines.append(
+            f"      throw wireParseError({json.dumps(name)}, "
+            f"`unknown \\`{discriminator}\\` value \\`${{tag}}\\``);"
+        )
     lines.append("  }")
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -3605,7 +3861,7 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
     init_content += (
         "from .version_compat import is_compatible_with  # noqa: F401\n"
     )
-    (output_dir / "__init__.py").write_text(init_content)
+    _write_generated(output_dir / "__init__.py", init_content)
 
     # Generate types from version and wire-types schemas
     version_info = schemas.get("version", {})
@@ -3938,6 +4194,11 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
                     )
                 types_content += "\n"
             if variant_names:
+                if name in WORKGRAPH_TOLERANT_UNION_TYPES:
+                    types_content += (
+                        "# The variants this SDK knows. A later host may send another: its\n"
+                        "# parser keeps an object whose tag it does not know as it came.\n"
+                    )
                 types_content += f"{name} = {' | '.join(variant_names)}\n"
                 emitted_python_named_types.add(name)
                 return
@@ -4621,7 +4882,7 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
             "workgraph parser closure includes struct types emitted without a "
             f"`from_wire` parser: {missing_struct_parsers}"
         )
-    (output_dir / "types.py").write_text(types_content)
+    _write_generated(output_dir / "types.py", types_content)
 
     # Generate error types
     errors_content = '"""Generated error types for Meerkat SDK."""\n\n'
@@ -4653,7 +4914,7 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
 
     errors_content += _python_multi_host_error_factories(schemas)
 
-    (output_dir / "errors.py").write_text(errors_content)
+    _write_generated(output_dir / "errors.py", errors_content)
 
 
 def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: bool = True, has_skills: bool = True) -> None:
@@ -4884,6 +5145,11 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
                     types_content += f"  {field_name}{optional}: {field_type};\n"
                 types_content += "}\n"
             if variant_names:
+                if name in WORKGRAPH_TOLERANT_UNION_TYPES:
+                    types_content += (
+                        "\n/** The variants this SDK knows. A later host may send another: its"
+                        " parser keeps an object whose tag it does not know as it came. */"
+                    )
                 types_content += f"\nexport type {name} = {' | '.join(variant_names)};\n"
                 emitted_typescript_named_types.add(name)
                 return
@@ -5269,7 +5535,7 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
             )
     types_content += "\n" + "\n".join(parser_blocks)
 
-    (output_dir / "types.ts").write_text(types_content)
+    _write_generated(output_dir / "types.ts", types_content)
 
     # Generate errors
     errors_content = "// Generated error types for Meerkat SDK\n\n"
@@ -5309,7 +5575,7 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
 
     errors_content += _typescript_multi_host_error_factories(schemas)
 
-    (output_dir / "errors.ts").write_text(errors_content)
+    _write_generated(output_dir / "errors.ts", errors_content)
 
     # Index file
     index_content = (
@@ -5320,7 +5586,7 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
         "export * from './event_types.js';\n"
         "export * from './version_compat.js';\n"
     )
-    (output_dir / "index.ts").write_text(index_content)
+    _write_generated(output_dir / "index.ts", index_content)
 
 
 def generate_typescript_rpc_contracts(schemas: dict, output_dir: Path) -> None:
@@ -5398,7 +5664,7 @@ def generate_typescript_rpc_contracts(schemas: dict, output_dir: Path) -> None:
             "",
         ]
     )
-    (output_dir / "rpc_contracts.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "rpc_contracts.ts", "\n".join(lines))
 
 
 def generate_python_rpc_contracts(schemas: dict, output_dir: Path) -> None:
@@ -5474,7 +5740,7 @@ def generate_python_rpc_contracts(schemas: dict, output_dir: Path) -> None:
                 "",
             ]
         )
-    (output_dir / "rpc_contracts.py").write_text("\n".join(lines))
+    _write_generated(output_dir / "rpc_contracts.py", "\n".join(lines))
 
 def _web_events_ts_type(root: dict[str, Any], schema: Any) -> str:
     if schema is True:
@@ -5745,7 +6011,7 @@ def generate_python_event_types(schemas: dict, output_dir: Path) -> None:
             lines.append(f"{name} = {alias}")
             lines.append("")
 
-    (output_dir / "event_types.py").write_text("\n".join(lines).rstrip() + "\n")
+    _write_generated(output_dir / "event_types.py", "\n".join(lines).rstrip() + "\n")
 
 
 def generate_typescript_event_types(schemas: dict, output_dir: Path) -> None:
@@ -5816,7 +6082,7 @@ def generate_typescript_event_types(schemas: dict, output_dir: Path) -> None:
             lines.append(f"export type {name} = {alias_type};")
         lines.append("")
 
-    (output_dir / "event_types.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "event_types.ts", "\n".join(lines))
 
 
 def generate_web_event_types(schemas: dict, output_dir: Path) -> None:
@@ -5897,7 +6163,7 @@ def generate_web_event_types(schemas: dict, output_dir: Path) -> None:
         lines.append(f"  {union};")
         lines.append("")
 
-    (output_dir / "events.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "events.ts", "\n".join(lines))
 
 
 def generate_typescript_event_inventory(schemas: dict, output_dir: Path) -> None:
@@ -5931,7 +6197,7 @@ def generate_typescript_event_inventory(schemas: dict, output_dir: Path) -> None
         "}",
         "",
     ]
-    (output_dir / "events.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "events.ts", "\n".join(lines))
 
 
 def generate_python_event_inventory(schemas: dict, output_dir: Path) -> None:
@@ -5957,7 +6223,7 @@ def generate_python_event_inventory(schemas: dict, output_dir: Path) -> None:
         '    """True iff ``event_type`` is a schema-known agent event discriminant."""\n'
         "    return event_type in KNOWN_AGENT_EVENT_TYPES\n"
     )
-    (output_dir / "event_inventory.py").write_text(content)
+    _write_generated(output_dir / "event_inventory.py", content)
 
 
 def _version_compat_doc() -> str:
@@ -6002,7 +6268,7 @@ def generate_typescript_version_compat(schemas: dict, output_dir: Path) -> None:
         "}",
         "",
     ]
-    (output_dir / "version_compat.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "version_compat.ts", "\n".join(lines))
 
 
 def generate_python_version_compat(schemas: dict, output_dir: Path) -> None:
@@ -6032,7 +6298,7 @@ def generate_python_version_compat(schemas: dict, output_dir: Path) -> None:
         "        return s_parts[1] == c_parts[1]\n"
         "    return s_parts[0] == c_parts[0]\n"
     )
-    (output_dir / "version_compat.py").write_text(content)
+    _write_generated(output_dir / "version_compat.py", content)
 
 
 def _contract_string_list(source: dict[str, Any], key: str) -> list[str]:
@@ -6284,7 +6550,7 @@ export function parseInitResult(json: string): InitResult {
   };
 }
 """
-    (output_dir / "runtime.ts").write_text(content)
+    _write_generated(output_dir / "runtime.ts", content)
 
 
 def generate_web_session_types(schemas: dict, output_dir: Path) -> None:
@@ -6314,7 +6580,7 @@ def generate_web_session_types(schemas: dict, output_dir: Path) -> None:
         lines.append(f"export type {name} = {_web_events_ts_type(schema_root, schema)};\n")
     lines.append("/** Canonical session/read projection. */")
     lines.append("export type SessionState = WireSessionInfo;\n")
-    (output_dir / "session.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "session.ts", "\n".join(lines))
 
 
 def generate_web_auth_types(schemas: dict, output_dir: Path) -> None:
@@ -7376,7 +7642,7 @@ def generate_web_auth_types(schemas: dict, output_dir: Path) -> None:
         ]
     )
 
-    (output_dir / "auth.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "auth.ts", "\n".join(lines))
 
 
 def generate_web_mob_types(schemas: dict, output_dir: Path) -> None:
@@ -7575,6 +7841,22 @@ def generate_web_mob_types(schemas: dict, output_dir: Path) -> None:
     append_alias("WireMemberCustodyDeferralCause")
     append_interface("WireMemberCustodyDeferral")
     append_interface("MobMemberStatusResult")
+    # The member inbox read (`mob/member_inbox`): every type a later one
+    # names precedes it.
+    append_alias("WireMemberInboxCompleteness")
+    append_alias("WireMemberInboxUnreadCause")
+    append_alias("WireMemberInboxItemKind")
+    append_alias("WireMemberInboxSender")
+    append_interface("WireMemberInboxQueuedRow")
+    append_interface("WireMemberInboxInputRow")
+    append_alias("WireMemberInboxDeliveredOutcome")
+    append_interface("WireMemberInboxDeliveredRow")
+    append_alias("WireMemberInboxQueuedPart")
+    append_alias("WireMemberInboxInputsPart")
+    append_alias("WireMemberInboxDeliveredPart")
+    append_alias("WireMemberInboxCountPart")
+    append_interface("WireMemberInboxSenderCounts")
+    append_interface("MobMemberInboxResult")
     append_interface("MobAppendSystemContextResult")
     append_alias("WireMemberReloadRefusal")
     append_interface("WireMobDestroyMemberRefusal")
@@ -7634,7 +7916,7 @@ def generate_web_mob_types(schemas: dict, output_dir: Path) -> None:
     append_interface("MobResolveIdentityConvergenceBlockParams")
     append_interface("MobResolveIdentityConvergenceBlockResult")
 
-    (output_dir / "mob.ts").write_text("\n".join(lines))
+    _write_generated(output_dir / "mob.ts", "\n".join(lines))
 
 
 def load_available_capabilities(artifacts_dir: Path) -> set[str]:
@@ -7864,4 +8146,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except GeneratedNameCollision as collision:
+        print(f"error: {collision}", file=sys.stderr)
+        sys.exit(1)

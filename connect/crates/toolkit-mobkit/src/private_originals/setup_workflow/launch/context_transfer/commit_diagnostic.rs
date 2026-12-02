@@ -31,7 +31,7 @@ const STAGES: [&str; 10] = [
     "validate_item",
     "completed",
 ];
-const GRAPH_ERRORS: [&str; 16] = [
+const GRAPH_ERRORS: [&str; 18] = [
     "unobserved",
     "none",
     "NotFound",
@@ -48,6 +48,8 @@ const GRAPH_ERRORS: [&str; 16] = [
     "BackingStoreUnavailable",
     "UnpairedAdmissionIdentity",
     "SchemaMismatch",
+    "AttentionMarkNotMade",
+    "CommitNotKnown",
 ];
 
 pub(crate) struct CommitDiagnostic {
@@ -109,6 +111,8 @@ impl CommitDiagnostic {
                 WorkGraphError::BackingStoreUnavailable { .. } => 13,
                 WorkGraphError::UnpairedAdmissionIdentity { .. } => 14,
                 WorkGraphError::SchemaMismatch { .. } => 15,
+                WorkGraphError::AttentionMarkNotMade { .. } => 16,
+                WorkGraphError::CommitNotKnown { .. } => 17,
             },
         };
         self.graph_error.store(code, Ordering::Relaxed);

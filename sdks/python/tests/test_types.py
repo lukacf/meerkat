@@ -618,6 +618,7 @@ def test_multi_host_contracts_and_member_live_types_are_public_and_closed():
         MobHostsResult,
         MobMemberHistoryParams,
         MobMemberHistoryResult,
+        MobMemberJobParams,
         MobMemberLiveChannelParams,
         MobMemberLiveControlParams,
         MobMemberLiveOpenParams,
@@ -673,6 +674,7 @@ def test_multi_host_contracts_and_member_live_types_are_public_and_closed():
         "MobHostsResult": MobHostsResult,
         "MobMemberHistoryParams": MobMemberHistoryParams,
         "MobMemberHistoryResult": MobMemberHistoryResult,
+        "MobMemberJobParams": MobMemberJobParams,
         "MobMemberLiveChannelParams": MobMemberLiveChannelParams,
         "MobMemberLiveControlParams": MobMemberLiveControlParams,
         "MobMemberLiveOpenParams": MobMemberLiveOpenParams,
@@ -8438,6 +8440,83 @@ async def test_list_workgraph_events_rejects_non_list_events() -> None:
 
     with pytest.raises(MeerkatError) as excinfo:
         await client.list_workgraph_events({"realm_id": "example"})
+    assert excinfo.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_list_workgraph_event_records_reads_events_as_recorded() -> None:
+    """The recorded read is a way of its own beside the released event read:
+    the same wire method, each event with the ``actor`` and the
+    ``previous_labels`` the store recorded beside it. An older server's
+    answer gives neither."""
+    timestamp = "2026-11-30T10:00:00Z"
+    answer = {
+        "events": [
+            {
+                "seq": 7,
+                "realm_id": "example",
+                "namespace": "team/appointments",
+                "item_id": "prep-dentist-ride",
+                "kind": "updated",
+                "at": timestamp,
+                "payload": {},
+                "actor": {
+                    "kind": "session",
+                    "id": "019e63c2-0000-7000-8000-0000000000a1",
+                },
+                "previous_labels": ["x"],
+            },
+            # As an older server answers it: the event alone.
+            {
+                "seq": 8,
+                "realm_id": "example",
+                "namespace": "team/appointments",
+                "kind": "linked",
+                "at": timestamp,
+            },
+        ],
+        "truncated": True,
+        "next_after_seq": 8,
+        "event_high_water_mark": 9,
+    }
+    seen: list[tuple[str, Any]] = []
+    client = MeerkatClient()
+
+    async def fake_request(method, params):
+        seen.append((method, params))
+        return answer
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    page = await client.list_workgraph_event_records({"realm_id": "example", "limit": 2})
+    assert seen == [("workgraph/events", {"realm_id": "example", "limit": 2})]
+    first, second = page.events
+    assert first.actor is not None
+    assert (first.actor.kind, first.actor.id) == (
+        "session",
+        "019e63c2-0000-7000-8000-0000000000a1",
+    )
+    assert first.previous_labels == ["x"]
+    assert (first.seq, first.kind, first.item_id) == (7, "updated", "prep-dentist-ride")
+    assert second.actor is None
+    assert second.previous_labels is None
+    assert page.truncated is True
+    assert page.next_after_seq == 8
+    assert page.event_high_water_mark == 9
+
+    # The released read of the same answer is the released result: the
+    # events alone.
+    released = await client.list_workgraph_events({"realm_id": "example", "limit": 2})
+    assert type(released.events[0]).__name__ == "WorkGraphEvent"
+    assert not hasattr(released.events[0], "actor")
+    assert not hasattr(released.events[0], "previous_labels")
+
+    async def mistyped_actor(_method, _params):
+        return {"events": [{**answer["events"][0], "actor": "a"}]}
+
+    client._request = mistyped_actor  # type: ignore[method-assign]
+    with pytest.raises(MeerkatError) as excinfo:
+        await client.list_workgraph_event_records()
     assert excinfo.value.code == "INVALID_RESPONSE"
 
 

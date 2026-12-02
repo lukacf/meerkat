@@ -157,7 +157,7 @@ struct GatewayRuntimeOptions {
     /// projection fail-closed. Mutually exclusive with `openai_live`.
     #[cfg(feature = "experimental-gpt-live")]
     experimental_live: Option<GatewayExperimentalLiveOption>,
-    /// Public OpenAI Live (`gpt-live-1`) registration. Independent from the
+    /// Public OpenAI Live (`gpt-live-1.1`) registration. Independent from the
     /// ordinary WebSocket live option so opting in does not mount an HTTP
     /// route. The host names the principal, realm, configured OpenAI API-key
     /// binding, and voice; absence keeps capability projection fail-closed.
@@ -340,9 +340,9 @@ struct GatewayExperimentalLiveOption {
     execution_profiles: Vec<GatewayExperimentalLiveExecutionProfile>,
 }
 
-/// `runtime_options.openai_live`: the public Live (`gpt-live-1`) host
+/// `runtime_options.openai_live`: the public Live (`gpt-live-1.1`) host
 /// registration. The execution identity is fixed by the gateway (provider
-/// OpenAI, model `gpt-live-1`, this configured binding); the host supplies
+/// OpenAI, model `gpt-live-1.1`, this configured binding); the host supplies
 /// only the principal, realm, binding, voice, and optional trusted session
 /// instructions. There is no factory identity, Gate0 qualification, or named
 /// execution profile catalogue on this path.
@@ -4088,6 +4088,240 @@ default_binding = "local"
             "{error}"
         );
         assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    /// Executor startup recovery starts no shell job that waits for a slot of
+    /// its session. The gateway recovers through a monitor manager of its own
+    /// for every session with jobs. That manager serves no shell tool and
+    /// counts in a registry of its own, so it judges no session's queue: the
+    /// waiting job stays exactly as stored while the session's one slot is
+    /// held, and the session's own tools start it once the slot is free.
+    #[tokio::test]
+    async fn executor_startup_starts_no_waiting_shell_job_of_a_session()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        async fn shell_call(
+            dispatcher: &dyn meerkat_core::AgentToolDispatcher,
+            id: &str,
+            name: &str,
+            args: Value,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            let raw = serde_json::value::RawValue::from_string(args.to_string())?;
+            let outcome = dispatcher
+                .dispatch(meerkat_core::ToolCallView {
+                    id,
+                    name,
+                    args: &raw,
+                })
+                .await
+                .map_err(|error| format!("{name} was refused: {error}"))?;
+            Ok(outcome.result.text_content())
+        }
+        async fn background_job(
+            dispatcher: &dyn meerkat_core::AgentToolDispatcher,
+            id: &str,
+            command: &str,
+        ) -> Result<meerkat::JobId, Box<dyn std::error::Error + Send + Sync>> {
+            let receipt = shell_call(
+                dispatcher,
+                id,
+                "shell",
+                json!({ "command": command, "background": true }),
+            )
+            .await?;
+            let receipt: Value = serde_json::from_str(&receipt)?;
+            let job_id = receipt["job_id"]
+                .as_str()
+                .ok_or_else(|| format!("the receipt names no job: {receipt}"))?;
+            Ok(meerkat::JobId::new(job_id)?)
+        }
+
+        let temp = tempfile::tempdir()?;
+        let (runtime, _, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+        let root = temp.path().join("work");
+        std::fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+
+        // The session's own tools over the gateway's stores, with room for
+        // one process: the first background job holds it, the second waits.
+        let session = meerkat_core::SessionId::new();
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            runtime.realm_id.clone(),
+            session.clone(),
+            Arc::clone(&runtime.store),
+            Arc::clone(&runtime.blob_store),
+            runtime.shell_delivery_projector()?,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tools = meerkat_tools::builtin::BuiltinToolConfig::default();
+        for name in ["shell", "shell_job_status"] {
+            tools.policy.enable.insert(name.to_string());
+        }
+        let dispatcher =
+            meerkat_tools::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+                Arc::new(meerkat_tools::builtin::MemoryTaskStore::new()),
+                &tools,
+                None,
+                Some(meerkat_tools::builtin::shell::ShellConfig {
+                    enabled: true,
+                    default_timeout_secs: 30,
+                    shell: "sh".to_string(),
+                    shell_path: Some(PathBuf::from("/bin/sh")),
+                    project_root: root.clone(),
+                    security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+                    max_concurrent_processes: 1,
+                    ..meerkat_tools::builtin::shell::ShellConfig::default()
+                }),
+                None,
+                Some(session.to_string()),
+                Some(Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new())),
+                Some(durable),
+            )
+            .map_err(|error| error.to_string())?;
+        let holder = background_job(
+            &dispatcher,
+            "call-1",
+            "while [ ! -e release ]; do sleep 0.05; done; echo first done",
+        )
+        .await?;
+        let waiting = background_job(
+            &dispatcher,
+            "call-2",
+            "touch second-started; echo second done",
+        )
+        .await?;
+        let before = runtime.service.get(&waiting).await?.expect("stored job");
+        assert_eq!(before.phase, meerkat::JobPhase::Queued, "{before:?}");
+
+        runtime.recover_monitor_jobs().await?;
+        assert_eq!(
+            runtime.monitor_managers.lock().await.len(),
+            1,
+            "the gateway recovered the session's jobs through a manager of its own"
+        );
+        assert!(runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = runtime.service.get(&waiting).await?.expect("stored job");
+        assert_eq!(
+            after, before,
+            "the session's one slot is held: the gateway's recovery starts no waiting job"
+        );
+        assert!(!root.join("second-started").exists());
+        let held = runtime.service.get(&holder).await?.expect("stored job");
+        assert_eq!(held.phase, meerkat::JobPhase::Running, "{held:?}");
+
+        // The slot comes free: the session's own tools start the waiting job.
+        std::fs::write(root.join("release"), "")?;
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = shell_call(
+                    &dispatcher,
+                    "status",
+                    "shell_job_status",
+                    json!({ "job_id": waiting.as_str() }),
+                )
+                .await?;
+                let state = status.lines().next().unwrap_or_default();
+                if !state.contains(" running (") && !state.contains(" queued") {
+                    break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert!(root.join("second-started").exists(), "{ended}");
+        assert!(ended.ends_with("second done"), "{ended}");
+        Ok(())
+    }
+
+    /// The gateway's monitor route takes the host's limits, as the factories
+    /// that build its members' sessions do. With a host limit of one
+    /// operation per session, a second monitor started through the gateway
+    /// for one session is refused by the session's limit of 1, typed, and
+    /// stores nothing.
+    #[tokio::test]
+    async fn the_gateways_monitor_route_takes_the_hosts_shell_limits()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temp = tempfile::tempdir()?;
+        let (runtime, _, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+        let mut limits = meerkat::ShellHostLimits::default();
+        limits.max_concurrent_processes = 1;
+        let mut runtime = runtime.with_monitor_limits(&limits);
+        // A shell this host has, for the monitors' own commands. The limit
+        // is not written here: the route takes it from the host's limits.
+        let project = temp.path().canonicalize()?;
+        runtime.monitor_shell_config = Some(meerkat_tools::builtin::shell::ShellConfig {
+            enabled: true,
+            default_timeout_secs: 30,
+            shell: "sh".to_string(),
+            shell_path: Some(PathBuf::from("/bin/sh")),
+            project_root: project.clone(),
+            security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+            ..meerkat_tools::builtin::shell::ShellConfig::default()
+        });
+
+        let session = meerkat_core::SessionId::new();
+        let manager = runtime.monitor_manager(&session).await?;
+        let step = Duration::from_secs(20);
+        let first = tokio::time::timeout(
+            step,
+            manager.spawn_monitor_for_call(
+                "while [ ! -e release ]; do sleep 0.05; done",
+                None,
+                30,
+                "gateway-monitor-1",
+                meerkat_tools::builtin::shell::MonitorStartOptions::default(),
+            ),
+        )
+        .await?
+        .map_err(|error| format!("the first monitor takes the session's one place: {error}"))?;
+        let second = tokio::time::timeout(
+            step,
+            manager.spawn_monitor_for_call(
+                "true",
+                None,
+                30,
+                "gateway-monitor-2",
+                meerkat_tools::builtin::shell::MonitorStartOptions::default(),
+            ),
+        )
+        .await?;
+        std::fs::write(project.join("release"), "")?;
+        let Err(refused) = second else {
+            return Err(format!(
+                "the host's limit of one operation per session must refuse a second monitor on \
+                 the gateway's route; it started beside {first}"
+            )
+            .into());
+        };
+        let refusal = meerkat_tools::builtin::shell::ShellCapacityRefusal::of(&refused)
+            .ok_or_else(|| format!("the refusal is the limit's: {refused}"))?;
+        assert_eq!(
+            (refusal.scope, refusal.limit),
+            (meerkat_tools::builtin::shell::JobQueueScope::Session, 1),
+            "{refusal}"
+        );
+        let stored = runtime
+            .store
+            .list_for_origin(&runtime.realm_id, &session, usize::MAX)
+            .await?;
+        assert_eq!(
+            stored.len(),
+            1,
+            "the refused monitor stored nothing: {stored:?}"
+        );
         Ok(())
     }
 
@@ -13994,6 +14228,9 @@ struct DetachedCallbackJobRuntime {
     delivery_driver_started: Arc<AtomicBool>,
     monitor_recovery_completed: Arc<AtomicBool>,
     monitor_shell_config: Option<meerkat_tools::builtin::shell::ShellConfig>,
+    /// The host's limits on shell processes, which the monitor route takes
+    /// as the factories that build its members' sessions do.
+    monitor_limits: meerkat::ShellHostLimits,
     monitor_managers: Arc<Mutex<HashMap<String, Arc<meerkat_tools::builtin::shell::JobManager>>>>,
     callback_runners: Arc<std::sync::RwLock<BTreeSet<(String, String, String)>>>,
 }
@@ -14016,6 +14253,7 @@ impl DetachedCallbackJobRuntime {
             delivery_driver_started: Arc::new(AtomicBool::new(false)),
             monitor_recovery_completed: Arc::new(AtomicBool::new(false)),
             monitor_shell_config: None,
+            monitor_limits: meerkat::ShellHostLimits::default(),
             monitor_managers: Arc::new(Mutex::new(HashMap::new())),
             callback_runners: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         }
@@ -14048,6 +14286,14 @@ impl DetachedCallbackJobRuntime {
         self
     }
 
+    /// Give the monitor route the host's limits on shell processes: the
+    /// most operations of one session at once, and the limits its durable
+    /// job runtime holds. A runtime that is given none holds the defaults.
+    fn with_monitor_limits(mut self, limits: &meerkat::ShellHostLimits) -> Self {
+        self.monitor_limits = limits.clone();
+        self
+    }
+
     fn shell_delivery_projector(
         &self,
     ) -> Result<Arc<dyn meerkat_tools::builtin::shell::ShellJobDeliveryProjector>, String> {
@@ -14070,9 +14316,13 @@ impl DetachedCallbackJobRuntime {
         if let Some(manager) = managers.get(&key) {
             return Ok(Arc::clone(manager));
         }
-        let config = self.monitor_shell_config.clone().ok_or_else(|| {
+        let mut config = self.monitor_shell_config.clone().ok_or_else(|| {
             "monitors/start requires shell tooling to be enabled for this Meta runtime".to_string()
         })?;
+        // The host's limits, as the factories give them to a session's own
+        // tools: the most operations of one session at once, and the limits
+        // of the durable job runtime.
+        config.max_concurrent_processes = self.monitor_limits.max_concurrent_processes;
         let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
             self.realm_id.clone(),
             session_id.clone(),
@@ -14080,7 +14330,8 @@ impl DetachedCallbackJobRuntime {
             Arc::clone(&self.blob_store),
             self.shell_delivery_projector()?,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_job_limits(self.monitor_limits.jobs.clone());
         let manager = Arc::new(
             meerkat_tools::builtin::shell::JobManager::new(config)
                 .with_durable_job_runtime(durable)
@@ -16665,6 +16916,15 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
             .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session)
+            .await
+    }
+
     async fn build_agent(
         &self,
         req: &CreateSessionRequest,
@@ -18851,6 +19111,16 @@ async fn run_persistent_inner(
     // drift on observability posture.
     crate::gateway_composition::init_gateway_tracing(GATEWAY_TRACING_TARGET);
 
+    // The host's limits on its members' shell processes, read once from the
+    // four operational variables. A variable that is set to something the
+    // host cannot take refuses the launch before any init request is read:
+    // it is never ignored and never replaced by the default. The launching
+    // process reads the refusal as an id-less error on the protocol channel.
+    let shell_limits = meerkat::ShellHostLimits::from_host_environment()
+        .map_err(|refusal| fail_init(&Value::Null, -32603, refusal.to_string()))?;
+    // The limits in force, as every member session's factory is given them.
+    tracing::info!("{shell_limits}");
+
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
 
@@ -19801,6 +20071,7 @@ external_addressable = true
         let mut factory = AgentFactory::new(state_path)
             .builtins(false)
             .shell(shell)
+            .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some());
         // This launch's provider credential store replaces the process
@@ -20037,6 +20308,7 @@ external_addressable = true
                     .to_path_buf(),
                 shell,
             )
+            .with_monitor_limits(&shell_limits)
         });
         let callback_builder = StdioCallbackAgentBuilder::for_gateway(
             inner_builder,
@@ -20330,6 +20602,7 @@ external_addressable = true
         let mut factory = AgentFactory::new(agent_workspace)
             .builtins(false)
             .shell(shell)
+            .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some())
             .session_store(process_local_session_store.clone());

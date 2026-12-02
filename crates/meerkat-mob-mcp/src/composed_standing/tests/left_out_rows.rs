@@ -147,3 +147,56 @@ async fn a_tree_no_mob_was_left_out_of_is_given_as_it_was_read() {
         assert_eq!(given, tree);
     }
 }
+
+/// NOTHING BELOW COULD BE LOOKED AT: THE TOOL DOES NOT SAY IDLE. Where
+/// this state refuses a read below a mob (its console principal is not the
+/// owner, or the set stood down), or the tool's caller may not view the
+/// mob it asked about, the tool gives the mob's own admission with the
+/// members its members seat left out. That admission is the same with no
+/// mob below, with a member seated below, with one being seated or
+/// retired, and with both: the answer does not move with a mob below. And
+/// it is never `idle`, which the tool says of the mobs below its caller
+/// may view: none was read. Where the admission reads idle the answer is
+/// `unknown` with the one cause, the mob's own counts and no mark, the
+/// same bytes in all four. Work of the mob's own stays busy.
+#[tokio::test]
+async fn where_nothing_below_was_looked_at_the_tool_does_not_say_idle() {
+    let quiet = &quiet().await;
+    let mut in_transit = *quiet;
+    in_transit.accounted.member_work = 1;
+    in_transit.accounted.member_work_seating_only = 1;
+    let mut seated_and_in_transit = in_transit;
+    seated_and_in_transit.unread.owned_mob_members_unread = 1;
+    let said = |observation: &MobIdleObservation| {
+        json!(words_with_nothing_read_below(observation).into_view_for_agent())
+    };
+
+    let with_none = said(quiet);
+    println!("ROW nothing below looked at, the mob's own admission idle: {with_none}");
+    assert_eq!(with_none["standing"], json!("unknown"), "{with_none}");
+    assert_eq!(
+        with_none["causes"],
+        json!(["owned_mob_members_unread"]),
+        "{with_none}"
+    );
+    assert!(with_none["counts"].is_object(), "{with_none}");
+    assert!(with_none.get("composed").is_none(), "{with_none}");
+    for (when, observation) in [
+        ("a member seated below", owned_unread(quiet, 1)),
+        ("a member being seated or retired below", in_transit),
+        ("one seated, one in transit", seated_and_in_transit),
+    ] {
+        assert_eq!(
+            said(&observation).to_string(),
+            with_none.to_string(),
+            "{when}"
+        );
+    }
+
+    // Work of the mob's own, beside a seating in flight: busy, as it is.
+    let mut own_work = in_transit;
+    own_work.accounted.member_work = 2;
+    let busy = said(&own_work);
+    assert_eq!(busy["standing"], json!("busy"), "{busy}");
+    assert!(busy.get("causes").is_none(), "{busy}");
+}

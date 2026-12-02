@@ -17,6 +17,7 @@ import {
   NotConnectedError,
   RpcError,
   TransportError,
+  ContractMismatchError,
 } from "../dist/index.js";
 import type { AgentEvent } from "../dist/index.js";
 import { runtimeConfig } from "./runtime-config.js";
@@ -2413,6 +2414,46 @@ describe("MobHandle.updateAgentMemory()", () => {
     });
     assert.equal(result.memoryId, "mem-2");
     assert.equal(result.supersedes, "mem-1");
+    assert.equal(result.recordId, undefined);
+  });
+
+  it("names a record by recordId and reads the record id an answer carries", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      memory_id: "mem-3",
+      supersedes: "mem-2",
+      record_id: "mem-1",
+    }));
+
+    const result = await handle.updateAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+      title: "School pickup",
+      body: "Pickup moved to 15:30.",
+    });
+
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      title: "School pickup",
+      body: "Pickup moved to 15:30.",
+    });
+    assert.equal(result.memoryId, "mem-3");
+    assert.equal(result.supersedes, "mem-2");
+    assert.equal(result.recordId, "mem-1");
+
+    setResponse(() => ({ memory_id: "mem-3", deleted: true, record_id: "mem-1" }));
+    const forgotten = await handle.forgetAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+    });
+    assert.deepEqual(calls[1].params, { identity: "identity:desk", record_id: "mem-1" });
+    assert.equal(forgotten.recordId, "mem-1");
+
+    // A call that names neither id is refused before anything is sent.
+    await assert.rejects(handle.forgetAgentMemory("identity:desk", null));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", null, { title: "T", body: "B" }),
+    );
+    assert.equal(calls.length, 2);
   });
 });
 
@@ -3245,6 +3286,21 @@ describe("MobHandle.workgraphCreate()", () => {
 });
 
 describe("MobHandle.workgraphUpdate()", () => {
+  it("finish-by update sends exact tags and returns the gateway field", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const value = "2030-01-02T03:04:05Z";
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: value } }));
+    const set = await handle.workgraphUpdate("work_1", 3, { finishBy: { op: "set", value } });
+    assert.equal(set.finishBy, value);
+    assert.deepEqual(calls[0], { method: "meta/workgraph/update", params: { id: "work_1", expected_revision: 3, finish_by: { op: "set", value } } });
+    setResponse(() => ({ item: WG_ITEM_WIRE }));
+    const cleared = await handle.workgraphUpdate("work_1", 4, { finishBy: { op: "clear" } });
+    assert.equal(cleared.finishBy, null);
+    assert.deepEqual(calls[1].params, { id: "work_1", expected_revision: 4, finish_by: { op: "clear" } });
+    // A legacy gateway's ignored mutation must not look successful.
+    await assert.rejects(handle.workgraphUpdate("work_1", 5, { finishBy: { op: "set", value } }), ContractMismatchError);
+  });
+
   it("sends id/expected_revision plus converted options", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse(() => ({ item: WG_ITEM_WIRE }));
@@ -3261,6 +3317,140 @@ describe("MobHandle.workgraphUpdate()", () => {
       labels: [],
     });
     assert.equal(result.id, "work_1");
+  });
+});
+
+describe("MobHandle finish-by verification", () => {
+  for (const operation of ["create", "goal-create", "set", "clear", "malformed"] as const) {
+    it(`finish-by ${operation} mismatch preserves the returned item for read recovery`, async () => {
+      const { handle, calls, setResponse } = createMockRuntime();
+      const value = "2030-01-02T03:04:05Z";
+      const returned = { ...WG_ITEM_WIRE, id: "work_returned", revision: 9, finish_by: operation === "clear" ? value : null };
+      setResponse(() => ({ item: returned, attention: WG_ATTENTION_WIRE }));
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
+        : operation === "goal-create"
+          ? handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })
+          : handle.workgraphUpdate("work_requested", 1, { finishBy: operation === "set" ? { op: "set", value } : operation === "clear" ? { op: "clear" } : { op: "clear", value: null } as never });
+      let mismatch: unknown;
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError);
+        assert.match(error.message, /may already have committed/);
+        mismatch = error;
+        return true;
+      });
+      assert.ok(mismatch instanceof ContractMismatchError);
+      assert.equal(mismatch.returnedItemId, "work_returned");
+      assert.equal(mismatch.returnedItemRevision, 9);
+      assert.equal(calls.length, 1);
+      const recovered = await handle.workgraphGet(mismatch.returnedItemId!);
+      assert.equal(recovered.id, mismatch.returnedItemId);
+      assert.equal(recovered.revision, mismatch.returnedItemRevision);
+      const method = operation === "goal-create" ? "goal/create" : operation === "create" ? "create" : "update";
+      assert.deepEqual(calls.map((call) => call.method), [`meta/workgraph/${method}`, "meta/workgraph/get"]);
+      assert.deepEqual(calls[1].params, { id: "work_returned" });
+    });
+  }
+
+  for (const operation of ["create", "goal-create"] as const) {
+    it(`a host that drops finish-by on ${operation} answers the committed item without it`, async () => {
+      // A gateway of an earlier release reads past the member: it commits the
+      // item and answers it with no finish_by key. The caller learns that
+      // from the answer of its one call, which names the committed item. A
+      // read by that id shows the item without the target, and the create is
+      // sent once.
+      const { handle, calls, setResponse } = createMockRuntime();
+      const value = "2030-01-02T03:04:05Z";
+      const committed = { ...WG_ITEM_WIRE, id: "work_committed", revision: 1 };
+      assert.equal("finish_by" in committed, false);
+      setResponse(() => ({ item: committed, attention: WG_ATTENTION_WIRE }));
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
+        : handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value });
+      let mismatch: unknown;
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError);
+        assert.match(error.message, /may already have committed/);
+        mismatch = error;
+        return true;
+      });
+      assert.ok(mismatch instanceof ContractMismatchError);
+      const method = `meta/workgraph/${operation === "create" ? "create" : "goal/create"}`;
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].method, method);
+      assert.equal((calls[0].params as Record<string, unknown>).finish_by, value);
+      assert.equal(mismatch.returnedItemId, "work_committed");
+      assert.equal(mismatch.returnedItemRevision, 1);
+      const recovered = await handle.workgraphGet(mismatch.returnedItemId!);
+      assert.equal(recovered.id, "work_committed");
+      assert.equal(recovered.revision, 1);
+      assert.equal(recovered.finishBy, null);
+      assert.deepEqual(calls.map((call) => call.method), [method, "meta/workgraph/get"]);
+    });
+  }
+
+  it("finish-by mismatch never invents or coerces a recovery identity", async () => {
+    for (const item of [
+      null, [], {}, { id: 42, revision: 9 }, { id: "", revision: 9 }, { id: " ", revision: 9 },
+      ...[null, "9", true, 1.5, -1, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity]
+        .map((revision) => ({ id: "work_returned", revision })),
+    ]) {
+      const { handle, calls, setResponse } = createMockRuntime();
+      setResponse(() => ({ item }));
+      await assert.rejects(handle.workgraphCreate("Target", { finishBy: "2030-01-02T03:04:05Z" }), (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError);
+        assert.equal(error.returnedItemId, undefined);
+        assert.equal(error.returnedItemRevision, undefined);
+        return true;
+      });
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  for (const operation of ["create", "goal-create", "set", "clear"] as const) {
+    it(`finish-by ${operation} raises when the gateway ignores it`, async () => {
+      const { handle, calls, setResponse } = createMockRuntime();
+      const value = "2030-01-02T03:04:05.123456789Z";
+      setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: operation === "clear" ? value : null }, attention: WG_ATTENTION_WIRE }));
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
+        : operation === "goal-create"
+          ? handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })
+          : handle.workgraphUpdate("work_1", 1, { finishBy: operation === "clear" ? { op: "clear" } : { op: "set", value } });
+      await assert.rejects(result, ContractMismatchError);
+      assert.equal(calls.length, 1);
+    });
+  }
+
+  it("finish-by is confirmed by presence and type; no timestamp text is read", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const [value, echoed] of [
+      // The gateway's own form of the same target.
+      ["2030-01-02T04:04:05.123456789+01:00", "2030-01-02T03:04:05.123456789Z"],
+      // Text the SDK has no reader for: the returned target still confirms.
+      ["server-accepted-spelling", "2030-01-02T03:04:05Z"],
+      ["2030-01-02T03:04:05Z", "gateway-form-the-sdk-does-not-read"],
+    ]) {
+      setResponse(() => ({ item: { ...WG_ITEM_WIRE, title: "Concurrent title", revision: 99, finish_by: echoed }, attention: WG_ATTENTION_WIRE }));
+      assert.equal((await handle.workgraphCreate("Target", { finishBy: value })).finishBy, echoed);
+      assert.equal((await handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })).item.finishBy, echoed);
+      assert.equal((await handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } })).finishBy, echoed);
+    }
+    // A member of another kind is not a target, after a set or after a clear.
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: 42 }, attention: WG_ATTENTION_WIRE }));
+    const value = "2030-01-02T03:04:05Z";
+    await assert.rejects(handle.workgraphCreate("Target", { finishBy: value }), ContractMismatchError);
+    await assert.rejects(handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value }), ContractMismatchError);
+    await assert.rejects(handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } }), ContractMismatchError);
+    await assert.rejects(handle.workgraphUpdate("work_1", 1, { finishBy: { op: "clear" } }), ContractMismatchError);
+  });
+
+  it("finish-by absence and null Keep do not assert an unrequested target", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    const value = "2030-01-02T03:04:05Z";
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: value } }));
+    assert.equal((await handle.workgraphUpdate("work_1", 1)).finishBy, value);
+    assert.equal((await handle.workgraphUpdate("work_1", 2, { finishBy: null })).finishBy, value);
   });
 });
 

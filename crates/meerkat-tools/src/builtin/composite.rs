@@ -338,8 +338,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, ViewImageTool};
+        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, NoActionTool, ViewImageTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
         builtin_tools.push(Arc::new(ApplyPatchTool::new(project_root.clone())));
         builtin_tools.push(Arc::new(ViewImageTool::new(project_root.clone())));
 
@@ -448,8 +449,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::DateTimeTool;
+        use crate::builtin::utility::{DateTimeTool, NoActionTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
 
         let mut allowed_tools = HashSet::new();
         let resolved_policy = config.resolve();
@@ -860,37 +862,44 @@ impl CompositeDispatcher {
                 BuiltinToolError::EntryRefused(error) => *error,
             })?;
         let async_ops = tool.async_ops_for_output(&output);
-        match output {
+        let no_action = tool.no_action_declaration_for_output(&output);
+        let outcome = match output {
             ToolOutput::Json(value) => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     vec![],
-                ))
+                )
             }
             ToolOutput::JsonWithEffects {
                 value,
                 session_effects,
             } => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     session_effects,
-                ))
+                )
             }
-            ToolOutput::Blocks(blocks) => Ok(ToolDispatchOutcome::new(
+            ToolOutput::Blocks(blocks) => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), blocks, false),
                 async_ops,
                 vec![],
-            )),
-            ToolOutput::JsonRenderedAsText { text, .. } => Ok(ToolDispatchOutcome::new(
+            ),
+            ToolOutput::JsonRenderedAsText { text, .. } => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), ContentBlock::text_vec(text), false),
                 async_ops,
                 vec![],
-            )),
-        }
+            ),
+        };
+        // A declaration of no action rides typed on the outcome, beside the
+        // tool's answer: the turn's owner records it or refuses it.
+        Ok(match no_action {
+            Some(reason) => outcome.with_no_action_declaration(reason),
+            None => outcome,
+        })
     }
 
     /// Return the shared shell job manager when shell tools are enabled.
@@ -1385,6 +1394,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // A job this session's host lost is found here, so that a run
+            // that calls no shell job tool is told of it: its end goes on
+            // the completion feed, which this boundary reads next.
+            mgr.recover_at_model_call_boundary().await;
             // Cleanup marker only. Agent-visible completion publication comes
             // from the canonical completion feed, not external update polling.
             let _ = mgr.drain_completed().await;
@@ -1524,6 +1537,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
     ) -> Option<Arc<dyn meerkat_core::completion_feed::CompletionEnrichmentProvider>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // The agent that is given this manager as its completion
+            // enrichment reads the completion feed at its model-call
+            // boundaries: from here on its polls may find a lost job.
+            mgr.serve_an_agents_boundaries();
             return Some(Arc::clone(mgr)
                 as Arc<
                     dyn meerkat_core::completion_feed::CompletionEnrichmentProvider,
@@ -1562,6 +1579,8 @@ mod builtin_owner_tests;
 
 #[cfg(all(test, unix))]
 mod shell_beside_file_tools_tests;
+#[cfg(all(test, unix))]
+mod shell_job_limits_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

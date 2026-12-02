@@ -2192,6 +2192,20 @@ export interface MobInstructionStatusResult {
   next_offset?: number | null;
 }
 
+export interface WireNoActionRecord {
+  reason: string;
+  run_id: string;
+}
+
+export interface SessionNoActionRecordParams {
+  run_id?: string | null;
+  session_id: string;
+}
+
+export interface SessionNoActionRecordResult {
+  record?: WireNoActionRecord | null;
+}
+
 export interface WireCanonicalPart {
   count: number;
   index: number;
@@ -3293,6 +3307,24 @@ export interface MobMemberStatusResult {
   tokens_used: number;
 }
 
+export interface MobMemberInboxParams {
+  agent_identity: string;
+  ended_tail?: number | null;
+  mob_id: string;
+}
+
+export interface MobMemberInboxResult {
+  agent_identity: string;
+  completeness: WireMemberInboxCompleteness;
+  delivered: WireMemberInboxDeliveredPart;
+  ended: WireMemberInboxInputsPart;
+  mob_id: string;
+  queued: WireMemberInboxQueuedPart;
+  running: WireMemberInboxInputsPart;
+  senders?: WireMemberInboxSenderCounts[] | null;
+  waiting: WireMemberInboxInputsPart;
+}
+
 export interface MobSnapshotResult {
   members: MobMemberListEntryWire[];
   mob_id: string;
@@ -3506,6 +3538,11 @@ export interface MobMemberHistoryResult {
   page: WireMemberHistoryPageBody;
   placement?: WireHostRef | null;
   provenance: WireProjectionProvenance;
+}
+
+export interface MobMemberJobParams {
+  job_id: string;
+  member_ref: WireMemberRef;
 }
 
 export interface WireMemberHistoryPageBody {
@@ -4039,6 +4076,41 @@ export interface MobStreamCursor {
   seq: number;
 }
 
+export interface WireMemberInboxQueuedRow {
+  from: WireMemberInboxSender;
+  interaction_id?: string | null;
+  kind: WireMemberInboxItemKind;
+  queued_at?: string | null;
+}
+
+export interface WireMemberInboxInputRow {
+  admission_sequence?: number | null;
+  admitted_at: string;
+  from: WireMemberInboxSender;
+  input_id: string;
+  outcome?: Record<string, unknown> | null;
+  phase: string;
+  updated_at: string;
+}
+
+export interface WireMemberInboxDeliveredRow {
+  delivered_at?: string | null;
+  from: WireMemberInboxSender;
+  input_id?: string | null;
+  interaction_id?: string | null;
+  kind: WireMemberInboxItemKind;
+  outcome: WireMemberInboxDeliveredOutcome;
+  queued_at?: string | null;
+}
+
+export interface WireMemberInboxSenderCounts {
+  delivered_kept: WireMemberInboxCountPart;
+  from: WireMemberInboxSender;
+  queued: WireMemberInboxCountPart;
+  running: WireMemberInboxCountPart;
+  waiting: WireMemberInboxCountPart;
+}
+
 export interface AttentionBindingRequest {
   binding_id: string;
   namespace?: string | null;
@@ -4073,6 +4145,10 @@ export interface GoalStatusRequest {
 
 export interface GoalStatusResult {
   attention: WorkAttentionBinding;
+  attention_continuity?: AttentionContinuityView | null;
+  attention_start_pass?: AttentionStartPass | null;
+  attention_turn_starts?: AttentionTurnStarts | null;
+  attention_weighing?: AttentionWeighingView | null;
   item: WorkItem;
 }
 
@@ -4108,6 +4184,13 @@ export interface WorkGraphEventFilter {
 export interface WorkGraphEventsResponse {
   event_high_water_mark?: number | null;
   events: WorkGraphEvent[];
+  next_after_seq?: number | null;
+  truncated?: boolean | null;
+}
+
+export interface WorkGraphFeedPage {
+  event_high_water_mark?: number | null;
+  events: WorkGraphEventRecord[];
   next_after_seq?: number | null;
   truncated?: boolean | null;
 }
@@ -4198,6 +4281,44 @@ export interface WorkItemRef {
   realm_id: string;
 }
 
+export interface WorkItemView {
+  cancelled_child_join_policy: "require_success" | "propagate" | "accept";
+  claim?: WorkItemClaim | null;
+  completion_policy: WorkCompletionPolicy;
+  created_at: string;
+  description?: string | null;
+  due_at?: string | null;
+  evidence_refs?: WorkEvidenceRef[];
+  external_refs?: WorkItemExternalRef[];
+  failed_child_join_policy: "require_success" | "propagate" | "accept";
+  finish_by?: string | null;
+  id: string;
+  labels?: string[];
+  machine_state: Record<string, unknown>;
+  namespace: string;
+  not_before?: string | null;
+  owner?: WorkItemOwner | null;
+  priority: "low" | "medium" | "high";
+  realm_id: string;
+  revision: number;
+  snoozed_until?: string | null;
+  status: "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
+  terminal_at?: string | null;
+  title: string;
+  updated_at: string;
+}
+
+export interface AttentionReconciliationView {
+  acknowledged_incomplete_end_starts: number;
+  at: string;
+  item_revision: number;
+  kept_marked_item_revision: number;
+  principal: string;
+  reason: string;
+  reconciled_from: AttentionWeighingRecordValue;
+  starts: number;
+}
+
 export interface WorkEdge {
   created_at: string;
   from_id: string;
@@ -4225,6 +4346,19 @@ export interface WorkGraphEvent {
   kind: WorkGraphEventKind;
   namespace: string;
   payload?: unknown;
+  realm_id: string;
+  seq?: number | null;
+}
+
+export interface WorkGraphEventRecord {
+  actor?: WorkOwnerKey | null;
+  at: string;
+  facts?: unknown[];
+  item_id?: string | null;
+  kind: WorkGraphEventKind;
+  namespace: string;
+  payload?: unknown;
+  previous_labels?: string[] | null;
   realm_id: string;
   seq?: number | null;
 }
@@ -5026,6 +5160,112 @@ export type WireMobStandingReason = "completed" | "destroyed" | "idle_close" | "
 
 export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "member_inbox_unread" | "peer_delivery_unconfirmed" | "unstable" | "member_work_unvalidated" | "detached_work_lost" | "aborted_task_left_work" | "session_exit_unread" | "live_channel_unread" | "remote_turn_intents_unread" | "previous_attachment_cleanup" | "inputs_owed_to_no_registration" | "scan_not_run" | "owned_mob_members_unread" | "member_operation_missing" | "observation_timed_out" | "observation_failed" | "members_not_visible" | string;
 
+export type WireMemberInboxCompleteness = "complete" | "may_be_incomplete" | string;
+
+export type WireMemberInboxUnreadCause = "member_not_built" | "no_comms_runtime" | "comms_read_failed" | "no_runtime_adapter" | "runtime_read_failed" | "not_read" | string;
+
+export type WireMemberInboxItemKind = "message" | "request" | "response" | "ack" | "plain_event" | string;
+
+export interface WireMemberInboxSenderMember {
+  agent_identity: string;
+  kind: "member";
+}
+
+export interface WireMemberInboxSenderPeer {
+  display_name?: string | null;
+  kind: "peer";
+  peer_id: string;
+}
+
+export interface WireMemberInboxSenderNoPeer {
+  kind: "no_peer";
+}
+
+export interface WireMemberInboxSenderNotKnown {
+  kind: "not_known";
+}
+
+export type WireMemberInboxSender = WireMemberInboxSenderMember | WireMemberInboxSenderPeer | WireMemberInboxSenderNoPeer | WireMemberInboxSenderNotKnown;
+
+export interface WireMemberInboxDeliveredOutcomeRuntime {
+  answer: string;
+  by: "runtime";
+}
+
+export interface WireMemberInboxDeliveredOutcomeControl {
+  by: "control";
+}
+
+export interface WireMemberInboxDeliveredOutcomeNotKnown {
+  by: "not_known";
+}
+
+export type WireMemberInboxDeliveredOutcome = WireMemberInboxDeliveredOutcomeRuntime | WireMemberInboxDeliveredOutcomeControl | WireMemberInboxDeliveredOutcomeNotKnown;
+
+export interface WireMemberInboxQueuedPartObserved {
+  state: "observed";
+  value: WireMemberInboxQueuedRow[];
+}
+
+export interface WireMemberInboxQueuedPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxQueuedPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxQueuedPart = WireMemberInboxQueuedPartObserved | WireMemberInboxQueuedPartNotObserved | WireMemberInboxQueuedPartHidden;
+
+export interface WireMemberInboxInputsPartObserved {
+  state: "observed";
+  value: WireMemberInboxInputRow[];
+}
+
+export interface WireMemberInboxInputsPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxInputsPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxInputsPart = WireMemberInboxInputsPartObserved | WireMemberInboxInputsPartNotObserved | WireMemberInboxInputsPartHidden;
+
+export interface WireMemberInboxDeliveredPartObserved {
+  state: "observed";
+  value: WireMemberInboxDeliveredRow[];
+}
+
+export interface WireMemberInboxDeliveredPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxDeliveredPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxDeliveredPart = WireMemberInboxDeliveredPartObserved | WireMemberInboxDeliveredPartNotObserved | WireMemberInboxDeliveredPartHidden;
+
+export interface WireMemberInboxCountPartObserved {
+  state: "observed";
+  value: number;
+}
+
+export interface WireMemberInboxCountPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxCountPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxCountPart = WireMemberInboxCountPartObserved | WireMemberInboxCountPartNotObserved | WireMemberInboxCountPartHidden;
+
 export type WireMobRunStatus = "pending" | "running" | "completed" | "failed" | "canceled";
 
 export type WireMobRunUsageAttribution = "session_cumulative";
@@ -5492,6 +5732,248 @@ export interface WireToolAccessConstraintReadOnly {
 export type WireToolAccessConstraint = WireToolAccessConstraintAllowNames | WireToolAccessConstraintDenyNames | WireToolAccessConstraintReadOnly;
 
 export type AttentionDelegatedAuthority = "add_evidence" | "close_own_review_item" | "request_closure" | "close_if_policy_allows";
+
+export type AttentionContinuityVerdict = "carried" | "not_carried" | "announcement_outstanding" | string;
+
+export interface AttentionContinuityViewNoHead {
+  continuity: "no_head";
+}
+
+export interface AttentionContinuityViewRead {
+  continuity: "read";
+  enrolled: boolean;
+  ledger_epoch: number;
+  ledger_resolutions: number;
+  ledger_starts: number;
+  verdict: AttentionContinuityVerdict;
+  witness: AttentionWitnessView;
+}
+
+export interface AttentionContinuityViewUnanswered {
+  continuity: "unanswered";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionContinuityView = AttentionContinuityViewNoHead | AttentionContinuityViewRead | AttentionContinuityViewUnanswered;
+
+export type AttentionLedgerEvidence = "carried" | "not_carried" | "not_judged" | string;
+
+export interface AttentionWitnessViewNotHeld {
+  witness: "not_held";
+}
+
+export interface AttentionWitnessViewHeld {
+  epoch: number;
+  names_ledger: boolean;
+  resolutions: number;
+  starts: number;
+  witness: "held";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionWitnessView = AttentionWitnessViewNotHeld | AttentionWitnessViewHeld;
+
+export interface AttentionMarkedByViewNotMarked {
+  writer: "not_marked";
+}
+
+export interface AttentionMarkedByViewMember {
+  owner: WorkOwnerKey;
+  writer: "member";
+}
+
+export interface AttentionMarkedByViewHostOperator {
+  principal: string;
+  writer: "host_operator";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionMarkedByView = AttentionMarkedByViewNotMarked | AttentionMarkedByViewMember | AttentionMarkedByViewHostOperator;
+
+export interface AttentionStartPassNotRun {
+  pass: "not_run";
+  reason: AttentionStartPassNotRunReason;
+}
+
+export interface AttentionStartPassInProgress {
+  pass: "in_progress";
+  pass_id: string;
+  started_at: string;
+}
+
+export interface AttentionStartPassComplete {
+  decision: AttentionStartPassDecision;
+  ended_at: string;
+  pass: "complete";
+  pass_id: string;
+  started_at: string;
+}
+
+export interface AttentionStartPassUnanswered {
+  pass: "unanswered";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionStartPass = AttentionStartPassNotRun | AttentionStartPassInProgress | AttentionStartPassComplete | AttentionStartPassUnanswered;
+
+export interface AttentionStartPassDecisionNotAsked {
+  kind: "not_asked";
+}
+
+export interface AttentionStartPassDecisionOptedOut {
+  kind: "opted_out";
+}
+
+export interface AttentionStartPassDecisionHandedOver {
+  kind: "handed_over";
+  starts: number;
+}
+
+export interface AttentionStartPassDecisionHandOverRefused {
+  kind: "hand_over_refused";
+  starts: number;
+  withdrawn: boolean;
+}
+
+export interface AttentionStartPassDecisionHandOverFailed {
+  kind: "hand_over_failed";
+  starts: number;
+}
+
+export interface AttentionStartPassDecisionUpToDate {
+  kind: "up_to_date";
+}
+
+export interface AttentionStartPassDecisionAlreadyStarted {
+  kind: "already_started";
+  starts?: number | null;
+}
+
+export interface AttentionStartPassDecisionClaimLost {
+  kind: "claim_lost";
+}
+
+export interface AttentionStartPassDecisionNotActive {
+  kind: "not_active";
+}
+
+export interface AttentionStartPassDecisionNoRecord {
+  kind: "no_record";
+}
+
+export interface AttentionStartPassDecisionUntrusted {
+  kind: "untrusted";
+}
+
+export interface AttentionStartPassDecisionUnresolved {
+  kind: "unresolved";
+}
+
+export interface AttentionStartPassDecisionEndedIncomplete {
+  kind: "ended_incomplete";
+}
+
+export interface AttentionStartPassDecisionOfferRefused {
+  kind: "offer_refused";
+}
+
+export interface AttentionStartPassDecisionContinuityNotCarried {
+  kind: "continuity_not_carried";
+}
+
+export interface AttentionStartPassDecisionNoLedger {
+  kind: "no_ledger";
+}
+
+export interface AttentionStartPassDecisionUnknownLedgerVersion {
+  kind: "unknown_ledger_version";
+  version: number;
+}
+
+export interface AttentionStartPassDecisionUnreadableRow {
+  kind: "unreadable_row";
+}
+
+export interface AttentionStartPassDecisionStaleRow {
+  kind: "stale_row";
+}
+
+export interface AttentionStartPassDecisionContinuityWitnessFailed {
+  kind: "continuity_witness_failed";
+}
+
+export interface AttentionStartPassDecisionWitnessNotHeld {
+  kind: "witness_not_held";
+}
+
+export interface AttentionStartPassDecisionCommitNotKnown {
+  kind: "commit_not_known";
+}
+
+export interface AttentionStartPassDecisionStoreError {
+  kind: "store_error";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError;
+
+export type AttentionStartPassNotRunReason = "no_pass_began" | "host_does_not_act" | string;
+
+export type AttentionTurnStarts = "opted_out" | "opted_in" | "not_active" | "unanswered" | string;
+
+export type AttentionWeighingRecordValue = "no_record" | "never_weighed" | "baselined" | "weighed" | "started" | "unresolved" | "ended_incomplete" | string;
+
+export type AttentionWeighingVerdictValue = "no_record" | "owed" | "up_to_date" | "not_active" | "started" | "claim_lost" | "claim_changed" | "untrusted" | "unresolved" | "opted_out" | "continuity_not_carried" | "ended_incomplete" | string;
+
+export interface AttentionWeighingViewNoLedger {
+  ledger: "no_ledger";
+}
+
+export interface AttentionWeighingViewUnknownLedgerVersion {
+  ledger: "unknown_ledger_version";
+  version: number;
+}
+
+export interface AttentionWeighingViewEarlierLedgerVersion {
+  ledger: "earlier_ledger_version";
+  version: number;
+}
+
+export interface AttentionWeighingViewUnreadableLedger {
+  ledger: "unreadable_ledger";
+}
+
+export interface AttentionWeighingViewNoRow {
+  ledger: "no_row";
+}
+
+export interface AttentionWeighingViewUnreadableRow {
+  ledger: "unreadable_row";
+}
+
+export interface AttentionWeighingViewRow {
+  evidence: AttentionLedgerEvidence;
+  incomplete_end_starts: number;
+  item_revision: number;
+  ledger: "row";
+  marked_by: AttentionMarkedByView;
+  marked_item_revision: number;
+  reconciliations: AttentionReconciliationView[];
+  record: AttentionWeighingRecordValue;
+  row_revision: number;
+  started_claimed_at_utc_ms: number;
+  started_over_item_revision: number;
+  started_over_record: AttentionWeighingRecordValue;
+  starts: number;
+  verdict: AttentionWeighingVerdictValue;
+}
+
+export interface AttentionWeighingViewUnanswered {
+  ledger: "unanswered";
+}
+
+/** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
+export type AttentionWeighingView = AttentionWeighingViewNoLedger | AttentionWeighingViewUnknownLedgerVersion | AttentionWeighingViewEarlierLedgerVersion | AttentionWeighingViewUnreadableLedger | AttentionWeighingViewNoRow | AttentionWeighingViewUnreadableRow | AttentionWeighingViewRow | AttentionWeighingViewUnanswered;
 
 export interface GoalAttentionTargetSession {
   kind: "session";
@@ -8732,6 +9214,37 @@ export function parseWorkItem(value: unknown): WorkItem {
   };
 }
 
+/** Fail-closed wire parser for WorkItemView (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkItemView(value: unknown): WorkItemView {
+  const data = expectWireObject(value, "WorkItemView");
+  return {
+    cancelled_child_join_policy: expectWireEnum(requireWireField(data, "cancelled_child_join_policy", "WorkItemView"), ["require_success", "propagate", "accept"], "WorkItemView.cancelled_child_join_policy") as "require_success" | "propagate" | "accept",
+    ...(data["claim"] === undefined || data["claim"] === null ? {} : { claim: parseWorkItemClaim(data["claim"]) }),
+    completion_policy: parseWorkCompletionPolicy(requireWireField(data, "completion_policy", "WorkItemView")),
+    created_at: expectWireString(requireWireField(data, "created_at", "WorkItemView"), "WorkItemView.created_at"),
+    ...(data["description"] === undefined || data["description"] === null ? {} : { description: expectWireString(data["description"], "WorkItemView.description") }),
+    ...(data["due_at"] === undefined || data["due_at"] === null ? {} : { due_at: expectWireString(data["due_at"], "WorkItemView.due_at") }),
+    ...(data["evidence_refs"] === undefined || data["evidence_refs"] === null ? {} : { evidence_refs: expectWireArray(data["evidence_refs"], "WorkItemView.evidence_refs").map((entry) => parseWorkEvidenceRef(entry)) }),
+    ...(data["external_refs"] === undefined || data["external_refs"] === null ? {} : { external_refs: expectWireArray(data["external_refs"], "WorkItemView.external_refs").map((entry) => parseWorkItemExternalRef(entry)) }),
+    failed_child_join_policy: expectWireEnum(requireWireField(data, "failed_child_join_policy", "WorkItemView"), ["require_success", "propagate", "accept"], "WorkItemView.failed_child_join_policy") as "require_success" | "propagate" | "accept",
+    ...(data["finish_by"] === undefined || data["finish_by"] === null ? {} : { finish_by: expectWireString(data["finish_by"], "WorkItemView.finish_by") }),
+    id: expectWireString(requireWireField(data, "id", "WorkItemView"), "WorkItemView.id"),
+    ...(data["labels"] === undefined || data["labels"] === null ? {} : { labels: expectWireArray(data["labels"], "WorkItemView.labels").map((entry) => expectWireString(entry, "WorkItemView.labels[]")) }),
+    machine_state: expectWireObject(requireWireField(data, "machine_state", "WorkItemView"), "WorkItemView.machine_state"),
+    namespace: expectWireString(requireWireField(data, "namespace", "WorkItemView"), "WorkItemView.namespace"),
+    ...(data["not_before"] === undefined || data["not_before"] === null ? {} : { not_before: expectWireString(data["not_before"], "WorkItemView.not_before") }),
+    ...(data["owner"] === undefined || data["owner"] === null ? {} : { owner: parseWorkItemOwner(data["owner"]) }),
+    priority: expectWireEnum(requireWireField(data, "priority", "WorkItemView"), ["low", "medium", "high"], "WorkItemView.priority") as "low" | "medium" | "high",
+    realm_id: expectWireString(requireWireField(data, "realm_id", "WorkItemView"), "WorkItemView.realm_id"),
+    revision: expectWireInteger(requireWireField(data, "revision", "WorkItemView"), "WorkItemView.revision"),
+    ...(data["snoozed_until"] === undefined || data["snoozed_until"] === null ? {} : { snoozed_until: expectWireString(data["snoozed_until"], "WorkItemView.snoozed_until") }),
+    status: expectWireEnum(requireWireField(data, "status", "WorkItemView"), ["open", "in_progress", "blocked", "completed", "cancelled", "failed"], "WorkItemView.status") as "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed",
+    ...(data["terminal_at"] === undefined || data["terminal_at"] === null ? {} : { terminal_at: expectWireString(data["terminal_at"], "WorkItemView.terminal_at") }),
+    title: expectWireString(requireWireField(data, "title", "WorkItemView"), "WorkItemView.title"),
+    updated_at: expectWireString(requireWireField(data, "updated_at", "WorkItemView"), "WorkItemView.updated_at"),
+  };
+}
+
 /** Fail-closed wire parser for WorkEdge (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkEdge(value: unknown): WorkEdge {
   const data = expectWireObject(value, "WorkEdge");
@@ -8781,6 +9294,17 @@ export function parseWorkGraphEventsResponse(value: unknown): WorkGraphEventsRes
     events: expectWireArray(requireWireField(data, "events", "WorkGraphEventsResponse"), "WorkGraphEventsResponse.events").map((entry) => parseWorkGraphEvent(entry)),
     ...(data["next_after_seq"] === undefined || data["next_after_seq"] === null ? {} : { next_after_seq: expectWireInteger(data["next_after_seq"], "WorkGraphEventsResponse.next_after_seq") }),
     ...(data["truncated"] === undefined || data["truncated"] === null ? {} : { truncated: expectWireBoolean(data["truncated"], "WorkGraphEventsResponse.truncated") }),
+  };
+}
+
+/** Fail-closed wire parser for WorkGraphFeedPage (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkGraphFeedPage(value: unknown): WorkGraphFeedPage {
+  const data = expectWireObject(value, "WorkGraphFeedPage");
+  return {
+    ...(data["event_high_water_mark"] === undefined || data["event_high_water_mark"] === null ? {} : { event_high_water_mark: expectWireInteger(data["event_high_water_mark"], "WorkGraphFeedPage.event_high_water_mark") }),
+    events: expectWireArray(requireWireField(data, "events", "WorkGraphFeedPage"), "WorkGraphFeedPage.events").map((entry) => parseWorkGraphEventRecord(entry)),
+    ...(data["next_after_seq"] === undefined || data["next_after_seq"] === null ? {} : { next_after_seq: expectWireInteger(data["next_after_seq"], "WorkGraphFeedPage.next_after_seq") }),
+    ...(data["truncated"] === undefined || data["truncated"] === null ? {} : { truncated: expectWireBoolean(data["truncated"], "WorkGraphFeedPage.truncated") }),
   };
 }
 
@@ -8834,6 +9358,10 @@ export function parseGoalStatusResult(value: unknown): GoalStatusResult {
   const data = expectWireObject(value, "GoalStatusResult");
   return {
     attention: parseWorkAttentionBinding(requireWireField(data, "attention", "GoalStatusResult")),
+    ...(data["attention_continuity"] === undefined || data["attention_continuity"] === null ? {} : { attention_continuity: parseAttentionContinuityView(data["attention_continuity"]) }),
+    ...(data["attention_start_pass"] === undefined || data["attention_start_pass"] === null ? {} : { attention_start_pass: parseAttentionStartPass(data["attention_start_pass"]) }),
+    ...(data["attention_turn_starts"] === undefined || data["attention_turn_starts"] === null ? {} : { attention_turn_starts: expectWireString(data["attention_turn_starts"], "GoalStatusResult.attention_turn_starts") }),
+    ...(data["attention_weighing"] === undefined || data["attention_weighing"] === null ? {} : { attention_weighing: parseAttentionWeighingView(data["attention_weighing"]) }),
     item: parseWorkItem(requireWireField(data, "item", "GoalStatusResult")),
   };
 }
@@ -8933,6 +9461,23 @@ export function parseWorkGraphEventKind(value: unknown): WorkGraphEventKind {
   return expectWireEnum(value, ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"], "WorkGraphEventKind") as WorkGraphEventKind;
 }
 
+/** Fail-closed wire parser for WorkGraphEventRecord (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkGraphEventRecord(value: unknown): WorkGraphEventRecord {
+  const data = expectWireObject(value, "WorkGraphEventRecord");
+  return {
+    ...(data["actor"] === undefined || data["actor"] === null ? {} : { actor: parseWorkOwnerKey(data["actor"]) }),
+    at: expectWireString(requireWireField(data, "at", "WorkGraphEventRecord"), "WorkGraphEventRecord.at"),
+    ...(data["facts"] === undefined || data["facts"] === null ? {} : { facts: expectWireArray(data["facts"], "WorkGraphEventRecord.facts") }),
+    ...(data["item_id"] === undefined || data["item_id"] === null ? {} : { item_id: expectWireString(data["item_id"], "WorkGraphEventRecord.item_id") }),
+    kind: parseWorkGraphEventKind(requireWireField(data, "kind", "WorkGraphEventRecord")),
+    namespace: expectWireString(requireWireField(data, "namespace", "WorkGraphEventRecord"), "WorkGraphEventRecord.namespace"),
+    ...(data["payload"] === undefined || data["payload"] === null ? {} : { payload: data["payload"] }),
+    ...(data["previous_labels"] === undefined || data["previous_labels"] === null ? {} : { previous_labels: expectWireArray(data["previous_labels"], "WorkGraphEventRecord.previous_labels").map((entry) => expectWireString(entry, "WorkGraphEventRecord.previous_labels[]")) }),
+    realm_id: expectWireString(requireWireField(data, "realm_id", "WorkGraphEventRecord"), "WorkGraphEventRecord.realm_id"),
+    ...(data["seq"] === undefined || data["seq"] === null ? {} : { seq: expectWireInteger(data["seq"], "WorkGraphEventRecord.seq") }),
+  };
+}
+
 /** Fail-closed wire parser for WorkAttentionBinding (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkAttentionBinding(value: unknown): WorkAttentionBinding {
   const data = expectWireObject(value, "WorkAttentionBinding");
@@ -8948,6 +9493,127 @@ export function parseWorkAttentionBinding(value: unknown): WorkAttentionBinding 
     updated_at: expectWireString(requireWireField(data, "updated_at", "WorkAttentionBinding"), "WorkAttentionBinding.updated_at"),
     work_ref: parseWorkItemRef(requireWireField(data, "work_ref", "WorkAttentionBinding")),
   };
+}
+
+/** Wire parser for AttentionContinuityView (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `continuity` it does not know is kept as it came. */
+export function parseAttentionContinuityView(value: unknown): AttentionContinuityView {
+  const data = expectWireObject(value, "AttentionContinuityView");
+  const tag = expectWireString(requireWireField(data, "continuity", "AttentionContinuityView"), "AttentionContinuityView.continuity");
+  switch (tag) {
+    case "no_head":
+      return {
+        continuity: "no_head",
+      };
+    case "read":
+      return {
+        continuity: "read",
+        enrolled: expectWireBoolean(requireWireField(data, "enrolled", "AttentionContinuityView"), "AttentionContinuityView.read.enrolled"),
+        ledger_epoch: expectWireInteger(requireWireField(data, "ledger_epoch", "AttentionContinuityView"), "AttentionContinuityView.read.ledger_epoch"),
+        ledger_resolutions: expectWireInteger(requireWireField(data, "ledger_resolutions", "AttentionContinuityView"), "AttentionContinuityView.read.ledger_resolutions"),
+        ledger_starts: expectWireInteger(requireWireField(data, "ledger_starts", "AttentionContinuityView"), "AttentionContinuityView.read.ledger_starts"),
+        verdict: expectWireString(requireWireField(data, "verdict", "AttentionContinuityView"), "AttentionContinuityView.read.verdict"),
+        witness: parseAttentionWitnessView(requireWireField(data, "witness", "AttentionContinuityView")),
+      };
+    case "unanswered":
+      return {
+        continuity: "unanswered",
+      };
+    default:
+      // A `continuity` this SDK does not know: kept as it came.
+      return data as unknown as AttentionContinuityView;
+  }
+}
+
+/** Wire parser for AttentionStartPass (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `pass` it does not know is kept as it came. */
+export function parseAttentionStartPass(value: unknown): AttentionStartPass {
+  const data = expectWireObject(value, "AttentionStartPass");
+  const tag = expectWireString(requireWireField(data, "pass", "AttentionStartPass"), "AttentionStartPass.pass");
+  switch (tag) {
+    case "not_run":
+      return {
+        pass: "not_run",
+        reason: expectWireString(requireWireField(data, "reason", "AttentionStartPass"), "AttentionStartPass.not_run.reason"),
+      };
+    case "in_progress":
+      return {
+        pass: "in_progress",
+        pass_id: expectWireString(requireWireField(data, "pass_id", "AttentionStartPass"), "AttentionStartPass.in_progress.pass_id"),
+        started_at: expectWireString(requireWireField(data, "started_at", "AttentionStartPass"), "AttentionStartPass.in_progress.started_at"),
+      };
+    case "complete":
+      return {
+        pass: "complete",
+        decision: parseAttentionStartPassDecision(requireWireField(data, "decision", "AttentionStartPass")),
+        ended_at: expectWireString(requireWireField(data, "ended_at", "AttentionStartPass"), "AttentionStartPass.complete.ended_at"),
+        pass_id: expectWireString(requireWireField(data, "pass_id", "AttentionStartPass"), "AttentionStartPass.complete.pass_id"),
+        started_at: expectWireString(requireWireField(data, "started_at", "AttentionStartPass"), "AttentionStartPass.complete.started_at"),
+      };
+    case "unanswered":
+      return {
+        pass: "unanswered",
+      };
+    default:
+      // A `pass` this SDK does not know: kept as it came.
+      return data as unknown as AttentionStartPass;
+  }
+}
+
+/** Wire parser for AttentionWeighingView (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `ledger` it does not know is kept as it came. */
+export function parseAttentionWeighingView(value: unknown): AttentionWeighingView {
+  const data = expectWireObject(value, "AttentionWeighingView");
+  const tag = expectWireString(requireWireField(data, "ledger", "AttentionWeighingView"), "AttentionWeighingView.ledger");
+  switch (tag) {
+    case "no_ledger":
+      return {
+        ledger: "no_ledger",
+      };
+    case "unknown_ledger_version":
+      return {
+        ledger: "unknown_ledger_version",
+        version: expectWireInteger(requireWireField(data, "version", "AttentionWeighingView"), "AttentionWeighingView.unknown_ledger_version.version"),
+      };
+    case "earlier_ledger_version":
+      return {
+        ledger: "earlier_ledger_version",
+        version: expectWireInteger(requireWireField(data, "version", "AttentionWeighingView"), "AttentionWeighingView.earlier_ledger_version.version"),
+      };
+    case "unreadable_ledger":
+      return {
+        ledger: "unreadable_ledger",
+      };
+    case "no_row":
+      return {
+        ledger: "no_row",
+      };
+    case "unreadable_row":
+      return {
+        ledger: "unreadable_row",
+      };
+    case "row":
+      return {
+        ledger: "row",
+        evidence: expectWireString(requireWireField(data, "evidence", "AttentionWeighingView"), "AttentionWeighingView.row.evidence"),
+        incomplete_end_starts: expectWireInteger(requireWireField(data, "incomplete_end_starts", "AttentionWeighingView"), "AttentionWeighingView.row.incomplete_end_starts"),
+        item_revision: expectWireInteger(requireWireField(data, "item_revision", "AttentionWeighingView"), "AttentionWeighingView.row.item_revision"),
+        marked_by: parseAttentionMarkedByView(requireWireField(data, "marked_by", "AttentionWeighingView")),
+        marked_item_revision: expectWireInteger(requireWireField(data, "marked_item_revision", "AttentionWeighingView"), "AttentionWeighingView.row.marked_item_revision"),
+        reconciliations: expectWireArray(requireWireField(data, "reconciliations", "AttentionWeighingView"), "AttentionWeighingView.row.reconciliations").map((entry) => parseAttentionReconciliationView(entry)),
+        record: expectWireString(requireWireField(data, "record", "AttentionWeighingView"), "AttentionWeighingView.row.record"),
+        row_revision: expectWireInteger(requireWireField(data, "row_revision", "AttentionWeighingView"), "AttentionWeighingView.row.row_revision"),
+        started_claimed_at_utc_ms: expectWireInteger(requireWireField(data, "started_claimed_at_utc_ms", "AttentionWeighingView"), "AttentionWeighingView.row.started_claimed_at_utc_ms"),
+        started_over_item_revision: expectWireInteger(requireWireField(data, "started_over_item_revision", "AttentionWeighingView"), "AttentionWeighingView.row.started_over_item_revision"),
+        started_over_record: expectWireString(requireWireField(data, "started_over_record", "AttentionWeighingView"), "AttentionWeighingView.row.started_over_record"),
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionWeighingView"), "AttentionWeighingView.row.starts"),
+        verdict: expectWireString(requireWireField(data, "verdict", "AttentionWeighingView"), "AttentionWeighingView.row.verdict"),
+      };
+    case "unanswered":
+      return {
+        ledger: "unanswered",
+      };
+    default:
+      // A `ledger` this SDK does not know: kept as it came.
+      return data as unknown as AttentionWeighingView;
+  }
 }
 
 /** Fail-closed wire parser for WorkOwnerKey (K21): throws MeerkatError(INVALID_RESPONSE). */
@@ -9037,6 +9703,178 @@ export function parseWorkItemRef(value: unknown): WorkItemRef {
     item_id: expectWireString(requireWireField(data, "item_id", "WorkItemRef"), "WorkItemRef.item_id"),
     namespace: expectWireString(requireWireField(data, "namespace", "WorkItemRef"), "WorkItemRef.namespace"),
     realm_id: expectWireString(requireWireField(data, "realm_id", "WorkItemRef"), "WorkItemRef.realm_id"),
+  };
+}
+
+/** Wire parser for AttentionWitnessView (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `witness` it does not know is kept as it came. */
+export function parseAttentionWitnessView(value: unknown): AttentionWitnessView {
+  const data = expectWireObject(value, "AttentionWitnessView");
+  const tag = expectWireString(requireWireField(data, "witness", "AttentionWitnessView"), "AttentionWitnessView.witness");
+  switch (tag) {
+    case "not_held":
+      return {
+        witness: "not_held",
+      };
+    case "held":
+      return {
+        witness: "held",
+        epoch: expectWireInteger(requireWireField(data, "epoch", "AttentionWitnessView"), "AttentionWitnessView.held.epoch"),
+        names_ledger: expectWireBoolean(requireWireField(data, "names_ledger", "AttentionWitnessView"), "AttentionWitnessView.held.names_ledger"),
+        resolutions: expectWireInteger(requireWireField(data, "resolutions", "AttentionWitnessView"), "AttentionWitnessView.held.resolutions"),
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionWitnessView"), "AttentionWitnessView.held.starts"),
+      };
+    default:
+      // A `witness` this SDK does not know: kept as it came.
+      return data as unknown as AttentionWitnessView;
+  }
+}
+
+/** Wire parser for AttentionStartPassDecision (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `kind` it does not know is kept as it came. */
+export function parseAttentionStartPassDecision(value: unknown): AttentionStartPassDecision {
+  const data = expectWireObject(value, "AttentionStartPassDecision");
+  const tag = expectWireString(requireWireField(data, "kind", "AttentionStartPassDecision"), "AttentionStartPassDecision.kind");
+  switch (tag) {
+    case "not_asked":
+      return {
+        kind: "not_asked",
+      };
+    case "opted_out":
+      return {
+        kind: "opted_out",
+      };
+    case "handed_over":
+      return {
+        kind: "handed_over",
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionStartPassDecision"), "AttentionStartPassDecision.handed_over.starts"),
+      };
+    case "hand_over_refused":
+      return {
+        kind: "hand_over_refused",
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionStartPassDecision"), "AttentionStartPassDecision.hand_over_refused.starts"),
+        withdrawn: expectWireBoolean(requireWireField(data, "withdrawn", "AttentionStartPassDecision"), "AttentionStartPassDecision.hand_over_refused.withdrawn"),
+      };
+    case "hand_over_failed":
+      return {
+        kind: "hand_over_failed",
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionStartPassDecision"), "AttentionStartPassDecision.hand_over_failed.starts"),
+      };
+    case "up_to_date":
+      return {
+        kind: "up_to_date",
+      };
+    case "already_started":
+      return {
+        kind: "already_started",
+        ...(data["starts"] === undefined || data["starts"] === null ? {} : { starts: expectWireInteger(data["starts"], "AttentionStartPassDecision.already_started.starts") }),
+      };
+    case "claim_lost":
+      return {
+        kind: "claim_lost",
+      };
+    case "not_active":
+      return {
+        kind: "not_active",
+      };
+    case "no_record":
+      return {
+        kind: "no_record",
+      };
+    case "untrusted":
+      return {
+        kind: "untrusted",
+      };
+    case "unresolved":
+      return {
+        kind: "unresolved",
+      };
+    case "ended_incomplete":
+      return {
+        kind: "ended_incomplete",
+      };
+    case "offer_refused":
+      return {
+        kind: "offer_refused",
+      };
+    case "continuity_not_carried":
+      return {
+        kind: "continuity_not_carried",
+      };
+    case "no_ledger":
+      return {
+        kind: "no_ledger",
+      };
+    case "unknown_ledger_version":
+      return {
+        kind: "unknown_ledger_version",
+        version: expectWireInteger(requireWireField(data, "version", "AttentionStartPassDecision"), "AttentionStartPassDecision.unknown_ledger_version.version"),
+      };
+    case "unreadable_row":
+      return {
+        kind: "unreadable_row",
+      };
+    case "stale_row":
+      return {
+        kind: "stale_row",
+      };
+    case "continuity_witness_failed":
+      return {
+        kind: "continuity_witness_failed",
+      };
+    case "witness_not_held":
+      return {
+        kind: "witness_not_held",
+      };
+    case "commit_not_known":
+      return {
+        kind: "commit_not_known",
+      };
+    case "store_error":
+      return {
+        kind: "store_error",
+      };
+    default:
+      // A `kind` this SDK does not know: kept as it came.
+      return data as unknown as AttentionStartPassDecision;
+  }
+}
+
+/** Wire parser for AttentionMarkedByView (K21): a variant this SDK knows is parsed fail-closed (MeerkatError(INVALID_RESPONSE)); an object whose `writer` it does not know is kept as it came. */
+export function parseAttentionMarkedByView(value: unknown): AttentionMarkedByView {
+  const data = expectWireObject(value, "AttentionMarkedByView");
+  const tag = expectWireString(requireWireField(data, "writer", "AttentionMarkedByView"), "AttentionMarkedByView.writer");
+  switch (tag) {
+    case "not_marked":
+      return {
+        writer: "not_marked",
+      };
+    case "member":
+      return {
+        writer: "member",
+        owner: parseWorkOwnerKey(requireWireField(data, "owner", "AttentionMarkedByView")),
+      };
+    case "host_operator":
+      return {
+        writer: "host_operator",
+        principal: expectWireString(requireWireField(data, "principal", "AttentionMarkedByView"), "AttentionMarkedByView.host_operator.principal"),
+      };
+    default:
+      // A `writer` this SDK does not know: kept as it came.
+      return data as unknown as AttentionMarkedByView;
+  }
+}
+
+/** Fail-closed wire parser for AttentionReconciliationView (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseAttentionReconciliationView(value: unknown): AttentionReconciliationView {
+  const data = expectWireObject(value, "AttentionReconciliationView");
+  return {
+    acknowledged_incomplete_end_starts: expectWireInteger(requireWireField(data, "acknowledged_incomplete_end_starts", "AttentionReconciliationView"), "AttentionReconciliationView.acknowledged_incomplete_end_starts"),
+    at: expectWireString(requireWireField(data, "at", "AttentionReconciliationView"), "AttentionReconciliationView.at"),
+    item_revision: expectWireInteger(requireWireField(data, "item_revision", "AttentionReconciliationView"), "AttentionReconciliationView.item_revision"),
+    kept_marked_item_revision: expectWireInteger(requireWireField(data, "kept_marked_item_revision", "AttentionReconciliationView"), "AttentionReconciliationView.kept_marked_item_revision"),
+    principal: expectWireString(requireWireField(data, "principal", "AttentionReconciliationView"), "AttentionReconciliationView.principal"),
+    reason: expectWireString(requireWireField(data, "reason", "AttentionReconciliationView"), "AttentionReconciliationView.reason"),
+    reconciled_from: expectWireString(requireWireField(data, "reconciled_from", "AttentionReconciliationView"), "AttentionReconciliationView.reconciled_from"),
+    starts: expectWireInteger(requireWireField(data, "starts", "AttentionReconciliationView"), "AttentionReconciliationView.starts"),
   };
 }
 

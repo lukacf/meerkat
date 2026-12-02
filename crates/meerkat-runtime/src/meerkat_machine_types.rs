@@ -723,6 +723,14 @@ pub(crate) enum MeerkatMachineCommand {
     ListActiveInputs {
         session_id: SessionId,
     },
+    // The whole session's inputs as rows without content: the same witness
+    // read as the terminal-status reads (live snapshot when registered,
+    // durable rows otherwise), listed and counted. A runtime read riding the
+    // `ListActiveInputs` catalog input; it adds no machine input.
+    ListSessionInputs {
+        session_id: SessionId,
+        ended_tail: usize,
+    },
     ReconfigureSessionLlmIdentity {
         session_id: SessionId,
         previous_identity: Box<meerkat_core::SessionLlmIdentity>,
@@ -880,6 +888,9 @@ pub(crate) enum MeerkatMachineCommand {
         admission_requirement: crate::accept::AdmissionRequirement,
         member_residency: MemberResidencyExpectation,
         expected_attachment: Option<RuntimeExecutorAttachmentWitness>,
+        /// The delivery marks the claim of a peer message held, kept on the
+        /// accepted input's row. Empty for every other input.
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -927,6 +938,10 @@ pub(crate) enum MeerkatMachineCommandResult {
         #[cfg_attr(not(test), allow(dead_code))]
         admission_signal: crate::driver::ephemeral::PostAdmissionSignal,
     },
+    /// The accept command's input stands admitted and a later step of the
+    /// command failed. Only the unflattened ingress dispatch answers it: the
+    /// command door every other caller uses turns it into the error.
+    AcceptAdmittedThenFailed(crate::meerkat_machine::AdmittedThenFailed),
     Unit,
     Bool(bool),
     Spawned(bool),
@@ -938,6 +953,7 @@ pub(crate) enum MeerkatMachineCommandResult {
     ),
     RunTerminalStatus(crate::terminal_status::Sourced<crate::terminal_status::RunTerminalReport>),
     ActiveInputs(Vec<InputId>),
+    SessionInputs(crate::session_inputs::SessionInputsRead),
     LlmReconfigured(SessionLlmReconfigureReport),
     VisibilityRevision(meerkat_core::ToolScopeRevision),
     VisibilityPublished(meerkat_core::SessionToolVisibilityState),
@@ -1661,6 +1677,20 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+    ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
+    ],
+    // An agent's declaration that it takes no action: the session's
+    // turn-state handle records it for the running turn, and takes a
+    // resumed run that had declared to its boundary without a model
+    // request.
+    RunExecutionLifecycle => [
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
     ],
     // The replay a live channel's close started: begun by the close's own
     // task before its first await (`MeerkatMachine::begin_live_close_replay`)
@@ -2481,6 +2511,7 @@ impl MeerkatMachineCommandVariant {
             Self::InteractionTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::RunTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::ListActiveInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
+            Self::ListSessionInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
             Self::ReconfigureSessionLlmIdentity => {
                 Some(MeerkatMachineCatalogInput::ReconfigureSessionLlmIdentity)
             }
@@ -2673,7 +2704,8 @@ const fn meerkat_machine_command_classification(
                 MeerkatMachineCatalogInput::InputState,
             )
         }
-        MeerkatMachineCommandVariant::ListActiveInputs => {
+        MeerkatMachineCommandVariant::ListActiveInputs
+        | MeerkatMachineCommandVariant::ListSessionInputs => {
             MeerkatMachineCommandClassification::CatalogInput(
                 MeerkatMachineCatalogInput::ListActiveInputs,
             )

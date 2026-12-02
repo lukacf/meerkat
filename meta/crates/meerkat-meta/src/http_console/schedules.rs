@@ -16,9 +16,12 @@
 //! that the schedule is a console schedule of that agent, and that the
 //! agent takes the Console's sends. An update and a resume are refused when
 //! the schedule moved past the revision they name (`expected_revision`),
-//! and write at the revision they read, so neither overwrites a change made
-//! meanwhile. A pause, a delete and a create take no `expected_revision`
-//! and no `take_over_sender`, and refuse them rather than ignore them. Each
+//! and write at the revision they read, so neither overwrites a change that
+//! made a new revision meanwhile; a write that loses a race to a change that
+//! made none is applied again by the schedule service, to the schedule as
+//! that change left it. A pause, a delete and a create take no
+//! `expected_revision` and no `take_over_sender`, and refuse them rather
+//! than ignore them. Each
 //! write answers the schedule as it left it. Who a schedule sends as is
 //! shown only to a caller who may send to its agent. The list and every
 //! write but a create answer for an agent the console withholds from their
@@ -606,11 +609,15 @@ async fn resume(
     takeover_confirmed(&current.sender, &sender, take_over)?;
     let target = sendable_target(call, schedules, &current.identity).await?;
     let send = current.redefined(target, current.content.clone(), sender, now_epoch_seconds());
+    #[cfg(test)]
+    schedules.wait_at_write_hold().await;
     caller_current(call)?;
-    // The sender is recorded while the schedule is still paused, so no fire
-    // goes out as the earlier sender once it resumes, and at the revision the
-    // resume read, so it never puts back a message changed meanwhile.
-    update_at(
+    // The sender is recorded and the schedule resumed in one write, at the
+    // revision the resume read: no fire goes out as the earlier sender, a
+    // message changed meanwhile is never put back, and a resume that is
+    // refused leaves the schedule as it was, paused and with the sender it
+    // had.
+    let schedule = update_and_resume_at(
         &schedules.service,
         &schedule_id,
         paused.revision,
@@ -620,15 +627,8 @@ async fn resume(
         },
     )
     .await?;
-    #[cfg(test)]
-    schedules.wait_at_resume_hold().await;
-    let schedule = schedules
-        .service
-        .resume(&schedule_id)
-        .await
-        .map_err(schedule_error)?;
-    // Core resumes the schedule as it is then: a change made between the
-    // write above and the resume is the schedule's, so the answer names it.
+    // A change that made no new revision since the read above (a rename) is
+    // the schedule's, so the answer names it.
     Ok(schedule_item(
         &schedules.service,
         &schedule,
@@ -1021,7 +1021,13 @@ fn schedule_id_param(params: &Value) -> Result<ScheduleId, JsonRpcError> {
 
 /// Write `request` to the schedule at `expected`, the revision the call
 /// read. A schedule that moved on meanwhile is answered as a conflict and
-/// left as it is: a write never overwrites a change it did not see.
+/// left as it is: a write never overwrites a change it did not see. One
+/// lost race to a change that made no new revision does not arrive here:
+/// the schedule service applies the write again, to the schedule as that
+/// change left it, with `expected` checked again. A write the store still
+/// refuses as overtaken after the last of the service's attempts (another
+/// writer committed between each of its reads and its commit) is answered
+/// as a conflict too.
 pub(super) async fn update_at(
     service: &ScheduleService,
     schedule_id: &ScheduleId,
@@ -1032,7 +1038,37 @@ pub(super) async fn update_at(
         expected_revision: Some(expected),
         ..request
     };
-    match service.update(schedule_id, request).await {
+    let written = service.update(schedule_id, request).await;
+    answer_of_a_write_at(service, schedule_id, expected, written).await
+}
+
+/// Write `request` to the paused schedule at `expected`, the revision the
+/// call read, and resume it, in one write of the schedule service: the
+/// schedule holds both or neither. Answered as [`update_at`] answers, so a
+/// resume that is refused as a conflict has written nothing.
+async fn update_and_resume_at(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+    expected: ScheduleRevision,
+    request: UpdateScheduleRequest,
+) -> Result<Schedule, JsonRpcError> {
+    let request = UpdateScheduleRequest {
+        expected_revision: Some(expected),
+        ..request
+    };
+    let written = service.update_and_resume(schedule_id, request).await;
+    answer_of_a_write_at(service, schedule_id, expected, written).await
+}
+
+/// The door's answer for what the schedule service answered a write at
+/// `expected`.
+async fn answer_of_a_write_at(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+    expected: ScheduleRevision,
+    written: Result<Schedule, ScheduleDomainError>,
+) -> Result<Schedule, JsonRpcError> {
+    match written {
         Ok(schedule) => Ok(schedule),
         // The service refuses a write at a stale revision as an invalid
         // schedule; one that moved on is the conflict.
@@ -1042,6 +1078,18 @@ pub(super) async fn update_at(
                     Err(revision_conflict(expected, now.revision))
                 }
                 _ => Err(schedule_error(error)),
+            }
+        }
+        // The store refused the write at every attempt the schedule service
+        // makes: another writer wrote the schedule after each of the
+        // service's reads, and nothing of the write is stored. The schedule
+        // changed meanwhile, at the revision it is at now, which is the one
+        // the call read unless the last of those writers made a new
+        // revision.
+        Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(_))) => {
+            match service.get(schedule_id).await {
+                Ok(now) => Err(revision_conflict(expected, now.revision)),
+                Err(error) => Err(schedule_error(error)),
             }
         }
         Err(error) => Err(schedule_error(error)),

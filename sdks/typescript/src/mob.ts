@@ -23,6 +23,7 @@ import type {
 import type {
   BridgeLiveControlOutcome,
   BridgeLiveControlVerb,
+  JobsGetResult,
   LiveCloseResult,
   LiveOpenResult,
   LiveStatusResult,
@@ -49,6 +50,7 @@ import type {
   WireReachability,
   MobStopMemberRunResult,
   MobCompactMemberResult,
+  MobMemberInboxResult,
 } from "./generated/types.js";
 import type { MeerkatClient, MobMemberEventsOptions, MobMemberLiveOpenOptions } from "./client.js";
 import type {
@@ -445,6 +447,19 @@ export class Mob {
     return this.client.mobMemberHistory(this.mobId, agentIdentity, opts);
   }
 
+  /**
+   * Read one durable job of a member by member (`mob/member_job`).
+   *
+   * `memberRef` is the opaque handle returned by spawn and member-list
+   * responses; the server resolves the mob from it. The call reads a
+   * member's background shell job, also after the member is retired. Every
+   * miss rejects with the same error `jobsGet` rejects with for an unknown
+   * job id.
+   */
+  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+    return this.client.mobMemberJob(memberRef, jobId);
+  }
+
   /** List tracked member hosts with bind phase and capabilities. */
   async hosts(): Promise<MobHostStatus[]> {
     return this.client.mobHosts(this.mobId);
@@ -552,6 +567,51 @@ export class Mob {
 
   async memberStatus(agentIdentity: string): Promise<MobMemberSnapshot> {
     return this.client.mobMemberStatus(this.mobId, agentIdentity);
+  }
+
+  /**
+   * Read what a member was sent (`mob/member_inbox`), without content.
+   *
+   * The answer's five parts are `queued` (the items the member's comms
+   * queue holds), `waiting` and `running` (its admitted inputs), `delivered`
+   * (the hand-offs the queue keeps) and `ended` (the most recently ended
+   * inputs: at most `endedTail` of them, 16 when left out, never more than
+   * 512); `senders` counts per sender.
+   *
+   * Each part, and each of a sender's counts (`queued`, `waiting`,
+   * `running`, `delivered_kept`), is in one of three states:
+   * `{ state: "observed", value }`, `{ state: "not_observed", cause }` (it
+   * could not be read; nothing is said of its value) or
+   * `{ state: "hidden" }`. A part that is not observed is never an empty
+   * list or a zero: read a part with `memberInboxPartValue`, which answers
+   * `undefined` for both other states. `senders` is left out when nothing a
+   * sender is counted in was read (a member that is not built, for one);
+   * that is not the empty list, which says senders were looked for and none
+   * was seen. The answer holds no total.
+   *
+   * The read is made with no caller member: the mob's member tool audience
+   * is asked as for any call made by no member of the mob. A mob without an
+   * audience answers `completeness` `complete`. With one, the answer says
+   * `may_be_incomplete` unless the host's audience says such a call is shown
+   * every member; it then withholds `delivered`, `ended`, every
+   * `admission_sequence` and the inputs no peer sent. `may_be_incomplete` is
+   * said from who asked alone: it does not say whether anything was left
+   * out (`memberInboxIsComplete` is true only for `complete`). A member the
+   * audience hides and a member the mob does not hold are refused with the
+   * same error. This read follows the mob's member audience while
+   * `listMembers` and `memberStatus` (`mob/members`, `mob/member_status`)
+   * do not, so a member listed there can be refused here as not found.
+   *
+   * The words that may grow (`completeness`, a cause, a row's `kind` and
+   * `phase`, an input's `outcome`, a sender's kind) are kept as they were
+   * sent. An answer whose part names no known state rejects with
+   * `INVALID_RESPONSE`.
+   */
+  async memberInbox(
+    agentIdentity: string,
+    options?: { endedTail?: number },
+  ): Promise<MobMemberInboxResult> {
+    return this.client.mobMemberInbox(this.mobId, agentIdentity, options);
   }
 
   async waitForKickoffComplete(

@@ -5456,6 +5456,19 @@ impl DriverEntry {
         }
     }
 
+    /// End the session, for the records its machine holds marked, ahead of
+    /// its retire (see the ephemeral driver's method of the same name). The
+    /// records are the machine's in memory and no store row holds them, so
+    /// a driver that commits to a store commits nothing for this.
+    pub(crate) fn end_session_for_marked_peer_inputs_ahead_of_retire(&mut self) {
+        match self {
+            DriverEntry::Ephemeral(d) => d.end_session_for_marked_peer_inputs_ahead_of_retire(),
+            DriverEntry::Persistent(d) => d
+                .inner_mut()
+                .end_session_for_marked_peer_inputs_ahead_of_retire(),
+        }
+    }
+
     pub(crate) fn sync_control_projection_from_dsl_authority(&mut self) {
         match self {
             DriverEntry::Ephemeral(d) => d.sync_control_projection_from_dsl_authority(),

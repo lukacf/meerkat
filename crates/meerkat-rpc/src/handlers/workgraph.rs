@@ -62,6 +62,9 @@ fn workgraph_service_or_error(
         .map_err(|err| RpcResponse::from_error(id.clone(), err))
 }
 
+/// `workgraph/get`: the item with its targets beside its released members,
+/// both from one store read, as the list, ready and snapshot methods
+/// answer an item.
 pub async fn handle_get(
     id: Option<RpcId>,
     params: Option<&RawValue>,
@@ -76,7 +79,7 @@ pub async fn handle_get(
         Err(response) => return response,
     };
     match service
-        .get(params.realm_id, params.namespace, params.id)
+        .get_view(params.realm_id, params.namespace, params.id)
         .await
     {
         Ok(item) => RpcResponse::success(id, item),
@@ -97,7 +100,7 @@ pub async fn handle_goal_status(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.goal_status(request).await {
+    match service.goal_attention_status(request).await {
         Ok(result) => RpcResponse::success(id, result),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -157,18 +160,22 @@ pub async fn handle_list(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.list_page(filter).await {
+    match service.list_page_views(filter).await {
         Ok(page) => work_items_response(id, &page),
         Err(error) => map_workgraph_error(id, error),
     }
 }
 
 /// Serialize a typed work-item page into the contracts `WorkItemsResult`
-/// wire payload, failing closed on serialization (K17).
-fn work_items_response(id: Option<RpcId>, page: &meerkat::WorkGraphItemsResponse) -> RpcResponse {
+/// wire payload, failing closed on serialization (K17). Each item is
+/// answered with its targets beside its released members.
+fn work_items_response(
+    id: Option<RpcId>,
+    page: &meerkat::WorkGraphItemViewsResponse,
+) -> RpcResponse {
     #[derive(serde::Serialize)]
     struct WorkItemsResultRef<'a> {
-        items: &'a [meerkat::WorkItem],
+        items: &'a [meerkat::WorkItemView],
         #[serde(skip_serializing_if = "Option::is_none")]
         total_items: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,7 +227,7 @@ pub async fn handle_ready(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.ready_page(filter).await {
+    match service.ready_page_views(filter).await {
         Ok(page) => work_items_response(id, &page),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -252,7 +259,7 @@ pub async fn handle_snapshot(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.snapshot(filter).await {
+    match service.snapshot_views(filter).await {
         Ok(snapshot) => RpcResponse::success(id, snapshot),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -284,7 +291,13 @@ pub async fn handle_events(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.events_page(filter).await {
+    // The feed page is the event page answer with what the store recorded
+    // beside each event (who wrote it, the labels before it); this method
+    // asks for no feed filter.
+    match service
+        .events_page_in_feed(filter, &meerkat::WorkGraphFeedFilter::default())
+        .await
+    {
         Ok(page) => RpcResponse::success(id, page),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -297,7 +310,10 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{handle_list, handle_snapshot, work_items_response};
+    use super::{
+        handle_events, handle_get, handle_goal_status, handle_list, handle_snapshot,
+        work_items_response,
+    };
     use crate::protocol::{RpcId, RpcResponse};
     use crate::session_runtime::SessionRuntime;
 
@@ -353,7 +369,7 @@ mod tests {
                 .expect("create");
         }
         let page = service
-            .list_page(meerkat::WorkItemFilter {
+            .list_page_views(meerkat::WorkItemFilter {
                 limit: Some(1),
                 ..Default::default()
             })
@@ -376,14 +392,17 @@ mod tests {
             "{result}"
         );
 
-        let bare = meerkat::WorkGraphItemsResponse {
-            items: page.items,
-            total_items: None,
-            truncated: None,
-            next_cursor: None,
-            anchor_event_seq: None,
-            changed_since_anchor: None,
-        };
+        let bare = meerkat::WorkGraphItemViewsResponse::new(
+            meerkat::WorkGraphItemsResponse {
+                items: page.items.into_iter().map(|view| view.item).collect(),
+                total_items: None,
+                truncated: None,
+                next_cursor: None,
+                anchor_event_seq: None,
+                changed_since_anchor: None,
+            },
+            Vec::new(),
+        );
         let result = result_json(&work_items_response(Some(RpcId::Num(2)), &bare));
         let keys = result.as_object().expect("result object");
         assert!(keys.contains_key("items"), "{result}");
@@ -396,6 +415,155 @@ mod tests {
         ] {
             assert!(!keys.contains_key(absent), "{absent}: {result}");
         }
+    }
+
+    /// `workgraph/goal/status` answers the service's goal status whole: the
+    /// item, the binding, what the attention weighing ledger holds for the
+    /// binding and the machine's answer to the host's switch, each a typed
+    /// member of the answer. This runtime's store has no weighing ledger
+    /// and its host has not opted in, and the answer says both; neither
+    /// member is left out. A binding the caller cannot read is refused as
+    /// before and carries nothing of the ledger.
+    #[tokio::test]
+    async fn goal_status_answers_the_attention_weighing_ledger_read() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("realm-scoped WorkGraph");
+        let request: meerkat::GoalCreateRequest = serde_json::from_value(json!({
+            "title": "keep the release notes current",
+            "target": { "kind": "session", "session_id": meerkat_core::SessionId::new() },
+        }))
+        .expect("goal request");
+        let goal = service.create_goal(request).await.expect("create goal");
+        let binding_id = goal.attention.binding_id.to_string();
+
+        let params = raw_params(json!({ "binding_id": binding_id }));
+        let response = handle_goal_status(
+            Some(RpcId::Num(1)),
+            Some(params.as_ref()),
+            Arc::clone(&runtime),
+        )
+        .await;
+        let result = result_json(&response);
+        assert_eq!(result["item"]["id"], json!(goal.item.id), "{result}");
+        assert_eq!(
+            result["attention"]["binding_id"],
+            json!(binding_id),
+            "{result}"
+        );
+        assert_eq!(
+            result["attention_weighing"],
+            json!({ "ledger": "no_ledger" }),
+            "{result}"
+        );
+        // This host has not opted in to starting attention turns, and the
+        // answer says so as a member of its own.
+        assert_eq!(
+            result["attention_turn_starts"],
+            json!("opted_out"),
+            "{result}"
+        );
+        // With no ledger there is no head whose continuity could be read.
+        assert_eq!(
+            result["attention_continuity"],
+            json!({ "continuity": "no_head" }),
+            "{result}"
+        );
+        // And this host reports no start-time pass: that is said too, not
+        // left out and not called a pass that did not run.
+        assert_eq!(
+            result["attention_start_pass"],
+            json!({ "pass": "unanswered" }),
+            "{result}"
+        );
+
+        // The surface adds nothing and drops nothing: its answer is the
+        // service's.
+        let status = service
+            .goal_attention_status(meerkat::GoalStatusRequest {
+                binding_id: goal.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("goal status");
+        assert_eq!(
+            status.attention_weighing,
+            Some(meerkat::AttentionWeighingView::NoLedger)
+        );
+        assert_eq!(
+            result,
+            serde_json::to_value(&status).expect("the service's answer")
+        );
+
+        // An unknown binding: the read's own refusal, with no result.
+        let params = raw_params(json!({ "binding_id": "attn_unknown" }));
+        let refused = handle_goal_status(Some(RpcId::Num(2)), Some(params.as_ref()), runtime).await;
+        assert!(refused.result.is_none(), "an unknown binding has no answer");
+        let error = refused.error.as_ref().expect("the refusal");
+        assert_eq!(error.code, crate::error::INVALID_PARAMS);
+    }
+
+    /// `workgraph/events` answers each event with what its store recorded
+    /// beside it: `actor` for an event a caller bound by the host wrote, and
+    /// `previous_labels` for an update that changed the item's labels. An
+    /// event written with no caller has neither key. The page's own members
+    /// are those of the released answer.
+    #[tokio::test]
+    async fn workgraph_events_answers_who_wrote_an_event() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("workgraph service");
+        let writer = meerkat::WorkOwnerKey::session("019e63c2-0000-7000-8000-0000000000a1")
+            .expect("session key");
+        let bound = service
+            .for_caller(writer.clone())
+            .await
+            .expect("a service value bound to the writer");
+        let created = bound
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by a bound caller".to_string(),
+                labels: std::collections::BTreeSet::from(["x".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+        let relabel: meerkat::UpdateWorkItemRequest = serde_json::from_value(json!({
+            "id": created.id,
+            "expected_revision": created.revision,
+            "labels": ["y"],
+        }))
+        .expect("update request");
+        bound.update(relabel).await.expect("relabel");
+        service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by the host".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's create");
+
+        let result = result_json(&handle_events(Some(RpcId::Num(1)), None, runtime).await);
+        let events = result["events"].as_array().expect("events");
+        assert_eq!(events.len(), 3, "{result}");
+        assert_eq!(events[0]["actor"], json!(writer), "{result}");
+        assert!(events[0].get("previous_labels").is_none(), "{result}");
+        assert_eq!(events[1]["actor"], json!(writer), "{result}");
+        assert_eq!(events[1]["previous_labels"], json!(["x"]), "{result}");
+        assert!(events[2].get("actor").is_none(), "{result}");
+        assert!(events[2].get("previous_labels").is_none(), "{result}");
+        assert_eq!(result["truncated"], json!(false), "{result}");
+        let page_keys: Vec<&str> = result
+            .as_object()
+            .expect("result object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            page_keys,
+            ["event_high_water_mark", "events", "truncated"],
+            "{result}"
+        );
     }
 
     /// `workgraph/list` and `workgraph/snapshot` continue a walk from the
@@ -450,5 +618,78 @@ mod tests {
             walked.sort();
             assert_eq!(walked, created, "{method}");
         }
+    }
+
+    /// `workgraph/get` answers an item as `workgraph/list` answers it: the
+    /// released members with the item's targets beside them. An item with a
+    /// finish-by target is answered with `finish_by`; an item without one
+    /// is answered as its released members and nothing else.
+    #[tokio::test]
+    async fn workgraph_get_answers_an_item_with_its_target() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("workgraph service");
+        let finish_by = "2030-01-02T03:04:05Z";
+        let create: meerkat::CreateWorkItemWithTargets = serde_json::from_value(json!({
+            "title": "has a target",
+            "finish_by": finish_by,
+        }))
+        .expect("a create with a target");
+        let targeted = service
+            .create_with_targets(create.request, create.targets)
+            .await
+            .expect("create with a target");
+        let plain = service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "has none".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+
+        // The handler's raw result text for one item.
+        let get = |id: &meerkat::WorkItemId| {
+            let runtime = Arc::clone(&runtime);
+            let params = raw_params(json!({ "id": id }));
+            async move {
+                let response =
+                    handle_get(Some(RpcId::Num(1)), Some(params.as_ref()), runtime).await;
+                response.result.as_ref().expect("result").get().to_string()
+            }
+        };
+
+        let raw = get(&targeted.item.id).await;
+        let answer: Value = serde_json::from_str(&raw).expect("result json");
+        assert_eq!(answer["finish_by"], json!(finish_by), "{raw}");
+        assert_eq!(answer["id"], json!(targeted.item.id), "{raw}");
+        assert_eq!(answer["revision"], json!(targeted.item.revision), "{raw}");
+        let params = raw_params(json!({}));
+        let listed = result_json(
+            &handle_list(
+                Some(RpcId::Num(2)),
+                Some(params.as_ref()),
+                Arc::clone(&runtime),
+            )
+            .await,
+        );
+        let listed = listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == answer["id"])
+            .expect("the list answers the item");
+        assert_eq!(
+            &answer, listed,
+            "the get and the list answer one object: {raw}"
+        );
+
+        let raw = get(&plain.id).await;
+        let answer: Value = serde_json::from_str(&raw).expect("result json");
+        assert!(answer.get("finish_by").is_none(), "{raw}");
+        assert_eq!(
+            answer,
+            serde_json::to_value(&plain).expect("the released item"),
+            "an item with no target is answered as its released members: {raw}"
+        );
     }
 }

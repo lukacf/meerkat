@@ -1158,6 +1158,13 @@ impl RpcMobSessionService {
 #[cfg(feature = "mob")]
 #[async_trait::async_trait]
 impl SessionService for RpcMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
+        self.service.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -2150,6 +2157,70 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
     async fn provisional_tail_stands(&self, session_id: &SessionId) -> Result<bool, SessionError> {
         meerkat_mob::MobSessionService::provisional_tail_stands(self.service.as_ref(), session_id)
             .await
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        meerkat_mob::MobSessionService::archived_session_background_work_not_ended(
+            self.service.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
+    // The four methods below hand on the persistent service's own answer.
+    // For each of them that answer is, today, what this wrapper answered by
+    // the trait's default: the persistent service keeps the default of
+    // each, and the two reads the derived ones answer from
+    // (`observe_session_resume_authority`, `load_persisted_session_metadata`)
+    // are forwarded here too. A caller sees no change; a method the
+    // persistent service comes to define is answered here from then on.
+    // `start_turn_with_admission_notification` is deliberately not among
+    // them: this wrapper's `start_turn` makes its own admission checks, and
+    // a forward would pass them by the day the persistent service defined
+    // that method.
+
+    fn keeps_durable_member_sessions(&self) -> bool {
+        meerkat_mob::MobSessionService::keeps_durable_member_sessions(self.service.as_ref())
+    }
+
+    async fn revalidate_session_resume_authority(
+        &self,
+        session_id: &SessionId,
+        expected: &meerkat_mob::SessionResumeAuthority,
+    ) -> Result<Result<(), meerkat_mob::SessionResumeRejection>, SessionError> {
+        meerkat_mob::MobSessionService::revalidate_session_resume_authority(
+            self.service.as_ref(),
+            session_id,
+            expected,
+        )
+        .await
+    }
+
+    async fn session_belongs_to_mob(
+        &self,
+        session_id: &SessionId,
+        mob_id: &meerkat_mob::MobId,
+    ) -> bool {
+        meerkat_mob::MobSessionService::session_belongs_to_mob(
+            self.service.as_ref(),
+            session_id,
+            mob_id,
+        )
+        .await
+    }
+
+    async fn session_projection_visible(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        meerkat_mob::MobSessionService::session_projection_visible(
+            self.service.as_ref(),
+            session_id,
+        )
+        .await
     }
 
     async fn load_retained_session_metadata(
@@ -7121,6 +7192,11 @@ impl SessionRuntime {
             project_root,
         );
         shell_config.confinement = self.factory.shell_confinement().clone();
+        // The session's limit on running operations is the host's, the one
+        // its factory gives the session's own tools: a monitor this route
+        // starts is counted against the same number in the same registry.
+        shell_config.max_concurrent_processes =
+            self.factory.shell_limits().max_concurrent_processes;
         let manager = Arc::new(
             meerkat_tools::builtin::shell::JobManager::new(shell_config)
                 .bind_canonical_async_ops(session_id.clone(), ops_registry)
@@ -14533,6 +14609,24 @@ impl SessionRuntime {
             .read_session_instructions(session_id)
             .await
             .map_err(session_instruction_error_to_rpc)
+    }
+
+    /// Read a session's no-action record, the id and the reason of a run
+    /// that ended by declaring no action (`session/no_action_record`), from
+    /// the session the service holds. `Ok(None)` when nothing is on record.
+    /// A staged session is not materialized yet and has run nothing, so
+    /// nothing is on record for it.
+    pub async fn read_no_action_record(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, RpcError> {
+        if self.staged_sessions.contains(session_id).await {
+            return Ok(None);
+        }
+        self.service
+            .read_no_action_record(session_id)
+            .await
+            .map_err(session_error_to_rpc)
     }
 
     async fn refuse_staged_operator_instructions(
@@ -52772,6 +52866,11 @@ mod governed_host_original_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "session_runtime/resumed_run_tests.rs"]
 mod resumed_run_tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::large_futures)]
+#[path = "session_runtime/monitor_route_shell_limit_tests.rs"]
+mod monitor_route_shell_limit_tests;
 
 /// The RPC `MobSessionService` wrapper forwards the cold settle of a member
 /// session's owed compaction projections to the persistent service it

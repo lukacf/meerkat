@@ -19,6 +19,7 @@ use meerkat::{
 use meerkat_contracts::SkillsParams;
 use meerkat_core::service::{
     CreateSessionRequest as SvcCreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy,
+    SessionError,
 };
 use meerkat_core::{ContentInput, SessionId};
 #[cfg(feature = "mob")]
@@ -28,7 +29,7 @@ use meerkat_runtime::{
 };
 use tokio::sync::Mutex;
 
-use crate::{AppState, RestRuntimeExecutorContext, RestSessionRuntimeExecutor};
+use crate::{AppState, RestRuntimeExecutorContext};
 
 fn materialized_preload_skills(
     preload_skills: &[meerkat_core::skills::SkillKey],
@@ -41,61 +42,309 @@ pub struct ScheduleHostState {
     inner: Mutex<Option<meerkat::surface::ScheduleHostHandle>>,
 }
 
+/// What the schedule host needs of its REST host. It holds no [`AppState`]:
+/// the state owns this host's handle, whose drop stops the host, so a copy of
+/// the state inside the host's task would keep the host alive for ever.
 #[derive(Clone)]
 struct RestScheduleContext {
     runtime: RestRuntimeExecutorContext,
+    /// The host's per-session registration locks, shared with its HTTP doors.
+    runtime_registration_locks: crate::RestRuntimeRegistrationLocks,
+}
+
+/// The per-session registration lock a delivery holds from the preparation
+/// that made a stored session live until its input is admitted, as the HTTP
+/// doors hold it from their preparation through their accept. The guard is
+/// dropped before the lease, which evicts the lock's entry once it is the
+/// last holder.
+struct HeldRegistrationLock {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _lease: crate::RestRuntimeRegistrationLockLease,
+}
+
+/// Why the session of a due delivery is not ready for it.
+enum ScheduledSessionUnready {
+    /// This host does not make the stored session live: another runtime owner
+    /// serves it, or its durable run is withheld from resume. The delivery
+    /// fails as a target that could not be materialized, with the reason in
+    /// words, and no input is admitted.
+    NotMadeLive { detail: String },
+    /// The session cannot be readied now and may be later: the occurrence
+    /// stays owed and is driven again with the same identity.
+    NotNow { detail: String },
+    /// Readying it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// What the fired occurrence ends as.
+    fn into_delivery(
+        self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        materialized_session_id: Option<SessionId>,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        match self {
+            Self::NotMadeLive { detail } => Ok(meerkat::surface::immediate_delivery_failure(
+                occurrence,
+                detail,
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+                Some(identity.correlation_id.clone()),
+                materialized_session_id,
+            )),
+            Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// A session error of the admission reserve or of the preparation, by
+    /// its typed class alone. An error with no typed class (a session cap
+    /// that is reached is one) stays an internal failure of the delivery.
+    fn from_session_error(session_id: &SessionId, error: &SessionError) -> Self {
+        if error.is_runtime_teardown_in_progress() {
+            return Self::NotNow {
+                detail: format!(
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
+                ),
+            };
+        }
+        if error.durable_resume_hold().is_some() {
+            return Self::NotMadeLive {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a scheduled delivery: its durable run is withheld from resume: {error}"
+                ),
+            };
+        }
+        match error.primary_error() {
+            SessionError::NotFound { .. } => Self::Failed(ScheduleDomainError::InvalidSchedule(
+                format!("session not found: {session_id}"),
+            )),
+            SessionError::ServedElsewhere { .. } => Self::NotMadeLive {
+                detail: format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a scheduled delivery"
+                ),
+            },
+            SessionError::HostingUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be hosted now: its hosting claim is unavailable on this realm"
+                ),
+            },
+            SessionError::Busy { .. } | SessionError::RuntimeUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be made live for the delivery now: {error}"
+                ),
+            },
+            _ => Self::Failed(ScheduleDomainError::Internal(format!(
+                "failed to make the stored session {session_id} live for a scheduled delivery: {error}"
+            ))),
+        }
+    }
+
+    /// A refusal of the preparation the HTTP doors share. A session the
+    /// store no longer holds, or holds archived, is not found, as the
+    /// presence check before the preparation answers it.
+    fn from_attach_error(
+        session_id: &SessionId,
+        error: meerkat_runtime::RuntimeDriverError,
+    ) -> Self {
+        if matches!(
+            error,
+            meerkat_runtime::RuntimeDriverError::NotReady {
+                state: meerkat_runtime::RuntimeState::Destroyed
+                    | meerkat_runtime::RuntimeState::Retired
+            }
+        ) {
+            return Self::Failed(ScheduleDomainError::InvalidSchedule(format!(
+                "session not found: {session_id}"
+            )));
+        }
+        Self::from_session_error(
+            session_id,
+            &crate::runtime_driver_error_to_session_error(error),
+        )
+    }
 }
 
 impl RestScheduleContext {
     fn from_state(state: &AppState) -> Self {
         Self {
             runtime: state.runtime_executor_context(),
+            runtime_registration_locks: Arc::clone(&state.runtime_registration_locks),
         }
     }
 
-    async fn ensure_runtime_session_registered(
+    /// Ready the session of a due delivery for its input.
+    ///
+    /// A session with a live actor in this host is registered with this
+    /// host's runtime, as before. A session this host only stores is made
+    /// live first, through the one preparation the HTTP doors go through
+    /// ([`crate::prepare_rest_session_runtime_executor_locked`]): the live
+    /// check, the hosting claim, the cold attach, and the actor created
+    /// before its executor is attached. Nothing is authored for it: the due
+    /// delivery's input is admitted afterwards by the caller, and is the only
+    /// thing that is. The returned lock, where one is returned, is held by
+    /// the caller until that input is admitted.
+    async fn ready_session_for_delivery(
         &self,
         session_id: &SessionId,
-    ) -> Result<(), ScheduleDomainError> {
+    ) -> Result<Option<HeldRegistrationLock>, ScheduledSessionUnready> {
         self.ensure_session_target_exists(session_id).await?;
+
+        let mut live = self
+            .runtime
+            .session_service
+            .has_live_session(session_id)
+            .await
+            .map_err(|error| {
+                ScheduleDomainError::Internal(format!(
+                    "failed to read whether session {session_id} is live: {error}"
+                ))
+            })?;
 
         // A scheduled delivery to a dormant mob member's session wakes the
         // member through its owner, as a host delivery does, instead of
         // registering this host's own executor for a session the mob owns.
-        if !self
+        // The owner is asked whenever the session has no live actor, also
+        // where this host's runtime still holds it, and, as before, whenever
+        // the runtime does not hold it: a session an owner in this process
+        // holds is its owner's to make live, never this host's.
+        if !live
+            || !self
+                .runtime
+                .runtime_adapter
+                .contains_session(session_id)
+                .await
+        {
+            match meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
+                .wake(session_id)
+                .await
+            {
+                Some(Err(error)) => {
+                    // A retryable refusal (`SessionError::Busy`) admitted
+                    // nothing: the occurrence stays reclaimable and is
+                    // redriven with the same identity. A final one fails the
+                    // delivery.
+                    let detail = format!(
+                        "the member owning session {session_id} could not be woken: {error}"
+                    );
+                    return Err(
+                        if matches!(error, meerkat_core::service::SessionError::Busy { .. }) {
+                            ScheduleDomainError::DeliveryRepairDeferred { detail }
+                        } else {
+                            ScheduleDomainError::Internal(detail)
+                        }
+                        .into(),
+                    );
+                }
+                // Its owner holds the member live and ready.
+                Some(Ok(meerkat_core::session_owner_wake::SessionOwnerWakeOutcome::Ready)) => {
+                    live = true;
+                }
+                // No owner in this process holds the session (or the entry
+                // was stale): it is readied as an unowned session, as the
+                // session service's own cold attach reads the same answers.
+                Some(Ok(_)) | None => {}
+            }
+        }
+        if live {
+            crate::ensure_rest_session_runtime_executor_over(&self.runtime, session_id)
+                .await
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+            return Ok(None);
+        }
+        self.make_stored_session_live(session_id).await.map(Some)
+    }
+
+    /// Make a session this host only stores live for a due delivery, as the
+    /// wakeful webhook door makes one live for its input: the session's turn
+    /// admission is reserved and registered, and the shared preparation runs
+    /// under the per-session registration lock. The admission is registered
+    /// under an id of its own: the preparation takes it for the cold attach
+    /// within this call, and what it did not take (another door made the
+    /// session live first) is dropped before this returns, so no apply looks
+    /// it up.
+    async fn make_stored_session_live(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<HeldRegistrationLock, ScheduledSessionUnready> {
+        let admission = self
+            .runtime
+            .session_service
+            .reserve_runtime_turn_admission(session_id)
+            .await
+            .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        let attach_id = meerkat_core::lifecycle::InputId::new();
+        crate::insert_rest_runtime_pre_admission(
+            &self.runtime.runtime_pre_admissions,
+            session_id.clone(),
+            attach_id.clone(),
+            admission,
+        )
+        .await
+        .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        // A delivery whose future is dropped while the admission is
+        // registered (the host is stopped while this waits for the
+        // registration lock) leaves no registered admission behind: the
+        // guard the HTTP doors arm for theirs releases it.
+        let registration = crate::RestRuntimePreAdmissionRegistration::new(
+            Arc::clone(&self.runtime.runtime_pre_admissions),
+            session_id.clone(),
+            attach_id.clone(),
+        );
+
+        let lease = crate::rest_runtime_registration_lock_over(
+            &self.runtime_registration_locks,
+            session_id,
+        );
+        let guard = Arc::clone(&lease.lock).lock_owned().await;
+        let held = HeldRegistrationLock {
+            _guard: guard,
+            _lease: lease,
+        };
+        let runtime_was_registered = self
             .runtime
             .runtime_adapter
             .contains_session(session_id)
-            .await
-            && let Some(Err(error)) =
-                meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
-                    .wake(session_id)
-                    .await
+            .await;
+        let prepared = crate::prepare_rest_session_runtime_executor_over_locked(
+            &self.runtime,
+            session_id,
+            &attach_id,
+        )
+        .await;
+        crate::discard_rest_runtime_pre_admission(
+            &self.runtime.runtime_pre_admissions,
+            session_id,
+            &attach_id,
+        )
+        .await;
+        registration.disarm();
+        let Err(error) = prepared else {
+            return Ok(held);
+        };
+        // A refused preparation leaves no registration of its own behind, as
+        // at the HTTP doors.
+        if let Err(cleanup) = crate::unregister_rest_runtime_if_new_idle_over_locked(
+            &self.runtime,
+            session_id,
+            runtime_was_registered,
+        )
+        .await
         {
-            // A retryable refusal (`SessionError::Busy`) admitted nothing: the
-            // occurrence stays reclaimable and is redriven with the same
-            // identity. A final one fails the delivery.
-            let detail =
-                format!("the member owning session {session_id} could not be woken: {error}");
-            return Err(
-                if matches!(error, meerkat_core::service::SessionError::Busy { .. }) {
-                    ScheduleDomainError::DeliveryRepairDeferred { detail }
-                } else {
-                    ScheduleDomainError::Internal(detail)
-                },
-            );
+            return Err(ScheduleDomainError::Internal(format!(
+                "failed to make the stored session {session_id} live for a scheduled delivery: {error}; additionally failed to unregister its newly prepared runtime: {cleanup}"
+            ))
+            .into());
         }
-
-        let executor = Box::new(RestSessionRuntimeExecutor::new(
-            self.runtime.clone(),
-            session_id.clone(),
-        ));
-        self.runtime
-            .runtime_adapter
-            .ensure_session_with_executor(session_id.clone(), executor)
-            .await
-            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        Ok(())
+        Err(ScheduledSessionUnready::from_attach_error(
+            session_id, error,
+        ))
     }
 
     async fn session_target_probe(
@@ -432,9 +681,14 @@ async fn deliver_scheduled_prompt(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledPromptDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context
-        .ensure_runtime_session_registered(session_id)
-        .await?;
+    // Held, where the delivery made a stored session live, until the input
+    // below is admitted.
+    let _registration = match context.ready_session_for_delivery(session_id).await {
+        Ok(held) => held,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let turn_metadata = meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
@@ -516,9 +770,14 @@ async fn deliver_scheduled_event(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledEventDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context
-        .ensure_runtime_session_registered(session_id)
-        .await?;
+    // Held, where the delivery made a stored session live, until the input
+    // below is admitted.
+    let _registration = match context.ready_session_for_delivery(session_id).await {
+        Ok(held) => held,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let input = Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
@@ -747,6 +1006,38 @@ mod tests {
         assert_eq!(materialized_preload_skills(&preload_skills), None);
     }
 
+    /// A runtime of the session that is still being torn down leaves the
+    /// occurrence owed, and the deferral's detail says what is true now: it
+    /// names the session and promises no later delivery. Whether the fire is
+    /// delivered after the teardown is the schedule's misfire rule's to
+    /// decide, not this host's.
+    #[test]
+    fn a_teardown_in_progress_defers_the_fire_and_promises_no_later_delivery() {
+        let session_id = SessionId::new();
+        let error = SessionError::runtime_teardown_in_progress(
+            "runtime stop is still in progress",
+            "runtime-of-the-row",
+            "stop",
+        );
+        let detail = match ScheduledSessionUnready::from_session_error(&session_id, &error) {
+            ScheduledSessionUnready::NotNow { detail } => Some(detail),
+            _ => None,
+        }
+        .expect("a teardown in progress is not now");
+        assert!(
+            detail.contains(&session_id.to_string()),
+            "the detail names the session: {detail}"
+        );
+        assert!(
+            detail.ends_with("the stored session is not made live for the delivery now"),
+            "the detail says what is true now: {detail}"
+        );
+        assert!(
+            !detail.contains("once"),
+            "the detail promises no later delivery: {detail}"
+        );
+    }
+
     /// A scheduled fire into a session whose durable run holds after a round
     /// commit reads the session's committed metadata (its owner identity and
     /// its keep-alive), not the run's provisional tail. The WholeBlob twin is
@@ -796,5 +1087,481 @@ mod tests {
     #[tokio::test]
     async fn rest_schedule_fire_into_a_running_session_whole_blob() {
         rest_schedule_fire_into_a_running_session(false).await;
+    }
+
+    use crate::tests::committed_reads_tests::{DEADLINE, ScriptedModel, Step, continue_turn};
+
+    /// The prompt the stored-session rows schedule first.
+    const STORED_SESSION_PROMPT: &str = "the scheduled prompt of the stored session row";
+
+    /// The realm every host of a stored-session row names. The test loader's
+    /// default selection is a realm of its own for every load, which a second
+    /// load would not find again.
+    const STORED_SESSION_REALM: &str = "rest-schedule-stored-session";
+
+    /// A host over `root` on [`STORED_SESSION_REALM`], whose sessions answer
+    /// from `script`.
+    async fn stored_session_host(
+        root: &std::path::Path,
+        script: impl IntoIterator<Item = Step>,
+    ) -> AppState {
+        let mut bootstrap = meerkat_core::RuntimeBootstrap::default();
+        bootstrap.realm.selection = meerkat_core::RealmSelection::Explicit {
+            realm_id: STORED_SESSION_REALM.to_string(),
+        };
+        bootstrap.realm.backend_hint = Some("sqlite".to_string());
+        bootstrap.realm.state_root = Some(root.join("realms"));
+        bootstrap.context.context_root = Some(root.to_path_buf());
+        bootstrap.context.user_config_root = Some(root.join("user"));
+        let mut state = AppState::load_from_with_bootstrap(
+            root.to_path_buf(),
+            bootstrap,
+            false,
+            crate::test_credential_store(root),
+        )
+        .await
+        .expect("load a host over the row's directory");
+        state.llm_client_override = Some(ScriptedModel::new(script));
+        state
+    }
+
+    /// A session an earlier host created and stored: created through
+    /// `POST /sessions` with one completed turn, after which that host is
+    /// stopped and dropped.
+    async fn session_stored_by_an_earlier_host(root: &std::path::Path) -> SessionId {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let first = stored_session_host(root, [Step::Text("first answer")]).await;
+        let response = tokio::time::timeout(
+            DEADLINE,
+            crate::router(first.clone()).oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "prompt": "first" }).to_string(),
+                    ))
+                    .expect("a create request"),
+            ),
+        )
+        .await
+        .expect("the create route answers")
+        .expect("the create route serves");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the create answer's body")
+            .to_bytes();
+        let created: serde_json::Value =
+            serde_json::from_slice(&body).expect("the create answer is JSON");
+        assert_eq!(status, axum::http::StatusCode::OK, "{created}");
+        assert_eq!(created["text"], "first answer", "{created}");
+        let session_id = SessionId::parse(
+            created["session_id"]
+                .as_str()
+                .expect("the created session's id"),
+        )
+        .expect("a session id");
+        first.shutdown_schedule_host().await;
+        crate::unregister_runtime_sessions_for_shutdown(&first).await;
+        drop(first);
+        session_id
+    }
+
+    /// `state` holds `session_id` as a stored record only: no live actor and
+    /// no runtime registration.
+    async fn assert_stored_only(state: &AppState, session_id: &SessionId) {
+        assert!(
+            !state
+                .session_service
+                .has_live_session(session_id)
+                .await
+                .expect("read the session's liveness"),
+            "the host holds the session as a stored record only"
+        );
+        assert!(
+            !state.runtime_adapter.contains_session(session_id).await,
+            "the host has no runtime registration for the stored session"
+        );
+    }
+
+    /// How many messages of the committed transcript of `id` carry `text`.
+    async fn committed_messages_carrying(state: &AppState, id: &SessionId, text: &str) -> usize {
+        let session = state
+            .session_service
+            .load_committed_session_tolerating_tail(id)
+            .await
+            .expect("read the committed session")
+            .expect("the session is committed");
+        session
+            .messages()
+            .iter()
+            .filter(|message| {
+                serde_json::to_string(message)
+                    .expect("a transcript message serializes")
+                    .contains(text)
+            })
+            .count()
+    }
+
+    /// Fire one `exact_session` schedule for `session_id` that is due now,
+    /// through the schedule tool call, and return its occurrence once it has
+    /// ended.
+    async fn fire_into_session(
+        state: &AppState,
+        name: &str,
+        session_id: &SessionId,
+        action: serde_json::Value,
+    ) -> Occurrence {
+        let schedule_id = schedule_due_fire(state, name, session_id, action).await;
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let occurrences = state
+                    .schedule_service
+                    .list_occurrences(&schedule_id)
+                    .await
+                    .expect("list the schedule's occurrences");
+                if let Some(occurrence) = occurrences.into_iter().find(|occurrence| {
+                    matches!(
+                        occurrence.phase,
+                        meerkat::OccurrencePhase::Completed
+                            | meerkat::OccurrencePhase::Skipped
+                            | meerkat::OccurrencePhase::Misfired
+                            | meerkat::OccurrencePhase::Superseded
+                            | meerkat::OccurrencePhase::DeliveryFailed
+                    )
+                }) {
+                    return occurrence;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the due occurrence ends")
+    }
+
+    /// Create one `exact_session` schedule for `session_id` that is due now,
+    /// through the schedule tool call, which starts the schedule host.
+    async fn schedule_due_fire(
+        state: &AppState,
+        name: &str,
+        session_id: &SessionId,
+        action: serde_json::Value,
+    ) -> meerkat::ScheduleId {
+        let axum::Json(scheduled) = crate::schedule_call(
+            axum::extract::State(state.clone()),
+            axum::Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_create".into(),
+                arguments: serde_json::json!({
+                    "name": name,
+                    "trigger": {
+                        "type": "once",
+                        "due_at_utc": (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339(),
+                    },
+                    "target": {
+                        "target_kind": "session",
+                        "type": "exact_session",
+                        "session_id": session_id,
+                        "action": action
+                    },
+                    "planning_horizon_days": 1,
+                    "planning_horizon_occurrences": 1
+                }),
+            }),
+        )
+        .await
+        .expect("the schedule is created");
+        meerkat::ScheduleId::parse(
+            scheduled["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("a schedule id")
+    }
+
+    fn prompt_action(prompt: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "prompt", "prompt": prompt })
+    }
+
+    /// The fire was delivered: its occurrence completed.
+    fn assert_delivered(occurrence: &Occurrence) {
+        assert_eq!(
+            occurrence.phase,
+            meerkat::OccurrencePhase::Completed,
+            "the fire into the stored session is delivered: failure class {:?}, runtime outcome {:?}, failure detail {:?}",
+            occurrence.failure_class,
+            occurrence.runtime_outcome,
+            occurrence.failure_detail
+        );
+    }
+
+    async fn stop_host(state: &AppState) {
+        state.shutdown_schedule_host().await;
+        crate::unregister_runtime_sessions_for_shutdown(state).await;
+    }
+
+    /// A schedule's fire reaches a session this host only stores. The session
+    /// is created and completes one turn through `POST /sessions`; the host is
+    /// stopped and loaded again over the same directory, so the second host
+    /// holds the session as a stored record with no live actor and no runtime
+    /// registration. A due `exact_session` prompt schedule then fires: the
+    /// occurrence completes, and the stored transcript holds the scheduled
+    /// prompt once next to the model's answer to it.
+    #[tokio::test]
+    async fn a_schedule_fire_reaches_a_session_the_host_only_stores() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_stored_by_an_earlier_host(temp.path()).await;
+        let second = stored_session_host(temp.path(), [Step::Text("scheduled answer")]).await;
+        assert_stored_only(&second, &session_id).await;
+        assert_eq!(
+            committed_messages_carrying(&second, &session_id, STORED_SESSION_PROMPT).await,
+            0,
+            "the stored transcript does not hold the scheduled prompt before the fire"
+        );
+
+        let ended = fire_into_session(
+            &second,
+            "stored-session-fire",
+            &session_id,
+            prompt_action(STORED_SESSION_PROMPT),
+        )
+        .await;
+        assert_delivered(&ended);
+        assert_eq!(
+            committed_messages_carrying(&second, &session_id, STORED_SESSION_PROMPT).await,
+            1,
+            "the stored transcript holds the scheduled prompt once"
+        );
+        assert_eq!(
+            committed_messages_carrying(&second, &session_id, "scheduled answer").await,
+            1,
+            "the stored transcript holds the model's answer to the scheduled prompt once"
+        );
+        stop_host(&second).await;
+    }
+
+    /// The session a first fire made live takes a second fire as the live
+    /// session it now is: the actor the first fire created is still the live
+    /// one after the second, and the transcript holds each scheduled prompt
+    /// and each answer once.
+    #[tokio::test]
+    async fn a_second_fire_reaches_the_session_the_first_fire_made_live() {
+        const LATER_PROMPT: &str = "a later prompt for the session the fire made live";
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_stored_by_an_earlier_host(temp.path()).await;
+        let second = stored_session_host(
+            temp.path(),
+            [
+                Step::Text("answer to the first fire"),
+                Step::Text("answer to the later fire"),
+            ],
+        )
+        .await;
+        assert_stored_only(&second, &session_id).await;
+
+        let first_fire = fire_into_session(
+            &second,
+            "stored-session-first-fire",
+            &session_id,
+            prompt_action(STORED_SESSION_PROMPT),
+        )
+        .await;
+        assert_delivered(&first_fire);
+        let actor = second
+            .session_service
+            .live_session_actor_witness(&session_id)
+            .await
+            .expect("the first fire made the stored session live");
+
+        let second_fire = fire_into_session(
+            &second,
+            "stored-session-second-fire",
+            &session_id,
+            prompt_action(LATER_PROMPT),
+        )
+        .await;
+        assert_delivered(&second_fire);
+        assert!(
+            actor.is_live(),
+            "the actor the first fire created is the live one after the second: nothing replaced it"
+        );
+        for (text, what) in [
+            (STORED_SESSION_PROMPT, "the first scheduled prompt"),
+            (LATER_PROMPT, "the later scheduled prompt"),
+            ("answer to the first fire", "the answer to the first prompt"),
+            ("answer to the later fire", "the answer to the later prompt"),
+        ] {
+            assert_eq!(
+                committed_messages_carrying(&second, &session_id, text).await,
+                1,
+                "the stored transcript holds {what} once"
+            );
+        }
+        stop_host(&second).await;
+    }
+
+    /// The event form of a delivery reaches a session this host only stores,
+    /// through the same preparation: the occurrence completes and the session
+    /// is live in this host afterwards.
+    #[tokio::test]
+    async fn a_scheduled_event_reaches_a_session_the_host_only_stores() {
+        const EVENT_MARK: &str = "the scheduled event of the stored session row";
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_stored_by_an_earlier_host(temp.path()).await;
+        let second = stored_session_host(temp.path(), [Step::Text("event answer")]).await;
+        assert_stored_only(&second, &session_id).await;
+
+        let ended = fire_into_session(
+            &second,
+            "stored-session-event",
+            &session_id,
+            serde_json::json!({
+                "type": "event",
+                "event_type": "stored_session_row",
+                "payload": { "mark": EVENT_MARK }
+            }),
+        )
+        .await;
+        assert_delivered(&ended);
+        assert!(
+            second
+                .session_service
+                .has_live_session(&session_id)
+                .await
+                .expect("read the session's liveness"),
+            "the scheduled event made the stored session live in this host"
+        );
+        assert_eq!(
+            committed_messages_carrying(&second, &session_id, EVENT_MARK).await,
+            1,
+            "the stored transcript holds the scheduled event once"
+        );
+        stop_host(&second).await;
+    }
+
+    /// A session another host of the realm serves is not made live a second
+    /// time for a scheduled delivery. One host makes the stored session live
+    /// through its own continue door and keeps serving it; a second host over
+    /// the same realm then fires a due schedule for that session. The fire
+    /// fails as a target that could not be materialized, the second host
+    /// holds no live actor, no runtime registration and no reserved admission
+    /// for the session, and the transcript does not hold the scheduled prompt.
+    #[tokio::test]
+    async fn a_schedule_fire_for_a_session_another_host_serves_admits_nothing() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_stored_by_an_earlier_host(temp.path()).await;
+        let serving = stored_session_host(temp.path(), [Step::Text("served answer")]).await;
+        let served = continue_turn(&serving, &session_id, "second")
+            .await
+            .expect("the serving host makes the stored session live through its continue door");
+        assert_eq!(served.text, "served answer");
+
+        let other = stored_session_host(temp.path(), [Step::Text("never asked")]).await;
+        assert_stored_only(&other, &session_id).await;
+        let ended = fire_into_session(
+            &other,
+            "served-elsewhere-fire",
+            &session_id,
+            prompt_action(STORED_SESSION_PROMPT),
+        )
+        .await;
+        assert_eq!(
+            (ended.phase, ended.failure_class),
+            (
+                meerkat::OccurrencePhase::DeliveryFailed,
+                Some(meerkat::OccurrenceFailureClass::TargetMaterializationFailed)
+            ),
+            "a session another host serves is a target this host does not materialize: runtime outcome {:?}, failure detail {:?}",
+            ended.runtime_outcome,
+            ended.failure_detail
+        );
+        let detail = ended.failure_detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("is served by another runtime owner on this realm"),
+            "the occurrence says why in words: {detail}"
+        );
+        assert_stored_only(&other, &session_id).await;
+        assert!(
+            other
+                .runtime_pre_admissions
+                .lock()
+                .await
+                .get(&session_id)
+                .is_none(),
+            "the refused fire leaves no reserved admission behind"
+        );
+        assert_eq!(
+            committed_messages_carrying(&serving, &session_id, STORED_SESSION_PROMPT).await,
+            0,
+            "the session the other host serves was not given the scheduled prompt"
+        );
+        stop_host(&other).await;
+        stop_host(&serving).await;
+    }
+
+    /// A schedule host that is stopped while a delivery waits to make a
+    /// stored session live leaves no reserved admission registered for the
+    /// session. The row holds the session's registration lock, so the
+    /// delivery registers the session's reserved turn admission and then
+    /// waits for the lock; the host is stopped, which drops the delivery
+    /// where it stands.
+    #[tokio::test]
+    async fn a_stopped_schedule_host_leaves_no_reserved_admission_registered() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_stored_by_an_earlier_host(temp.path()).await;
+        let second = stored_session_host(temp.path(), [Step::Text("never asked")]).await;
+        assert_stored_only(&second, &session_id).await;
+
+        let lease = crate::rest_runtime_registration_lock(&second, &session_id);
+        let held = lease.mutex().lock().await;
+        schedule_due_fire(
+            &second,
+            "stopped-host-fire",
+            &session_id,
+            prompt_action(STORED_SESSION_PROMPT),
+        )
+        .await;
+        tokio::time::timeout(DEADLINE, async {
+            while !second
+                .runtime_pre_admissions
+                .lock()
+                .await
+                .contains_key(&session_id)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the delivery registers the session's reserved admission and waits for the lock");
+
+        tokio::time::timeout(DEADLINE, second.shutdown_schedule_host())
+            .await
+            .expect("the schedule host stops while its delivery waits");
+        let released = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while second
+                .runtime_pre_admissions
+                .lock()
+                .await
+                .contains_key(&session_id)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the stopped host's delivery leaves no reserved admission registered for the session"
+        );
+        drop(held);
+        drop(lease);
+        assert_stored_only(&second, &session_id).await;
+        crate::unregister_runtime_sessions_for_shutdown(&second).await;
     }
 }

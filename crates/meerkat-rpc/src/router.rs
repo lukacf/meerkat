@@ -3020,6 +3020,9 @@ impl MethodRouter {
             "session/instruction_status" => {
                 routed_arm(|| self.handle_session_instruction_status(id, params)).await
             }
+            "session/no_action_record" => {
+                routed_arm(|| self.handle_session_no_action_record(id, params)).await
+            }
             "session/restore_transcript_revision" => {
                 routed_arm(|| self.handle_session_restore_transcript_revision(id, params)).await
             }
@@ -3452,6 +3455,10 @@ impl MethodRouter {
                 .await
             }
             #[cfg(feature = "mob")]
+            "mob/member_inbox" => {
+                routed_arm(|| handlers::mob::handle_member_inbox(id, params, &self.mob_state)).await
+            }
+            #[cfg(feature = "mob")]
             "mob/snapshot" => {
                 routed_arm(|| handlers::mob::handle_snapshot(id, params, &self.mob_state)).await
             }
@@ -3551,6 +3558,13 @@ impl MethodRouter {
             #[cfg(feature = "mob")]
             "mob/grants" => {
                 routed_arm(|| handlers::mob::handle_grants(id, params, &self.mob_state)).await
+            }
+            #[cfg(feature = "mob")]
+            "mob/member_job" => {
+                routed_arm(|| {
+                    handlers::jobs::handle_member_job(id, params, &self.mob_state, &self.runtime)
+                })
+                .await
             }
             #[cfg(feature = "mob")]
             "mob/member_history" => {
@@ -4860,6 +4874,71 @@ impl MethodRouter {
             Ok(read) => RpcResponse::success(
                 id,
                 meerkat_contracts::SessionInstructionStatusResult::from_read(&session_id, &read),
+            ),
+            Err(error) => RpcResponse::from_error(id, error),
+        }
+    }
+
+    /// `session/no_action_record`: the session's no-action record, the id
+    /// and the reason of a run that ended by declaring no action, or
+    /// `record: null` when nothing is on record. With `run_id`, only that
+    /// run's record is answered. A mob member's session is read through its
+    /// mob's session service.
+    async fn handle_session_no_action_record(
+        &self,
+        id: Option<crate::protocol::RpcId>,
+        params: Option<&serde_json::value::RawValue>,
+    ) -> RpcResponse {
+        let params: meerkat_contracts::SessionNoActionRecordParams =
+            match handlers::parse_params(params) {
+                Ok(params) => params,
+                Err(response) => return response.with_id(id),
+            };
+        let session_id = match handlers::parse_session_id_for_runtime(
+            id.clone(),
+            &params.session_id,
+            &self.runtime,
+        ) {
+            Ok(session_id) => session_id,
+            Err(response) => return response,
+        };
+        // A caller that asks about one run names it: the record is then
+        // answered only if it is that run's.
+        let asked_run = match params.run_id.as_deref().map(uuid::Uuid::parse_str) {
+            Some(Ok(run_id)) => Some(meerkat_core::lifecycle::RunId(run_id)),
+            Some(Err(parse_error)) => {
+                return RpcResponse::error(
+                    id,
+                    error::INVALID_PARAMS,
+                    format!("run_id is not a run id: {parse_error}"),
+                );
+            }
+            None => None,
+        };
+        let read = match self.resolve_session_owner(&session_id).await {
+            Some(SessionOwner::Runtime) => self.runtime.read_no_action_record(&session_id).await,
+            #[cfg(feature = "mob")]
+            Some(SessionOwner::Mob) => self
+                .mob_state
+                .session_service()
+                .read_no_action_record(&session_id)
+                .await
+                .map_err(crate::session_runtime::session_error_to_rpc),
+            None => {
+                return RpcResponse::error(
+                    id,
+                    error::SESSION_NOT_FOUND,
+                    format!("Session not found: {session_id}"),
+                );
+            }
+        };
+        match read {
+            Ok(record) => RpcResponse::success(
+                id,
+                meerkat_contracts::SessionNoActionRecordResult::from_record_for(
+                    record,
+                    asked_run.as_ref(),
+                ),
             ),
             Err(error) => RpcResponse::from_error(id, error),
         }
@@ -17196,6 +17275,1213 @@ mod tests {
         assert!(status["is_final"].is_boolean());
     }
 
+    /// A member's jobs sit under two realm tags: its background shell jobs
+    /// under its mob's realm tag, and its detached callback jobs under the
+    /// host's own realm tag where the host has one. The member status read
+    /// counts the jobs of the member's session under both.
+    ///
+    /// RED (while the read listed under the host's realm tag only): the job
+    /// under the mob's realm tag is not counted, `active` reads 0.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_status_counts_the_members_jobs_under_its_mobs_realm_tag() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-status-jobs-realm", Some("realm-a"))
+                .await;
+        let service = router.runtime.detached_job_service();
+        service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            1,
+            "the job recorded under the mob's realm tag is the member's"
+        );
+        service
+            .submit(a_member_status_job(
+                "realm-a",
+                &session_id,
+                "host-realm-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            2,
+            "a job of the member's session under the host's own realm tag is the member's too"
+        );
+        service
+            .submit(a_member_status_job(
+                "realm-a",
+                &meerkat_core::SessionId::new(),
+                "another-session-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            2,
+            "a job of another session is not the member's"
+        );
+    }
+
+    /// A member retired through the router has a journal row that holds what
+    /// its archived session left not ended: this host's wrapper of the
+    /// persistent service hands the retirement's read on to it. The session
+    /// ran no background job, so the read behind the wrapper answers that
+    /// none was left: an empty list. A wrapper that kept the trait default
+    /// answered that it is not known, whatever the session left.
+    ///
+    /// RED (before the forward): the row says it is not known.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn a_member_retired_through_the_router_records_what_its_session_left() {
+        let mob_id = "mob-retired-member-journal-jobs";
+        let (router, _notif_rx, _session_id, _mob_realm) =
+            a_member_whose_status_counts_its_jobs(mob_id, Some("realm-a")).await;
+        let retired = router
+            .dispatch(make_request(
+                "mob/retire",
+                serde_json::json!({"mob_id": mob_id, "agent_identity": "worker-1"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            retired.error.is_none(),
+            "the member retires: {:?}",
+            retired.error
+        );
+        let handle = router
+            .runtime
+            .mob_state()
+            .expect("the mob surface")
+            .handle_for(&meerkat_mob::MobId::from(mob_id))
+            .await
+            .expect("the mob runs");
+        // The retirement records its row when the session's archive is done:
+        // wait for that fact, bounded.
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let page = handle
+                    .member_lifecycle_events(
+                        meerkat_mob::MobJournalCursor::START,
+                        meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+                    )
+                    .await
+                    .expect("the member lifecycle journal");
+                let row = page.records.iter().find_map(|record| match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        jobs_not_ended,
+                        ..
+                    } if agent_identity.as_str() == "worker-1" => Some(jobs_not_ended.clone()),
+                    _ => None,
+                });
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind the wrapper: none was left"
+        );
+    }
+
+    /// On a host with no realm of its own the member status read still
+    /// counts the member's jobs under its mob's realm tag. Before, such a
+    /// host's answer left the summary out.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_status_counts_the_members_jobs_on_a_host_without_a_realm() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-status-jobs-no-host-realm", None)
+                .await;
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-no-host-realm").await["detached_jobs"]
+                ["active"],
+            0,
+            "the summary is there, and counts nothing yet"
+        );
+        router
+            .runtime
+            .detached_job_service()
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-no-host-realm").await["detached_jobs"]
+                ["active"],
+            1,
+            "the job recorded under the mob's realm tag is counted"
+        );
+    }
+
+    /// A member's job under its mob's realm tag is read by member, with the
+    /// result `jobs/get` gives a job, and stays readable by member once the
+    /// member is retired (its retirement's row names the session).
+    /// `jobs/get`, which reads the host's own realm tag, does not hold it.
+    ///
+    /// RED (before the method): `mob/member_job` is answered as any unknown
+    /// method.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_reads_a_members_job_by_member() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-read", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let job_id = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        let by_job_id = router
+            .dispatch(make_request(
+                "jobs/get",
+                serde_json::json!({ "job_id": job_id }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            by_job_id.error.is_some(),
+            "staging: jobs/get reads the host's realm tag and does not hold the member's job"
+        );
+        let expected = serde_json::to_value(meerkat_contracts::JobsGetResult {
+            job: meerkat::project_job_description(
+                service
+                    .describe_for_realm(mob_realm.as_str(), &meerkat::JobId::new(&job_id).unwrap())
+                    .await
+                    .unwrap()
+                    .expect("staging: the job is recorded under the mob's realm tag"),
+            ),
+        })
+        .unwrap();
+        assert_eq!(
+            result_value(&member_job(&router, "mob-member-job-read", "worker-1", &job_id).await),
+            expected,
+            "the member's job is answered with the result jobs/get gives a job"
+        );
+
+        let retired = router
+            .dispatch(make_request(
+                "mob/retire",
+                serde_json::json!({
+                    "mob_id": "mob-member-job-read",
+                    "agent_identity": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            retired.error.is_none(),
+            "staging: the member retires: {retired:?}"
+        );
+        assert_eq!(
+            result_value(&member_job(&router, "mob-member-job-read", "worker-1", &job_id).await)["job"]
+                ["job_id"],
+            job_id.as_str(),
+            "the job of a retired member's session is still read by member"
+        );
+    }
+
+    /// Every miss of the member read is one answer: the bytes `jobs/get`
+    /// answers for a job id it does not hold. An unknown job, a job of
+    /// another session, a member that never existed, a mob that does not
+    /// exist, another mob's member of the same name and a job under the
+    /// host's own realm tag cannot be told apart by the answer.
+    ///
+    /// RED (before the method): each is answered as an unknown method.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_answers_every_miss_as_jobs_get_answers_an_unknown_job() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-miss", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let submit = |spec: meerkat::JobSpec| {
+            let service = service.clone();
+            async move { service.submit(spec).await.unwrap().job_id.to_string() }
+        };
+        let members_job = submit(a_member_status_job(
+            mob_realm.as_str(),
+            &session_id,
+            "member-job",
+        ))
+        .await;
+        let another_sessions_job = submit(a_member_status_job(
+            mob_realm.as_str(),
+            &meerkat_core::SessionId::new(),
+            "another-session-job",
+        ))
+        .await;
+        let host_realm_job = submit(a_member_status_job(
+            "realm-a",
+            &session_id,
+            "host-realm-job",
+        ))
+        .await;
+        // A second mob with a member of the same name.
+        let create_other = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": "mob-member-job-miss-other",
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(create_other.error.is_none(), "staging: {create_other:?}");
+        let spawn_other = router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": "mob-member-job-miss-other",
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(spawn_other.error.is_none(), "staging: {spawn_other:?}");
+
+        assert!(
+            member_job(&router, "mob-member-job-miss", "worker-1", &members_job)
+                .await
+                .error
+                .is_none(),
+            "staging: the member's own job is answered"
+        );
+
+        // What jobs/get answers for a job id it does not hold, as bytes.
+        let unknown = |job_id: &str| {
+            let request = make_request("jobs/get", serde_json::json!({ "job_id": job_id }));
+            let router = &router;
+            async move {
+                let response = router.dispatch(request).await.unwrap();
+                assert!(
+                    response.error.is_some(),
+                    "staging: jobs/get does not hold this job id"
+                );
+                serde_json::to_string(&response).unwrap()
+            }
+        };
+        let never_submitted = "job-nobody-submitted".to_string();
+        for (case, mob_id, identity, job_id) in [
+            (
+                "a job id no job holds",
+                "mob-member-job-miss",
+                "worker-1",
+                never_submitted.as_str(),
+            ),
+            (
+                "a job of another session under the mob's realm tag",
+                "mob-member-job-miss",
+                "worker-1",
+                another_sessions_job.as_str(),
+            ),
+            (
+                "a member that never existed",
+                "mob-member-job-miss",
+                "ghost",
+                members_job.as_str(),
+            ),
+            (
+                "a mob that does not exist",
+                "mob-member-job-no-such-mob",
+                "worker-1",
+                members_job.as_str(),
+            ),
+            (
+                "another mob's member of the same name",
+                "mob-member-job-miss-other",
+                "worker-1",
+                members_job.as_str(),
+            ),
+            (
+                "a job id that is no job id",
+                "mob-member-job-miss",
+                "worker-1",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&member_job(&router, mob_id, identity, job_id).await)
+                    .unwrap(),
+                unknown(job_id).await,
+                "{case}: the answer is the one jobs/get gives a job id it does not hold"
+            );
+        }
+
+        // A job of the member's session under the host's own realm tag is
+        // read by jobs/get, as before, and is a miss of the member read: the
+        // same bytes, for its own id.
+        assert_eq!(
+            serde_json::to_string(
+                &member_job(&router, "mob-member-job-miss", "worker-1", &host_realm_job).await
+            )
+            .unwrap(),
+            unknown(&never_submitted)
+                .await
+                .replace(&never_submitted, &host_realm_job),
+            "a job under the host's own realm tag is not answered by member"
+        );
+    }
+
+    /// The misses of the member read are one in the host's log too. Every
+    /// line any layer writes while the read misses (the handler, the mob
+    /// surface, the mob's actor, the journal read, the job store) is
+    /// captured for each miss: an unknown job id, a job of another session,
+    /// a member that never existed, a mob that does not exist, and a caller
+    /// the mob's gate refuses. The captures are equal line for line, are not
+    /// empty, and name nothing of the request (no job id, no mob, no
+    /// member, no principal). One case cannot be equal at every layer: a
+    /// mob that does not exist has no actor, so the mob handle's generic
+    /// command lines are not written for it; its handler lines are the
+    /// same and its capture names nothing either. A line that carried an id
+    /// beside a reason would tell a reader of the log what the answer keeps
+    /// from the caller.
+    ///
+    /// RED (while each miss wrote its own line with the job id and the
+    /// reason): an unknown job wrote no line and the others wrote lines of
+    /// their own.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_logs_every_miss_with_one_line_that_names_nothing() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-log", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let members_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        let another_sessions_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &meerkat_core::SessionId::new(),
+                "another-session-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        // A second principal on the same mob that holds List and nothing the
+        // read needs.
+        let mob_id = meerkat_mob::MobId::from("mob-member-job-log");
+        let viewer_id = meerkat_core::auth::PrincipalId::new("viewer-of-logs").unwrap();
+        router
+            .mob_state()
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id.clone(),
+                std::collections::BTreeSet::from([meerkat_mob::ControlScope::List]),
+                None,
+            )
+            .await
+            .unwrap();
+        let viewer = meerkat_mob_mcp::MobMcpState::new_in_memory_as(
+            meerkat_mob::MobControlPrincipal::External(viewer_id),
+        );
+        viewer
+            .mob_insert_handle(
+                mob_id.clone(),
+                router.mob_state().handle_for(&mob_id).await.unwrap(),
+            )
+            .await;
+
+        // Every line any layer writes on this thread while one call misses.
+        // The test's runtime is single-threaded, so the mob's actor and the
+        // stores write on this thread too.
+        let lines_of = |state: Arc<meerkat_mob_mcp::MobMcpState>,
+                        mob_id: &'static str,
+                        identity: &'static str,
+                        job_id: String| {
+            let router = &router;
+            async move {
+                let params = serde_json::value::RawValue::from_string(
+                    serde_json::json!({
+                        "member_ref": meerkat_contracts::WireMemberRef::encode(mob_id, identity),
+                        "job_id": job_id,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let capture = Capture::default();
+                let writer = capture.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                let response = handlers::jobs::handle_member_job(
+                    Some(RpcId::Num(1)),
+                    Some(&params),
+                    &state,
+                    &router.runtime,
+                )
+                .await;
+                drop(guard);
+                assert!(response.error.is_some(), "staging: the call misses");
+                let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                text.lines().map(str::to_string).collect::<Vec<String>>()
+            }
+        };
+        let owner = router.mob_state().clone();
+        // A warm-up, so that no case is the first call on the mob.
+        let _ = lines_of(
+            owner.clone(),
+            "mob-member-job-log",
+            "worker-1",
+            "job-nobody-submitted".to_string(),
+        )
+        .await;
+        let unknown_job = lines_of(
+            owner.clone(),
+            "mob-member-job-log",
+            "worker-1",
+            "job-nobody-submitted".to_string(),
+        )
+        .await;
+        assert!(
+            !unknown_job.is_empty(),
+            "a miss is logged (and the capture reads the lines)"
+        );
+        for (case, lines) in [
+            (
+                "a job of another session under the mob's realm tag",
+                lines_of(
+                    owner.clone(),
+                    "mob-member-job-log",
+                    "worker-1",
+                    another_sessions_job.clone(),
+                )
+                .await,
+            ),
+            (
+                "a member that never existed",
+                lines_of(
+                    owner.clone(),
+                    "mob-member-job-log",
+                    "ghost",
+                    members_job.clone(),
+                )
+                .await,
+            ),
+            (
+                "a caller the mob's gate refuses",
+                lines_of(
+                    viewer.clone(),
+                    "mob-member-job-log",
+                    "worker-1",
+                    members_job.clone(),
+                )
+                .await,
+            ),
+        ] {
+            assert_eq!(
+                lines, unknown_job,
+                "{case}: every layer's log lines are those of an unknown job id"
+            );
+        }
+        // A mob that does not exist has no actor to ask, so the mob handle's
+        // generic command lines (which name the command kind and nothing of
+        // the request) are not written for it. The handler's own lines are
+        // the same, and the whole capture names nothing.
+        let no_such_mob = lines_of(
+            owner.clone(),
+            "mob-member-job-no-such-mob",
+            "worker-1",
+            members_job.clone(),
+        )
+        .await;
+        let of_the_handler = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains("meerkat_rpc::handlers::jobs"))
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            of_the_handler(&no_such_mob),
+            of_the_handler(&unknown_job),
+            "a mob that does not exist: the handler's lines are those of an unknown job id"
+        );
+        assert!(
+            !of_the_handler(&unknown_job).is_empty(),
+            "the handler itself logs the miss"
+        );
+        for name in [
+            members_job.as_str(),
+            another_sessions_job.as_str(),
+            "job-nobody-submitted",
+            "mob-member-job-log",
+            "mob-member-job-no-such-mob",
+            "worker-1",
+            "ghost",
+            "viewer-of-logs",
+        ] {
+            for (case, lines) in [
+                ("an unknown job id", &unknown_job),
+                ("a mob that does not exist", &no_such_mob),
+            ] {
+                assert!(
+                    lines.iter().all(|line| !line.contains(name)),
+                    "{case}: no layer's line names anything of the request, found {name}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    /// A caller the mob's gate refuses causes no job store read: every scope
+    /// the member read needs (ReadHistory and SubscribeEvents) is asked
+    /// before any store is read. The job store reads are counted through
+    /// the handler's own seam.
+    ///
+    /// RED (while the first gate call asked ReadHistory alone): a caller
+    /// that holds ReadHistory and not SubscribeEvents reads the job store
+    /// once before the journal read refuses it.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_reads_no_job_store_for_a_caller_the_gate_refuses() {
+        struct CountingReads {
+            inner: meerkat::DetachedJobService,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl handlers::jobs::MemberJobReads for CountingReads {
+            async fn describe_for_realm(
+                &self,
+                realm_id: &str,
+                job_id: &meerkat::JobId,
+            ) -> Result<Option<meerkat::JobDescription>, meerkat::DetachedJobError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                handlers::jobs::MemberJobReads::describe_for_realm(&self.inner, realm_id, job_id)
+                    .await
+            }
+            async fn started_by(
+                &self,
+                reference: &meerkat::JobReference,
+                session_id: &meerkat_core::SessionId,
+            ) -> Result<bool, meerkat::DetachedJobError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                handlers::jobs::MemberJobReads::started_by(&self.inner, reference, session_id).await
+            }
+        }
+
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-gate", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let job_id = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id;
+        let member_ref =
+            meerkat_contracts::WireMemberRef::encode("mob-member-job-gate", "worker-1");
+        let mob_id = meerkat_mob::MobId::from("mob-member-job-gate");
+        let owner = router.mob_state().clone();
+        let viewer_id = meerkat_core::auth::PrincipalId::new("viewer").unwrap();
+        let viewer = meerkat_mob_mcp::MobMcpState::new_in_memory_as(
+            meerkat_mob::MobControlPrincipal::External(viewer_id.clone()),
+        );
+        viewer
+            .mob_insert_handle(mob_id.clone(), owner.handle_for(&mob_id).await.unwrap())
+            .await;
+        let reads = CountingReads {
+            inner: service.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let count = || reads.reads.swap(0, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            handlers::jobs::member_job(&member_ref, &job_id, &owner, &reads)
+                .await
+                .is_some(),
+            "staging: the owner is answered"
+        );
+        assert!(count() > 0, "staging: the answer read the job store");
+
+        use meerkat_mob::ControlScope;
+        for (case, scopes) in [
+            ("no grant", Vec::new()),
+            ("List alone", vec![ControlScope::List]),
+            (
+                "ReadHistory without SubscribeEvents",
+                vec![ControlScope::List, ControlScope::ReadHistory],
+            ),
+            (
+                "SubscribeEvents without ReadHistory",
+                vec![ControlScope::List, ControlScope::SubscribeEvents],
+            ),
+        ] {
+            if !scopes.is_empty() {
+                owner
+                    .mob_grant_scopes(
+                        &mob_id,
+                        viewer_id.clone(),
+                        scopes.into_iter().collect(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                handlers::jobs::member_job(&member_ref, &job_id, &viewer, &reads)
+                    .await
+                    .is_none(),
+                "{case}: the caller is not answered"
+            );
+            assert_eq!(count(), 0, "{case}: no job store read was made");
+        }
+
+        owner
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id,
+                std::collections::BTreeSet::from([
+                    ControlScope::List,
+                    ControlScope::ReadHistory,
+                    ControlScope::SubscribeEvents,
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            handlers::jobs::member_job(&member_ref, &job_id, &viewer, &reads)
+                .await
+                .is_some(),
+            "a caller that holds both scopes is answered"
+        );
+        assert!(count() > 0, "and its answer read the job store");
+    }
+
+    /// The `mob/member_job` answer for `job_id` of `identity` in `mob_id`.
+    #[cfg(feature = "mob")]
+    async fn member_job(
+        router: &MethodRouter,
+        mob_id: &str,
+        identity: &str,
+        job_id: &str,
+    ) -> RpcResponse {
+        router
+            .dispatch(make_request(
+                "mob/member_job",
+                serde_json::json!({
+                    "member_ref": meerkat_contracts::WireMemberRef::encode(mob_id, identity),
+                    "job_id": job_id,
+                }),
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// The `mob/member_status` answer for `worker-1` of `mob_id`.
+    #[cfg(feature = "mob")]
+    async fn member_status_of_worker_1(router: &MethodRouter, mob_id: &str) -> serde_json::Value {
+        let response = router
+            .dispatch(make_request(
+                "mob/member_status",
+                serde_json::json!({ "mob_id": mob_id, "agent_identity": "worker-1" }),
+            ))
+            .await
+            .unwrap();
+        result_value(&response)
+    }
+
+    /// A queued job of `origin` under `realm`, with an identity of its own.
+    #[cfg(feature = "mob")]
+    fn a_member_status_job(
+        realm: &str,
+        origin: &meerkat_core::SessionId,
+        key: &str,
+    ) -> meerkat::JobSpec {
+        meerkat::JobSpec::new(
+            realm,
+            origin.clone(),
+            meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
+            meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
+            meerkat::ToolIdentity::new("scan", "v1").unwrap(),
+            meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
+            meerkat::RestartClass::NonResumable,
+            meerkat::CanonicalArgumentsHash::new(format!("sha256:{key}")).unwrap(),
+            meerkat::JobSubmissionKey::new(key).unwrap(),
+        )
+    }
+
+    /// A router whose host has the realm `host_realm` (or none), with a mob
+    /// `mob_id` and its member `worker-1`: the router, the member's current
+    /// session and the mob's realm tag.
+    #[cfg(feature = "mob")]
+    async fn a_member_whose_status_counts_its_jobs(
+        mob_id: &str,
+        host_realm: Option<&str>,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        meerkat_core::SessionId,
+        meerkat_core::connection::RealmId,
+    ) {
+        // The receiver goes back to the row, which holds it for its length:
+        // a router whose notifications nobody receives is another host.
+        let (router, notif_rx) = test_router().await;
+        if let Some(host_realm) = host_realm {
+            router.runtime.set_realm_context(
+                Some(meerkat_core::connection::RealmId::parse(host_realm).unwrap()),
+                None,
+                None,
+            );
+        }
+        let create_resp = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": mob_id,
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            result_value(&create_resp)["mob_id"].as_str(),
+            Some(mob_id),
+            "staging: the mob is created under the id the row names"
+        );
+        router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+        let session_id = meerkat_core::SessionId::parse(
+            member_status_of_worker_1(&router, mob_id).await["current_session_id"]
+                .as_str()
+                .expect("the member is bound to a session"),
+        )
+        .unwrap();
+        let mob_realm = meerkat_core::mob_realm_id(mob_id).unwrap();
+        (router, notif_rx, session_id, mob_realm)
+    }
+
+    /// `mob/member_inbox` answers one member's inbox in the wire's members
+    /// and no others: every part names one of its three states, nothing is a
+    /// total, the sender list is there exactly when a part a sender is
+    /// counted in was read, and a sender's count is a part too, never a bare
+    /// number. A member the mob does not hold is refused with the mob's
+    /// member-not-found error, the same for any name.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_answers_parts_in_three_states_and_refuses_an_absent_member() {
+        let (router, _notif_rx) = test_router().await;
+
+        let create_resp = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": "mob-member-inbox-wire",
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        let mob_id = result_value(&create_resp)["mob_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let inbox_resp = router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "agent_identity": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        let inbox = result_value(&inbox_resp);
+        let mut members: std::collections::BTreeSet<&str> = inbox
+            .as_object()
+            .expect("the answer is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let has_senders = members.remove("senders");
+        assert_eq!(
+            members,
+            std::collections::BTreeSet::from([
+                "agent_identity",
+                "completeness",
+                "delivered",
+                "ended",
+                "mob_id",
+                "queued",
+                "running",
+                "waiting",
+            ]),
+            "beside the sender list the answer holds the wire's members and nothing else: \
+             no total, no note"
+        );
+        assert_eq!(inbox["mob_id"], mob_id.as_str());
+        assert_eq!(inbox["agent_identity"], "worker-1");
+        // The test router's mobs carry no member tool audience: nothing is
+        // left out for who asked.
+        assert_eq!(inbox["completeness"], "complete");
+        for part in ["queued", "waiting", "running", "delivered", "ended"] {
+            let state = inbox[part]["state"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{part} names no state: {inbox}"));
+            match state {
+                "observed" => assert!(
+                    inbox[part]["value"].is_array(),
+                    "an observed {part} carries its rows: {inbox}"
+                ),
+                "not_observed" => assert!(
+                    inbox[part]["cause"].is_string(),
+                    "a {part} that was not read names its cause: {inbox}"
+                ),
+                "hidden" => panic!("no audience hides {part} here: {inbox}"),
+                other => panic!("{part} is in no state the wire names: {other}"),
+            }
+        }
+        // The sender list is there exactly when a part a sender is counted
+        // in was read: an inbox that was not read names no senders, which is
+        // not an empty list. A sender's count is a part in one of the three
+        // states, never a bare number.
+        let counted_part_was_read = ["queued", "waiting", "running"]
+            .iter()
+            .any(|part| inbox[*part]["state"] == "observed");
+        assert_eq!(has_senders, counted_part_was_read, "{inbox}");
+        if has_senders {
+            for sender in inbox["senders"].as_array().expect("senders is a list") {
+                for count in ["queued", "waiting", "running", "delivered_kept"] {
+                    assert!(
+                        sender[count]["state"].is_string(),
+                        "a sender's {count} is a part: {inbox}"
+                    );
+                }
+            }
+        }
+
+        // A member the mob does not hold: the mob's member-not-found error
+        // as this door writes every mob error, value for value, and the
+        // same for any name that is asked.
+        let refusal_of = |member: &'static str| {
+            let router = &router;
+            let mob_id = mob_id.clone();
+            async move {
+                let refused = router
+                    .dispatch(make_request(
+                        "mob/member_inbox",
+                        serde_json::json!({
+                            "mob_id": mob_id,
+                            "agent_identity": member
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                assert!(refused.result.is_none(), "{member} is refused");
+                let written = serde_json::to_value(
+                    refused.error.as_ref().expect("the inbox read is refused"),
+                )
+                .unwrap();
+                let expected = crate::handlers::mob::mob_call_error(
+                    None,
+                    &meerkat_mob::MobError::MemberNotFound(meerkat_mob::AgentIdentity::from(
+                        member,
+                    )),
+                );
+                assert_eq!(
+                    written,
+                    serde_json::to_value(expected.error.as_ref().expect("an error")).unwrap(),
+                    "{member}"
+                );
+                written.to_string().replace(member, "<asked>")
+            }
+        };
+        assert_eq!(refusal_of("nobody").await, refusal_of("someone-else").await);
+
+        // The request names the mob and the member, and nothing of a caller.
+        let with_caller = router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "agent_identity": "worker-1",
+                    "caller": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(error_code(&with_caller), error::INVALID_PARAMS);
+    }
+
+    /// A member tool audience for the member inbox rows: a member whose
+    /// roster row carries the label `kept_for` is hidden from every call, a
+    /// call made by no member of the mob included, and no caller is said to
+    /// be shown every member.
+    #[cfg(feature = "mob")]
+    struct HidesKeptMembers;
+
+    #[cfg(feature = "mob")]
+    impl meerkat_mob::MemberToolAudience for HidesKeptMembers {
+        fn hides(
+            &self,
+            _mob_id: &meerkat_mob::MobId,
+            _caller: Option<&meerkat_mob::AgentIdentity>,
+            _caller_labels: Option<&std::collections::BTreeMap<String, String>>,
+            _target: &meerkat_mob::AgentIdentity,
+            target_labels: Option<&std::collections::BTreeMap<String, String>>,
+        ) -> bool {
+            target_labels.is_some_and(|labels| labels.contains_key("kept_for"))
+        }
+    }
+
+    /// A mob under [`HidesKeptMembers`], registered with the mob surface the
+    /// row's router is built over: the in-memory one, whose members are
+    /// spawned without a model provider. Member `desk` is shown to a call
+    /// made by no member; member
+    /// `shelf` carries the label and is hidden from it. The mob holds both:
+    /// the fixture reads each from the mob's own roster before it hands the
+    /// mob on, so a refusal of `shelf` is never the refusal of a member that
+    /// is not there.
+    #[cfg(feature = "mob")]
+    async fn insert_mob_with_a_hidden_member(
+        mob_state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    ) -> meerkat_mob::MobId {
+        // Unique per test: the mob id names a process-global participant.
+        let mob_id = meerkat_mob::MobId::from(format!(
+            "router-member-inbox-audience-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": mob_id.as_str(),
+            "profiles": {
+                "worker": {
+                    "model": "claude-sonnet-4-5",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("the mob definition is read");
+        let handle = meerkat_mob::MobBuilder::new(definition, meerkat_mob::MobStorage::in_memory())
+            .with_session_service(mob_state.session_service())
+            .allow_ephemeral_sessions(true)
+            .with_member_tool_audience(Arc::new(HidesKeptMembers))
+            .create()
+            .await
+            .expect("create the mob under an audience");
+        let kept =
+            std::collections::BTreeMap::from([("kept_for".to_string(), "vault".to_string())]);
+        for (member, labels) in [("desk", std::collections::BTreeMap::new()), ("shelf", kept)] {
+            let identity = meerkat_mob::AgentIdentity::from(member);
+            handle
+                .spawn_spec(
+                    meerkat_mob::SpawnMemberSpec::new(
+                        meerkat_mob::ProfileName::from("worker"),
+                        identity.clone(),
+                    )
+                    .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+                    .with_labels(labels),
+                )
+                .await
+                .expect("spawn the member");
+            assert!(
+                handle
+                    .get_member(&identity)
+                    .await
+                    .expect("the roster answers")
+                    .is_some(),
+                "staging: the mob holds {member}"
+            );
+        }
+        mob_state.mob_insert_handle(mob_id.clone(), handle).await;
+        mob_id
+    }
+
+    /// The written JSON-RPC answer to `mob/member_inbox` for `member`.
+    #[cfg(feature = "mob")]
+    async fn member_inbox_answer(
+        router: &MethodRouter,
+        mob_id: &meerkat_mob::MobId,
+        member: &str,
+    ) -> RpcResponse {
+        router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id.as_str(),
+                    "agent_identity": member
+                }),
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// At the JSON-RPC door a member the mob's audience hides and a name the
+    /// mob does not hold are refused with the same written answer: the two
+    /// answers, as they are written, are equal byte for byte once the name
+    /// the caller itself sent is taken out of each (the code, the form of
+    /// the message, the data). The member beside the hidden one is answered.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_refuses_a_hidden_member_and_an_absent_one_with_the_same_written_answer()
+     {
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let (router, _notif_rx) = test_router_with_mob_state(mob_state.clone()).await;
+        let mob_id = insert_mob_with_a_hidden_member(&mob_state).await;
+
+        let mut refusals = Vec::new();
+        for member in ["shelf", "nobody"] {
+            let answer = member_inbox_answer(&router, &mob_id, member).await;
+            assert!(answer.result.is_none(), "{member} is refused");
+            assert!(answer.error.is_some(), "{member} is refused with an error");
+            let written = serde_json::to_string(&answer).expect("the answer is written");
+            refusals.push((
+                error_code(&answer),
+                written.replace(member, "<the name that was asked>"),
+            ));
+        }
+        assert_eq!(
+            refusals[0], refusals[1],
+            "the hidden member's written refusal is the absent name's"
+        );
+
+        // The contrast: the member beside the hidden one, which the call is
+        // shown, is answered.
+        let shown = member_inbox_answer(&router, &mob_id, "desk").await;
+        assert_eq!(result_value(&shown)["agent_identity"], "desk");
+    }
+
+    /// Under an audience that hides a member from a call made by no member,
+    /// a shown member's answer at the JSON-RPC door says that it may be
+    /// incomplete and writes none of the parts the read withholds from such
+    /// a call: the hand-offs and the ended inputs are written as hidden and
+    /// nothing else, so no row stands under either, and nothing of the
+    /// hidden member (its name, its label) is in the written answer. The
+    /// inbox is empty here; what the read leaves out of a filled one is
+    /// rowed at the read itself.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_under_an_audience_says_may_be_incomplete_and_writes_no_withheld_part()
+    {
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let (router, _notif_rx) = test_router_with_mob_state(mob_state.clone()).await;
+        let mob_id = insert_mob_with_a_hidden_member(&mob_state).await;
+
+        let answer = member_inbox_answer(&router, &mob_id, "desk").await;
+        let inbox = result_value(&answer);
+        assert_eq!(inbox["agent_identity"], "desk");
+        assert_eq!(inbox["completeness"], "may_be_incomplete");
+        for part in ["delivered", "ended"] {
+            assert_eq!(
+                inbox[part],
+                serde_json::json!({"state": "hidden"}),
+                "{part} is withheld whole: {inbox}"
+            );
+        }
+        // What is queued, waiting and running of the senders the call is
+        // shown is not withheld.
+        for part in ["queued", "waiting", "running"] {
+            assert_ne!(inbox[part]["state"], "hidden", "{part}: {inbox}");
+        }
+        let written = serde_json::to_string(&answer).expect("the answer is written");
+        for withheld in ["shelf", "kept_for", "vault"] {
+            assert!(
+                !written.contains(withheld),
+                "{withheld} is not in the written answer: {written}"
+            );
+        }
+    }
+
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_spawn_rejects_unknown_fields() {
@@ -25414,6 +26700,673 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         assert_eq!(error_code(&set_resp), error::INVALID_PARAMS);
     }
 
+    /// A realm document that states a config other than the default one
+    /// (so a write of defaults over it shows), and a store over it.
+    async fn stated_config_document(
+        temp: &tempfile::TempDir,
+    ) -> (std::path::PathBuf, Arc<dyn ConfigStore>) {
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&document, "max_tokens = 100\n")
+            .await
+            .unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        (document, store)
+    }
+
+    /// `config/set` parameters with a top-level `config` member are the
+    /// wrapped form and nothing else. When that form does not type (the
+    /// config holds a member of the wrong type or is no config at all, or
+    /// `expected_generation` is no generation), the call is refused as
+    /// invalid params naming the member, and nothing is written: the
+    /// parameters are never read as a direct config, which would ignore the
+    /// `config` member and write every default over the stored config.
+    /// Through the config runtime and on the path without one.
+    #[tokio::test]
+    async fn config_set_refuses_wrapped_params_that_do_not_type_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|restated| {
+            vec![
+                (
+                    serde_json::json!({"config": {"max_tokens": "many"}}),
+                    "config.max_tokens",
+                ),
+                (
+                    serde_json::json!({"config": {"rest": {"port": "eighty"}}}),
+                    "config.rest",
+                ),
+                (serde_json::json!({"config": "not a config"}), "config"),
+                (serde_json::json!({"config": null}), "config"),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": "1"}),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": -1}),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": 1.5}),
+                    "expected_generation",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// A config is a JSON object. `config/set` parameters, or the `config`
+    /// member of wrapped parameters, that are a JSON array are refused and
+    /// write nothing: they are never read by position, which reads an empty
+    /// array as a config of defaults.
+    #[tokio::test]
+    async fn config_set_refuses_params_or_a_config_member_that_is_an_array_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|_restated| {
+            vec![
+                (serde_json::json!([]), "sequence"),
+                (serde_json::json!([{"model": "by position"}]), "sequence"),
+                (serde_json::json!({"config": []}), "config"),
+                (
+                    serde_json::json!({"config": [], "expected_generation": 0}),
+                    "config",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// A top-level member that the typed config does not hold is refused
+    /// and writes nothing, in direct parameters and in the `config` member
+    /// of wrapped parameters: it is not skipped, which writes the default of
+    /// the section the caller meant. An `expected_generation` beside a
+    /// direct config is such a member.
+    #[tokio::test]
+    async fn config_set_refuses_a_top_level_member_the_config_does_not_hold_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|restated| {
+            let with_member = |member: &str, value: serde_json::Value| {
+                let mut config = restated.clone();
+                config[member] = value;
+                config
+            };
+            vec![
+                (
+                    with_member("agnt", serde_json::json!({"model": "misspelled"})),
+                    "agnt",
+                ),
+                (
+                    with_member("expected_generation", serde_json::json!(0)),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({
+                        "config": with_member("agnt", serde_json::json!({"model": "misspelled"}))
+                    }),
+                    "config.agnt",
+                ),
+                (
+                    serde_json::json!({
+                        "config": with_member("generation", serde_json::json!(0)),
+                        "expected_generation": 0
+                    }),
+                    "config.generation",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// Each `config/set` of `cases` is refused as invalid params whose
+    /// message holds the case's text, and nothing is written: the realm
+    /// document's bytes, the stored config and its generation read as
+    /// before. Through the config runtime and on the path without one.
+    /// `cases` is handed a full config that types and differs from the
+    /// stored one.
+    async fn assert_config_set_refused_and_nothing_written(
+        cases: impl Fn(&serde_json::Value) -> Vec<(serde_json::Value, &'static str)>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (with_runtime, _rx) = test_router_with_config_store(Arc::clone(&store)).await;
+        let (without_runtime, _rx2) = test_router_without_config_runtime(Arc::clone(&store)).await;
+        let stored = result_value(
+            &with_runtime
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stored["config"]["max_tokens"], 100);
+        let mut restated = stored["config"].clone();
+        restated["max_tokens"] = serde_json::json!(200);
+
+        let cases = cases(&restated);
+        for (path, router) in [
+            ("through the config runtime", &with_runtime),
+            ("without a config runtime", &without_runtime),
+        ] {
+            for (params, member) in &cases {
+                let response = router
+                    .dispatch(make_request("config/set", params.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::fs::read_to_string(&document).await.unwrap(),
+                    "max_tokens = 100\n",
+                    "{path}: {params}: the document is not written; answered {:?} {:?}",
+                    response.error,
+                    response.result
+                );
+                let after = result_value(
+                    &with_runtime
+                        .dispatch(make_request_no_params("config/get"))
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(
+                    after, stored,
+                    "{path}: {params}: the stored config and its generation do not move"
+                );
+                assert_eq!(
+                    response.error.as_ref().map(|error| error.code),
+                    Some(error::INVALID_PARAMS),
+                    "{path}: {params}: answered {:?} {:?}",
+                    response.error,
+                    response.result
+                );
+                assert!(
+                    error_message(&response).contains(member),
+                    "{path}: {params}: the refusal names `{member}`: {}",
+                    error_message(&response)
+                );
+            }
+        }
+    }
+
+    /// The released behavior of `config/set` parameters that type: the
+    /// wrapped form is written at the generation it expects, and the direct
+    /// form (the config itself) is written as it is.
+    #[tokio::test]
+    async fn config_set_writes_wrapped_and_direct_params_that_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        let generation = stored["generation"].as_u64().unwrap();
+        let restated = |max_tokens: u32| {
+            let mut config = stored["config"].clone();
+            config["max_tokens"] = serde_json::json!(max_tokens);
+            config
+        };
+
+        let wrapped = router
+            .dispatch(make_request(
+                "config/set",
+                serde_json::json!({"config": restated(200), "expected_generation": generation}),
+            ))
+            .await
+            .unwrap();
+        let wrapped = result_value(&wrapped);
+        assert_eq!(wrapped["config"]["max_tokens"], 200);
+        assert_eq!(wrapped["generation"], generation + 1);
+
+        let direct = router
+            .dispatch(make_request("config/set", restated(300)))
+            .await
+            .unwrap();
+        let direct = result_value(&direct);
+        assert_eq!(direct["config"]["max_tokens"], 300);
+        assert_eq!(direct["generation"], generation + 2);
+    }
+
+    /// Two limits that stand. Wrapped parameters' other top-level members
+    /// are ignored, so a read envelope sent back is written with no
+    /// generation check: its `generation` member is not
+    /// `expected_generation`. And only the top level of a config is checked
+    /// for members it does not hold: a misspelled key inside a section is
+    /// skipped and the section's key is written as its default.
+    #[tokio::test]
+    async fn config_set_writes_a_read_envelope_sent_back_and_a_misspelled_key_inside_a_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        let generation = stored["generation"].as_u64().unwrap();
+
+        let mut sent_back = stored.clone();
+        sent_back["config"]["max_tokens"] = serde_json::json!(200);
+        sent_back["generation"] = serde_json::json!(generation + 40);
+        let written = router
+            .dispatch(make_request("config/set", sent_back))
+            .await
+            .unwrap();
+        let written = result_value(&written);
+        assert_eq!(written["config"]["max_tokens"], 200);
+        assert_eq!(written["generation"], generation + 1);
+
+        let mut misspelled = written["config"].clone();
+        misspelled["max_tokens"] = serde_json::json!(300);
+        misspelled["retry"] = serde_json::json!({"max_retrys": 9});
+        let written = router
+            .dispatch(make_request(
+                "config/set",
+                serde_json::json!({"config": misspelled}),
+            ))
+            .await
+            .unwrap();
+        let written = result_value(&written);
+        assert_eq!(written["config"]["max_tokens"], 300);
+        assert_eq!(
+            written["config"]["retry"]["max_retries"], 3,
+            "the section's key is written as its default"
+        );
+        assert_eq!(written["generation"], generation + 2);
+    }
+
+    /// What a router's config store holds: the document's bytes (the file
+    /// store) and the envelope `config/get` answers.
+    async fn stored_config(
+        router: &MethodRouter,
+        document: Option<&std::path::PathBuf>,
+    ) -> (Option<String>, serde_json::Value) {
+        let bytes = match document {
+            Some(document) => Some(tokio::fs::read_to_string(document).await.unwrap()),
+            None => None,
+        };
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        (bytes, stored)
+    }
+
+    /// Each `config/patch` of `cases` is refused as invalid params whose
+    /// message holds the case's text, and nothing is written. Over a realm
+    /// document (the file store), through the config runtime and on the
+    /// path without one, and over a config held in memory. Every case is
+    /// judged, so one that is not refused does not hide the ones after it.
+    async fn assert_config_patch_refused_and_nothing_written(
+        cases: Vec<(serde_json::Value, &'static str)>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (file_runtime, _rx) = test_router_with_config_store(Arc::clone(&store)).await;
+        let (file_store, _rx2) = test_router_without_config_runtime(Arc::clone(&store)).await;
+        let mut held = anthropic_test_config();
+        held.max_tokens = Some(100);
+        let (memory_runtime, _rx3) = test_router_with_config_store(Arc::new(
+            MemoryConfigStore::new(held, meerkat_models::canonical()),
+        ))
+        .await;
+
+        let mut failures = Vec::new();
+        for (path, router, document) in [
+            (
+                "file store, through the config runtime",
+                &file_runtime,
+                Some(&document),
+            ),
+            (
+                "file store, without a config runtime",
+                &file_store,
+                Some(&document),
+            ),
+            (
+                "in-memory store, through the config runtime",
+                &memory_runtime,
+                None,
+            ),
+        ] {
+            for (params, names) in &cases {
+                let before = stored_config(router, document).await;
+                let response = router
+                    .dispatch(make_request("config/patch", params.clone()))
+                    .await
+                    .unwrap();
+                let answered = match &response.error {
+                    Some(error) => format!("error {} {}", error.code, error.message),
+                    None => "a result".to_string(),
+                };
+                let after = stored_config(router, document).await;
+                if after != before {
+                    failures.push(format!(
+                        "{path}: {params}: written; answered {answered}; the document now \
+                         reads {:?}, max_tokens {}",
+                        after.0, after.1["config"]["max_tokens"]
+                    ));
+                } else if response.error.as_ref().map(|error| error.code)
+                    != Some(error::INVALID_PARAMS)
+                    || !error_message(&response).contains(names)
+                {
+                    failures.push(format!(
+                        "{path}: {params}: wanted invalid params naming `{names}`, answered \
+                         {answered}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "each is refused and writes nothing: {failures:#?}"
+        );
+    }
+
+    /// A patch is a JSON object. `config/patch` with a patch that is not one
+    /// is refused and writes nothing, on both stores: it would replace the
+    /// whole config document, and an array would then be read as a config
+    /// by position, an empty one as a config of defaults.
+    #[tokio::test]
+    async fn config_patch_refuses_a_patch_that_is_no_json_object_and_writes_nothing() {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (serde_json::json!([]), "expected a config object"),
+            (serde_json::json!({"patch": []}), "patch: "),
+            (
+                serde_json::json!({"patch": [], "expected_generation": 0}),
+                "patch: ",
+            ),
+            (serde_json::json!({"patch": "replace"}), "patch: "),
+        ])
+        .await;
+    }
+
+    /// Parameters with a top-level `patch` member are the wrapped form and
+    /// nothing else. When `expected_generation` is no generation the call is
+    /// refused and writes nothing: the parameters are never taken whole as a
+    /// direct patch, which writes the members `patch` and
+    /// `expected_generation` into the document, checks no generation and
+    /// leaves the caller's patch unapplied.
+    #[tokio::test]
+    async fn config_patch_refuses_wrapped_params_whose_generation_does_not_type_and_writes_nothing()
+    {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (
+                serde_json::json!({"patch": {"max_tokens": 300}, "expected_generation": "0"}),
+                "expected_generation",
+            ),
+            (
+                serde_json::json!({"patch": {"max_tokens": 300}, "expected_generation": -1}),
+                "expected_generation",
+            ),
+        ])
+        .await;
+    }
+
+    /// A patch that names a top-level member the typed config does not hold
+    /// is refused and writes nothing, as a direct patch and as the `patch`
+    /// of wrapped parameters. Applied, it would be written into the
+    /// document as a key nothing reads, and the section the caller meant
+    /// would stay as it was.
+    #[tokio::test]
+    async fn config_patch_refuses_a_top_level_member_the_config_does_not_hold_and_writes_nothing() {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (serde_json::json!({"agnt": {"model": "misspelled"}}), "agnt"),
+            (
+                serde_json::json!({"patch": {"agnt": {"model": "misspelled"}}}),
+                "patch.agnt",
+            ),
+        ])
+        .await;
+    }
+
+    /// What stays. A `null` for a member the typed config does not hold is
+    /// applied: it removes the stale table from the realm document, the
+    /// only way a caller can take one out, and is accepted where there is
+    /// nothing to remove. A patch that types is applied at the generation
+    /// it expects, and a direct patch as it is.
+    #[tokio::test]
+    async fn config_patch_applies_a_null_for_a_stale_member_and_a_patch_that_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&document, "max_tokens = 100\n\n[stale_section]\nkey = 1\n")
+            .await
+            .unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        let (file_runtime, _rx) = test_router_with_config_store(store).await;
+        let mut held = anthropic_test_config();
+        held.max_tokens = Some(100);
+        let (memory_runtime, _rx2) = test_router_with_config_store(Arc::new(
+            MemoryConfigStore::new(held, meerkat_models::canonical()),
+        ))
+        .await;
+
+        for (path, router, document) in [
+            ("file store", &file_runtime, Some(&document)),
+            ("in-memory store", &memory_runtime, None),
+        ] {
+            let removed = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({"patch": {"stale_section": null}}),
+                ))
+                .await
+                .unwrap();
+            let generation = result_value(&removed)["generation"].as_u64().unwrap();
+            if let Some(document) = document {
+                let bytes = tokio::fs::read_to_string(document).await.unwrap();
+                assert!(
+                    !bytes.contains("stale_section"),
+                    "{path}: the stale table is gone: {bytes}"
+                );
+            }
+
+            let wrapped = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({
+                        "patch": {"max_tokens": 200},
+                        "expected_generation": generation
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                result_value(&wrapped)["config"]["max_tokens"],
+                200,
+                "{path}"
+            );
+            let direct = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({"max_tokens": 300}),
+                ))
+                .await
+                .unwrap();
+            let direct = result_value(&direct);
+            assert_eq!(direct["config"]["max_tokens"], 300, "{path}");
+            assert_eq!(direct["generation"], generation + 2, "{path}");
+        }
+    }
+
+    /// A request whose params are the given JSON text as it is (a text can
+    /// name a member twice, a built value cannot).
+    fn make_raw_request(method: &str, params: &str) -> RpcRequest {
+        RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RpcId::Num(1)),
+            method: method.to_string(),
+            params: Some(serde_json::value::RawValue::from_string(params.to_string()).unwrap()),
+        }
+    }
+
+    /// `config/set` and `config/patch` params that name a member twice are
+    /// refused as invalid params and write nothing, in the direct form, in
+    /// the wrapper and inside the wrapped config or patch. JSON gives a
+    /// repeated member name no meaning: a reader that keeps the last one
+    /// lets a second `expected_generation` take the generation check away
+    /// and a second `config` replace the first. Every case is judged.
+    #[tokio::test]
+    async fn config_set_and_patch_refuse_params_that_name_a_member_twice_and_write_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = stored_config(&router, Some(&document)).await;
+        let mut first = stored.1["config"].clone();
+        first["max_tokens"] = serde_json::json!(200);
+        let mut second = first.clone();
+        second["max_tokens"] = serde_json::json!(300);
+
+        let cases = [
+            (
+                "config/set",
+                r#"{"max_tokens": 200, "max_tokens": 300}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/set",
+                format!(r#"{{"config": {first}, "config": {second}}}"#),
+                "config",
+            ),
+            (
+                "config/set",
+                format!(
+                    r#"{{"config": {first}, "expected_generation": 99, "expected_generation": null}}"#
+                ),
+                "expected_generation",
+            ),
+            (
+                "config/set",
+                r#"{"config": {"max_tokens": 200, "max_tokens": 300}}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/patch",
+                r#"{"max_tokens": 200, "max_tokens": 300}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200}, "patch": {"max_tokens": 300}}"#.to_string(),
+                "patch",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200}, "expected_generation": 99, "expected_generation": null}"#
+                    .to_string(),
+                "expected_generation",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200, "max_tokens": 300}}"#.to_string(),
+                "max_tokens",
+            ),
+            // A repeated key inside a section that is a free-form map.
+            (
+                "config/set",
+                r#"{"config": {"realm": {"team": {}, "team": {"parent": "base"}}}}"#.to_string(),
+                "team",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"realm": {"team": {}, "team": {"parent": "base"}}}}"#.to_string(),
+                "team",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (method, params, member) in &cases {
+            let before = stored_config(&router, Some(&document)).await;
+            let response = router
+                .dispatch(make_raw_request(method, params))
+                .await
+                .unwrap();
+            let answered = match &response.error {
+                Some(error) => format!("error {} {}", error.code, error.message),
+                None => "a result".to_string(),
+            };
+            let after = stored_config(&router, Some(&document)).await;
+            let short: String = params.chars().take(90).collect();
+            if after != before {
+                failures.push(format!(
+                    "{method}: {short}: written (max_tokens {}, generation {}); answered {answered}",
+                    after.1["config"]["max_tokens"], after.1["generation"]
+                ));
+            } else if response.error.as_ref().map(|error| error.code) != Some(error::INVALID_PARAMS)
+                || !error_message(&response).contains(&format!("duplicate field `{member}`"))
+            {
+                failures.push(format!(
+                    "{method}: {short}: wanted invalid params, duplicate field `{member}`; \
+                     answered {answered}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "each names a member twice, is refused and writes nothing: {failures:#?}"
+        );
+    }
+
+    /// The stale members a wrapped patch with a mis-typed generation once
+    /// wrote into a realm document (a `patch` table and an
+    /// `expected_generation` key) are removed by the wrapped form. Direct
+    /// params `{"patch": null}` cannot do it: params with a top-level
+    /// `patch` member are the wrapped form, and its patch is no JSON object.
+    #[tokio::test]
+    async fn config_patch_removes_the_stale_patch_table_by_the_wrapped_form() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        let left_behind =
+            "max_tokens = 100\nexpected_generation = \"0\"\n\n[patch]\nmax_tokens = 300\n";
+        tokio::fs::write(&document, left_behind).await.unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        let (router, _rx) = test_router_with_config_store(store).await;
+
+        let direct = router
+            .dispatch(make_request(
+                "config/patch",
+                serde_json::json!({"patch": null}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(error_code(&direct), error::INVALID_PARAMS);
+        assert!(
+            error_message(&direct).contains("patch: invalid type: null"),
+            "{}",
+            error_message(&direct)
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&document).await.unwrap(),
+            left_behind
+        );
+
+        let wrapped = router
+            .dispatch(make_request(
+                "config/patch",
+                serde_json::json!({"patch": {"patch": null, "expected_generation": null}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result_value(&wrapped)["config"]["max_tokens"], 100);
+        let bytes = tokio::fs::read_to_string(&document).await.unwrap();
+        assert!(
+            !bytes.contains("patch") && !bytes.contains("expected_generation"),
+            "the stale members are gone: {bytes}"
+        );
+    }
+
     /// The RPC router over `config_store` with no config runtime: config
     /// writes go straight to the store.
     async fn test_router_without_config_runtime(
@@ -28131,7 +30084,7 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
         let stands = |word: &'static str| {
             let standing = &standing;
             async move {
-                tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::time::timeout(Duration::from_mins(1), async {
                     loop {
                         let value = standing().await;
                         if value["standing"] == word {

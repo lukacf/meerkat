@@ -68,7 +68,13 @@
 //! registration than the mark's. A member being off the roster ends no
 //! mark by itself: its session may still be registered and take what was
 //! handed to it, so its marked object is read like any other until the
-//! runtime holds no registration of the session. And no mark ends that
+//! runtime holds no registration of the session. ONE FACT OF THE MOB'S OWN
+//! ends such marks without asking anybody: the terminal of a retirement
+//! that archived the member's session (MobMachine's
+//! `ObserveMemberRetirementArchived` with the disposal `Archived`). The
+//! actor's step that commits it ends that session's hand-over marks and its
+//! session marks (`idle_marks`), so a mob whose last member was retired,
+//! which hosts no member to ask the runtime through, keeps none of them. And no mark ends that
 //! the mob raised again after the attempt read the marks: that hand-over
 //! came after what the attempt read of the object. And for a session no
 //! member read covers no mark of any kind ends at the runtime's FIRST

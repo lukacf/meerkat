@@ -99,9 +99,15 @@ from .generated.types import (
     StopRunResult as StopRunResult,
     CompactSessionResult as CompactSessionResult,
     MobCompactMemberResult as MobCompactMemberResult,
+    MobMemberInboxResult as MobMemberInboxResult,
+    WireMemberInboxQueuedRow as WireMemberInboxQueuedRow,
+    WireMemberInboxInputRow as WireMemberInboxInputRow,
+    WireMemberInboxDeliveredRow as WireMemberInboxDeliveredRow,
+    WireMemberInboxSenderCounts as WireMemberInboxSenderCounts,
     WireCompactionRequestOutcome as WireCompactionRequestOutcome,
     RecallInputResult as RecallInputResult,
     WireQueuedInputRecall as WireQueuedInputRecall,
+    WireNoActionRecord as WireNoActionRecord,
     ToolDispatchSettlementFailure as ToolDispatchSettlementFailure,
     WireRunStopContributor as WireRunStopContributor,
     WireRunStopReceipt as WireRunStopReceipt,
@@ -109,6 +115,7 @@ from .generated.types import (
     MobMemberListEntryWire as MobMemberListEntryWire,
     MobMemberHistoryParams as MobMemberHistoryParams,
     MobMemberHistoryResult as MobMemberHistoryResult,
+    MobMemberJobParams as MobMemberJobParams,
     MobMemberLiveChannelParams as MobMemberLiveChannelParams,
     MobMemberLiveControlParams as MobMemberLiveControlParams,
     MobMemberLiveOpenParams as MobMemberLiveOpenParams,
@@ -725,6 +732,9 @@ from .generated.types import WorkGraphEventKind as WorkGraphEventKind  # noqa: E
 # hand `WorkEvidenceRef`/`WorkItem`) are deleted.
 from .generated.types import WorkItem as WorkItem  # noqa: E402
 from .generated.types import WorkItemOwner as WorkItemOwner  # noqa: E402
+# An item with its targets (`finish_by`): a new type beside `WorkItem`, which
+# is as it was released. The client's readers answer `WorkItem`.
+from .generated.types import WorkItemView as WorkItemView  # noqa: E402
 from .generated.types import WorkItemClaim as WorkItemClaim  # noqa: E402
 from .generated.types import WorkItemExternalRef as WorkItemExternalRef  # noqa: E402
 from .generated.types import WorkEvidenceRef as WorkEvidenceRef  # noqa: E402
@@ -737,6 +747,8 @@ from .generated.types import WorkGraphEvent as WorkGraphEvent  # noqa: E402
 from .generated.types import ConfigEnvelope as ConfigEnvelope  # noqa: E402
 from .generated.types import WorkGraphItemsResponse as WorkGraphItemsResponse  # noqa: E402
 from .generated.types import WorkGraphEventsResponse as WorkGraphEventsResponse  # noqa: E402
+from .generated.types import WorkGraphEventRecord as WorkGraphEventRecord  # noqa: E402
+from .generated.types import WorkGraphFeedPage as WorkGraphFeedPage  # noqa: E402
 
 # Re-export of the generated wire type — the contract inventory gate enforces
 # that the snapshot wrapper consumes the generated shape, not a hand mirror.

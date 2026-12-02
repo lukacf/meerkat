@@ -190,9 +190,20 @@ export type {
   StopRunResult,
   CompactSessionResult,
   MobCompactMemberResult,
+  MobMemberInboxResult,
+  WireMemberInboxSender,
+  WireMemberInboxQueuedRow,
+  WireMemberInboxInputRow,
+  WireMemberInboxDeliveredRow,
+  WireMemberInboxSenderCounts,
+  WireMemberInboxQueuedPart,
+  WireMemberInboxInputsPart,
+  WireMemberInboxDeliveredPart,
+  WireMemberInboxCountPart,
   WireCompactionRequestOutcome,
   RecallInputResult,
   WireQueuedInputRecall,
+  WireNoActionRecord,
   WireRunStopReceipt,
   WireRunStopContributor,
   MobLifecycleAction,
@@ -294,7 +305,9 @@ export type {
   WorkGraphEvent,
   WorkGraphEventFilter,
   WorkGraphEventKind,
+  WorkGraphEventRecord,
   WorkGraphEventsResponse,
+  WorkGraphFeedPage,
   WorkGraphIdParams,
   WorkGraphItemLookupOptions,
   WorkGraphItemsResponse,
@@ -308,6 +321,7 @@ export type {
   WorkItemFilter,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -320,10 +334,13 @@ export {
   parseWorkAttentionBinding,
   parseWorkEdge,
   parseWorkGraphEvent,
+  parseWorkGraphEventRecord,
   parseWorkGraphEventsResponse,
+  parseWorkGraphFeedPage,
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./types.js";
 
 export {
@@ -414,6 +431,19 @@ export {
   type ReasoningEffortTurnOverride,
   type ReasoningRoute,
 } from "./reasoning-effort.js";
+export {
+  MEMBER_INBOX_PART_STATES,
+  MEMBER_INBOX_PARTS,
+  memberInboxIsComplete,
+  memberInboxPartValue,
+  type MemberInboxPart,
+  type MemberInboxPartState,
+} from "./member-inbox.js";
+export {
+  NO_ACTION_REASONS,
+  isKnownNoActionReason,
+  type KnownNoActionReason,
+} from "./no-action.js";
 export { BinaryIntegrityError } from "./binary-errors.js";
 export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
@@ -488,6 +518,7 @@ export type {
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,

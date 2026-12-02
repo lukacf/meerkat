@@ -4007,6 +4007,17 @@ impl MeerkatMachine {
                     ))
                 })
             }
+            MeerkatMachineCommand::ListSessionInputs {
+                session_id,
+                ended_tail,
+            } => crate::stack_relief::box_in_own_frame(|| async move {
+                let (source, witnesses) = self.session_input_witnesses(&session_id).await?;
+                Ok(MeerkatMachineCommandResult::SessionInputs(
+                    crate::session_inputs::SessionInputsRead::from_witnesses(
+                        source, &witnesses, ended_tail,
+                    ),
+                ))
+            }),
             MeerkatMachineCommand::ReconfigureSessionLlmIdentity {
                 session_id,
                 previous_identity,

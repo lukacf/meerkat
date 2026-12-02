@@ -617,6 +617,67 @@ pub(crate) mod ready_signal_test_hold {
     }
 }
 
+/// Test seam: a member's routed runtime binding request
+/// (`RequestRuntimeBinding`) held directly before it is handed to the
+/// composition dispatcher, until the test releases it, so a row can act while
+/// a wake's bound step is still with the runtime. Keyed by member identity.
+#[cfg(all(test, feature = "runtime-adapter"))]
+pub(crate) mod routed_binding_test_hold {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use crate::tokio::sync::watch;
+
+    struct Hold {
+        entered: watch::Sender<bool>,
+        released: watch::Receiver<bool>,
+    }
+
+    static HOLDS: Mutex<BTreeMap<String, Hold>> = Mutex::new(BTreeMap::new());
+
+    /// A held binding request: `entered` reads `true` once a request of the
+    /// member reached the hold, and it goes on once `release` sends `true`.
+    pub(crate) struct HeldBinding {
+        pub(crate) entered: watch::Receiver<bool>,
+        pub(crate) release: watch::Sender<bool>,
+    }
+
+    /// Hold every routed binding request of `identity` until the returned
+    /// `release` sends `true`.
+    pub(crate) fn hold(identity: &str) -> HeldBinding {
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        HOLDS.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            identity.to_string(),
+            Hold {
+                entered: entered_tx,
+                released: release_rx,
+            },
+        );
+        HeldBinding {
+            entered: entered_rx,
+            release: release_tx,
+        }
+    }
+
+    pub(super) async fn wait(effect: &super::MobSeamEffect) {
+        let super::mob_dsl::MobMachineEffect::RequestRuntimeBinding { agent_identity, .. } =
+            effect.body()
+        else {
+            return;
+        };
+        let mut released = {
+            let holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(hold) = holds.get(agent_identity.0.as_str()) else {
+                return;
+            };
+            hold.entered.send_replace(true);
+            hold.released.clone()
+        };
+        let _ = released.wait_for(|released| *released).await;
+    }
+}
+
 /// Dispatch a single routed seam effect through the mob's composition
 /// binding.
 ///
@@ -639,6 +700,8 @@ pub async fn dispatch_routed_effect(
     let Some(dispatcher) = binding.wired() else {
         return Ok(None);
     };
+    #[cfg(all(test, feature = "runtime-adapter"))]
+    routed_binding_test_hold::wait(&effect).await;
     let variant = effect.variant_id();
     let payload = EffectPayload::Emitted {
         variant,

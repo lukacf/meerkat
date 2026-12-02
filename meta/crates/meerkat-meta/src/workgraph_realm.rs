@@ -39,7 +39,7 @@ use std::sync::Arc;
 use meerkat::{
     AttentionListRequest, AttentionPauseRequest, CloseWorkItemRequest, GoalAttentionTarget,
     GoalCreateRequest, WorkAttentionBinding, WorkAttentionStatus, WorkAttentionTarget,
-    WorkGraphError, WorkGraphService, WorkItem, WorkOwnerKey, WorkStatus,
+    WorkGraphError, WorkGraphService, WorkItem, WorkItemTargets, WorkOwnerKey, WorkStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -268,9 +268,12 @@ async fn run_migration(
             report.skipped_terminal += 1;
             continue;
         }
-        let item = service
-            .get(None, None, binding.work_ref.item_id.clone())
-            .await?;
+        // The item with its targets, from one store read: what moves is
+        // what this read answered.
+        let (item, targets) = service
+            .get_view(None, None, binding.work_ref.item_id.clone())
+            .await?
+            .into_parts();
         if matches!(
             item.status,
             WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
@@ -290,8 +293,15 @@ async fn run_migration(
             new_item_id: None,
         };
         if mode == WorkGraphRealmMigrationMode::Apply {
-            let (new_item_id, new_binding_id) =
-                migrate_one(service, &required_realm_id, &item, &binding, owner_key).await?;
+            let (new_item_id, new_binding_id) = migrate_one(
+                service,
+                &required_realm_id,
+                &item,
+                targets,
+                &binding,
+                owner_key,
+            )
+            .await?;
             record.new_item_id = Some(new_item_id);
             record.new_binding_id = Some(new_binding_id);
             tracing::info!(
@@ -320,11 +330,13 @@ async fn run_migration(
 }
 
 /// Re-create `item` + `binding` in `target_realm_id` and cancel the original.
-/// Returns the new item and binding ids.
+/// `targets` are the item's, read with it in one store read: they move with
+/// it, in the new goal's own write. Returns the new item and binding ids.
 async fn migrate_one(
     service: &WorkGraphService,
     target_realm_id: &str,
     item: &WorkItem,
+    targets: WorkItemTargets,
     binding: &WorkAttentionBinding,
     owner_key: &WorkOwnerKey,
 ) -> Result<(String, String), WorkGraphError> {
@@ -340,29 +352,32 @@ async fn migrate_one(
         _ => None,
     };
     let created = sibling
-        .create_goal(GoalCreateRequest {
-            realm_id: None,
-            namespace: None,
-            title: item.title.clone(),
-            description: item.description.clone(),
-            target: GoalAttentionTarget::Owner {
-                owner_key: owner_key.clone(),
+        .create_goal_with_targets(
+            GoalCreateRequest {
+                realm_id: None,
+                namespace: None,
+                title: item.title.clone(),
+                description: item.description.clone(),
+                target: GoalAttentionTarget::Owner {
+                    owner_key: owner_key.clone(),
+                },
+                mode: binding.mode,
+                completion_policy: item.completion_policy.clone(),
+                failed_child_join_policy: item.failed_child_join_policy,
+                cancelled_child_join_policy: item.cancelled_child_join_policy,
+                priority: item.priority,
+                labels: item.labels.clone(),
+                due_at: item.due_at,
+                not_before: item.not_before,
+                snoozed_until: item.snoozed_until,
+                external_refs: item.external_refs.clone(),
+                evidence_refs: item.evidence_refs.clone(),
+                status,
+                delegated_authority: binding.delegated_authority,
+                projection_policy: binding.projection_policy.clone(),
             },
-            mode: binding.mode,
-            completion_policy: item.completion_policy.clone(),
-            failed_child_join_policy: item.failed_child_join_policy,
-            cancelled_child_join_policy: item.cancelled_child_join_policy,
-            priority: item.priority,
-            labels: item.labels.clone(),
-            due_at: item.due_at,
-            not_before: item.not_before,
-            snoozed_until: item.snoozed_until,
-            external_refs: item.external_refs.clone(),
-            evidence_refs: item.evidence_refs.clone(),
-            status,
-            delegated_authority: binding.delegated_authority,
-            projection_policy: binding.projection_policy.clone(),
-        })
+            targets,
+        )
         .await?;
     if let WorkAttentionStatus::Paused { until } = &binding.status {
         sibling
@@ -385,7 +400,7 @@ async fn migrate_one(
         })
         .await?;
     Ok((
-        created.item.id.to_string(),
+        created.item.item.id.to_string(),
         created.attention.binding_id.to_string(),
     ))
 }
@@ -552,7 +567,15 @@ mod tests {
         );
         let (_, attention) = service
             .store()
-            .insert_goal(item, item_event, attention, attention_event)
+            .insert_goal_with_targets(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                meerkat::WorkItemTargets::with_finish_by(
+                    "2030-01-02T03:04:05Z".parse().expect("finish-by"),
+                ),
+            )
             .await
             .expect("seed legacy goal");
         attention
@@ -659,12 +682,21 @@ mod tests {
             moved_active.delegated_authority,
             AttentionDelegatedAuthority::AddEvidence
         );
-        let moved_item = child
-            .get(None, None, moved_active.work_ref.item_id.clone())
+        let moved = child
+            .get_view(None, None, moved_active.work_ref.item_id.clone())
             .await
             .expect("moved item");
+        let moved_item = &moved.item;
         assert_eq!(moved_item.title, "child reviewer goal");
         assert_eq!(moved_item.description.as_deref(), Some("legacy"));
+        assert_eq!(
+            moved.targets.finish_by,
+            Some(
+                "2030-01-02T03:04:05Z"
+                    .parse()
+                    .expect("finish-by carries across realm migration")
+            )
+        );
         assert!(moved_item.labels.contains("legacy"));
         let moved_paused = child_bindings
             .iter()

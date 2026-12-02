@@ -1,4 +1,9 @@
-#![recursion_limit = "2048"]
+// The schema registry (`emit.rs`, under the `schema` feature) builds one
+// `serde_json::json!` map with an entry for every wire type, and the depth
+// of the macro's expansion grows with the number of entries: 884 entries
+// built under a limit of 2048 and 885 did not. The limit is sized well
+// above the registry, so that one more wire type does not stop the build.
+#![recursion_limit = "4096"]
 
 //! Meerkat contracts — canonical wire types, surface schemas, and error contracts.
 //!
@@ -301,6 +306,7 @@ pub use wire::{
     MobMemberFilterWire,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberListEntryWire,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
@@ -758,3 +764,15 @@ pub use wire::{
     WireMemberInstructionSlot, WireMemberInstructionStatus, WireMobInstructionDisposition,
     WireSessionInstructionDisposition, WireSessionInstructionSlot,
 };
+// The member inbox read: its request, its result, and the parts, rows and
+// words the result is made of.
+pub use wire::{
+    MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,
+    WireMemberInboxCountPart, WireMemberInboxDeliveredOutcome, WireMemberInboxDeliveredPart,
+    WireMemberInboxDeliveredRow, WireMemberInboxInputOutcome, WireMemberInboxInputRow,
+    WireMemberInboxInputsPart, WireMemberInboxItemKind, WireMemberInboxQueuedPart,
+    WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
+    WireMemberInboxUnreadCause,
+};
+// The no-action record read: its request, its result and the record.
+pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};

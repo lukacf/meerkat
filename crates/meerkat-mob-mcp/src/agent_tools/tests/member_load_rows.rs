@@ -188,7 +188,10 @@ async fn the_load_tool_refuses_a_member_the_caller_neither_owns_nor_manages() {
 /// A fact is written as the mob holds it: the tool's answer for a member
 /// says what the handle's own reads say at that moment, an unread run as
 /// `not_observed` with its cause and a read one with its figures, and the
-/// parked count as an observed number.
+/// parked count as an observed number. The in-memory sessions of this
+/// crate's rows show a status read no run, so the member here has no record
+/// before or after one; a recorded run's figures are rowed in
+/// `the_load_answer_writes_a_zero_as_observed_and_an_unread_run_as_unread`.
 #[tokio::test]
 async fn the_load_tool_writes_what_the_mob_recorded_of_the_member() {
     let state = MobMcpState::new_in_memory();
@@ -236,13 +239,17 @@ async fn the_load_tool_writes_what_the_mob_recorded_of_the_member() {
     };
 
     let before = handle.member_recorded_progress(&read).await;
-    check(
-        load_answer(&load_said(&tools, "load-facts", "load-read").await),
+    let answer = load_answer(&load_said(&tools, "load-facts", "load-read").await);
+    assert_eq!(
+        handle.member_recorded_progress(&read).await,
         before,
-        "before a status read",
+        "nothing recorded the member between the two reads"
     );
+    check(answer, before, "before a status read");
 
-    // A status read is what makes the mob record the member's run.
+    // A status read is when the mob records a member's run, where the
+    // member's session shows one. The tool starts no such read itself, and
+    // after one it still answers what the mob then holds.
     let checked = masked_mob_tool_answer(
         &tools,
         "mob_check_member",
@@ -252,15 +259,13 @@ async fn the_load_tool_writes_what_the_mob_recorded_of_the_member() {
     .await;
     assert!(checked.starts_with("ok:"), "the status read: {checked}");
     let after = handle.member_recorded_progress(&read).await;
-    assert!(
-        after.is_some(),
-        "the mob holds a record of the member after its status was read"
-    );
-    check(
-        load_answer(&load_said(&tools, "load-facts", "load-read").await),
+    let answer = load_answer(&load_said(&tools, "load-facts", "load-read").await);
+    assert_eq!(
+        handle.member_recorded_progress(&read).await,
         after,
-        "after a status read",
+        "nothing recorded the member between the two reads"
     );
+    check(answer, after, "after a status read");
 }
 
 /// How an answer is written from what was read: a recorded run with

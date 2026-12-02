@@ -375,6 +375,72 @@ them.
   ties to their bindings: a member that writes through a helper under
   the helper's own key is not counted through it, and a host that names
   no writer has no such limit.
+- `meerkat-workgraph`: the service's two verbs that write an item's
+  targets name their writer. When the host bound the service value to a
+  caller (`WorkGraphService::for_caller`, `for_session_caller`),
+  `update_with_targets` that sets or clears a target and
+  `create_goal_with_targets` that creates a goal with a target go through
+  the store's methods that carry who writes
+  (`update_item_with_targets_cas_written_by`,
+  `insert_goal_with_targets_created_by`; the entry on the `WorkGraphStore`
+  methods that take what an item write carries says what a store does
+  with it). The writer is the bound caller: a person's principal names
+  the host's operator by that principal, every other key names a member,
+  and a session the host's session resolver answers with a member's key
+  is that member's own. On a host that opted in to the attention weighing
+  ledger such a target write is told, in the same write, to the record of
+  another's binding that pursues the item, so a turn is owed for it, and
+  a goal with a target that a caller creates for another to pursue owes
+  its first turn at once where the host can tell the two apart (the
+  limits say where it cannot), while one the caller creates for itself is
+  baselined. New on such a host: `update_with_targets` can answer
+  `WorkGraphError::AttentionMarkNotMade` (the write was not made and may
+  be asked again) and `WorkGraphError::CommitNotKnown` (read the item
+  again). One door reaches them on main: the agent tool
+  `workgraph_update` when it names a target, because the WorkGraph tool
+  dispatcher binds the session a write comes from; there they are tool
+  errors with the codes `attention_mark_not_made` and `commit_not_known`.
+  Every other door of Core and Meta on main (the CLI, JSON-RPC,
+  REST, the MCP server, Meta's RPC methods) calls the service through a
+  value bound to no caller, writes as before and cannot answer them, and
+  no door calls `create_goal_with_targets` through a bound value: that
+  half is reached from Rust. A host that did not opt in gets the replies
+  it got: in the SQLite store these two store methods, through a store
+  handle that holds no continuity witness, take the path of the methods
+  without the suffix, so a failed commit call is answered the store's
+  error and a goal states no creator, also over a file that holds a
+  ledger from an earlier start. Two costs are new on every host, opted in
+  or not, where the host installed a session resolver. A bound caller's
+  `update_with_targets` that sets or clears a target first reads the
+  attention bindings of the item's namespace and asks the resolver about
+  each binding of the item that names a session and is neither stopped
+  nor superseded. Neither the read nor a question ever refuses the write:
+  a session the resolver cannot answer for is left out, and so is every
+  session when the read fails. On a host that opted in, a binding that
+  names a session so left out is another's for the write and one more
+  turn is owed, never one excused; while a resolver fails, a member's own
+  target write can so owe its own session-bound record a turn. And a
+  bound caller's `create_goal_with_targets` for a session, where the
+  caller's key is of another kind, asks the resolver about that session
+  once more than before. Limits. Only these two verbs carry their writer
+  to the store: every other verb of the service that writes an item or
+  creates an attention binding, and `update_with_targets` when it keeps
+  every target, calls the store's method without the suffix, so a
+  member's plain `update` of an item another member pursues marks
+  nothing. A service value bound to no caller names nobody: a host's own
+  target write, and one through a door with no bound caller, is made as
+  before and marks nothing. The service keeps no session of the call: a
+  binding that names a member's session is that member's own for a target
+  write only where the host's session resolver says so, and otherwise the
+  write is another's for it and one more turn is owed. A goal's creator
+  is resolved the other way on the same doubt: where the host cannot tell
+  whether the goal's target is the caller (a session the resolver does
+  not know, or with no resolver installed, against a key of another kind;
+  a member's key against a mob's or a label's) no creator is stated and
+  the creation owes nothing, so there a goal that a member hands to
+  another member's session begins baselined. A person is never a member:
+  a goal that a person creates for a member's key, or a member for a
+  person's principal, is another's and owes its first turn.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

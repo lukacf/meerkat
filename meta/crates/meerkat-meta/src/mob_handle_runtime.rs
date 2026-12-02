@@ -674,6 +674,14 @@ impl LlmClient for ProviderAgnosticLlmClient {
         self.inner.reasoning_route()
     }
 
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.inner.on_reasoning_effort_unavailable()
+    }
+
+    async fn refresh_reasoning_effort_source(&self) {
+        self.inner.refresh_reasoning_effort_source().await;
+    }
+
     // The route the wrapped client bound a projection to. The trait's
     // default answers with the request-free route, which is not the
     // projection's for a client whose route can change between requests.
@@ -808,6 +816,14 @@ impl meerkat_core::AgentLlmClient for ReplaySanitizingAgentLlmClient {
     // set on a member whose client reports none is refused as unknown.
     fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
         self.inner.reasoning_route()
+    }
+
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.inner.on_reasoning_effort_unavailable()
+    }
+
+    async fn refresh_reasoning_effort_source(&self) {
+        self.inner.refresh_reasoning_effort_source().await;
     }
 
     // The default tag of the wrapped client. The trait's default is no tag,
@@ -1034,6 +1050,14 @@ impl LlmClient for ReplaySanitizingLlmClient {
     // set on a member whose client reports none is refused as unknown.
     fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
         self.inner.reasoning_route()
+    }
+
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.inner.on_reasoning_effort_unavailable()
+    }
+
+    async fn refresh_reasoning_effort_source(&self) {
+        self.inner.refresh_reasoning_effort_source().await;
     }
 
     // The route the wrapped client bound a projection to. The trait's
@@ -3134,11 +3158,26 @@ impl AutoWireParentMobToolDispatcher {
             // own future, whose layout every member build computes.
             return Box::pin(self.dispatch_identity_tool(call, context)).await;
         }
+        // The inbox read checks its member argument for Meta's reserved
+        // spelling first, before any member is looked up.
+        if call.name == "mob_member_inbox" {
+            let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
+                meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
+            })?;
+            if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
+                return Err(meerkat_core::ToolError::invalid_arguments(
+                    call.name,
+                    reserved_member_namespace_refusal(field, &alias),
+                ));
+            }
+        }
         // A member private to a person the caller is not private to is
-        // checked and retired as a name no member holds: nothing tells the
-        // caller it exists, and nothing is done to it.
-        if matches!(call.name, "mob_check_member" | "mob_retire_member")
-            && let Some(caller) = self.caller.as_ref()
+        // checked, read and retired as a name no member holds: nothing tells
+        // the caller it exists, and nothing is done to it.
+        if matches!(
+            call.name,
+            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+        ) && let Some(caller) = self.caller.as_ref()
         {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
@@ -3178,9 +3217,7 @@ impl AutoWireParentMobToolDispatcher {
             if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
                 return Err(meerkat_core::ToolError::invalid_arguments(
                     call.name,
-                    format!(
-                        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
-                    ),
+                    reserved_member_namespace_refusal(field, &alias),
                 ));
             }
             // Which identity a member is, is never a caller's to say: an
@@ -3350,6 +3387,14 @@ impl AutoWireParentMobToolDispatcher {
     }
 }
 
+/// The refusal of a mob tool argument `field` that names a member in
+/// Meta's reserved spelling, whose public form is `alias`.
+fn reserved_member_namespace_refusal(field: &str, alias: &str) -> String {
+    format!(
+        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
+    )
+}
+
 /// Return the first raw mob-tool argument that attempts to create or mutate
 /// an identity-runtime alias. Agent tools dispatch directly to meerkat-mob's
 /// lower plane, so permitting either the public or encoded form here would
@@ -3378,6 +3423,7 @@ fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str
         "delegate"
         | "mob_spawn_member"
         | "mob_retire_member"
+        | "mob_member_inbox"
         | "spawn_member"
         | "retire_member"
         | "force_cancel_member"
@@ -5044,6 +5090,13 @@ macro_rules! delegate_mob_session_service {
     ($wrapper:ty) => {
         #[async_trait]
         impl meerkat_core::service::SessionService for $wrapper {
+            async fn read_no_action_record(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+                self.inner.read_no_action_record(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -6631,6 +6684,12 @@ macro_rules! delegate_mob_session_service {
             async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
                 self.inner.await_removed_actor_exit(session_id).await;
             }
+            // The trait default answers "cannot say". Forwarded, so the read
+            // of the removed actors that have not finished is the inner
+            // service's, which retains them.
+            fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+                self.inner.removed_actor_exits_read()
+            }
             async fn await_event_projection_drain(
                 &self,
                 session_id: &meerkat_core::types::SessionId,
@@ -6701,6 +6760,13 @@ impl AfterCreateMobSessionService {
 
 #[async_trait]
 impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        self.inner.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -7987,6 +8053,11 @@ impl MobSessionService for AfterCreateMobSessionService {
     // `delegate_mob_session_service!`).
     async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
         self.inner.await_removed_actor_exit(session_id).await;
+    }
+    // Default answers "cannot say" (see the same seam in
+    // `delegate_mob_session_service!`).
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        self.inner.removed_actor_exits_read()
     }
     async fn await_event_projection_drain(
         &self,
@@ -12253,6 +12324,11 @@ struct MobRuntimeProcessPart {
     member_model_config: Option<Arc<meerkat::Config>>,
     agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
+    /// The gateway's record of its members' links to members of other
+    /// gateways: one slot for every mob of the process, filled once where
+    /// the runtime is composed (see
+    /// [`crate::unified_runtime::cross_mob::CrossGatewayLinkRecords`]).
+    cross_gateway_links: crate::unified_runtime::cross_mob::CrossGatewayLinkRecords,
     binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
     /// Slot shared with the agent mob-tool dispatchers. A console-bearing
     /// runtime fills it so agent-tool spawns project into the console.
@@ -13889,6 +13965,7 @@ impl MobRuntime {
                 member_model_config,
                 agent_mob_mcp_state,
                 implicit_delegate_retirement_overrides,
+                cross_gateway_links: Default::default(),
                 binary_blob_store,
                 console_spawn_sink_slot,
                 composition_release: Some(spec.composition_release),
@@ -13987,6 +14064,7 @@ impl MobRuntime {
                 member_model_config: None,
                 agent_mob_mcp_state: None,
                 implicit_delegate_retirement_overrides: None,
+                cross_gateway_links: Default::default(),
                 binary_blob_store: None,
                 console_spawn_sink_slot: None,
                 composition_release: None,
@@ -14259,9 +14337,16 @@ impl MobRuntime {
         deadline: std::time::Instant,
     ) -> crate::child_mob_storage::ChildMobStandDownOutcome {
         let outcome = self.stand_down_child_mob_root(deadline).await;
-        // A clean stand-down with its delivery owner retired leaves nothing of
-        // this runtime using the state directory. Retiring again only reads
-        // the owner the stand-down already stopped.
+        // A clean stand-down with its delivery owner retired has ended this
+        // runtime's own use of the state directory. The mob-tool state's
+        // stand-down waits, inside the deadline, for the blocking store
+        // work that a task it aborted was awaiting (the mob crate's stores,
+        // the SQLite runtime store and the SQLite session store), and for
+        // the file work it runs under its persistent root. Not counted
+        // there: work such a task had asked another task to do, and
+        // blocking work of its own that a store a host supplies runs.
+        // Retiring again only reads the owner the stand-down already
+        // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();
         }
@@ -14863,6 +14948,15 @@ impl MobRuntime {
         &self,
     ) -> Option<ImplicitDelegateRetirementOverrides> {
         self.process.implicit_delegate_retirement_overrides.clone()
+    }
+
+    /// The gateway's record of cross-gateway links: the process's one slot,
+    /// shared by every clone of this runtime and by the runtime of every
+    /// mob the process hosts.
+    pub(crate) fn cross_gateway_links(
+        &self,
+    ) -> &crate::unified_runtime::cross_mob::CrossGatewayLinkRecords {
+        &self.process.cross_gateway_links
     }
 
     pub async fn set_baseline_member_specs(&self, specs: Vec<SpawnMemberSpec>) {
@@ -20897,6 +20991,8 @@ realm_profile = "worker-v2"
     /// route witness, and a prepared entry recording what reaches it.
     #[derive(Default)]
     struct GovernedRawClient {
+        diagnostic_calls: std::sync::atomic::AtomicUsize,
+        source_refreshes: std::sync::atomic::AtomicUsize,
         credential_preparations: std::sync::atomic::AtomicUsize,
         dispatched: std::sync::Mutex<Option<GovernedRawDispatch>>,
     }
@@ -20915,6 +21011,17 @@ realm_profile = "worker-v2"
 
     #[async_trait]
     impl LlmClient for GovernedRawClient {
+        fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+            self.diagnostic_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::memory::dispatch_taint::controller_test_support::reasoning_diagnostics()
+        }
+
+        async fn refresh_reasoning_effort_source(&self) {
+            self.source_refreshes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
         async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
             self.credential_preparations
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -21049,7 +21156,8 @@ realm_profile = "worker-v2"
         use crate::memory::dispatch_taint::controller_test_support::{
             PinnedInner, default_provider_tag, reasoning_route, reasoning_route_of_a_projection,
         };
-        let inner: Arc<dyn LlmClient> = Arc::new(GovernedRawClient::default());
+        let probe = Arc::new(GovernedRawClient::default());
+        let inner: Arc<dyn LlmClient> = probe.clone();
         let projection = meerkat_llm_core::LlmReplayProjection::new(Vec::new());
         assert_eq!(inner.reasoning_route(), Some(reasoning_route()));
         assert_ne!(reasoning_route_of_a_projection(), reasoning_route());
@@ -21075,7 +21183,41 @@ realm_profile = "worker-v2"
                 ))),
             ),
         ] {
+            let before = probe
+                .diagnostic_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(client.reasoning_route(), Some(reasoning_route()), "{shape}");
+            assert_eq!(
+                probe
+                    .diagnostic_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                before
+            );
+            assert_eq!(
+                client.on_reasoning_effort_unavailable(),
+                crate::memory::dispatch_taint::controller_test_support::reasoning_diagnostics(),
+                "{shape}"
+            );
+            assert_eq!(
+                probe
+                    .diagnostic_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                before + 1,
+                "{shape}"
+            );
+            // Asked to bring the level source up to date, every shape asks
+            // the wrapped client once.
+            let refreshed = probe
+                .source_refreshes
+                .load(std::sync::atomic::Ordering::SeqCst);
+            futures::executor::block_on(client.refresh_reasoning_effort_source());
+            assert_eq!(
+                probe
+                    .source_refreshes
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                refreshed + 1,
+                "{shape}"
+            );
             assert_eq!(
                 client.reasoning_route_of(&projection),
                 Some(reasoning_route_of_a_projection()),
@@ -21083,7 +21225,14 @@ realm_profile = "worker-v2"
             );
         }
 
-        let wrapped = ReplaySanitizingAgentLlmClient::new(Arc::new(PinnedInner::default()));
+        assert_eq!(
+            probe
+                .credential_preparations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let agent_probe = Arc::new(PinnedInner::default());
+        let wrapped = ReplaySanitizingAgentLlmClient::new(agent_probe.clone());
         assert_eq!(
             meerkat_core::AgentLlmClient::reasoning_route(&wrapped),
             Some(reasoning_route()),
@@ -21093,6 +21242,33 @@ realm_profile = "worker-v2"
             meerkat_core::AgentLlmClient::default_provider_tag(&wrapped),
             Some(default_provider_tag()),
             "the replay sanitizer around the agent client"
+        );
+        assert_eq!(
+            agent_probe
+                .diagnostic_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            meerkat_core::AgentLlmClient::on_reasoning_effort_unavailable(&wrapped),
+            crate::memory::dispatch_taint::controller_test_support::reasoning_diagnostics()
+        );
+        assert_eq!(
+            agent_probe
+                .diagnostic_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        futures::executor::block_on(
+            meerkat_core::AgentLlmClient::refresh_reasoning_effort_source(&wrapped),
+        );
+        assert_eq!(
+            agent_probe
+                .source_refreshes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the replay sanitizer around the agent client asks it to bring its level source \
+             up to date"
         );
     }
 
@@ -22693,6 +22869,14 @@ comms = true
             )
         }
 
+        async fn read_no_action_record(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+            self.record("read_no_action_record");
+            Ok(None)
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -23023,6 +23207,11 @@ comms = true
 
         async fn await_removed_actor_exit(&self, _session_id: &meerkat_core::types::SessionId) {
             self.record("await_removed_actor_exit");
+        }
+
+        fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+            self.record("removed_actor_exits_read");
+            Some(meerkat_mob::RemovedActorExitsRead::default())
         }
 
         async fn load_persisted_session_metadata(
@@ -23952,6 +24141,35 @@ comms = true
                 probe.calls(),
                 vec!["load_persisted_session_tolerating_tail"],
                 "{shape}: the inner service reads once, never through the strict read"
+            );
+        }
+    }
+
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward a session's no-action record read to the service
+    /// they wrap. Without the forward the trait default answers that the
+    /// read is unavailable, so a record read through a Meta-hosted session
+    /// service would fail where the record stands.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_no_action_record_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_no_action_record(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert!(
+                read.is_none(),
+                "{shape}: the inner service's answer comes back: {read:?}"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
             );
         }
     }
@@ -25014,9 +25232,10 @@ comms = true
     }
 
     /// Both decorators, alone and stacked, forward the removed-actor exit
-    /// wait and the durable MCP attachment intent change to the inner
-    /// service instead of answering their trait defaults (an immediate
-    /// return and a typed `Unsupported`).
+    /// wait, the read of the removed actors that have not finished and the
+    /// durable MCP attachment intent change to the inner service instead of
+    /// answering their trait defaults (an immediate return, "cannot say"
+    /// and a typed `Unsupported`).
     #[tokio::test]
     async fn mob_session_wrappers_forward_removed_actor_exit_and_mcp_attachment_intent() {
         let session_id = meerkat_core::types::SessionId::new();
@@ -25024,6 +25243,11 @@ comms = true
         for (shape, wrapper) in decorated_shapes(&probe) {
             probe.calls.lock().expect("probe calls").clear();
             wrapper.await_removed_actor_exit(&session_id).await;
+            assert_eq!(
+                wrapper.removed_actor_exits_read(),
+                Some(meerkat_mob::RemovedActorExitsRead::default()),
+                "{shape}: the inner service's read, not the default"
+            );
             let recorded = wrapper
                 .update_session_mcp_attachment_intent(
                     &session_id,
@@ -25046,6 +25270,7 @@ comms = true
                 probe.calls(),
                 vec![
                     "await_removed_actor_exit",
+                    "removed_actor_exits_read",
                     "update_session_mcp_attachment_intent"
                 ],
                 "{shape}: each reaches the inner service exactly once"

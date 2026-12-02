@@ -39,9 +39,16 @@ scratch space and not semantic memory.
 - If a write fails with a stale revision, reload the item with `workgraph_get`
   or `workgraph_snapshot`, reconsider the current state, then retry only if the
   work still makes sense.
-- Every successful mutation advances the item revision. Use the returned item,
-  not an older cached revision, for the next claim, update, evidence, release,
-  block, or close operation.
+- Every successful mutation advances the item revision. A write (create,
+  claim, release, update, policy escalate, block, close, add evidence) answers
+  a short receipt, not the item: the item's `id`, its `revision`, `status` and
+  `owner` after the write, what `changed`, and `seq`, the write's place in the
+  event history. A create or an update that changes the item's `finish_by`
+  target names it in `changed`.
+  Use the receipt's `revision`, not an older cached one, as the next write's
+  `expected_revision`. Read the item with `workgraph_get` when you need its
+  description, labels or evidence; pass `answer: "full"` on a write only when
+  you need the whole item in that answer.
 - Use `workgraph_link` for real dependencies and relationships. Edges are
   permanent; there is no unlink. Use `blocks` (`from_id` blocker, `to_id`
   blocked) only when the target must not be ready until the source is
@@ -72,6 +79,25 @@ scratch space and not semantic memory.
   confirmation evidence before close.
 - Release a claim with `workgraph_release` when you are stopping before terminal
   completion and the work should be claimable by someone else.
+- To be told when an item closes, open a wait with `workgraph_wait` (`id`,
+  `until: "closed"`, `deadline_at`). It answers at once with a receipt and
+  never blocks the turn. You are the waiter; the tool takes none. When the
+  item closes first you are woken once; when the deadline passes first you are
+  woken once and, if an owner holds the item then, that owner is woken once
+  too. The tool is listed only while a schedule host serves the waits of your
+  WorkGraph store; where it is absent no wait can be opened.
+- `workgraph_wait_status` reads how your own waits and their wakes stand: for
+  each wait its item, what it waits for, its deadline, whether it is waiting,
+  satisfied or timed out, and for each of its two wakes (the waiter's, and
+  after a timeout the item owner's) whether it is not owed, owed, delivered,
+  undeliverable or owner-not-found. With no arguments it lists the waits that
+  still wait and the waits that owe a wake, newest first; a wait that ended
+  and owes nothing is read by its `wait_id`. Arguments: `wait_id`, `id` (the
+  item), `owed_only`, `limit`. You are offered it wherever your WorkGraph
+  store keeps waits a host can serve, with or without a timer. It reads only
+  the calling session's waits (a mob member's: its own), takes no waiter, and
+  another caller's wait reads exactly as a wait that does not exist. It opens
+  nothing and fires nothing.
 - `workgraph_list` and `workgraph_snapshot` omit terminal items (`completed`,
   `cancelled`, `failed`) unless `include_terminal` is true, even when
   `statuses` names a terminal status. `workgraph_ready` returns live eligible
@@ -86,6 +112,14 @@ scratch space and not semantic memory.
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
   the previous page's `next_after_seq`.
+- `workgraph_list` and `workgraph_ready` answer one short row for each item,
+  as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
+  `due_at`, `finish_by` (when it has that target), labels, `evidence_count`
+  and its two times. That is enough to
+  choose an item and to claim it with the row's `revision`. Read the item
+  with `workgraph_get` for its description and evidence (`include_links:
+  true` adds what it is part of and what blocks it); pass `answer: "full"`
+  on a list only when you need every item whole.
 - Use `workgraph_events` for audit history and `workgraph_snapshot` for a
   graph-wide view. Do not reconstruct either from peer chat or task lists.
 - An event's `actor` is the caller that wrote it, as the host knows it: a

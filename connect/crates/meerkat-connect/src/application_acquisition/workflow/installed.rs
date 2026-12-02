@@ -276,4 +276,53 @@ impl GatewayHostComposition for InstalledWorkflowHost {
     async fn wait_closed(&self) {
         self.host.wait_closed().await
     }
+
+    // The hooks below are handed to the Toolkit host unchanged. It answers
+    // them with the trait's defaults today; handing them on keeps an answer
+    // of its own from being lost behind this wrapper.
+    fn provider_auth_persistence(
+        &self,
+    ) -> Result<Option<meerkat::ProviderAuthPersistence>, GatewayHostError> {
+        self.host.provider_auth_persistence()
+    }
+    fn host_runnables(
+        &self,
+    ) -> Result<meerkat_mobkit::schedule_wiring::HostRunnables, GatewayHostError> {
+        self.host.host_runnables()
+    }
+    fn identity_bootstrap_hold(&self) -> Option<std::time::Duration> {
+        self.host.identity_bootstrap_hold()
+    }
+    async fn complete_held_identity_members(
+        &self,
+        members: Vec<meerkat_mobkit::identity_first::HeldIdentityMember>,
+        completion: meerkat_mobkit::identity_first::HeldCompletion,
+    ) -> Result<(), GatewayHostError> {
+        self.host
+            .complete_held_identity_members(members, completion)
+            .await
+    }
+    fn identity_creation_policy(
+        &self,
+    ) -> Result<
+        Option<meerkat_mobkit::identity_creation::IdentityCreationPolicy>,
+        meerkat_mobkit::identity_creation::PolicyRefusal,
+    > {
+        self.host.identity_creation_policy()
+    }
+    fn validate_identity_request(
+        &self,
+        request: &meerkat_mobkit::identity_creation::IdentityRequest,
+    ) -> Result<(), meerkat_mobkit::identity_creation::ValidationRefusal> {
+        self.host.validate_identity_request(request)
+    }
+    fn identity_consequences(
+        &self,
+        request: &meerkat_mobkit::identity_creation::IdentityRequest,
+    ) -> Result<
+        Vec<meerkat_mobkit::identity_creation::ConsequenceLine>,
+        meerkat_mobkit::identity_creation::HookRefusal,
+    > {
+        self.host.identity_consequences(request)
+    }
 }

@@ -265,6 +265,32 @@ pub trait AgentLlmClient: Send + Sync {
         None
     }
 
+    /// Observe held diagnostics after a strict judgment finds the selected
+    /// route's reasoning levels unavailable. A backend reports what it holds
+    /// and must return immediately: no waiting, blocking, credential
+    /// preparation or inference request.
+    /// Passive route observations and speculative probes do not invoke this
+    /// operation. Decorators forward it to their selected serving client.
+    fn on_reasoning_effort_unavailable(&self) -> crate::ReasoningEffortUnavailable {
+        crate::ReasoningEffortUnavailable::default()
+    }
+
+    /// Bring the source of this client's reasoning levels up to date, once,
+    /// before a run is refused because that source cannot be read now (the
+    /// account's model list is not loaded). A level that is refused prepares
+    /// no request, so without this nothing reads a sign-in renewed since, or
+    /// a list that could be loaded by now, and the same request would be
+    /// refused for ever. A backend whose levels come from account state does
+    /// here what preparing a request does for its credential and its
+    /// account's list, and nothing more: it may read the stored sign-in,
+    /// exchange it and load the list; it sends no inference request and
+    /// acquires no credential a request would not. It reports nothing: the
+    /// level is judged again after it, and
+    /// [`Self::on_reasoning_effort_unavailable`] says why a source is still
+    /// unreadable. The default does nothing. Decorators forward it to their
+    /// selected serving client.
+    async fn refresh_reasoning_effort_source(&self) {}
+
     /// The provider tag this client applies to a request that carries none:
     /// its own default fields, which a request's own tag replaces as a
     /// whole. The agent writes a resolved `reasoning_effort` level into
@@ -5154,6 +5180,27 @@ pub trait CommsRuntime: Send + Sync {
         ))
     }
 
+    /// Record where a send to the trusted peer `peer` asks once when nothing
+    /// listens at that peer's own address: the wake contact of a peer that
+    /// is a member of a mob in another process (see
+    /// [`PeerWakeAsk`](crate::comms::PeerWakeAsk)). `None` clears it.
+    ///
+    /// The contact is not trusted by this call and gains no admission: it is
+    /// sent that one ask and nothing else. The record is in-memory runtime
+    /// state: a rebuilt runtime starts without it, and its host records it
+    /// again.
+    ///
+    /// Fails typed for runtimes that carry no outbound socket comms.
+    fn set_peer_wake_contact(
+        &self,
+        _peer: crate::comms::PeerId,
+        _contact: Option<crate::comms::TrustedPeerDescriptor>,
+    ) -> Result<(), SendError> {
+        Err(SendError::Unsupported(
+            "peer wake contacts are not supported by this CommsRuntime".to_string(),
+        ))
+    }
+
     /// Dispatch a canonical comms command.
     async fn send(&self, _cmd: CommsCommand) -> Result<SendReceipt, SendError> {
         Err(SendError::Unsupported(
@@ -5269,6 +5316,32 @@ pub trait CommsRuntime: Send + Sync {
         _id: &crate::interaction::InteractionId,
     ) -> Option<tokio::sync::mpsc::Sender<crate::event::AgentEvent>> {
         None
+    }
+
+    /// Give back a sender that [`Self::interaction_subscriber`] took, for a
+    /// delivery that was not admitted and is kept.
+    ///
+    /// The lookup removes the sender. A caller that takes it and then cannot
+    /// admit the delivery would leave the admission of the kept delivery
+    /// without one, and the stream would end without the terminal event of a
+    /// run that completed. A runtime that keeps interaction streams puts the
+    /// sender back while the stream still stands, so the lookup made for the
+    /// kept delivery finds it; a stream that ended meanwhile gets nothing
+    /// back. A runtime that hands out an event injector also puts back the
+    /// sender of a subscription that injector made without a stream, while
+    /// the subscription's receiver still listens. The default drops the
+    /// sender, which is right for a runtime that keeps no streams. A runtime
+    /// that hands out stream senders from the lookup implements this method:
+    /// with the default the sender is dropped, and nothing in the drain then
+    /// ends the stream of a kept delivery, since a completion that arrives
+    /// with no sender to carry it ends no stream; how that stream ends is the
+    /// runtime's own. A runtime that wraps another forwards this method as it
+    /// forwards the lookup.
+    fn return_interaction_subscriber(
+        &self,
+        _id: &crate::interaction::InteractionId,
+        _subscriber: tokio::sync::mpsc::Sender<crate::event::AgentEvent>,
+    ) {
     }
 
     /// Take and clear the one-shot sender for an interaction-scoped stream.
@@ -5620,11 +5693,16 @@ pub(crate) struct SuspendedRunUsage {
 /// A dropped run's terminal is published from these facts, per sink: to a
 /// sink that got no terminal yet, and only when that sink saw the run start
 /// (or the run announces no start). The tap and the stream therefore each see
-/// at most one terminal, and never a terminal without its start.
+/// at most one terminal, and never a terminal without its start. A run that
+/// will publish its start and is dropped while it waits before it (its level
+/// source is being brought up to date) has shown no sink a start, so it owes
+/// none a terminal.
 #[derive(Debug, Default)]
 pub(crate) struct RunLifecyclePublication {
     /// The run publishes `RunStarted`.
     start_announced: std::sync::atomic::AtomicBool,
+    /// The run will publish its start and is waiting before it.
+    start_pending: std::sync::atomic::AtomicBool,
     started_tapped: std::sync::atomic::AtomicBool,
     started_streamed: std::sync::atomic::AtomicBool,
     terminal_tapped: std::sync::atomic::AtomicBool,
@@ -5664,6 +5742,14 @@ impl RunLifecyclePublication {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The run waits before the start it will publish (`true`), or that
+    /// wait is over (`false`): the run then publishes its start, or ends
+    /// refused with its terminal and no start.
+    pub(crate) fn set_start_pending(&self, pending: bool) {
+        self.start_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn mark_tapped(&self, event: RunLifecycleEvent) {
         self.flag(event, false)
             .store(true, std::sync::atomic::Ordering::Release);
@@ -5676,7 +5762,7 @@ impl RunLifecyclePublication {
 
     /// Where a terminal for a run whose future was dropped is still owed.
     pub(crate) fn owed_terminal(&self) -> OwedRunTerminal {
-        let announced = Self::load(&self.start_announced);
+        let announced = Self::load(&self.start_announced) || Self::load(&self.start_pending);
         OwedRunTerminal {
             tap: !Self::load(&self.terminal_tapped)
                 && (Self::load(&self.started_tapped) || !announced),
@@ -5888,6 +5974,11 @@ where
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,
+    /// The declaration of no action a resumed run's cursor carried from the
+    /// commit after its last round's tools, set when the run's cursor is
+    /// restored and consumed before the run's first model boundary: the run
+    /// ends as declared there. Run-local.
+    pub(crate) pending_resumed_no_action: Option<crate::no_action::KnownNoActionReason>,
     pub(crate) tool_application_observations:
         crate::tool_application::ToolApplicationInvocationOwner,
     /// Rows `[0, floor)` are committed in the durable store exactly as they
@@ -6102,6 +6193,11 @@ where
     /// the choice for the run's `k`-th provider call, `Auto` once exhausted.
     /// Set and cleared with the overlay, so it is run-local by construction.
     pub(crate) turn_tool_choice_plan: Vec<crate::lifecycle::run_primitive::ToolChoice>,
+    /// Whether the host that started the current turn said it owes an
+    /// answer in a required form
+    /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_output_form_required: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to

@@ -2,8 +2,8 @@
 //!
 //! `AgentMobToolSurface` provides the agent-internal mob tools (delegate,
 //! mob_create, mob_destroy, mob_spawn_member, mob_retire_member,
-//! mob_check_member, mob_list_members, mob_list) composed into the tool
-//! gateway by `build_agent()`.
+//! mob_check_member, mob_member_inbox, mob_list_members, mob_list) composed
+//! into the tool gateway by `build_agent()`.
 //!
 //! `archive_session_with_mob_cleanup()` is a helper that archives a session
 //! and destroys its owned mobs in a single call.
@@ -61,6 +61,7 @@ pub(crate) const TOOL_FORK_OFF: &str = "fork_off";
 pub(crate) const TOOL_COUNCIL: &str = "council";
 const TOOL_MOB_RETIRE_MEMBER: &str = "mob_retire_member";
 const TOOL_MOB_CHECK_MEMBER: &str = "mob_check_member";
+const TOOL_MOB_MEMBER_INBOX: &str = "mob_member_inbox";
 const TOOL_MOB_LIST_MEMBERS: &str = "mob_list_members";
 const TOOL_MOB_LIST: &str = "mob_list";
 const TOOL_MOB_WIRE: &str = "mob_wire";
@@ -742,6 +743,7 @@ impl AgentMobToolSurface {
          - fork_off: Fork yourself into a durable child that runs one task in the background; you own it\n\
          - mob_retire_member: Archive a member and its session\n\
          - mob_check_member: Check a member's execution status and output\n\
+         - mob_member_inbox: See what a member was sent that is queued, waiting or running, and from whom\n\
          - mob_list_members: List all members of a mob\n\
          - mob_list: List all mobs you manage\n\n\
          Use `delegate` for simple one-off helpers. Use explicit mob tools for complex multi-agent workflows."
@@ -1267,6 +1269,57 @@ impl AgentMobToolSurface {
             admission,
             meerkat_mob::CurrentMobAdmission::Allowed
         ))
+    }
+
+    /// Whether this surface's caller may view the mob `handle` serves, for
+    /// a standing it asked for: the question a composed standing asks of
+    /// every mob it would read (the mob that was asked about and the mobs
+    /// below it), before the mob is observed.
+    ///
+    /// The caller may view a mob it could read with its own tools: it
+    /// manages the mob as it runs now (the admission `mob_list` and
+    /// `mob_list_members` apply: [`Self::authority_over`] and MobMachine's
+    /// verdict), and the mob's host hides none of the mob's members from
+    /// the caller's member tools. Nothing is granted here and nothing is
+    /// kept; a refusal of either read answers `false`.
+    ///
+    /// The mob's actor is asked nothing for it. MobMachine's verdict is
+    /// taken from its stateless classification
+    /// ([`meerkat_mob::mob_machine_current_mob_admission`]), which is the
+    /// verdict the mob's own machine gives in every phase, and the rest is
+    /// read from the caller's authority, the mob's creation record and its
+    /// roster. So a mob the caller may not view is never waited on: how
+    /// long its actor takes to answer, or whether it answers at all,
+    /// cannot show in the caller's answer.
+    pub(crate) async fn may_view_for_standing(&self, mob_id: &MobId, handle: &MobHandle) -> bool {
+        let handle = handle.clone().with_command_authority(
+            meerkat_mob::CommandAuthority::principal_for_agent(self.control_principal.clone()),
+        );
+        let can_manage_mob = self
+            .authority_over(mob_id, &handle)
+            .await
+            .can_manage_mob(mob_id.as_str(), handle.incarnation());
+        if !matches!(
+            meerkat_mob::mob_machine_current_mob_admission(can_manage_mob),
+            Ok(meerkat_mob::CurrentMobAdmission::Allowed)
+        ) {
+            return false;
+        }
+        if !handle.has_member_tool_audience() {
+            return true;
+        }
+        let roster = handle.roster().await;
+        let caller = roster
+            .find_by_bridge_session_id(&self.owner_bridge_session_id)
+            .map(|entry| entry.agent_identity.clone());
+        let members: Vec<AgentIdentity> = roster
+            .list()
+            .map(|entry| entry.agent_identity.clone())
+            .collect();
+        handle
+            .members_hidden_from(caller.as_ref(), &members)
+            .await
+            .is_empty()
     }
 
     /// Answers the handle the spawn was admitted against: the spawn acts
@@ -3498,6 +3551,39 @@ impl AgentMobToolSurface {
         Self::encode_result(call, json!(result))
     }
 
+    async fn dispatch_mob_member_inbox(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        let args: MemberArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The same admission as a status check: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+        self.state.pause_agent_call().await;
+
+        // The read is made for the member the host bound to this session,
+        // never for a name the call carries: that member's sight decides
+        // which senders' rows the answer shows.
+        let caller = self.caller_identity_in(&handle).await;
+        let read = handle
+            .member_inbox(caller.as_ref(), &identity, MEMBER_INBOX_ENDED_TAIL)
+            .await
+            .map_err(|e| Self::map_mob_refusal(call, &handle, &[&identity], e))?;
+        // A read with a part in a state this build does not name is refused
+        // whole: nothing of it is written in another state's place.
+        let result = MemberInboxResult::of(&read)
+            .map_err(|text| ToolError::execution_failed(format!("{}: {text}", call.name)))?;
+        Self::encode_result(call, json!(result))
+    }
+
     async fn dispatch_mob_list_members(
         &self,
         call: ToolCallView<'_>,
@@ -3556,16 +3642,28 @@ impl AgentMobToolSurface {
 
         // The list does not observe the mob: it reads the roster. Only a
         // caller with manage scope that ASKS for it (`include_standing`)
-        // also gets the mob's own standing: the typed observation of the
-        // mob the list was read from, in the words every surface renders.
-        // That costs one command on the mob's actor loop, so it is not done
-        // on every list. A caller without manage scope sees its own members
-        // only and is not told the standing of the whole mob, asked or not.
-        // An actor that refuses the read or does not answer within the
-        // bound reads `unknown` with that cause; nothing of an error's text
-        // is given.
+        // also gets the mob's standing: the typed observation of the mob
+        // the list was read from, in the words every surface renders, and
+        // the answer `mob/standing` gives, composed over the mobs the
+        // mob's members own by the same rule through the same path, over
+        // the mobs below that the caller may view itself; a mob below it
+        // may not view is left out as if it were absent. That costs one
+        // command
+        // on the mob's actor loop (and, for a composed answer, on the loop
+        // of each mob below), so it is not done on every list. A caller
+        // without manage scope sees its own members only and is not told
+        // the standing of the whole mob, asked or not. An actor that
+        // refuses the read or does not answer within the bound reads
+        // `unknown` with that cause; nothing of an error's text is given.
         if manage && include_standing {
-            let standing = crate::MobStandingView::ask(&handle).await;
+            let standing = self
+                .state
+                .mob_standing_for_agent(&mob_id, &handle, self)
+                .await;
+            let standing = ListedMobStanding {
+                standing,
+                covers: MOB_STANDING_COVERS,
+            };
             return Self::encode_result(call, json!({"members": members, "standing": standing}));
         }
         Self::encode_result(call, json!({"members": members}))
@@ -3952,6 +4050,7 @@ impl AgentMobToolSurface {
     );
     boxed_agent_dispatch!(dispatch_mob_retire_member_boxed, dispatch_mob_retire_member);
     boxed_agent_dispatch!(dispatch_mob_check_member_boxed, dispatch_mob_check_member);
+    boxed_agent_dispatch!(dispatch_mob_member_inbox_boxed, dispatch_mob_member_inbox);
     boxed_agent_dispatch!(dispatch_mob_list_members_boxed, dispatch_mob_list_members);
     boxed_agent_dispatch!(dispatch_mob_list_boxed, dispatch_mob_list);
     boxed_agent_dispatch!(dispatch_mob_wire_boxed, dispatch_mob_wire);
@@ -4018,6 +4117,7 @@ impl AgentMobToolSurface {
             }
             TOOL_MOB_RETIRE_MEMBER => self.dispatch_mob_retire_member_boxed(call).await,
             TOOL_MOB_CHECK_MEMBER => self.dispatch_mob_check_member_boxed(call).await,
+            TOOL_MOB_MEMBER_INBOX => self.dispatch_mob_member_inbox_boxed(call).await,
             TOOL_MOB_LIST_MEMBERS => self.dispatch_mob_list_members_boxed(call).await,
             TOOL_MOB_LIST => self.dispatch_mob_list_boxed(call).await,
             TOOL_MOB_WIRE => self.dispatch_mob_wire_boxed(call).await,
@@ -4516,7 +4616,8 @@ fn build_tool_defs_with_profile_support(
             TOOL_MOB_CHECK_MEMBER,
             "Check a member's execution status, output preview, and token usage.\n\n\
              Returns the member's status (active, retiring, broken, completed or unknown), \
-             a preview of its latest output and cumulative token usage, and `standing`: one \
+             `output_preview`, the most recent assistant text in its session, and cumulative \
+             token usage, and `standing`: one \
              word that says where the member stands (finished, running, retiring, broken, \
              no_run_open, run_state_unread or unknown). `note` opens with that word's \
              sentence. finished means its retirement is recorded and it takes no more work; \
@@ -4538,28 +4639,81 @@ fn build_tool_defs_with_profile_support(
              This call is lightweight (reads from local state, no LLM calls). Safe to call \
              frequently, but unnecessary polling wastes your own turns. It never waits for \
              the member's running turn: while the member is mid-turn, progress.run_state is \
-             \"run_open\" and output_preview and tokens_used are from its last completed turn.",
+             \"run_open\" and output_preview and tokens_used are as of its last completed turn.\n\n\
+             WHAT THE PREVIEW IS:\n\
+             output_preview is the most recent assistant text in the member's session, not a \
+             report of how its last turn ended. A turn that declared no action without text \
+             writes none, so an earlier answer stays there. How a run ended is not part of \
+             this status: the session's read (session/no_action_record) answers the record \
+             of a run that ended by declaring no action, with that run's id and its reason.",
+            typed_schema::<MemberArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_INBOX,
+            "See what a member was sent that has not been dealt with yet, and from whom.\n\n\
+             Returns, for one member you own or manage: `queued` (items its comms queue holds \
+             that its runtime has not taken yet), `waiting` (admitted inputs that wait for a \
+             run) and `running` (inputs a run has taken), each row with who sent it (`from`) \
+             and its clocks, and `senders`, the counts of those per sender. No row holds the \
+             content of a message.\n\n\
+             WHAT YOU ARE SHOWN:\n\
+             Only the rows of senders you are shown. `completeness` says whether the answer \
+             may leave something out because of who asked: `may_be_incomplete` never says \
+             what or how much. `delivered` (the hand-offs the queue still keeps a row of) and \
+             `ended` (the most recently ended inputs) are read only for a caller entitled to \
+             see every member; otherwise each reads {\"state\": \"hidden\"}. A part that could \
+             not be read says {\"state\": \"not_observed\", \"cause\": ...}; that is not an \
+             empty list.\n\n\
+             WHEN TO USE:\n\
+             To see whether a member has work queued or running before you send it more, or \
+             why it has not answered yet. It reads local state, sends nothing to the member \
+             and does not wake it.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
             TOOL_MOB_LIST_MEMBERS,
-            "List all members of a mob with their status and session info.\n\n\
+            &format!(
+                "List all members of a mob with their status and session info.\n\n\
              Returns each member's id, profile, status (active, retiring, broken, completed \
              or unknown), runtime_mode, \
              and session metadata. More efficient than calling mob_check_member on each member \
              individually when you need a status overview of the whole mob.\n\n\
              The list reads the roster only. To learn where the mob as a whole stands, pass \
              include_standing: true (it needs manage scope over the mob): the result then also \
-             carries `standing`, one word with a sentence: busy, finished (completed or \
+             carries `standing`, one word with a sentence: busy, idle, finished (completed or \
              destroyed), closed (with the reason), stopped, or unknown with `causes`, each \
-             piece of evidence the read did not have (observation_timed_out when the mob did \
-             not answer in time). It never says idle: a quiet mob reads unknown. Asking costs \
-             the mob one step of its own work loop, so ask when you need the answer, not on \
-             every list. Without manage scope the result has no `standing`, asked or not: \
-             you are told about your own members, not about the mob as a whole.\n\n\
+             piece of evidence the read could not read or validate (observation_timed_out \
+             when the mob did not answer in time). It says idle only when nothing is in \
+             flight and every piece of evidence was read and held still; a quiet mob it \
+             could not read completely reads unknown, which is not idle. Idle is the mob's \
+             own work only, at that moment: it may be busy again when you next act. While a \
+             member of the mob owns a mob of its own with members, the mob by itself reads \
+             unknown with the cause owned_mob_members_unread. The host reads the mob \
+             together with the mobs below it that you manage too, and answers for all of \
+             those: idle when they are all quiet and nothing moved while they were read, \
+             busy when one of them is working. Such an answer \
+             carries `composed`, with what the mob said by itself (own_standing, \
+             own_causes), and its counts are still the mob's own. A mob below that you do \
+             not manage, that keeps a member from your member tools, or that is not loaded, \
+             is left out as if it were not there: the \
+             answer says nothing of it, not that it exists and not what it is doing. If a \
+             mob below that was read can be called neither idle nor busy, the answer is \
+             unknown with that cause. Every `standing` carries `covers`, always in the same \
+             words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
+             you manage and whose host keeps none of its members from your member tools. \
+             So idle here is never a statement about a mob below that you may not view or \
+             that is not loaded. If a member of this mob itself is kept from your member \
+             tools, or this host cannot look below the mob for you, nothing below is read \
+             and the answer is never idle: where the mob itself is quiet it is unknown \
+             with that cause. \
+             Asking costs the mob one step of its own work loop, in which it reads its \
+             members, so ask when you need the answer, not on every list. Without manage \
+             scope the result has no `standing`, asked or not: you are told about your own \
+             members, not about the mob as a whole.\n\n\
              Without manage scope over the mob, you see only the members you own: the members \
              you forked and, transitively, the members they forked. A member the mob's host \
-             keeps from your member tools is not listed, with manage scope too.",
+             keeps from your member tools is not listed, with manage scope too."
+            ),
             typed_schema::<ListMembersArgs>(),
         ),
         tool_def(
@@ -5119,6 +5273,292 @@ struct ForkOffResult {
     blocked_because: Option<crate::detached_delivery::DetachedDeliveryUnavailable>,
 }
 
+/// How many of the most recently ended inputs `mob_member_inbox` reads for a
+/// caller entitled to see every member.
+const MEMBER_INBOX_ENDED_TAIL: usize = 16;
+
+/// `mob_member_inbox` result: one member's inbox as the calling member is
+/// shown it. Every part says whether it was read (`observed`), could not be
+/// read (`not_observed` with its cause) or is not said to this caller
+/// (`hidden`); no row holds the content of a message.
+#[derive(Serialize)]
+struct MemberInboxResult {
+    member_id: String,
+    /// `complete`, or `may_be_incomplete`: said from who asked alone.
+    completeness: &'static str,
+    queued: meerkat_core::Observed<Vec<InboxQueuedRow>, &'static str>,
+    waiting: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    running: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    delivered: meerkat_core::Observed<Vec<InboxDeliveredRow>, &'static str>,
+    ended: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    /// Left out when none of `queued`, `waiting` and `running` was read: no
+    /// list could be made, which is not an empty list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    senders: Option<Vec<InboxSenderRow>>,
+    note: &'static str,
+}
+
+/// Who sent a row.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InboxSender {
+    /// A member of the same mob.
+    Member { member_id: String },
+    /// A comms peer that is no member of the mob.
+    Peer {
+        peer_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+    },
+    /// No peer sent it: an operator's input, a flow step, an external event
+    /// or the system's own.
+    NoPeer,
+    /// The record no longer says who sent it.
+    NotKnown,
+}
+
+#[derive(Serialize)]
+struct InboxQueuedRow {
+    from: InboxSender,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InboxInputRow {
+    input_id: String,
+    from: InboxSender,
+    phase: meerkat_runtime::InputLifecycleState,
+    admitted_at: String,
+    updated_at: String,
+    /// The session's number of this input among all it admitted. Said only
+    /// to a caller entitled to see every member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<meerkat_runtime::InputTerminalOutcome>,
+}
+
+#[derive(Serialize)]
+struct InboxDeliveredRow {
+    from: InboxSender,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<String>,
+    outcome: InboxDeliveredOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_id: Option<String>,
+}
+
+/// How an item left the comms queue.
+#[derive(Serialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+enum InboxDeliveredOutcome {
+    /// The runtime's admission answered it.
+    Runtime {
+        answer: meerkat_core::interaction::PeerIngressTerminalOutcomeKind,
+    },
+    /// It was handed to the control consumer; no runtime admission stands
+    /// behind it.
+    Control,
+    /// An outcome this build does not name.
+    NotKnown,
+}
+
+/// One sender's counts. Each says how it was read: the number when its
+/// part was read, the cause when it was not; a count of a part that was not
+/// read is never a number.
+#[derive(Serialize)]
+struct InboxSenderRow {
+    from: InboxSender,
+    queued: meerkat_core::Observed<usize, &'static str>,
+    waiting: meerkat_core::Observed<usize, &'static str>,
+    running: meerkat_core::Observed<usize, &'static str>,
+    /// How many of this sender's hand-offs the queue keeps a row of now. No
+    /// count of what the sender ever sent.
+    delivered_kept: meerkat_core::Observed<usize, &'static str>,
+}
+
+fn inbox_count(
+    count: &meerkat_core::Observed<usize, meerkat_mob::MemberInboxUnread>,
+) -> Result<meerkat_core::Observed<usize, &'static str>, &'static str> {
+    use meerkat_core::Observed;
+    Ok(match count {
+        Observed::Observed { value } => Observed::Observed { value: *value },
+        Observed::NotObserved { cause } => Observed::NotObserved {
+            cause: inbox_unread_word(*cause),
+        },
+        Observed::Hidden => Observed::Hidden,
+        // A state this build does not name: the read is refused whole,
+        // never written as hidden or as not read in its place.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
+}
+
+fn inbox_unread_word(cause: meerkat_mob::MemberInboxUnread) -> &'static str {
+    use meerkat_mob::MemberInboxUnread as Unread;
+    match cause {
+        Unread::MemberNotBuilt => "member_not_built",
+        Unread::NoCommsRuntime => "no_comms_runtime",
+        Unread::CommsReadFailed => "comms_read_failed",
+        Unread::NoRuntimeAdapter => "no_runtime_adapter",
+        Unread::RuntimeReadFailed => "runtime_read_failed",
+        // A cause this build does not name: still not read, never empty.
+        _ => "not_read",
+    }
+}
+
+fn inbox_rows<T, R>(
+    part: &meerkat_core::Observed<Vec<T>, meerkat_mob::MemberInboxUnread>,
+    row: impl Fn(&T) -> R,
+) -> Result<meerkat_core::Observed<Vec<R>, &'static str>, &'static str> {
+    use meerkat_core::Observed;
+    Ok(match part {
+        Observed::Observed { value } => Observed::Observed {
+            value: value.iter().map(row).collect(),
+        },
+        Observed::NotObserved { cause } => Observed::NotObserved {
+            cause: inbox_unread_word(*cause),
+        },
+        Observed::Hidden => Observed::Hidden,
+        // A state this build does not name: the read is refused whole.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
+}
+
+/// A wall clock as text. `None` for a clock that cannot be written as a
+/// date (before the epoch, or beyond the calendar): it is left out, never
+/// replaced by another instant.
+fn inbox_clock(at: meerkat_core::time_compat::SystemTime) -> Option<String> {
+    let since_epoch = at
+        .duration_since(meerkat_core::time_compat::SystemTime::UNIX_EPOCH)
+        .ok()?;
+    let millis = i64::try_from(since_epoch.as_millis()).ok()?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn inbox_kind_word(kind: meerkat_core::PeerIngressKind) -> &'static str {
+    use meerkat_core::PeerIngressKind as Kind;
+    match kind {
+        Kind::Message => "message",
+        Kind::Request => "request",
+        Kind::Response => "response",
+        Kind::Ack => "ack",
+        Kind::PlainEvent => "plain_event",
+    }
+}
+
+impl InboxSender {
+    fn of(sender: Option<&meerkat_mob::MemberInboxSender>) -> Self {
+        use meerkat_mob::MemberInboxSender as Sender;
+        match sender {
+            Some(Sender::Member(member)) => Self::Member {
+                member_id: member.as_str().to_string(),
+            },
+            Some(Sender::Peer {
+                peer_id,
+                display_name,
+            }) => Self::Peer {
+                peer_id: peer_id.0.to_string(),
+                display_name: display_name.clone(),
+            },
+            Some(Sender::NoPeer) => Self::NoPeer,
+            // No sender on the record, or a kind this build does not name.
+            _ => Self::NotKnown,
+        }
+    }
+}
+
+impl MemberInboxResult {
+    /// The written form of a read, or the refusal text when a part of it is
+    /// in a state this build does not name.
+    fn of(read: &meerkat_mob::MemberInboxRead) -> Result<Self, &'static str> {
+        use meerkat_core::PeerIngressDeliveredOutcome as Outcome;
+        let complete = matches!(
+            read.completeness,
+            meerkat_mob::MemberInboxCompleteness::Complete
+        );
+        let input_row = |row: &meerkat_mob::MemberInboxInput| InboxInputRow {
+            input_id: row.input_id.to_string(),
+            from: InboxSender::of(row.sender.as_ref()),
+            phase: row.phase,
+            admitted_at: row
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            updated_at: row
+                .updated_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            admission_sequence: row.admission_sequence,
+            outcome: row.terminal_outcome.clone(),
+        };
+        Ok(Self {
+            member_id: read.member.as_str().to_string(),
+            completeness: if complete {
+                "complete"
+            } else {
+                "may_be_incomplete"
+            },
+            queued: inbox_rows(&read.arriving, |row| InboxQueuedRow {
+                from: InboxSender::of(Some(&row.sender)),
+                kind: inbox_kind_word(row.kind),
+                interaction_id: row.interaction_id.map(|id| id.0.to_string()),
+                queued_at: row.enqueued_at.and_then(inbox_clock),
+            })?,
+            waiting: inbox_rows(&read.waiting, input_row)?,
+            running: inbox_rows(&read.running, input_row)?,
+            delivered: inbox_rows(&read.delivered, |row| InboxDeliveredRow {
+                from: InboxSender::of(Some(&row.sender)),
+                kind: inbox_kind_word(row.kind),
+                interaction_id: row.interaction_id.map(|id| id.0.to_string()),
+                queued_at: inbox_clock(row.enqueued_at),
+                delivered_at: inbox_clock(row.delivered_at),
+                outcome: match row.outcome {
+                    Outcome::Runtime(answer) => InboxDeliveredOutcome::Runtime { answer },
+                    Outcome::VolatileHandedOff => InboxDeliveredOutcome::Control,
+                    _ => InboxDeliveredOutcome::NotKnown,
+                },
+                input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
+            })?,
+            ended: inbox_rows(&read.ended_tail, input_row)?,
+            // A list of senders is made from the parts that were read. With
+            // none of them read there is no list, which is not an empty one.
+            senders: (read.arriving.value().is_some()
+                || read.waiting.value().is_some()
+                || read.running.value().is_some())
+            .then(|| {
+                read.senders
+                    .iter()
+                    .map(|counts| {
+                        Ok(InboxSenderRow {
+                            from: InboxSender::of(Some(&counts.sender)),
+                            queued: inbox_count(&counts.arriving)?,
+                            waiting: inbox_count(&counts.waiting)?,
+                            running: inbox_count(&counts.running)?,
+                            delivered_kept: inbox_count(&counts.delivered_kept)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, &'static str>>()
+            })
+            .transpose()?,
+            note: if complete {
+                "Nothing is left out of this answer because of who asked."
+            } else {
+                "This answer may be incomplete: it shows what is queued, waiting and running \
+                 of the senders you are shown. It does not say whether anything was left out, \
+                 and the hand-off history and the ended inputs are not shown to you."
+            },
+        })
+    }
+}
+
 /// `mob_check_member` result. The status read never waits for the member's
 /// running turn, so while that turn is open, or when the read could not
 /// observe the member's session, the note says which fields are current.
@@ -5239,7 +5679,7 @@ impl SpawnParentWiring {
 }
 
 const MEMBER_TURN_RUNNING_NOTE: &str = "The member's turn is still running. output_preview \
-     and tokens_used are from its last completed turn.";
+     and tokens_used are as of its last completed turn.";
 
 /// Leads the preview note while the member's turn is open: the running note's
 /// second sentence would contradict a preview that was not observed.
@@ -5711,6 +6151,24 @@ struct ListMembersArgs {
     /// default: it costs the mob one step of its own work loop.
     #[serde(default)]
     include_standing: bool,
+}
+
+/// What the standing an agent's mob tool carries covers, in the words
+/// every such standing carries as its member `covers`. They are the same
+/// in every answer, whatever the standing and whether or not a mob below
+/// was left out of the read: the statement is the tool's contract, never a
+/// sign of what one read met. The tool's description holds the same words.
+pub(crate) const MOB_STANDING_COVERS: &str = "this mob and the mobs below it that you may view \
+     and that are loaded; it says nothing of any other mob below, not even whether one exists";
+
+/// The standing `mob_list_members` carries when it is asked for: the mob's
+/// standing as the surface composed it under the caller's view, and what
+/// that standing covers ([`MOB_STANDING_COVERS`]).
+#[derive(serde::Serialize)]
+struct ListedMobStanding {
+    #[serde(flatten)]
+    standing: crate::MobStandingView,
+    covers: &'static str,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -6222,6 +6680,45 @@ mod tests {
         );
     }
 
+    /// Every cause an observation can give for an unknown standing goes out
+    /// under its own word: the wire's word is the word the observation's
+    /// own type gives the cause, and none is dropped or sent as a word this
+    /// version does not name.
+    #[test]
+    fn every_cause_of_an_unknown_standing_has_its_wire_word() {
+        let mut unread = meerkat_mob::MobUnread::default();
+        unread.no_runtime_adapter = true;
+        unread.members_placed = 1;
+        unread.sessions_not_readable = 1;
+        unread.member_inbox_unread = 1;
+        unread.peer_delivery_unconfirmed = 1;
+        unread.unstable = true;
+        unread.member_work_unvalidated = 1;
+        unread.detached_work_lost = true;
+        unread.aborted_task_left_work = 1;
+        unread.session_exit_unread = true;
+        unread.live_channel_unread = 1;
+        unread.remote_turn_intents_unread = true;
+        unread.previous_attachment_cleanup = 1;
+        unread.inputs_owed_to_no_registration = 1;
+        unread.owned_mob_members_unread = 1;
+        unread.member_operation_missing = 1;
+        unread.scan_not_run = true;
+        let causes: Vec<meerkat_mob::MobUnknownCause> = unread.causes().collect();
+        assert_eq!(causes.len(), 17, "{causes:?}");
+        for cause in causes {
+            let wire = crate::wire_mob_unknown_cause(cause);
+            assert!(
+                !matches!(
+                    wire,
+                    meerkat_contracts::WireMobUnknownCause::Unrecognized(_)
+                ),
+                "{cause:?} has no wire word of its own"
+            );
+            assert_eq!(wire.as_str(), cause.as_str(), "{cause:?}");
+        }
+    }
+
     /// The standing read of a hosted mob is bounded. An observation that
     /// does not come back within the bound reads `unknown` with the cause
     /// `observation_timed_out` and no counts, as a typed answer and not an
@@ -6265,7 +6762,8 @@ mod tests {
                 .await
                 .expect("the next read is answered")
         );
-        assert_eq!(answered["standing"], json!("unknown"), "{answered}");
+        // What the actor observed, whichever word it is: its counts are
+        // there, and the bound's cause is not.
         assert!(answered["counts"].is_object(), "{answered}");
         assert!(
             !answered["causes"]
@@ -6556,6 +7054,7 @@ mod tests {
                 "council",
                 "mob_retire_member",
                 "mob_check_member",
+                "mob_member_inbox",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -6583,6 +7082,7 @@ mod tests {
                 "council",
                 "mob_retire_member",
                 "mob_check_member",
+                "mob_member_inbox",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -7181,6 +7681,9 @@ mod tests {
             ("dispatch_mob_check_member", "Self::map_mob_refusal(", 1),
             ("dispatch_mob_check_member", "Self::map_mob_error(", 0),
             ("dispatch_mob_check_member", ".map_err(", 3),
+            ("dispatch_mob_member_inbox", "Self::map_mob_refusal(", 1),
+            ("dispatch_mob_member_inbox", "Self::map_mob_error(", 0),
+            ("dispatch_mob_member_inbox", ".map_err(", 2),
             ("dispatch_mob_list_members", "Self::map_mob_refusal(", 2),
             ("dispatch_mob_list_members", "Self::map_mob_error(", 0),
             ("dispatch_mob_list_members", ".map_err(", 4),
@@ -8819,8 +9322,9 @@ mod tests {
     #[test]
     fn test_all_tool_definitions_present() {
         let defs = build_tool_defs();
-        assert_eq!(defs.len(), 13);
+        assert_eq!(defs.len(), 14);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"mob_member_inbox"));
         assert!(names.contains(&"delegate"));
         assert!(names.contains(&"fork_off"));
         assert!(names.contains(&"council"));
@@ -11831,31 +12335,77 @@ mod tests {
             json!({ "mob_id": mob_id, "include_standing": true }).to_string(),
         )
         .unwrap();
-        let asked_result = surface
-            .dispatch(ToolCallView {
-                id: "members-2",
-                name: "mob_list_members",
-                args: &asked_args,
-            })
-            .await
-            .expect("in-scope operator read should succeed");
-        let listed: serde_json::Value =
-            serde_json::from_str(&asked_result.result.text_content()).unwrap();
-        assert_eq!(listed["members"], json!([]));
-        // Asked with manage scope, the list carries the mob's own standing:
-        // a quiet mob reads unknown, never idle, and names what was not read.
-        assert_eq!(listed["standing"]["standing"], json!("unknown"), "{listed}");
-        let causes = listed["standing"]["causes"]
-            .as_array()
-            .expect("an unknown standing names its causes");
-        assert!(causes.contains(&json!("handoffs_not_tracked")), "{listed}");
+        // Asked with manage scope, the list carries the mob's own standing.
+        // What the create left behind drains on the actor's own loop, so the
+        // word is asked for until it settles, within a bound. A mob with no
+        // member whose evidence is all read stands idle; an unknown on the
+        // way names its cause.
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let guards_before = handle.open_work_guard_labels_for_test();
+        let first = state.mob_idle_observation(&mob_id).await;
+        let guards_after = handle.open_work_guard_labels_for_test();
+        eprintln!("ROW the quiet mob's first observation after its create: {first:?}");
+        eprintln!(
+            "ROW the quiet mob's open work guards around that observation: before \
+             {guards_before:?}, after {guards_after:?}"
+        );
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let asked_result = surface
+                    .dispatch(ToolCallView {
+                        id: "members-2",
+                        name: "mob_list_members",
+                        args: &asked_args,
+                    })
+                    .await
+                    .expect("in-scope operator read should succeed");
+                let listed: serde_json::Value =
+                    serde_json::from_str(&asked_result.result.text_content()).unwrap();
+                assert_eq!(listed["members"], json!([]));
+                if listed["standing"]["standing"] == json!("unknown") {
+                    assert!(
+                        listed["standing"]["causes"]
+                            .as_array()
+                            .is_some_and(|causes| !causes.is_empty()),
+                        "an unknown standing names its cause: {listed}"
+                    );
+                }
+                if listed["standing"]["standing"] == json!("idle") {
+                    break listed;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the quiet mob's standing settles within the bound");
+        eprintln!("ROW the quiet mob's standing as the list carries it: {listed}");
+        // The quiet mob stands idle on the wire: no cause, its counts, and
+        // a sentence that says so and says it is a reading of this moment.
+        assert!(listed["standing"].get("causes").is_none(), "{listed}");
         assert!(
             listed["standing"]["sentence"]
                 .as_str()
-                .is_some_and(|sentence| sentence.contains("cannot say that the mob is idle")),
+                .is_some_and(|sentence| sentence.contains("the mob is idle now")),
             "{listed}"
         );
         assert!(listed["standing"]["counts"].is_object(), "{listed}");
+        // The standing says what it covers, in the words the tool's
+        // description holds: the same constant in every answer.
+        assert_eq!(
+            listed["standing"]["covers"],
+            json!(MOB_STANDING_COVERS),
+            "{listed}"
+        );
+        let described = build_tool_defs()
+            .iter()
+            .find(|tool| tool.name == TOOL_MOB_LIST_MEMBERS)
+            .map(|tool| tool.description.clone())
+            .expect("the list tool is defined");
+        assert!(
+            described.contains(MOB_STANDING_COVERS),
+            "the description of mob_list_members does not hold what a standing covers: \
+             {described}"
+        );
     }
 
     #[tokio::test]
@@ -13609,6 +14159,248 @@ mod tests {
         );
     }
 
+    /// `mob_member_inbox` reads what one member was sent, for the member the
+    /// host bound to the call. A member the host's member tool audience
+    /// hides from the caller answers exactly as a name the mob does not
+    /// hold, with manage scope and without it, and nothing of it is read. A
+    /// caller the member is not hidden from reads its inbox: the answer
+    /// says that it may be incomplete, and the hand-off history and the
+    /// ended inputs read hidden, because this audience entitles nobody to
+    /// every member.
+    #[tokio::test]
+    async fn mob_member_inbox_answers_a_hidden_member_as_absent_and_a_shown_one_restricted() {
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "inbox-audience",
+            &[
+                ("inbox-kept", Some("ann")),
+                ("inbox-sibling", Some("ann")),
+                ("inbox-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("inbox-audience", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "inbox-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "inbox-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "inbox-caller",
+            spawn_profile_authority("inbox-audience", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let member = |member: &str| json!({ "mob_id": "inbox-audience", "member_id": member });
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_inbox",
+                member("inbox-gone"),
+                "inbox-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            let hidden = masked_mob_tool_answer(
+                tools,
+                "mob_member_inbox",
+                member("inbox-kept"),
+                "inbox-kept",
+            )
+            .await;
+            assert_eq!(
+                hidden, absent,
+                "{scope}: a member hidden from the caller answers as a name the mob does not hold"
+            );
+        }
+
+        let own = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_inbox",
+            member("inbox-kept"),
+            "inbox-kept",
+        )
+        .await;
+        let Some(body) = own.strip_prefix("ok: ") else {
+            panic!("a caller the member is not hidden from reads its inbox: {own}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        assert_eq!(answer["member_id"], "<member>");
+        assert_eq!(answer["completeness"], "may_be_incomplete");
+        assert_eq!(answer["delivered"]["state"], "hidden");
+        assert_eq!(answer["ended"]["state"], "hidden");
+        for part in ["queued", "waiting", "running"] {
+            assert_ne!(
+                answer[part]["state"], "hidden",
+                "what is {part} now is not hidden from a caller: {answer}"
+            );
+        }
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("may be incomplete")),
+            "the note says so in words: {answer}"
+        );
+    }
+
+    /// What `mob_member_inbox` writes out of a read, part by part. Each of
+    /// the three parts is written in the state the read gives it, a part
+    /// that was not read with its cause. A sender's count of a part that
+    /// was not read is that cause and never 0, and the list of senders is
+    /// written when one of the three parts was read and left out when none
+    /// was: no list is not an empty list.
+    #[tokio::test]
+    async fn mob_member_inbox_writes_an_unread_part_as_unread_and_never_as_zero() {
+        use meerkat_core::Observed;
+        use meerkat_mob::{MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread};
+
+        fn written_state<T>(
+            part: &Observed<T, MemberInboxUnread>,
+        ) -> (&'static str, Option<&'static str>) {
+            match part {
+                Observed::Observed { .. } => ("observed", None),
+                Observed::Hidden => ("hidden", None),
+                Observed::NotObserved { cause } => (
+                    "not_observed",
+                    Some(match cause {
+                        MemberInboxUnread::MemberNotBuilt => "member_not_built",
+                        MemberInboxUnread::NoCommsRuntime => "no_comms_runtime",
+                        MemberInboxUnread::CommsReadFailed => "comms_read_failed",
+                        MemberInboxUnread::NoRuntimeAdapter => "no_runtime_adapter",
+                        MemberInboxUnread::RuntimeReadFailed => "runtime_read_failed",
+                        _ => "not_read",
+                    }),
+                ),
+                // A state this build does not name: the tool refuses such a
+                // read, so nothing it writes equals this.
+                _ => ("not_named", None),
+            }
+        }
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "inbox-parts",
+            &[("inbox-shown", None), ("inbox-reader", None)],
+        )
+        .await;
+        let shown = AgentIdentity::from("inbox-shown");
+        let reader = AgentIdentity::from("inbox-reader");
+        let tools = member_mob_tools(
+            &state,
+            &handle,
+            "inbox-reader",
+            scope_only_authority("inbox-parts", handle.live_incarnation()),
+        )
+        .await;
+
+        // Through the tool: what this fixture's read holds.
+        let read = handle
+            .member_inbox(Some(&reader), &shown, MEMBER_INBOX_ENDED_TAIL)
+            .await
+            .expect("the reader reads the shown member's inbox");
+        let said = masked_mob_tool_answer(
+            &tools,
+            "mob_member_inbox",
+            json!({ "mob_id": "inbox-parts", "member_id": "inbox-shown" }),
+            "inbox-shown",
+        )
+        .await;
+        let Some(body) = said.strip_prefix("ok: ") else {
+            panic!("the reader's tool reads the shown member's inbox: {said}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        for (name, (state_word, cause)) in [
+            ("queued", written_state(&read.arriving)),
+            ("waiting", written_state(&read.waiting)),
+            ("running", written_state(&read.running)),
+        ] {
+            assert_eq!(
+                answer[name]["state"], state_word,
+                "{name} is written in the state the read gives it: {answer}"
+            );
+            assert_eq!(
+                answer[name]
+                    .get("cause")
+                    .and_then(serde_json::Value::as_str),
+                cause,
+                "{name} is written with the read's cause and no other: {answer}"
+            );
+        }
+        let any_part_read = read.arriving.value().is_some()
+            || read.waiting.value().is_some()
+            || read.running.value().is_some();
+        assert_eq!(
+            answer.get("senders").is_some(),
+            any_part_read,
+            "the list of senders is written exactly when a part was read: {answer}"
+        );
+
+        // The queue was not read, the ledger was: the sender's queued count
+        // is the queue's cause, its other counts are numbers.
+        let mut partly = read.clone();
+        partly.arriving = Observed::NotObserved {
+            cause: MemberInboxUnread::CommsReadFailed,
+        };
+        partly.waiting = Observed::Observed { value: Vec::new() };
+        partly.running = Observed::Observed { value: Vec::new() };
+        partly.senders = vec![MemberInboxSenderCounts::for_test(
+            MemberInboxSender::Member(AgentIdentity::from("inbox-sender")),
+            Observed::NotObserved {
+                cause: MemberInboxUnread::CommsReadFailed,
+            },
+            Observed::Observed { value: 2 },
+            Observed::Observed { value: 1 },
+            Observed::Hidden,
+        )];
+        let written = json!(
+            MemberInboxResult::of(&partly).expect("every part is in a state this build names")
+        );
+        let unread_queue = json!({ "state": "not_observed", "cause": "comms_read_failed" });
+        assert_eq!(written["queued"], unread_queue, "{written}");
+        assert_eq!(
+            written["waiting"],
+            json!({ "state": "observed", "value": [] }),
+            "{written}"
+        );
+        assert_eq!(
+            written["senders"],
+            json!([{
+                "from": { "kind": "member", "member_id": "inbox-sender" },
+                "queued": unread_queue,
+                "waiting": { "state": "observed", "value": 2 },
+                "running": { "state": "observed", "value": 1 },
+                "delivered_kept": { "state": "hidden" },
+            }]),
+            "a count of a part that was not read is its cause, never 0: {written}"
+        );
+
+        // Nothing was read: the three parts say so and no list is written.
+        let mut unread = read;
+        let not_built = || MemberInboxUnread::MemberNotBuilt;
+        unread.arriving = Observed::NotObserved { cause: not_built() };
+        unread.waiting = Observed::NotObserved { cause: not_built() };
+        unread.running = Observed::NotObserved { cause: not_built() };
+        unread.senders = Vec::new();
+        let written = json!(
+            MemberInboxResult::of(&unread).expect("every part is in a state this build names")
+        );
+        for name in ["queued", "waiting", "running"] {
+            assert_eq!(
+                written[name],
+                json!({ "state": "not_observed", "cause": "member_not_built" }),
+                "{name}: {written}"
+            );
+        }
+        assert!(
+            written.get("senders").is_none(),
+            "no list of senders is written when no part was read: {written}"
+        );
+    }
+
     /// `mob_list_members` leaves out a member the host's member tool audience
     /// hides from the caller, with manage scope over the mob: the row is
     /// absent, and every other member is listed. A caller the member is not
@@ -14839,8 +15631,22 @@ mod tests {
             .expect("list_sources should succeed");
         let parsed: serde_json::Value =
             serde_json::from_str(&result.result.text_content()).unwrap();
-        let sources = parsed["sources"].as_array().unwrap();
-        assert_eq!(sources.len(), 2, "two provenance groups expected");
+        // The row's two provenance groups and, between them in the listing's
+        // order, the group of the handover tool the facade's factory mounts
+        // in the parent.
+        assert_eq!(
+            parsed["sources"],
+            json!([
+                {"kind": "builtin", "source_id": "core", "tool_names": ["tool_a"]},
+                {
+                    "kind": "memory",
+                    "source_id": "memory",
+                    "tool_names": [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+                },
+                {"kind": "mob", "source_id": "mob", "tool_names": ["tool_b"]},
+            ]),
+            "three provenance groups expected"
+        );
     }
 
     // ─── Tool access policy spawn resolution tests ──────────────────────
@@ -15165,6 +15971,27 @@ mod tests {
         names
     }
 
+    /// The inherited names that no row gave its parent, in order: the tools
+    /// the facade's factory mounted in that parent by itself. A parent of
+    /// these rows is built by the factory, and a build that can be compacted
+    /// holds the agent's handover tool; a child inherits that name like any
+    /// other visible tool's, as a name that filters the child's own build.
+    /// The rows that count the inherited names compare this list too, so a
+    /// tool that a later change mounts in every build is named by the row
+    /// that fails.
+    fn inherited_names_the_factory_mounted(
+        names: &meerkat_core::types::ToolNameSet,
+    ) -> Vec<String> {
+        let given = tooling_test_tools();
+        let mut mounted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| !given.iter().any(|tool| tool.name.as_str() == name.as_str()))
+            .collect::<Vec<_>>();
+        mounted.sort_unstable();
+        mounted
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_inherit_parent_captures_all_visible() {
         let surface = surface_with_parent_tools().await;
@@ -15174,7 +16001,15 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "should inherit all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            10,
+            "should inherit all 9 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("read_file"));
         assert!(names.contains("bash"));
@@ -15189,7 +16024,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 8, "hidden parent tools must not be inherited");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 9, "hidden parent tools must not be inherited");
         assert!(names.contains("read_file"));
         assert!(!names.contains("bash"));
     }
@@ -15223,7 +16062,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 7);
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 8);
         assert!(!names.contains("bash"));
         assert!(!names.contains("write_file"));
         assert!(names.contains("read_file"));
@@ -15275,6 +16118,49 @@ mod tests {
         assert!(!names.contains("read_file"));
     }
 
+    /// What the Minimal list means for the handover tool: a Minimal child's
+    /// inherited names are the six comms names and no other, so they do not
+    /// hold the handover tool's name, although its parent sees that tool and
+    /// a child that inherits everything takes its name. A list of names is a
+    /// choice of what the child is offered; this row holds that choice, so
+    /// that a change of the list is made here as well.
+    #[tokio::test]
+    async fn test_resolve_spawn_tooling_minimal_does_not_name_the_handover_tool() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let surface = surface_with_parent_tools().await;
+        let everything = meerkat_mob::SpawnTooling::InheritParent {
+            allow_overlay: None,
+            deny_overlay: None,
+        };
+        let inherited =
+            inherited_allow_names(surface.resolve_spawn_tooling(&everything).await.unwrap());
+        assert!(
+            inherited.contains(handover),
+            "the parent of this row sees the handover tool"
+        );
+
+        let minimal = meerkat_mob::SpawnTooling::Minimal;
+        let names = inherited_allow_names(surface.resolve_spawn_tooling(&minimal).await.unwrap());
+        let mut sorted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .collect::<Vec<_>>();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                "peers",
+                "reply_to_peer",
+                "send",
+                "send_message",
+                "send_request",
+                "send_response"
+            ],
+            "a Minimal child's inherited names are the six comms names"
+        );
+        assert!(!names.contains(handover));
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_minimal_standalone_errors() {
         let surface = surface_standalone();
@@ -15317,7 +16203,15 @@ mod tests {
         // The profile still decides what the child mounts; the parent's
         // visible tools cap what it may dispatch.
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "capped at all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            10,
+            "capped at all 9 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("bash"));
     }

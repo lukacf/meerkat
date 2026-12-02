@@ -94,12 +94,34 @@ async fn call(
         .unwrap_or_else(|error| panic!("{name} {args}: {error}"))
 }
 
+/// What a write's answer says of the item it wrote. A write through the
+/// tool surface answers its receipt, and a call that asks for the whole
+/// answer gets the item; both hold the item's id, revision and status.
+fn written(result: &Value) -> &Value {
+    if result["receipt"].is_object() {
+        &result["receipt"]
+    } else {
+        &result["item"]
+    }
+}
+
 fn item_id(result: &Value) -> String {
-    result["item"]["id"].as_str().expect("item id").to_string()
+    written(result)["id"].as_str().expect("item id").to_string()
 }
 
 fn revision(result: &Value) -> u64 {
-    result["item"]["revision"].as_u64().expect("item revision")
+    written(result)["revision"].as_u64().expect("item revision")
+}
+
+/// The key of the owner a write's answer names: a receipt names the owner
+/// by its kind and id, the whole item by its key.
+fn owner_key(result: &Value) -> Value {
+    if result["receipt"].is_object() {
+        let owner = &result["receipt"]["owner"];
+        json!({ "kind": owner["kind"], "id": owner["id"] })
+    } else {
+        result["item"]["owner"]["key"].clone()
+    }
 }
 
 /// The events of one `workgraph_events` call.
@@ -642,7 +664,8 @@ async fn a_claim_under_a_bound_caller_keeps_the_owner_the_call_names() {
         )
         .await;
         assert_eq!(
-            claimed["item"]["owner"]["key"], owner,
+            owner_key(&claimed),
+            owner,
             "sqlite={sqlite}: the item is claimed for the owner the call names: {claimed}"
         );
         let events = events_of(&call(&scene.surface, None, "workgraph_events", json!({})).await);
@@ -734,7 +757,7 @@ async fn an_event_the_store_builds_names_the_bound_caller() {
         )
         .await;
         assert_eq!(
-            ended["item"]["status"],
+            written(&ended)["status"],
             json!("failed"),
             "sqlite={sqlite}: the failed child ends its parent: {ended}"
         );
@@ -1262,10 +1285,7 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         }),
     )
     .await;
-    assert_eq!(
-        claimed["item"]["owner"]["key"], a,
-        "the claim is served: {claimed}"
-    );
+    assert_eq!(owner_key(&claimed), a, "the claim is served: {claimed}");
     assert_eq!(
         store.claims.load(Ordering::SeqCst),
         1,
@@ -1333,7 +1353,7 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     )
     .await;
     assert_eq!(
-        ended["item"]["status"],
+        written(&ended)["status"],
         json!("failed"),
         "the failed child ends its parent: {ended}"
     );
@@ -1595,4 +1615,55 @@ fn the_event_is_built_and_matched_by_its_eight_released_members() {
     assert_eq!(written_at, at);
     assert_eq!(payload, json!({ "edge": "a-b" }));
     assert!(facts.is_empty());
+}
+
+/// A store written against the last release keeps no waits and no place for
+/// a host's timer. The status read of the service lists nothing over it,
+/// and a read of one wait by its id is refused as something the store
+/// cannot do; it is not answered as a wait that does not exist. The tool
+/// `workgraph_wait_status` is not offered there, and a raw call that names
+/// it is answered `capability_unavailable`.
+#[tokio::test]
+async fn the_wait_status_read_over_a_store_that_keeps_no_waits() {
+    let store = Arc::new(ReleasedStyleStore::new());
+    let service = WorkGraphService::new(store.clone());
+
+    let listed = service
+        .wait_status(crate::WorkWaitStatusRequest::default())
+        .await
+        .expect("the list is answered");
+    assert!(listed.waits.is_empty() && !listed.truncated, "{listed:?}");
+
+    let by_id = crate::WorkWaitStatusRequest {
+        wait_id: Some(crate::WorkWaitId::new("wait-of-no-store").expect("wait id")),
+        ..Default::default()
+    };
+    let refusal = service
+        .wait_status(by_id)
+        .await
+        .expect_err("a read by id is refused");
+    assert!(
+        matches!(refusal, WorkGraphError::UnsupportedBackend(_)),
+        "{refusal:?}"
+    );
+
+    assert!(
+        !crate::offered_workgraph_tools_list(&service)
+            .iter()
+            .any(|tool| tool["name"] == "workgraph_wait_status"),
+        "the read is not offered over a store that keeps no waits"
+    );
+    let raw = crate::handle_unscoped_workgraph_tools_call(
+        &service,
+        "workgraph_wait_status",
+        &json!({ "waiter": { "kind": "session", "session_id": SESSION_A } }),
+    )
+    .await
+    .expect_err("a raw call is refused");
+    assert_eq!(
+        raw.code,
+        crate::WorkGraphToolErrorCode::CapabilityUnavailable,
+        "{}",
+        raw.message
+    );
 }

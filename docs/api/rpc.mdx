@@ -151,6 +151,7 @@ of this full catalog.
 | `session/set_instruction` | Session | `SetSessionInstructionParams` | `SessionInstructionWriteResult` | Record one session-owned operator instruction (a slot's body at a revision); it applies at the session's next fresh run start |
 | `session/revoke_instruction` | Session | `RevokeSessionInstructionParams` | `SessionInstructionWriteResult` | Revoke one session-owned operator instruction at a higher revision |
 | `session/instruction_status` | Session | `SessionInstructionStatusParams` | `SessionInstructionStatusResult` | Read a session's committed operator-instruction state without materializing the session |
+| `session/no_action_record` | Session | `SessionNoActionRecordParams` | `SessionNoActionRecordResult` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action; `record` is `null` when nothing is on record, and with `run_id` only that run's record is answered |
 | `session/rewrite_transcript` | Session | `RewriteSessionTranscriptParams` | `SessionTranscriptRewriteResult` | Commit a same-session transcript rewrite |
 | `session/transcript_revision` | Session | `ReadSessionTranscriptRevisionParams` | `WireSessionTranscriptRevision` | Read a transcript revision by id |
 | `session/transcript_revisions` | Session | `ListSessionTranscriptRevisionsParams` | `WireSessionTranscriptRevisionList` | List retained transcript revision commits with the current head |
@@ -246,7 +247,7 @@ of this full catalog.
 | `mob/destroy` | Mob | `MobIdParams` | `MobDestroyResult` | Destroy a mob and surface the structured MobDestroyReport (mob feature) |
 | `mob/rotate_supervisor` | Mob | `MobIdParams` | `MobRotateSupervisorResult` | Rotate the supervisor bridge for all members of a mob (mob feature) |
 | `mob/restore_retry` | Mob | `MobIdParams` | `MobRestoreRetryResult` | Re-attempt the restore of a quarantined persisted mob, for example after a repair (mob feature) |
-| `mob/standing` | Mob | `MobIdParams` | `MobStandingResult` | Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle (mob feature) |
+| `mob/standing` | Mob | `MobIdParams` | `MobStandingResult` | Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; for a mob whose members own mobs on the same host the answer can be composed over those mobs and then carries `composed`; reads without loading a mob (mob feature) |
 | `mob/claim_callback_route` | Mob | `MobClaimCallbackRouteParams` | `MobClaimCallbackRouteResult` | Bind a mob's member callback route to this connection with the mob's claim token (mob feature) |
 | `mob/submit_work` | Mob | `MobSubmitWorkParams` | `MobSubmitWorkResult` | Submit a unit of work to a mob member through the work lane (mob feature) |
 | `mob/conclude_objective` | Mob | `MobConcludeObjectiveParams` | `MobConcludeObjectiveResult` | Explicitly conclude a durable kickoff objective (mob feature) |
@@ -263,6 +264,7 @@ of this full catalog.
 | `mob/revoke_scopes` | Mob | `MobRevokeScopesParams` | `MobRevokeScopesResult` | Revoke control scopes from a principal's grant; omit scopes to revoke the entire grant (mob feature) |
 | `mob/grants` | Mob | `MobIdParams` | `MobGrantsResult` | List raw control-scope grant records; expired rows appear verbatim (mob feature) |
 | `mob/member_history` | Mob | `MobMemberHistoryParams` | `MobMemberHistoryResult` | Read a mob member transcript page by identity; one shape local and remote (mob feature) |
+| `mob/member_job` | Mob | `MobMemberJobParams` | `JobsGetResult` | Read one durable job of a mob member by member; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
 | `mob/hosts` | Mob | `MobIdParams` | `MobHostsResult` | List tracked member hosts with bind phase and declared capabilities (mob feature) |
 | `mob/route_installs` | Mob | `MobIdParams` | `MobRouteInstallsResult` | Outstanding cross-host route-install obligations (mob feature) |
 | `mob/bind_host` | Mob | `MobBindHostParams` | `MobBindHostResult` | Bind a member-host daemon to a mob from its binding descriptor (mob feature) |
@@ -291,6 +293,7 @@ of this full catalog.
 | `workgraph/events` | WorkGraph | `WorkGraphEventFilter` | `WorkEventsResult` | Read WorkGraph event history (workgraph feature) |
 | `workgraph/goal/status` | WorkGraph | `GoalStatusRequest` | `GoalStatusResult` | Read goal and attention status (workgraph feature) |
 | `workgraph/attention/list` | WorkGraph | `AttentionListRequest` | `AttentionListResult` | List attention bindings, optionally filtered by status (workgraph feature) |
+| `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
 | `skills/list` | Skills | — | `SkillListResponse` | List skills with provenance |
@@ -2561,6 +2564,27 @@ cancellation request, `jobs/retry` asks the generated job machine to schedule a
 retry at `retry_due_at_ms`, and subscribe/unsubscribe manage durable
 record/notification/event delivery.
 
+A mob member's background shell jobs are recorded under its mob's realm tag,
+which `jobs/get` does not read. `mob/member_job` reads one such job by member:
+it takes the member's `member_ref` and the `job_id`, returns the same
+`JobsGetResult` as `jobs/get`, and still answers after the member is retired.
+It answers only a job whose origin session the mob's own records hold for that
+member. Every other case (an unknown job, a job of another member or another
+mob, a member or a mob that does not exist, a caller the mob does not let read
+the member's history) is answered exactly as `jobs/get` answers an unknown job
+id. The caller must hold the mob's `ReadHistory` and `SubscribeEvents` scopes;
+both are asked before any store is read. Limits: the sessions of members
+before a mob reset are not answered; a member placed on another host (its
+jobs are in its member host's store) and a member carried over by a legacy
+reset (no journal row names its session after the reset) read as misses; on a
+host with no realm of its own, where `jobs/get` refuses every id, a miss here
+still answers the not-found text; the method judges the mob's scopes only, so
+a host that hides a member from some of its people owes that check at its own
+door before it offers this read.
+A member's detached callback jobs are recorded under the host's own realm tag
+and are read by `jobs/get` as before. A server of an earlier release answers
+`mob/member_job` as an unknown method.
+
 `monitors/start` is the host's script-monitor entry point. It
 requires `session_id`, a caller-stable `submission_key`, `command`, positive
 `timeout_secs`, `restart_class`, and `delivery`. The default output protocol is
@@ -3292,8 +3316,27 @@ The schedule family provides CRUD, pause/resume, occurrence listing, tool
 schema discovery, and direct typed tool calls. Schedule and WorkGraph state are
 realm-scoped durable domains when the owning feature and store are available.
 
+The two host runnables of WorkGraph [waits](/reference/workgraph-reference#the-schedules-a-wait-uses)
+are kept for the host by every server, whether or not it serves waits, and
+the `schedule/*` methods treat a caller as the schedule tools do:
+
+- `schedule/create` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `schedule/update` that retargets
+  a schedule to one of them, is `INVALID_PARAMS` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer is an ordinary schedule: it is listed and readable, and may
+  be paused or deleted;
+- a wait's carrier is a schedule of the host's own. `schedule/list` leaves it
+  out. Its id reads as an id that names nothing: `schedule/get`,
+  `schedule/update`, `schedule/pause`, `schedule/resume` and
+  `schedule/delete` answer exactly what they answer for such an id, and
+  change nothing; `schedule/occurrences` answers the empty list it answers
+  for such an id. What the server logs for such a request names no more than
+  its answer does.
+
 Public WorkGraph RPC is intentionally observational: item get/list, ready work,
-snapshot, event history, goal status, and attention-list reads. Agents mutate
+snapshot, event history, goal status, attention-list and wait reads. Agents mutate
 WorkGraph through the `workgraph_*` tool family; trusted in-process hosts own
 goal and attention mutation authority.
 
@@ -3777,8 +3820,181 @@ Read one goal: the work item plus its attention binding. Params are a
   Defaults to the granted namespace; must equal it.
 </ParamField>
 
-The result is `{"item": WorkItem, "attention": WorkAttentionBinding}`. An
-unknown binding is `INVALID_PARAMS` with the typed not-found message.
+The result is `{"item": WorkItem, "attention": WorkAttentionBinding,
+"attention_weighing": AttentionWeighingView, "attention_turn_starts":
+AttentionTurnStarts, "attention_continuity": AttentionContinuityView,
+"attention_start_pass": AttentionStartPass}`. An unknown binding is
+`INVALID_PARAMS` with the typed not-found message.
+
+The four attention members are read after the binding and the item were, so
+a caller the read refuses is told nothing of them. Reading them writes
+nothing and never fails the goal status: a ledger that cannot be read is an
+answer inside it.
+
+`attention_start_pass` says where the host's newest start-time recovery pass
+stands for the binding. A host may run such a pass when it starts: it asks,
+for each binding it finds eligible, whether an owed attention turn may
+start. Its `pass` member says which answer it is:
+
+| `pass` | Meaning |
+|--------|---------|
+| `not_run` | The host reports its passes, and none has run for the binding's realm and namespace. `reason` says why: `no_pass_began`, or `host_does_not_act` (the host stated when it attached that it does not act for this mob, so no pass runs in this process). |
+| `in_progress` | A pass began (`pass_id`, `started_at`) and has not completed: it is still running, or it ended before it had asked for every binding. It names no decision. |
+| `complete` | The pass asked for every eligible binding and ended (`pass_id`, `started_at`, `ended_at`). `decision` is what that pass decided for this binding. |
+| `unanswered` | The host reports no passes on this service. Nothing is known of a pass; it is not `not_run`. |
+
+A `decision` is the answer the pass's turn-start entry gave for the binding,
+as it was given, tagged by `kind`:
+
+| `kind` | Meaning |
+|--------|---------|
+| `not_asked` | This binding was not among the bindings the pass found eligible. |
+| `opted_out` | The pass asked, and the lifecycle machine answered that the host has not opted in. Nothing was handed over and nothing was written. |
+| `handed_over` | The start was committed and the turn handed over. `starts` is the attempt's count. |
+| `hand_over_refused` | The start was committed and the member's session refused the turn in the same call. `starts` is the attempt's count; `withdrawn` says whether the withdrawal of that start was accepted (the turn is owed again) or not (the record is still started). |
+| `hand_over_failed` | The start was committed and handing the turn over failed with no word that the turn did not run: the record stays started. `starts` is the attempt's count. |
+| `up_to_date` | No turn is owed. |
+| `already_started` | A start is outstanding. `starts` is its count, when the row gives it. |
+| `claim_lost`, `not_active`, `no_record`, `untrusted`, `unresolved` | The lifecycle machine's verdict of that name: nothing starts. |
+| `ended_incomplete` | The record's latest start ended incomplete, with effects unknown, and no write by another than a pursuer is marked past it: nothing starts. The item waits for such a write or for an operator. |
+| `offer_refused` | A turn is owed and the machine refused this offer of a start. |
+| `continuity_not_carried` | The host's continuity witness does not carry the ledger: nothing starts in the store until a declared restore. |
+| `continuity_witness_failed` | The host's continuity witness could not make the start's intent durable or could not be told of the commit. Nothing was handed over. |
+| `witness_not_held` | The store handle holds no witness for a ledger that has one enrolled; the act is the witness holder's. |
+| `commit_not_known` | The start's commit call failed, and whether the start is recorded is not known. The `attention_weighing` row of the same answer says what the ledger holds now. |
+| `no_ledger`, `unknown_ledger_version` (with `version`), `unreadable_row`, `stale_row`, `store_error` | The store's refusal of that name. |
+
+The decision and the pass identity are of one pass and one binding: the
+binding that was read.
+
+`attention_turn_starts` is the lifecycle machine's answer to the host's
+switch for the binding. Starting attention turns is opt-in, and this member
+says what the machine made of the host's statement, whether or not the store
+has a ledger:
+
+| `attention_turn_starts` | Meaning |
+|-------------------------|---------|
+| `opted_out` | The host has not opted in. No attention turn starts for this binding, whatever its record says. |
+| `opted_in` | The host has opted in: the machine went past the switch and judged the binding's record. |
+| `not_active` | The binding is not active: the machine answered that before it looked at the switch. |
+| `unanswered` | The store gave no answer. Nothing is known of the switch. |
+
+`attention_continuity` says whether a turn can start in the store at all. A
+host keeps a continuity witness outside the state the ledger lives in, so
+that a copy of that state put back is told from an ordinary restart; a turn
+starts only while the witness carries the ledger. Its `continuity` member
+says which answer it is:
+
+| `continuity` | Meaning |
+|--------------|---------|
+| `no_head` | No ledger head was read: the store has no ledger, or one this server cannot read. `attention_weighing` says which. |
+| `read` | The ledger's head and the witness, with the members below. |
+| `unanswered` | The store gave no answer. |
+
+A `read` answer carries `ledger_epoch`, `ledger_starts` and
+`ledger_resolutions` (the ledger's epoch and its store-wide counts of
+committed turn starts and of committed completions, withdrawals and
+reconciliations), `enrolled` (whether a witness was enrolled for the
+ledger), `witness` and `verdict`. `witness` is `{"witness": "not_held"}`
+when the store handle behind the service holds no witness, or
+`{"witness": "held", "names_ledger", "epoch", "starts", "resolutions"}` with
+the witness's values as they are stored (while the witness names nothing,
+`names_ledger` is `false` and the counts read `0`: they are not its stored
+counts; where it was told of a resolution it has not counted, `epoch` is still its own); the read settles none of the
+witness's pending intents. `verdict` is the lifecycle machine's verdict over
+the two: `carried` or `not_carried` (no attention turn starts and none is
+resolved in the store until a declared restore). A third value is the
+witness's own word and not the machine's: `announcement_outstanding`, not
+settled yet, ask again. The witness was told of a resolution it has not
+counted (the process stopped between the ledger's commit and the witness's
+count), so for that moment it names nothing (`names_ledger` is `false`). It
+is not `not_carried`: nothing is closed and no restore is owed. What to do on
+it: read again. The store's next attention decision (the host's next start
+pass, or the next offered turn start) counts the resolution or finds a
+mismatch, and the read then says `carried` or `not_carried`. It is never
+read from the counts, and it is given only while the witness is seated at
+the ledger's own epoch: a witness of another epoch reads `not_carried`. It
+is the store's answer: every binding of the store reads the same one.
+
+`attention_weighing` is what the attention weighing ledger holds for the
+binding. Its `ledger` member says which answer it is:
+
+| `ledger` | Meaning |
+|----------|---------|
+| `no_ledger` | The store has no weighing ledger. Nothing is recorded for any binding. |
+| `unknown_ledger_version` | The store has a weighing ledger of a `version` this server does not know, and neither reads nor writes it. It is not `no_ledger`. |
+| `earlier_ledger_version` | The store has a weighing ledger of an earlier `version`, which a host's start migrates. Until one has, this binary neither reads nor writes it: it is not `no_ledger`, and nothing starts. |
+| `unreadable_ledger` | The store has a weighing ledger whose head cannot be read. |
+| `no_row` | The store has the ledger and this binding has no row in it. This is not evidence that no turn start was attempted. |
+| `unreadable_row` | The binding has a row this server cannot read as a record. It is never shown as `no_row`. |
+| `row` | The binding's row, with the members below. |
+| `unanswered` | The store gave no answer: it does not offer this read, or the read failed. Nothing is known of a ledger. |
+
+A `row` answer carries:
+
+| Member | Meaning |
+|--------|---------|
+| `record` | The record's value: `baselined` (it began with the binding, no turn started yet), `never_weighed`, `started` (a turn start is committed and its completion is not recorded: attempted, not known to have run), `weighed` (a started turn completed), `unresolved` (the binding was created beside a start of its item nobody could account for), `ended_incomplete` (a started turn's run ended without completing after a model request was staged: what the run did is not known, its request is never sent again, and the start's count, revision and claim are kept), `no_record`. |
+| `starts` | The turn starts committed for the binding. |
+| `item_revision` | The item revision the record was baselined, weighed or started at; `0` while it carries none. For an `ended_incomplete` record it is the revision the ended start was decided at: `item.revision` of the same answer is the item's revision now, so the two say whether the item moved since. |
+| `started_claimed_at_utc_ms` | The `claimed_at` time, in milliseconds, of the claim the latest start was made under (the item's `machine_state.claimed_at_utc_ms` of that moment); `0` with no start yet or for a start made with no claim. |
+| `incomplete_end_starts` | The marker of unknown effects: the count of the latest start whose run ended incomplete; `0` for none, or once an operator's act acknowledged it. It is kept through a later start, its completion and an ordinary reconciliation, so it can stand beside any `record` value. While it is not `0`, what that start's run did is not known. |
+| `marked_item_revision` | The item revision at which a write by another than a pursuer was last marked while a start was outstanding or after it ended incomplete; `0` for none. Beside an `ended_incomplete` record whose item moved past `item_revision`, `0` reads "moved since, writer not known": a write nobody observed (the host was down) is not marked, and nothing is inferred for it. |
+| `marked_by` | Who made the write `marked_item_revision` stands for, by name, tagged by `writer`: `{"writer": "member", "owner": {"kind", "id"}}` (a member, by the owner key its tools write under), `{"writer": "host_operator", "principal"}` (the host's operator), or `{"writer": "not_marked"}` exactly while `marked_item_revision` is `0`. A mark is recorded only for a write whose commit names its writer and whose writer is another than a pursuer of the item. A start made for the mark while the marker stands keeps the mark and its writer until that start completes or ends incomplete, so an outstanding start shows whose write it was made for. |
+| `started_over_record` | For a start made while an incomplete end stands unacknowledged: the record value that start was made over (`ended_incomplete`, `baselined` or `weighed`); `no_record` while no such start stands. A start that proves to have started nothing puts the record back there. |
+| `started_over_item_revision` | The item revision the record stood at when such a start was made; `0` while no such start stands. |
+| `row_revision` | The count of the row's writes. |
+| `evidence` | Whether the ledger's evidence carries the row: `carried`, `not_carried` (the row is of another ledger epoch, names another item or target, or stands ahead of its item; it is weighed by nothing), or `not_judged` (the binding is not active or the row holds no record, so the lifecycle machine judged nothing further). |
+| `verdict` | The lifecycle machine's verdict for the row at the read, asked with the host's switch on and as if the witness carried the ledger (the record's own reading): `owed`, `up_to_date`, `started`, `claim_lost`, `claim_changed`, `untrusted`, `unresolved`, `ended_incomplete`, `not_active`, `no_record`. It is what a turn start offered at that moment meets once the host has opted in; the read starts nothing. `ended_incomplete` is given for an ended record with no marked write by another past the started revision, whether or not the item has moved (the machine cannot tell another's write from the ended run's own); with such a mark the verdict is `owed`, for one turn under the next count. While the marker `incomplete_end_starts` stands, a `baselined` or `weighed` record whose item moved past it is answered the same way: `ended_incomplete` with no named write marked past the record, `owed` with one. `opted_out` and `continuity_not_carried` are part of the vocabulary and are never given here: `attention_turn_starts` and `attention_continuity` say them. |
+| `reconciliations` | The receipts of this binding's reconciliations, in the order they were made; empty when its record was never reconciled. A reconciliation is the attributed act that takes a record out of an attempt nobody can account for and leaves it baselined, or that acknowledges an incomplete end. Each receipt carries `item_revision` (the item revision the actor read and fenced the act by: an act that baselined the record left it there; an acknowledgment that kept a named mark left the record at the revision it stood at, and this is then the fence only), `starts` (the count of the attempt that was reconciled), `reconciled_from` (`started`, `unresolved` or `ended_incomplete` for an act that took the record out of that attempt; any other value for an act that only acknowledged an incomplete end on a record that had moved on), `acknowledged_incomplete_end_starts` (the count of the start whose incomplete end the act acknowledged, `0` for none), `kept_marked_item_revision` (the revision of the named writer's marked write that an acknowledgment kept owed, `0` when the act kept none; it reads the same after the owed turn started and the row's mark is spent), `principal`, `reason` and `at` (when the act was made: the store's clock reading for it, an RFC 3339 time in UTC). Acknowledged means seen by that principal: a receipt never says what the run did, or that its effects are known or safe. |
+
+A start that ended incomplete costs availability, by design. A host
+stopped or killed while a member's model request is in flight leaves that
+start's record `ended_incomplete` once the runtime's receipt of the input is
+read: the request is not sent again, and the goal waits. It moves again when
+a write by another than the pursuer is observed by a pursuit past the
+started revision (one turn, under the next count), or when an operator
+reconciles the named record. A
+write made while no pursuit observed it does not open the record. The
+marker `incomplete_end_starts` stays until an operator's act says that it
+acknowledges that end; the acknowledgment records who saw it and nothing
+about what the run did. While the marker stands no turn starts without a
+named write by another marked past the record, whatever the record's value;
+an acknowledgment is refused while a later start is outstanding.
+
+The vocabularies of the four attention members may grow, and the Python and
+TypeScript SDKs keep what a later host adds to them. The words are
+`attention_turn_starts`, `record`, `verdict`, `evidence`, `reconciled_from`,
+`started_over_record`, the continuity `verdict` and a not-run `reason`; the
+tags are `ledger`, `writer`, `continuity`, `witness`, `pass` and a pass
+decision's `kind`. A word an SDK does not know is kept as the string it
+was, and an object whose tag it does not know is kept as it came; neither
+fails the answer. A variant the SDK knows is still parsed strictly: a
+missing member or one of the wrong type is refused as an invalid response.
+The schema of each word vocabulary lists the known words and accepts any
+other string. In Rust the enums are non-exhaustive and closed on reading:
+a Rust reader of an earlier version refuses a value it does not know.
+
+A host that has not opted in, whose store has no weighing ledger and that
+reports no pass is answered `"attention_turn_starts": "opted_out"`,
+`"attention_weighing": {"ledger": "no_ledger"}`,
+`"attention_continuity": {"continuity": "no_head"}` and
+`"attention_start_pass": {"pass": "unanswered"}`: each of the four is
+present, and none is a number or an empty value. They are absent only
+in an answer from a server older than this read.
+
+What a host answers: no host puts an opt-in or a source of start-time
+passes on its service yet, and a mob's own copy of the host's service (the
+one a mob member's goals are read through) carries neither. So
+`attention_turn_starts` is `opted_out` (or `not_active`) and
+`attention_start_pass` is `unanswered` on every surface. A Rust host that
+puts both on a service reads them through
+`WorkGraphService::goal_attention_status` of that service. No wire
+method reads a mob realm's work graph: no Core host wire method does, so on
+a Core host this method and `POST /workgraph/goal/status` answer
+for the host realm's goals only, and Meta's mob-addressed
+`meta/workgraph/goal/status` answers the goal status without the four
+attention members.
 
 ### workgraph/attention/list
 
@@ -3819,6 +4035,91 @@ The result is `{"attention": [WorkAttentionBinding, ...]}`. Attention
 reassignment and policy escalation are not RPC methods; they are
 authority-bearing tools injected into turns that carry an active attention
 projection.
+
+### workgraph/waits
+
+Read how the waits of the granted namespace and their wakes stand. A wait is
+opened by an agent with the `workgraph_wait` tool; when it ends, it owes its
+waiter a wake (and, on a timeout, the item's owner), and a host delivers it.
+This method shows whether a wake is still owed. It reads the same rows as the
+tool `workgraph_wait_status`, for every waiter of the namespace. Params are a
+`WorkWaitStatusRequest`; an empty object, or no params, lists the waits that
+are still waiting and the waits that owe a wake, newest first.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "method": "workgraph/waits",
+  "params": {
+    "namespace": "default",
+    "waiter": {"kind": "session", "session_id": "01936f8a-..."},
+    "owed_only": true
+  }
+}
+```
+
+<ParamField body="realm_id" type="string">
+  Defaults to the runtime's realm; must equal the granted realm.
+</ParamField>
+
+<ParamField body="namespace" type="string">
+  Defaults to the granted namespace; must equal it.
+</ParamField>
+
+<ParamField body="waiter" type="GoalAttentionTarget">
+  Only the waits of this waiter: `{"kind": "session", "session_id": ...}` or `{"kind": "owner", "owner_key": {...}}`.
+</ParamField>
+
+<ParamField body="wait_id" type="string">
+  Only this wait. A wait that ended and owes nothing is not in the list; it is read by its id.
+</ParamField>
+
+<ParamField body="item_id" type="string">
+  Only the waits on this item.
+</ParamField>
+
+<ParamField body="owed_only" type="boolean" default="false">
+  Only the waits that owe a wake.
+</ParamField>
+
+<ParamField body="limit" type="integer" default="50">
+  At most this many waits; never more than 200.
+</ParamField>
+
+```json
+{
+  "waits": [
+    {
+      "wait_id": "wait_01936f8b-...",
+      "item_id": "work_release_notes",
+      "until": "closed",
+      "deadline_at": "2026-12-01T12:00:00Z",
+      "created_at": "2026-12-01T11:00:00Z",
+      "state": "timed_out",
+      "ended_at": "2026-12-01T12:00:00Z",
+      "waiter_wake": "owed",
+      "owner_wake": "not_owed"
+    }
+  ],
+  "truncated": false
+}
+```
+
+A row holds the wait's own facts and nothing else: no waiter, no owner and no
+text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
+is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+`not_owed`, `owed`, `delivered`, `undeliverable` or `owner_not_found`.
+These three vocabularies, and `until`, may grow: a client keeps a word it
+does not know and does not fail the read for it.
+`truncated` is `true` when there are more waits than the limit, or more waits
+in the namespace than one read looks at (2000 in each of its two lists).
+
+A `wait_id` that names no wait is `INVALID_PARAMS`. So, in the same words, is
+a `wait_id` asked for together with a `waiter` that is not the wait's own.
+
+The read is on this method, on the tool `workgraph_wait_status` and on the
+CLI. It has no REST route.
 
 ## Live channel methods
 
@@ -4443,6 +4744,19 @@ Merge-patch the config (RFC 7396). Returns the same
 `max_tokens_per_turn`, leaving `agent.model` unchanged, so its result omits
 `live_propagation`.
 
+A patch is a JSON object, sent as the params or as their `patch` member, and
+params with a top-level `patch` member are read as the wrapped form only. A
+patch that is not a JSON object (it would replace the whole document), an
+`expected_generation` that is not a generation, a patch that names a top-level
+member the config does not hold, and params that name a member twice in one
+object are refused with `-32602`, and nothing is written; the message names
+the member, or is the type error of a patch that is no JSON object. A `null`
+for a member the config does not hold is still applied: it removes a stale key
+from the document. A stale key named `patch` is removed by the wrapped form
+(`{"patch": {"patch": null}}`): direct params `{"patch": null}` have a
+top-level `patch` member, so they are read as the wrapped form and refused.
+Only the top level of a patch is checked for such members.
+
 <CodeGroup>
 ```json Request
 {
@@ -4473,7 +4787,7 @@ Merge-patch the config (RFC 7396). Returns the same
 </CodeGroup>
 
 <Note>
-`config/set` also accepts a direct config object as params for compatibility. In that mode, no CAS check is applied.
+`config/set` also accepts a direct config object as params for compatibility. In that mode, no CAS check is applied. A config is a JSON object, as the params and as the `config` member of the wrapped form, and params with a top-level `config` member are read as the wrapped form only. Params that do not type (a member of the wrong type, an `expected_generation` that is not a generation, a JSON array) or whose config holds a top-level member that the config does not hold are refused with `-32602`, and nothing is written; the message names the member, or is the type error of params that are no JSON object. Params that name a member twice in one object are refused the same way (`duplicate field ...`). Only the top level is checked for such members: a misspelled key inside a section is skipped and written as its default. The wrapped form's other top-level members are ignored, so a `config/get` result sent back is written with no CAS check: the check is asked for by `expected_generation`, not by the `generation` member a read answers. One limit stands: a section given as a JSON array inside an otherwise valid config (`{"retry": []}`) is still read by position by the config type, an empty one as the section's defaults.
 </Note>
 
 ### Refused config writes
@@ -4911,8 +5225,39 @@ with `-32602` (invalid params) and this `error.data`:
 route accepts, or the source cannot be read now. A conflict also names
 `conflicting_param`, and
 `conflicting_level` when the conflicting setting is itself a level.
-`retryable` is `true` only for `supported_levels_unavailable` (the account's
-model list is not loaded): the same request can succeed later with no change.
+`retryable` can be `true` only for `supported_levels_unavailable` (the
+account's model list is not loaded). The optional `cause` narrows that
+answer: `new_sign_in_required` makes it `false`; `token_exchange_unavailable`
+identifies a held transient exchange outage; `token_exchange_refused`
+identifies an exchange the provider refused while naming neither a rate
+limit nor an action on the account. A provider reports the sign-in
+cause only for device sign-in mode, not for an operator-token source, and
+reports no cause for a missing lease. Unknown cause strings are preserved.
+For a device sign-in the built-in Copilot backend reports all three:
+`new_sign_in_required` when the lease requires a new sign-in (`retryable`
+`false`); and, while the account's last token exchange left it no token to
+serve, `token_exchange_unavailable` for an outage (a network failure or
+timeout, HTTP 408, 429 or 5xx, or a 403 GitHub marks as a rate limit), with
+`not_before` when the exchange sent `Retry-After`, or
+`token_exchange_refused` for a 403 that names no rate limit and no account
+action. Both keep `retryable` `true`. A refused exchange does not say
+whether a retry passes: its message says to try again and, if it is refused
+again, to sign in again or check the account's access. Every other refusal
+arrives without a cause or a time, and `retryable` keeps the released
+reason-based answer.
+
+An absent cause means **cause unknown**, not that sign-in is required or
+that sign-in is usable. Absent or unknown causes retain the released
+reason-based retryability. Compaction's level check does not call the
+diagnostic hook, and a level refused there is not delivered as this error:
+that compaction fails (`compaction_failed`, with a class and a message) and
+the run goes on. The optional `not_before` is an absolute RFC3339 eligibility
+time held by the account, written in UTC, not a retry interval or a recovery
+promise. An absent `not_before` means no time was reported, not that no
+deadline applies. A value that is not an RFC3339 timestamp is outside this
+shape: the server writes none, and neither the typed reader nor an SDK
+parser reads a refusal that carries one.
+
 Meerkat does not retry a refused level for the caller.
 
 For an automated caller, retry the unchanged request later only if `error.data`
@@ -4930,7 +5275,8 @@ Do not infer the decision
 from the message or from `supported`: both unreadable and unstated levels
 give `null`, while an empty list means the model or route accepts no level.
 
-The answer is the same wherever the level is refused, with two exceptions:
+This error code and data shape are used wherever the level is refused, with
+two exceptions:
 a schedule's `create` spec and its prompt action refuse the key itself, with
 the schedule's invalid-params answer and no typed refusal data (see
 [Scheduling](/guides/scheduling#session-targets)). Second, through the MCP
@@ -4968,6 +5314,68 @@ level then, whatever the session holds (a repeat, and a clear on a session
 that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
+
+An account that needs a new sign-in is answered in one of two typed forms,
+and both tell the caller to sign in again. A turn at a level the live
+session already holds is refused with this error and
+`cause: "new_sign_in_required"`: the session's client exists, and its
+account has no model list to read. A request that makes Meerkat build a
+client first (a `turn/start` whose overrides change the session's model,
+provider, auth binding or level; any turn of a stored session that is not
+live; the first turn of a deferred `session/create`) fails at that build,
+before a level is judged, and answers the provider-auth failure a session
+build answers: `error.data` holds `cause: "provider_auth"`,
+`kind: "user_reauth_required"`, the `provider`, and `realm_id` and
+`binding_id` when the session names a binding. That answer carries no
+`reasoning_effort_refusal`. In the first two cases the turn is answered
+before its input is stored. A deferred create's first turn is answered after
+its input was stored, with the same `error.data`. That typed answer is the
+live request's, and only for the input's first attempt: the request that
+admitted the input is answered typed when that attempt fails for provider
+authentication. A request that waits on an input another request admitted,
+and a first attempt that was suspended and fails for it when it resumes,
+are answered with the turn failure and the failure's sentence. The turn
+error stored for the input holds the failure's
+sentence in `detail` and no typed data, so a later read of that input's
+terminal receipt (after a restart, for example) shows the sentence and not
+the typed failure. Every
+other provider-auth kind (for example `interactive_login_required`) is
+answered in the same form.
+
+A `source_unavailable` failure can carry one more member, `detail`. The
+built-in Copilot backend sets `detail: "token_exchange_refused"` when the
+build failed while GitHub refused the account's token exchange with a 403
+that names neither a rate limit nor an account action. The kind is
+unchanged, because that answer does not say whether a retry passes; the
+message then ends with what to do: try again, and if it is refused again,
+sign in again or check the account's access. `detail` is optional and an
+open string, never the provider's own words: treat a name you do not know
+as absent. A build that does not know a detail's name shows no detail for
+it and reads the failure by its kind, as before.
+
+On a stored session that is not live, a refusal that may pass by itself
+(`retryable: true`) is left to the build at the turn's start, which reads
+the account again. A refusal with `retryable: false` is answered before the
+turn's input is stored.
+
+After the sign-in is renewed, send the same request again: the same session
+takes it unchanged. A running host takes the new sign-in whether it was made
+through the host (`auth/login/start` and the methods beside it) or in
+another process while the host runs (`rkat auth login copilot` in a
+terminal): the stored sign-in is read where the level is judged, and a
+sign-in published after the refused one is taken, once. If the provider
+refuses that sign-in too, the same stored sign-in is not taken again; a
+still later one is. A refused level prepares no provider request, so the
+retried request itself brings the account up to date. Before a level is
+refused because the account's model list is not loaded, the client reads the
+stored sign-in, exchanges it when it changed since the account's token was
+minted, and loads the model list; then the level is judged again, and only
+that judgment's refusal is answered. This happens once wherever the level is
+judged before a request: at the start of a run, when a session is built and
+when a turn changes the level; not between two requests of a run. It can
+send a token exchange and a model-list request, never an inference request. A sign-in that still
+requires a new one is not exchanged again: the refusal is answered with
+nothing sent.
 
 A level is judged again when its turn starts. From 0.9.16 a `turn/start`
 refused there, after its input was stored, ends alone while the session is

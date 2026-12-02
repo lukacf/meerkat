@@ -39,7 +39,8 @@ pub const COMMS_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Tool names of the builtin utilities on every target: `datetime`, the
-/// native-only `apply_patch` and `view_image`, and the blob file tools.
+/// native-only `apply_patch` and `view_image`, the blob file tools, and
+/// `no_action`, which ends the agent's turn with a typed declaration.
 pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "datetime",
     "apply_patch",
@@ -47,6 +48,7 @@ pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "blob_save_file",
     "blob_load_file",
     "blob_inspect",
+    "no_action",
 ];
 
 /// Tool names of the skills family, available whatever the compiled
@@ -253,6 +255,22 @@ pub trait BuiltinTool: Send + Sync {
     /// - `AsyncOpRef::detached(id)` — runs independently, does not block
     fn async_ops_for_output(&self, _output: &ToolOutput) -> Vec<AsyncOpRef> {
         Vec::new()
+    }
+
+    /// The declaration that the agent takes no action, when this call's
+    /// output states one.
+    ///
+    /// Default is none: only the declaring tool states a declaration. Its
+    /// registration owner (the composite dispatcher) attaches it to the
+    /// dispatch's outcome
+    /// ([`meerkat_core::ToolDispatchOutcome::with_no_action_declaration`]),
+    /// and the turn's owner records it or answers the call with a typed
+    /// refusal.
+    fn no_action_declaration_for_output(
+        &self,
+        _output: &ToolOutput,
+    ) -> Option<meerkat_core::KnownNoActionReason> {
+        None
     }
 }
 

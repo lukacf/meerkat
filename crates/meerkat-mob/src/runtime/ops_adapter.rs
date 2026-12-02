@@ -88,6 +88,51 @@ pub(crate) struct MobOpsAdapter {
     member_bindings: Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
 }
 
+#[cfg(feature = "runtime-adapter")]
+impl MobOpsAdapter {
+    /// For the idle scan: the session whose registry owns each bound
+    /// member's operation, with that operation's source, for every binding
+    /// this adapter holds (one whose spawn receipt is not published yet
+    /// included: a binding restored for a resume is one, and its member is
+    /// seated).
+    ///
+    /// Taken by a TRY of the bindings' lock, never by a wait: some holders
+    /// of that lock call the operations registry under it, and a registry
+    /// call can wait behind a store write. `None` when the lock is held:
+    /// the caller cannot match its members now. A poisoned lock is read
+    /// through (the bindings are plain data), as the registry's own
+    /// diagnostic read does.
+    pub(crate) fn try_member_operation_owners(&self) -> Option<Vec<(SessionId, OperationSource)>> {
+        let bindings = match self.member_bindings.try_lock() {
+            Ok(bindings) => bindings,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(
+            bindings
+                .values()
+                .map(|binding| {
+                    (
+                        binding.owner_bridge_session_id.clone(),
+                        binding.operation_source.clone(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Test-only: hold the bindings' lock while `held` runs, as a holder
+    /// that calls the operations registry under it does.
+    #[cfg(test)]
+    pub(crate) fn hold_bindings_for_test(&self, held: impl FnOnce()) {
+        let _bindings = self
+            .member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held();
+    }
+}
+
 /// Outcome of re-establishing a committed session member's generated
 /// operation binding after an explicit same-handle resume commit.
 #[cfg(feature = "runtime-adapter")]

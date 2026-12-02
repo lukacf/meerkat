@@ -18,6 +18,7 @@ mod live;
 mod mcp_live;
 mod mob;
 mod models;
+mod no_action;
 mod operator_instruction;
 mod params;
 mod portable_spec;
@@ -70,6 +71,7 @@ pub use config::{
     ConfigPatchParams, ConfigSetParams, WireConfigWriteRefusal, WireLiveChannelCloseFailure,
     WireLiveChannelRefreshFailure, WireLiveCloseFailure, WireLiveConfigPropagationReport,
     WireLiveHotSwapSkip, WireLiveHotSwapSkipReason, WireLiveRefreshFailure, WireLiveSwapFailure,
+    check_config_member_names, check_config_patch, read_config_patch_body, require_config_object,
 };
 pub use connection::{
     AuthLogoutParams, AuthStatusParams, BindingIdParams, ConnectorLoginCancelParams,
@@ -104,6 +106,7 @@ pub use decision::{
     WireDecisionTier, WirePresentationAudience, WirePresentationLink, WirePresentationRecord,
     WireUnreadableDecision,
 };
+pub use no_action::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
 pub use operator_instruction::{
     InstructionSetErrorData, MobInstructionStatusParams, MobInstructionStatusResult,
     MobInstructionWriteResult, MobRevokeInstructionParams, MobSetInstructionParams,
@@ -208,7 +211,7 @@ pub use mob::{
     MobIngressInteractionParams, MobIngressInteractionResult, MobLifecycleParams,
     MobLifecycleResult, MobLimitsSpecInput, MobListMembersMatchingParams,
     MobListMembersMatchingResult, MobListResult, MobMemberFilterWire, MobMemberHistoryParams,
-    MobMemberHistoryResult, MobMemberListEntryWire, MobMemberLiveChannelParams,
+    MobMemberHistoryResult, MobMemberJobParams, MobMemberListEntryWire, MobMemberLiveChannelParams,
     MobMemberLiveControlParams, MobMemberLiveOpenParams, MobMemberLiveStatusParams,
     MobMemberParams, MobMemberSendParams, MobMemberSendResult, MobMemberSpecWire,
     MobMemberStatusResult, MobMemberToolDeclarationParams, MobMemberToolDeclarationResult,
@@ -255,14 +258,14 @@ pub use mob::{
     WireMobQuarantineClass, WireMobReconcileStage, WireMobRespawnOutcome,
     WireMobRestoreRetryOutcome, WireMobResumeOverrideField, WireMobRun, WireMobRunAccounting,
     WireMobRunMemberAccounting, WireMobRunResultEnvelope, WireMobRunStatus,
-    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingCounts,
-    WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause, WireMobWireAction,
-    WirePeerConnectivity, WirePeerConnectivitySnapshot, WireProjectionProvenance,
-    WireQuarantinedMob, WireReachability, WireRenderClass, WireRenderMetadata, WireRenderSalience,
-    WireRouteInstallObligation, WireRuntimeBinding, WireScopeDeniedDetail, WireToolAccessPolicy,
-    WireToolFilter, WireTrustedPeerIdentity, WireTrustedPeerSpec, WireUnreachablePeer,
-    WireWorkExecutionLifecyclePhase, WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef,
-    WireWorkOrigin,
+    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingComposed,
+    WireMobStandingCounts, WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause,
+    WireMobWireAction, WirePeerConnectivity, WirePeerConnectivitySnapshot,
+    WireProjectionProvenance, WireQuarantinedMob, WireReachability, WireRenderClass,
+    WireRenderMetadata, WireRenderSalience, WireRouteInstallObligation, WireRuntimeBinding,
+    WireScopeDeniedDetail, WireToolAccessPolicy, WireToolFilter, WireTrustedPeerIdentity,
+    WireTrustedPeerSpec, WireUnreachablePeer, WireWorkExecutionLifecyclePhase,
+    WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef, WireWorkOrigin,
 };
 pub use mob::{
     MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,

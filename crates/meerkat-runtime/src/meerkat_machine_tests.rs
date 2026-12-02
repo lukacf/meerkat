@@ -23171,6 +23171,7 @@ async fn exact_hard_interrupt_reaches_retiring_draining_run_only() {
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&session_id),
             },
@@ -28496,6 +28497,7 @@ async fn exact_run_boundary_cancel_remains_admitted_after_unregister_drain_begin
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&race.session_id),
             },
@@ -56315,6 +56317,14 @@ fn summarize_runtime_parity_command_result(result: &MeerkatMachineCommandResult)
                 handle.is_some()
             )
         }
+        MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed) => {
+            format!(
+                "accept_admitted_then_failed:{:?}:handle={}:error={}",
+                failed.outcome,
+                failed.completion.is_some(),
+                failed.error
+            )
+        }
         MeerkatMachineCommandResult::Unit => "unit".to_string(),
         MeerkatMachineCommandResult::Bool(value) => format!("bool:{value}"),
         MeerkatMachineCommandResult::Spawned(value) => format!("spawned:{value}"),
@@ -56421,6 +56431,9 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
         }
         RuntimeDriverError::ReasoningEffortRefused(refusal) => {
             format!("reasoning_effort_refused:{:?}", refusal.reason)
+        }
+        RuntimeDriverError::ProviderAuthFailed(failure) => {
+            format!("provider_auth_failed:{}", failure.failure.kind.as_str())
         }
         RuntimeDriverError::InputIdempotencyConflict { existing_id } => {
             format!("input_idempotency_conflict:{existing_id}")

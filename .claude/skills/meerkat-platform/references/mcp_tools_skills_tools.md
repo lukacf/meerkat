@@ -28,7 +28,7 @@ Rust-embedder-only APIs. MCP servers and the deferred tool catalog are in
 
 | Family | Tools | Enabled by |
 |---|---|---|
-| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
+| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `no_action`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
 | Shell | `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel`, `monitor_start` (where the session has a durable job store; a mob profile keeps it off with `deny = ["monitor_start"]`) | CLI `--tools workspace` or `full`; `enable_shell`; `tools.shell_enabled` |
 | Image generation | `generate_image` | Visible when the runtime wires it (default CLI, RPC, REST) |
 | Web search | Provider-native search, or the `web_search` fallback | Native is on where the model supports it, unless `--no-web-search` or a restricting tool policy turns it off; fallback only with `enable_web_search: true` |
@@ -287,8 +287,29 @@ and confinement still applies to a call it opens.
 `workgraph_snapshot`, `workgraph_events`, `workgraph_claim`,
 `workgraph_release`, `workgraph_update`, `workgraph_block`, `workgraph_close`,
 `workgraph_link`, `workgraph_add_evidence`; `workgraph_policy_escalate` and
-`workgraph_attention_reassign` only with a runtime-bound attention authority.
+`workgraph_attention_reassign` only with a runtime-bound attention authority;
+`workgraph_wait` only while a schedule host serves the waits of the WorkGraph
+store behind the tools; `workgraph_wait_status` wherever that store keeps waits
+a host can serve, with or without a timer.
 
+- `workgraph_wait {id, until: "closed", deadline_at}` records that the caller
+  wants to be told when the item closes, or when `deadline_at` passes first. It
+  answers at once with a receipt and never blocks the turn. The waiter is the
+  caller (the calling session or mob member), never an argument. When the item
+  closes first the waiter is woken once; when the deadline passes first the
+  waiter is woken once and, if an owner holds the item then, that owner too.
+  Where no host serves the store's waits the tool is absent from the list.
+- `workgraph_wait_status` reads how the caller's own waits and their wakes
+  stand: for each wait its item, what it waits for, its deadline, whether it is
+  waiting, satisfied or timed out, and for each of its two wakes (the waiter's,
+  and after a timeout the item owner's) whether it is not owed, owed,
+  delivered, undeliverable or owner-not-found. With no arguments it lists the
+  waits that still wait and the waits that owe a wake, newest first; a wait
+  that ended and owes nothing is read by its `wait_id`. Arguments: `wait_id`,
+  `id` (the item), `owed_only`, `limit`. It reads only the calling session's
+  waits (a mob member's: its own), takes no waiter, and another caller's wait
+  reads exactly as a wait that does not exist. It opens nothing and fires
+  nothing.
 - `finish_by` is an optional item time beside the existing `due_at`. `due_at` is
   "Available from": before it an item is not ready and takes no claim. `finish_by`
   is "Finish by", the target time; nothing is held back when it passes. An update

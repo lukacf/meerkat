@@ -897,8 +897,13 @@ impl AppState {
         // confinement mode. Without --context-root the tools are rooted in
         // the instance root and the factory reads its hooks and skills from
         // that root, so its convention sources are the ones declared.
+        // The host's limits on its sessions' shell processes, read once
+        // from the four operational variables. A variable that is set to
+        // something the host cannot take refuses the start.
+        let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
         factory = factory
             .with_host_confinement(&host_confinement)
+            .with_shell_limits(shell_limits)
             .with_protected_host_inputs(
                 &host_inputs,
                 &meerkat::HostConfinement::realm_documents(&realm_paths.root),
@@ -916,6 +921,8 @@ impl AppState {
 
         // The embedding host's finishing touches (its MCP attempt guards).
         let factory = customize(factory);
+        // The limits in force, as the factory holds them.
+        tracing::info!("{}", factory.shell_limits());
         let skill_runtime = factory.build_skill_runtime(&config).await?;
         let provider_registry = factory.provider_runtime_registry();
         // Each session's live router launches inside the factory's own
@@ -1329,7 +1336,14 @@ fn runtime_driver_error_from_session_error(
         SessionError::HostingUnavailable { id } => {
             meerkat_runtime::RuntimeDriverError::HostingUnavailable { session_id: id }
         }
-        other => meerkat_runtime::RuntimeDriverError::Internal(other.to_string()),
+        other => match other.detailed_provider_auth_failure_data() {
+            // A rebuild that provider authentication prevented keeps its
+            // typed failure, and its detail, through the attach path.
+            Some(failure) => {
+                meerkat_runtime::RuntimeDriverError::ProviderAuthFailed(Box::new(failure))
+            }
+            None => meerkat_runtime::RuntimeDriverError::Internal(other.to_string()),
+        },
     }
 }
 
@@ -1364,6 +1378,20 @@ fn runtime_executor_attach_error_to_api(error: meerkat_runtime::RuntimeDriverErr
     {
         return typed;
     }
+    // A rebuild that provider authentication prevented keeps the answer it
+    // had and carries the typed failure as details: HTTP 500
+    // `INTERNAL_ERROR`, and the text it was released with, which printed the
+    // session error as an internal runtime error (the form the attach path
+    // gave it before the failure crossed that path typed).
+    if let Some(auth) = error.provider_auth_session_error() {
+        let released_text = format!(
+            "failed to attach REST runtime executor: {}",
+            meerkat_runtime::RuntimeDriverError::Internal(auth.to_string())
+        );
+        if let Some(typed) = provider_auth_api_error(&auth, "INTERNAL_ERROR", released_text) {
+            return typed;
+        }
+    }
     ApiError::Internal(format!("failed to attach REST runtime executor: {error}"))
 }
 
@@ -1383,6 +1411,11 @@ fn runtime_driver_error_to_session_error(
     // typed refusal a refused build has.
     if let Some(refused) = error.reasoning_effort_refused_session_error() {
         return refused;
+    }
+    // One whose client build provider authentication prevented keeps the
+    // typed failure a session build has.
+    if let Some(auth) = error.provider_auth_session_error() {
+        return auth;
     }
     SessionError::Agent(meerkat_core::AgentError::InternalError(error.to_string()))
 }
@@ -2892,6 +2925,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         .route("/sessions/{id}/runs/{run_id}/stop", post(stop_session_run))
         .route("/sessions/{id}/status", get(get_runtime_status))
+        .route(
+            "/sessions/{id}/no_action_record",
+            get(get_session_no_action_record),
+        )
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
@@ -6038,6 +6075,12 @@ fn create_session_error_to_api(err: SessionError) -> ApiError {
         return refused;
     }
     let message = err.to_string();
+    // A build that provider authentication prevented keeps the answer it
+    // had (HTTP 500 `AGENT_ERROR` and the error's text) and carries the
+    // typed failure as details.
+    if let Some(auth) = provider_auth_api_error(&err, "AGENT_ERROR", message.clone()) {
+        return auth;
+    }
     match err.primary_error() {
         SessionError::NotFound { .. } => ApiError::NotFound(message),
         SessionError::Busy { .. } => ApiError::BadRequest(message),
@@ -6600,6 +6643,20 @@ fn schedule_request_rejection(rejection: axum::extract::rejection::JsonRejection
     rejection.into_response()
 }
 
+/// Refuse a target on a host runnable the host reserved for itself (the
+/// wait runnable of a host that serves WorkGraph waits). The typed routes
+/// are a caller's doors, as the schedule tools are: the service's own
+/// create and update are the host's writes and ask nothing.
+fn refuse_reserved_host_runnable(
+    state: &AppState,
+    target: &meerkat::TargetBinding,
+) -> Result<(), ApiError> {
+    state
+        .schedule_service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))
+}
+
 async fn create_schedule(
     State(state): State<AppState>,
     ScheduleRequestJson(request): ScheduleRequestJson<meerkat::CreateScheduleRequest>,
@@ -6608,6 +6665,7 @@ async fn create_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    refuse_reserved_host_runnable(&state, &request.target)?;
     state
         .schedule_service
         .create(request)
@@ -6707,10 +6765,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::WorkGoalView>, ApiError> {
+) -> Result<Json<meerkat::GoalAttentionStatus>, ApiError> {
     state
         .workgraph_service
-        .goal_status_view(request)
+        .goal_attention_status(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6735,6 +6793,11 @@ async fn list_schedules(
         .schedule_service
         .list()
         .await
+        .map(|mut schedules| {
+            // The host's own schedules are never a caller's to list.
+            schedules.retain(|schedule| !state.schedule_service.is_host_owned(schedule));
+            schedules
+        })
         .map(meerkat_contracts::wire::ScheduleListResult::from_domain)
         .map(Json)
         .map_err(schedule_error_to_api)
@@ -6745,9 +6808,11 @@ async fn get_schedule(
     Path(id): Path<String>,
 ) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule reads as an id that names
+    // nothing.
     state
         .schedule_service
-        .get(&schedule_id)
+        .get_at_callers_door(&schedule_id)
         .await
         .map(meerkat_contracts::wire::Schedule::from)
         .map(Json)
@@ -6764,9 +6829,12 @@ async fn update_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    if let Some(target) = &request.target {
+        refuse_reserved_host_runnable(&state, target)?;
+    }
     state
         .schedule_service
-        .update(&schedule_id, request)
+        .update_at_callers_door(&schedule_id, request)
         .await
         .map(meerkat_contracts::wire::Schedule::from)
         .map(Json)
@@ -6780,6 +6848,13 @@ async fn pause_schedule(
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
+        .await
+        .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
         .await
         .map_err(schedule_error_to_api)?;
     state
@@ -6800,6 +6875,13 @@ async fn resume_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
+        .await
+        .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .resume(&schedule_id)
@@ -6814,6 +6896,13 @@ async fn delete_schedule(
     Path(id): Path<String>,
 ) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
+        .await
+        .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .delete(&schedule_id)
@@ -6828,6 +6917,14 @@ async fn list_schedule_occurrences(
     Path(id): Path<String>,
 ) -> Result<Json<ScheduleOccurrencesResponse>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // Of the host's own schedule a caller reads what it reads of an id that
+    // names nothing: no occurrence.
+    if !state.schedule_service.host_owned_runnables().is_empty()
+        && let Ok(schedule) = state.schedule_service.get(&schedule_id).await
+        && state.schedule_service.is_host_owned(&schedule)
+    {
+        return Ok(Json(ScheduleOccurrencesResponse::from_domain(Vec::new())));
+    }
     state
         .schedule_service
         .list_occurrences(&schedule_id)
@@ -6926,6 +7023,45 @@ async fn get_session_history(
     let mut wire: meerkat_contracts::WireSessionHistory = history.into();
     wire.session_ref = Some(format_session_ref(&state.realm, &session_id));
     Ok(Json(wire))
+}
+
+/// Query of `GET /sessions/{id}/no_action_record`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct NoActionRecordQuery {
+    /// The run the caller asks about: the record is answered only if it is
+    /// that run's.
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Get the session's no-action record: the id and the reason of a run that
+/// ended by declaring no action. `record` is `null` when nothing is on
+/// record; with `run_id`, only that run's record is answered.
+async fn get_session_no_action_record(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<NoActionRecordQuery>,
+) -> Result<Json<meerkat_contracts::SessionNoActionRecordResult>, ApiError> {
+    let session_id = resolve_session_id_for_state(&id, &state)?;
+    let asked_run = query
+        .run_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(format!("run_id is not a run id: {error}")))?
+        .map(meerkat_core::lifecycle::RunId);
+    let record = state
+        .session_service
+        .read_no_action_record(&session_id)
+        .await
+        .map_err(|e| match e {
+            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+            _ => ApiError::Internal(format!("{e}")),
+        })?;
+
+    Ok(Json(
+        meerkat_contracts::SessionNoActionRecordResult::from_record_for(record, asked_run.as_ref()),
+    ))
 }
 
 /// Interrupt an in-flight turn on a session.
@@ -7758,9 +7894,14 @@ async fn continue_session_inner(
             Ok(v) => v,
             Err(e) => {
                 // A level the rebuilt session's route refuses is the
-                // caller's request, answered as the create answers it.
+                // caller's request, answered as the create answers it. A
+                // rebuild that provider authentication prevented keeps the
+                // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
+                // typed failure as details.
                 let rebuild_error = reasoning_effort_refused_api_error(&e).unwrap_or_else(|| {
-                    ApiError::Internal(format!("Failed to rebuild session: {e}"))
+                    let message = format!("Failed to rebuild session: {e}");
+                    provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
+                        .unwrap_or(ApiError::Internal(message))
                 });
                 let error = unregister_rest_runtime_after_api_error_locked(
                     state,
@@ -9436,6 +9577,24 @@ fn reasoning_effort_refused_api_error(error: &SessionError) -> Option<ApiError> 
     })
 }
 
+/// `ApiError::InternalWithData` for a build, or the client build of a
+/// reconfiguration, that provider authentication prevented (a sign-in that
+/// requires a new sign-in, for one): HTTP 500 under `code`, with `message`,
+/// and the error's typed data as details, `{"cause": "provider_auth",
+/// "kind": <auth kind>, "provider": ...}` with `realm_id` and `binding_id`
+/// when the session names a binding, as JSON-RPC answers it. The status,
+/// the code and the message are the caller's, the ones its path answered
+/// this failure with as text only; a client reads what to do from the
+/// details and never from the text. `None` for any other error.
+fn provider_auth_api_error(error: &SessionError, code: &str, message: String) -> Option<ApiError> {
+    error.provider_auth_failure_data()?;
+    Some(ApiError::InternalWithData {
+        message,
+        code: code.to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
+    })
+}
+
 /// The answer of a turn that failed for a refused `reasoning_effort` level
 /// (its typed reason is the refusal): exactly the answer of a refused build
 /// ([`reasoning_effort_refused_api_error`]), so a caller sees one shape
@@ -9707,6 +9866,9 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod config_patch_body_tests;
+    mod config_set_body_tests;
+    mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
     use futures::stream;
@@ -14919,6 +15081,98 @@ auth_profile = "openai_key"
             .await
             .expect("schedule/call should start the host and service due work");
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
+    }
+
+    /// `POST /schedule/call` answers a write as released: a call that names
+    /// no `answer` gets the whole schedule, equal to the public wire
+    /// schedule. Asked with `answer: "receipt"` it answers the short
+    /// receipt of the write, whose shared members hold the schedule's
+    /// values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let whole = |schedule_id: ScheduleId| {
+            let state = state.clone();
+            async move {
+                let stored = state
+                    .schedule_service
+                    .get(&schedule_id)
+                    .await
+                    .expect("stored schedule");
+                serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                    .expect("public wire schedule")
+            }
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let Json(created) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_create".into(),
+                arguments: args,
+            }),
+        )
+        .await
+        .expect("schedule tool create should succeed");
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let Json(paused) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_pause".into(),
+                arguments: json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+            }),
+        )
+        .await
+        .expect("schedule tool pause should succeed");
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, POST /schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
     }
 
     /// `GET /schedules` is a host contract, not the model's tool reply: it
@@ -21692,7 +21946,9 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
     /// A provider sign-in that needs to be renewed (`user_reauth_required`,
     /// what a Copilot mint returns when its model listing refused the token
     /// twice) has two answers. A build that meets it answers HTTP 500
-    /// `AGENT_ERROR` with the typed session error's message and no details.
+    /// `AGENT_ERROR` with the typed session error's message, and the typed
+    /// failure as details (`cause: "provider_auth"`, the auth kind, the
+    /// provider, the realm and the binding), as JSON-RPC answers it.
     /// A running session's turn that meets it answers HTTP 500: a failed
     /// turn, `TURN_ABANDONED` with the typed turn error, not retryable. The
     /// `Abandoned` outcome carries the same typed error and this surface
@@ -21723,6 +21979,14 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                 "error": "provider authentication failed: provider=openai \
                           kind=user_reauth_required binding=global/copilot_openai",
                 "code": "AGENT_ERROR",
+                "details": {
+                    "cause": "provider_auth",
+                    "kind": "user_reauth_required",
+                    "provider": "openai",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                },
             })
         );
 
@@ -21991,6 +22255,180 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                     "the reader takes the refusal with the session members beside it"
                 );
             }
+        }
+    }
+
+    /// [`MockLlmClient`] on an account route whose model list is not loaded,
+    /// which reports a cause and a fixed time when it is asked about it. It
+    /// counts how often it is asked and how many requests it serves.
+    struct CauseReportingMockLlmClient {
+        cause: Option<&'static str>,
+        asks: AtomicUsize,
+        requests: AtomicUsize,
+    }
+
+    impl CauseReportingMockLlmClient {
+        const NOT_BEFORE: &'static str = "2020-01-02T03:04:05Z";
+    }
+
+    #[async_trait]
+    impl LlmClient for CauseReportingMockLlmClient {
+        fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
+            Some(meerkat_core::ReasoningRouteObservation {
+                backend: meerkat_core::ReasoningBackend::Anthropic(
+                    meerkat_core::provider_matrix::AnthropicBackendKind::Copilot,
+                ),
+                api: meerkat_core::ModelApi::Messages,
+                account: meerkat_core::AccountLevelStatement::ListUnavailable,
+                operator_levels: None,
+            })
+        }
+
+        fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+            self.asks.fetch_add(1, AtomicOrdering::SeqCst);
+            let mut held = meerkat_core::ReasoningEffortUnavailable::default();
+            held.cause = self
+                .cause
+                .map(meerkat_core::ReasoningEffortCause::from_name);
+            held.not_before = Self::NOT_BEFORE.parse().ok();
+            held
+        }
+
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
+            static MOCK: MockLlmClient = MockLlmClient;
+            self.requests.fetch_add(1, AtomicOrdering::SeqCst);
+            MOCK.stream(request)
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A `POST /sessions` whose level is refused because the account's model
+    /// list is not loaded answers HTTP 400 with what the client reports when
+    /// it is asked: `retryable` is `false` when the client reports that a new
+    /// sign-in is required, and `true` for an exchange outage and for no
+    /// cause. The client is asked once, serves no request, and no session is
+    /// created: the error names none and the store holds none.
+    #[tokio::test]
+    async fn a_create_refused_with_a_cause_answers_http_400_with_its_own_retryable() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        for (cause, retryable) in [
+            (
+                Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED),
+                false,
+            ),
+            (
+                Some(meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE),
+                true,
+            ),
+            (None, true),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let mut state = AppState::load_from(temp.path().to_path_buf())
+                .await
+                .unwrap();
+            let client = Arc::new(CauseReportingMockLlmClient {
+                cause,
+                asks: AtomicUsize::new(0),
+                requests: AtomicUsize::new(0),
+            });
+            state.llm_client_override = Some(client.clone());
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                router(state.clone()).oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"prompt": "Reply briefly.", "reasoning_effort": "high"})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("the refused create route timed out")
+            .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                payload["code"], "INVALID_PARAMS",
+                "cause {cause:?}: {payload}"
+            );
+            let details = &payload["details"];
+            let refusal = &details["reasoning_effort_refusal"];
+            assert_eq!(
+                (details["kind"].as_str(), refusal["reason"].as_str()),
+                (
+                    Some("reasoning_effort_refused"),
+                    Some("supported_levels_unavailable")
+                ),
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                details["retryable"], retryable,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                refusal.get("cause").and_then(Value::as_str),
+                cause,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                refusal["not_before"],
+                CauseReportingMockLlmClient::NOT_BEFORE,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                (details.get("session_id"), details.get("session_created")),
+                (None, None),
+                "cause {cause:?}: no session was created: {payload}"
+            );
+            // The witness: the cause is the answer of the request's client,
+            // asked once for this refusal, and no request was sent.
+            assert_eq!(
+                client.asks.load(AtomicOrdering::SeqCst),
+                1,
+                "cause {cause:?}"
+            );
+            assert_eq!(client.requests.load(AtomicOrdering::SeqCst), 0);
+            // No session was created: the store holds none.
+            let stored = state
+                .session_service
+                .list(meerkat_core::service::SessionQuery::default())
+                .await
+                .expect("list the sessions the service holds");
+            assert!(
+                stored.is_empty(),
+                "cause {cause:?}: a create refused for its level leaves no session: {} left",
+                stored.len()
+            );
         }
     }
 

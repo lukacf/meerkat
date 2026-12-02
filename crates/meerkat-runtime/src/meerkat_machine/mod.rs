@@ -93,8 +93,178 @@ pub(crate) enum PeerIngressAcceptFinalization {
     Finalized {
         receipt: Arc<dyn std::any::Any + Send + Sync>,
         completion: Option<crate::completion::CompletionHandle>,
+        /// Whether an admission of the delivery stands: the machine
+        /// accepted it, or answered it as a duplicate of an input it holds.
+        /// False where the machine rejected the delivery.
+        admission_stands: bool,
+        /// The error the accept command returned after the delivery's input
+        /// stood admitted ([`AdmittedThenFailed`]). The claim is finalized
+        /// by the admission all the same: the receipt records what the
+        /// store holds, and the delivery is not offered again.
+        failed_after_admission: Option<RuntimeDriverError>,
+        /// What the machine holds for the end of the input the delivery is
+        /// a duplicate of ([`AcceptCommandEnd::Answered`]'s `stored_end`).
+        stored_end: Option<crate::completion::CompletionOutcome>,
     },
     MechanismError(RuntimeDriverError),
+}
+
+/// An input that stands admitted whose accept command then returned an
+/// error.
+///
+/// `outcome` is the admission's own answer: `Accepted`, or `Deduplicated`
+/// for a delivery of an input admitted before; never `Rejected`.
+/// `completion` is the waiter registered for the input before the error,
+/// where one was. An error at the read of the seed's terminality comes
+/// before any registration and none is made for it: whether the input can
+/// still end is exactly what was not read, and a waiter for an input that
+/// has already ended is answered only when the session's registry goes. A
+/// caller that holds a stream for the input's end therefore still reads a
+/// failure in that one case, never a guessed completion.
+#[derive(Debug)]
+pub(crate) struct AdmittedThenFailed {
+    pub(crate) outcome: AcceptOutcome,
+    pub(crate) completion: Option<crate::completion::CompletionHandle>,
+    pub(crate) error: RuntimeDriverError,
+    /// What the machine holds for the end of the input this delivery is a
+    /// duplicate of, as on [`AcceptCommandEnd::Answered`].
+    pub(crate) stored_end: Option<crate::completion::CompletionOutcome>,
+}
+
+/// How the accept command ended, for a caller inside this crate that can
+/// use the completion of an input whose command failed after it was
+/// admitted. The released accept functions read the error alone, as
+/// before: through [`Self::into_released`], or through the command door
+/// that turns the same end into its error.
+#[derive(Debug)]
+pub(crate) enum AcceptCommandEnd {
+    /// The admission answered and every step after it ran.
+    Answered {
+        outcome: AcceptOutcome,
+        completion: Option<crate::completion::CompletionHandle>,
+        /// The outcome the machine holds for the end of the input this
+        /// delivery is a duplicate of. A duplicate of an input that has
+        /// ended is answered no completion, since there is nothing left to
+        /// wait for; a caller that holds a stream for the input's end can
+        /// ask what that end was
+        /// ([`MeerkatMachine::read_stored_end_of_duplicate`]). `None`
+        /// until it is asked, and where the machine holds no outcome for
+        /// the input or the reader does not release it to this caller.
+        /// It is a value the machine's reader answered, not a completion:
+        /// no waiter is made for it and no released accept function
+        /// answers it.
+        stored_end: Option<crate::completion::CompletionOutcome>,
+    },
+    /// The input stands admitted and a later step of the command failed.
+    AdmittedThenFailed(AdmittedThenFailed),
+    /// Nothing is known to be admitted: the command was refused before its
+    /// admission write, the write answered a refusal, or the write's outcome
+    /// is not known (it passed the store's commit outcome deadline, or it
+    /// answered an error that may follow a committed write). No completion
+    /// is guessed for an outcome that is not known: the next admission under
+    /// the same key answers from what the store holds.
+    Failed(RuntimeDriverError),
+}
+
+impl AcceptCommandEnd {
+    /// The end of an accept command from the unflattened result of the
+    /// ingress dispatch. `caller` names the accept for the internal error
+    /// of a result that is no accept's.
+    pub(crate) fn from_command_result(
+        result: Result<MeerkatMachineCommandResult, RuntimeDriverError>,
+        caller: &str,
+    ) -> Self {
+        match result {
+            Ok(MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            }) => Self::Answered {
+                outcome,
+                completion: handle,
+                stored_end: None,
+            },
+            Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => {
+                Self::AdmittedThenFailed(failed)
+            }
+            Ok(other) => Self::Failed(RuntimeDriverError::Internal(format!(
+                "unexpected {caller} result: {other:?}"
+            ))),
+            Err(error) => Self::Failed(error),
+        }
+    }
+
+    /// What a released accept function answers: the admission's answer and
+    /// its completion, or the error. An input that was admitted before the
+    /// error answers the error alone, since the released signature carries
+    /// no completion beside one; a later admission under the same key
+    /// answers the duplicate.
+    pub(crate) fn into_released(
+        self,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        match self {
+            Self::Answered {
+                outcome,
+                completion,
+                stored_end: _,
+            } => Ok((outcome, completion)),
+            Self::AdmittedThenFailed(failed) => Err(failed.error),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// The input this delivery is a duplicate of, where the command
+    /// answered no completion for it.
+    pub(crate) fn duplicate_without_completion(&self) -> Option<&InputId> {
+        let (outcome, completion) = match self {
+            Self::Answered {
+                outcome,
+                completion,
+                ..
+            } => (outcome, completion),
+            Self::AdmittedThenFailed(failed) => (&failed.outcome, &failed.completion),
+            Self::Failed(_) => return None,
+        };
+        match outcome {
+            AcceptOutcome::Deduplicated { existing_id, .. } if completion.is_none() => {
+                Some(existing_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record what the machine holds for the end of the input this delivery
+    /// is a duplicate of.
+    pub(crate) fn set_stored_end(&mut self, stored: crate::completion::CompletionOutcome) {
+        match self {
+            Self::Answered { stored_end, .. } => *stored_end = Some(stored),
+            Self::AdmittedThenFailed(failed) => failed.stored_end = Some(stored),
+            Self::Failed(_) => {}
+        }
+    }
+}
+
+/// The steps of the accept command after its admission write at which a
+/// test can make the command fail once.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestAcceptFaultAfterAdmission {
+    /// The answer of the admission write: the write lands in the driver
+    /// and the command reads an error in its place, as it does for a commit
+    /// whose acknowledgement was lost. The command then cannot say whether
+    /// the input was admitted.
+    WriteAnswer,
+    /// The read of the admitted seed's terminality, before any completion
+    /// is registered.
+    SeedTerminality,
+    /// The machine's stage of the accept, after the completion is
+    /// registered.
+    Stage,
+    /// The projection of the staged transition's runtime effect facts.
+    EffectFacts,
+    /// The commit of the staged transition.
+    Commit,
 }
 
 #[allow(clippy::expect_used)]
@@ -1246,6 +1416,7 @@ pub use admitted_original::{
     DurableAdmittedOriginalRefusal,
 };
 mod queued_input_recall;
+mod quiescence_read;
 mod resumed_run;
 mod retained_resume;
 pub(crate) use retained_resume::SettledRefusedResumes;
@@ -1292,9 +1463,9 @@ pub use comms_drain::{
 };
 pub(crate) use comms_drain::{
     CommsDrainSlot, GeneratedSupervisorBinding, GeneratedSupervisorRotationReceipt,
-    GeneratedSupervisorRotationSubmit, OwedPeerEndAnswerPass, SupervisorAuthorizeAdmission,
-    SupervisorBindAdmission, SupervisorBridgeCommandAdmission, SupervisorRotationObservation,
-    SupervisorRotationSubmission, SupervisorRotationTaskSlot,
+    GeneratedSupervisorRotationSubmit, OwedAnswerSendInFlight, OwedPeerEndAnswerPass,
+    SupervisorAuthorizeAdmission, SupervisorBindAdmission, SupervisorBridgeCommandAdmission,
+    SupervisorRotationObservation, SupervisorRotationSubmission, SupervisorRotationTaskSlot,
 };
 pub(crate) use dsl_effects::{DslTransitionEffects, apply_dsl_transition_on_authority};
 pub(crate) use visibility::MachineToolVisibilityOwner;
@@ -2088,6 +2259,11 @@ struct RuntimeSessionEntry {
     /// including several Maps/Sets) so holding a reference to a
     /// `RuntimeSessionEntry` does not bloat async future sizes.
     dsl_authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+    /// Forward-only quiescence counter of this entry incarnation, created
+    /// with `dsl_authority` and handed to everything that authority is handed
+    /// to (the driver, the session-owned handles, the operations registry).
+    /// Observation only: nothing decides on it. A recycled driver keeps it.
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     /// Commit generation of `dsl_authority`. It advances once after every
     /// transition committed through the session's apply seam
     /// (`apply_session_dsl_input*`), which carries every live delegation
@@ -2104,6 +2280,16 @@ struct RuntimeSessionEntry {
     /// could fall out of sync across a registration/unregistration
     /// boundary.
     drain_slot: CommsDrainSlot,
+    /// In-flight marker of this entry's comms drain: raised while a drain
+    /// task holds an item it popped from the inbox and the runtime has not
+    /// accepted yet. The entry owns it; every drain task of the session is
+    /// handed a clone when it proves it is the entry's installed task.
+    /// Observation only.
+    drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker,
+    /// Forward-only count of the live opens admitted for this entry
+    /// incarnation. Owned by the entry: a recycled driver does not reset it,
+    /// a new entry starts at zero. Observation only.
+    live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted,
     /// Reverse composition endpoint installed by the exact materialization
     /// claim on this registration. Direct sessions have no mob consumer.
     /// Exact degraded reload preserves delivery custody on its unbound cold
@@ -7402,6 +7588,7 @@ impl RuntimeSessionEntry {
     ) -> Result<StagedSessionDslInput, String> {
         let staged = MeerkatMachine::stage_dsl_transition_on_authority(
             &self.dsl_authority,
+            &self.quiescence,
             dsl::MeerkatMachineInput::EnsureSessionWithExecutor {
                 session_id: dsl::SessionId::from_domain(session_id),
             },
@@ -7414,7 +7601,11 @@ impl RuntimeSessionEntry {
                 .dsl_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            authority.restore_snapshot(staged.previous_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &self.quiescence,
+                staged.previous_snapshot,
+            );
             Err("generated MeerkatMachine did not grant active executor registration".into())
         }
     }
@@ -7422,6 +7613,7 @@ impl RuntimeSessionEntry {
     fn stage_generated_executor_exit_observation(&self) -> Result<StagedSessionDslInput, String> {
         MeerkatMachine::stage_runtime_owner_dsl_transition_on_authority(
             &self.dsl_authority,
+            &self.quiescence,
             crate::meerkat_machine_types::MeerkatMachineFieldlessRuntimeInternalInput::RuntimeExecutorExited,
         )
     }
@@ -8040,11 +8232,12 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> Option<Arc<crate::handles::RuntimeModelRoutingHandle>> {
-        let (dsl_authority, handle_teardown_gate, durability_health, visibility_owner) = {
+        let (dsl_authority, quiescence, handle_teardown_gate, durability_health, visibility_owner) = {
             let sessions = self.sessions.read().await;
             let entry = sessions.get(session_id)?;
             (
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.handle_teardown_gate),
                 entry.durability_health.clone(),
                 Arc::clone(&entry.tool_visibility_owner),
@@ -8055,6 +8248,7 @@ impl MeerkatMachine {
                 Arc::new(
                     crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                         dsl_authority,
+                        quiescence,
                         handle_teardown_gate,
                         durability_health,
                     ),
@@ -9456,6 +9650,30 @@ impl MeerkatMachine {
             })
     }
 
+    /// [`Self::session_dsl_authority`] together with the quiescence counter
+    /// that belongs to it, both read from one look at the session's entry.
+    async fn session_counted_dsl_authority(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (
+            Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+            crate::session_quiescence::SessionQuiescenceCounter,
+        ),
+        String,
+    > {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .map(|entry| (Arc::clone(&entry.dsl_authority), entry.quiescence.clone()))
+            .ok_or_else(|| {
+                RuntimeDriverError::NotReady {
+                    state: RuntimeState::Destroyed,
+                }
+                .to_string()
+            })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     async fn session_handle_teardown_gate(
         &self,
@@ -9528,8 +9746,8 @@ impl MeerkatMachine {
         session_id: &SessionId,
         runtime: &(dyn meerkat_core::handles::PeerCommsInstallTarget + '_),
     ) -> Result<(), String> {
-        let dsl = self
-            .session_dsl_authority(session_id)
+        let (dsl, quiescence) = self
+            .session_counted_dsl_authority(session_id)
             .await
             .map_err(|error| format!("session dsl authority unavailable: {error}"))?;
         let teardown_gate = self
@@ -9543,6 +9761,7 @@ impl MeerkatMachine {
         let handle = std::sync::Arc::new(
             crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                 dsl,
+                quiescence,
                 teardown_gate,
                 durability_health,
             ),
@@ -10420,8 +10639,8 @@ impl MeerkatMachine {
         session_id: &SessionId,
         snapshot: dsl::MeerkatMachineAuthoritySnapshot,
     ) {
-        if let Ok(authority) = self.session_dsl_authority(session_id).await {
-            Self::restore_dsl_authority_snapshot(&authority, snapshot);
+        if let Ok((authority, quiescence)) = self.session_counted_dsl_authority(session_id).await {
+            Self::restore_dsl_authority_snapshot(&authority, &quiescence, snapshot);
         }
     }
 
@@ -10431,10 +10650,16 @@ impl MeerkatMachine {
         expected_current: dsl::MeerkatMachineAuthoritySnapshot,
         restore: dsl::MeerkatMachineAuthoritySnapshot,
     ) -> bool {
-        let Ok(authority) = self.session_dsl_authority(session_id).await else {
+        let Ok((authority, quiescence)) = self.session_counted_dsl_authority(session_id).await
+        else {
             return false;
         };
-        Self::restore_dsl_authority_snapshot_if_current(&authority, expected_current, restore)
+        Self::restore_dsl_authority_snapshot_if_current(
+            &authority,
+            &quiescence,
+            expected_current,
+            restore,
+        )
     }
 
     fn classify_dsl_boundary_cancel_dispatch(
@@ -10496,18 +10721,26 @@ impl MeerkatMachine {
         })
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     fn restore_dsl_authority_snapshot(
         authority: &Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         snapshot: dsl::MeerkatMachineAuthoritySnapshot,
     ) {
         let mut authority = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        authority.restore_snapshot(snapshot);
+        crate::session_quiescence::doors::counted_restore_snapshot(
+            &mut authority,
+            quiescence,
+            snapshot,
+        );
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     fn restore_dsl_authority_snapshot_if_current(
         authority: &Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         expected_current: dsl::MeerkatMachineAuthoritySnapshot,
         restore: dsl::MeerkatMachineAuthoritySnapshot,
     ) -> bool {
@@ -10516,7 +10749,11 @@ impl MeerkatMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = authority.snapshot();
         if current.state() == expected_current.state() {
-            authority.restore_snapshot(restore);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                quiescence,
+                restore,
+            );
             true
         } else {
             false
@@ -11251,6 +11488,193 @@ impl Drop for LiveAssistantOutputRetirementHold {
 struct LiveAssistantOutputRetirementHolds {
     holds: usize,
     retirement_requested: bool,
+}
+
+/// Custody of the replay one live channel's close detaches: the one reporter
+/// of its end.
+///
+/// [`MeerkatMachine::begin_live_close_replay`] hands it out before the close
+/// is recorded. Only a close of a live channel takes one (a stray begin for
+/// a bound channel would make the close's own begin refused). Whoever holds
+/// it owns the rows the close left to replay, or knows there are none, and
+/// ends it exactly once:
+///
+/// - [`Self::finish`] when the replay ran to its end (also at once, when
+///   the close detached nothing): the machine keeps `Clean`, or
+///   `RowsUnrecorded` after [`Self::mark_row_unrecorded`];
+/// - [`Self::finish_interrupted`] when the close's realization failed after
+///   the close was recorded;
+/// - its drop, when the holder went away without either (its task was
+///   cancelled or panicked): the end is reported as `Interrupted` from the
+///   process's cleanup runtime, so a replay that stopped running does not
+///   read as running for good.
+///
+/// From the begin to the reported end the custody is counted for its session
+/// in this process, also when the machine refused the begin and also across
+/// a new entry of the session: the quiescence read answers `Running` for the
+/// session for as long. A custody that cannot report its end (no cleanup
+/// runtime could be had and its holder dropped it) stays counted: the read
+/// then answers `Running` for the session until the process ends, never
+/// quiet.
+///
+/// Not clonable: one begin, one end.
+///
+/// Provisional and hidden: a seam between the runtime and the close's host
+/// realization, not a stable contract.
+#[cfg(feature = "live")]
+#[doc(hidden)]
+#[must_use = "dropping the custody unfinished reports the replay as interrupted"]
+pub struct LiveCloseReplayCustody {
+    machine: MeerkatMachine,
+    session_id: SessionId,
+    channel_id: meerkat_core::LiveChannelId,
+    /// The custody's number among the session's outstanding custodies.
+    /// `Some` from the begin until the end was reported.
+    outstanding: Option<u64>,
+    /// Whether the machine recorded the begin: the end is then owed to the
+    /// machine too.
+    recorded: bool,
+    /// The cleanup runtime the drop reports on.
+    cleanup: Option<MachineCleanupTaskSpawner>,
+    rows_unrecorded: bool,
+}
+
+#[cfg(feature = "live")]
+impl std::fmt::Debug for LiveCloseReplayCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveCloseReplayCustody")
+            .field("session_id", &self.session_id)
+            .field("channel_id", &self.channel_id)
+            .field("outstanding", &self.outstanding.is_some())
+            .field("recorded", &self.recorded)
+            .field("rows_unrecorded", &self.rows_unrecorded)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "live")]
+impl LiveCloseReplayCustody {
+    fn begun(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+        outstanding: u64,
+        recorded: bool,
+        cleanup: Option<MachineCleanupTaskSpawner>,
+    ) -> Self {
+        Self {
+            machine: machine.clone(),
+            session_id: session_id.clone(),
+            channel_id: channel_id.clone(),
+            outstanding: Some(outstanding),
+            recorded,
+            cleanup,
+            rows_unrecorded: false,
+        }
+    }
+
+    /// A custody that was never begun: it is counted nowhere and reports
+    /// nothing (test support).
+    #[cfg(any(test, feature = "test-support"))]
+    fn never_begun(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+    ) -> Self {
+        Self {
+            machine: machine.clone(),
+            session_id: session_id.clone(),
+            channel_id: channel_id.clone(),
+            outstanding: None,
+            recorded: false,
+            cleanup: None,
+            rows_unrecorded: false,
+        }
+    }
+
+    /// Whether the session machine recorded this replay's begin. A custody
+    /// the machine refused is still counted for its session until it ends.
+    #[must_use]
+    pub fn is_recorded(&self) -> bool {
+        self.recorded
+    }
+
+    /// The session refused a row of this replay: it is not in the
+    /// transcript. The replay goes on; its end is no longer clean.
+    pub fn mark_row_unrecorded(&mut self) {
+        self.rows_unrecorded = true;
+    }
+
+    /// The replay ran to its end, or the close detached nothing.
+    pub async fn finish(mut self) {
+        let outcome = if self.rows_unrecorded {
+            dsl::LiveCloseReplayOutcome::RowsUnrecorded
+        } else {
+            dsl::LiveCloseReplayOutcome::Clean
+        };
+        self.report_end(outcome).await;
+    }
+
+    /// The close's realization failed after the close was recorded: what it
+    /// would have replayed stays where it was.
+    pub async fn finish_interrupted(mut self) {
+        self.report_end(dsl::LiveCloseReplayOutcome::Interrupted)
+            .await;
+    }
+
+    /// Report the end. The custody owes its end until the report returned:
+    /// a holder cancelled inside this wait still reports from its drop, the
+    /// machine refuses whichever end comes second and the custody leaves the
+    /// outstanding set once.
+    async fn report_end(&mut self, outcome: dsl::LiveCloseReplayOutcome) {
+        let Some(outstanding) = self.outstanding else {
+            return;
+        };
+        self.machine
+            .end_live_close_replay(
+                &self.session_id,
+                &self.channel_id,
+                outstanding,
+                self.recorded,
+                outcome,
+            )
+            .await;
+        self.outstanding = None;
+    }
+}
+
+#[cfg(feature = "live")]
+impl Drop for LiveCloseReplayCustody {
+    fn drop(&mut self) {
+        let Some(outstanding) = self.outstanding.take() else {
+            return;
+        };
+        let Some(cleanup) = self.cleanup.take() else {
+            // No runtime to report on. The custody stays counted: the
+            // session reads as running, never quiet, until the process ends.
+            tracing::warn!(
+                session_id = %self.session_id,
+                channel_id = %self.channel_id,
+                "a live close's replay custody was dropped with no cleanup runtime to report its end on; the session keeps reading a replay as running"
+            );
+            return;
+        };
+        let machine = self.machine.clone();
+        let session_id = self.session_id.clone();
+        let channel_id = self.channel_id.clone();
+        let recorded = self.recorded;
+        drop(cleanup.spawn(async move {
+            machine
+                .end_live_close_replay(
+                    &session_id,
+                    &channel_id,
+                    outstanding,
+                    recorded,
+                    dsl::LiveCloseReplayOutcome::Interrupted,
+                )
+                .await;
+        }));
+    }
 }
 
 /// Opaque custody proving one exact provider binding is still current while
@@ -12179,6 +12603,11 @@ pub struct MeerkatMachineShared {
     live_assistant_output_retirement_holds: StdMutex<
         HashMap<(SessionId, meerkat_core::LiveChannelId), LiveAssistantOutputRetirementHolds>,
     >,
+    /// The close replay custodies outstanding in this process, by session:
+    /// the closed side of the quiescence read's `live_close_replay` for a
+    /// replay no authority of the session holds (see
+    /// [`crate::session_quiescence::LiveCloseReplayCustodiesOutstanding`]).
+    live_close_replay_custodies: crate::session_quiescence::LiveCloseReplayCustodiesOutstanding,
     /// Count of live bridge commands that reached this member's drain arms
     /// (ADJ-P6B seam S3b). Deterministic lanes pin zero-bridge-traffic
     /// gates against it; mechanical observability, not machine state.
@@ -12206,6 +12635,11 @@ pub struct MeerkatMachineShared {
     /// ownership has no binding for the requested channel.
     #[cfg(feature = "live")]
     live_unbound_rejection_authority: crate::driver::ephemeral::SharedIngressDslAuthority,
+    /// The counter handed to the counted apply of
+    /// `live_unbound_rejection_authority`. That authority belongs to no
+    /// session, so nothing reads this count.
+    #[cfg(feature = "live")]
+    live_unbound_rejection_quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     /// Canonical owner of "this session id is currently active" — replaces
     /// the deleted process-global `SESSION_IDENTITY_CLAIMS` static in the
     /// comms shell (dogma #2). Comms runtimes acquire a typed
@@ -12365,6 +12799,11 @@ pub struct MeerkatMachineShared {
     /// as owned by the recorded cancel too.
     #[cfg(test)]
     test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool,
+    /// One-shot fault at one step of the accept command after its admission
+    /// write answered `Accepted` or `Deduplicated`. Proves the command
+    /// answers the admission and the completion beside the error.
+    #[cfg(test)]
+    test_fail_next_accept_after_admission: StdMutex<Option<TestAcceptFaultAfterAdmission>>,
     /// Fail the next record of a deferred close-time playback settlement
     /// after its machine transition, as a failed recovery-state persist does.
     #[cfg(all(feature = "live", any(test, feature = "test-support")))]
@@ -14343,6 +14782,7 @@ impl MeerkatMachine {
                 live_assistant_output_by_id: StdMutex::new(HashMap::new()),
                 #[cfg(feature = "live")]
                 live_assistant_output_retirement_holds: StdMutex::new(HashMap::new()),
+                live_close_replay_custodies: Default::default(),
                 live_commands_served: std::sync::atomic::AtomicU64::new(0),
                 member_incarnation_slots: StdRwLock::new(HashMap::new()),
                 auth_lease: StdRwLock::new(auth_lease),
@@ -14350,6 +14790,9 @@ impl MeerkatMachine {
                 oauth_flows: StdRwLock::new(oauth_flows),
                 #[cfg(feature = "live")]
                 live_unbound_rejection_authority: live_unbound_rejection_authority(),
+                #[cfg(feature = "live")]
+                live_unbound_rejection_quiescence:
+                    crate::session_quiescence::SessionQuiescenceCounter::new(),
                 session_claims: Arc::new(crate::handles::RuntimeSessionClaimRegistry::new()),
                 run_settlements: crate::tokio::sync::watch::Sender::new(0),
                 runless_input_terminal_hint: StdRwLock::new(None),
@@ -14402,6 +14845,8 @@ impl MeerkatMachine {
                 test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
+                #[cfg(test)]
+                test_fail_next_accept_after_admission: StdMutex::new(None),
                 #[cfg(all(feature = "live", any(test, feature = "test-support")))]
                 test_fail_next_live_close_settlement_deferral: std::sync::atomic::AtomicBool::new(
                     false,
@@ -14629,6 +15074,7 @@ impl MeerkatMachine {
                 live_assistant_output_by_id: StdMutex::new(HashMap::new()),
                 #[cfg(feature = "live")]
                 live_assistant_output_retirement_holds: StdMutex::new(HashMap::new()),
+                live_close_replay_custodies: Default::default(),
                 live_commands_served: std::sync::atomic::AtomicU64::new(0),
                 member_incarnation_slots: StdRwLock::new(HashMap::new()),
                 auth_lease: StdRwLock::new(auth_lease),
@@ -14636,6 +15082,9 @@ impl MeerkatMachine {
                 oauth_flows: StdRwLock::new(oauth_flows),
                 #[cfg(feature = "live")]
                 live_unbound_rejection_authority: live_unbound_rejection_authority(),
+                #[cfg(feature = "live")]
+                live_unbound_rejection_quiescence:
+                    crate::session_quiescence::SessionQuiescenceCounter::new(),
                 session_claims: Arc::new(crate::handles::RuntimeSessionClaimRegistry::new()),
                 run_settlements: crate::tokio::sync::watch::Sender::new(0),
                 runless_input_terminal_hint: StdRwLock::new(None),
@@ -14688,6 +15137,8 @@ impl MeerkatMachine {
                 test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
+                #[cfg(test)]
+                test_fail_next_accept_after_admission: StdMutex::new(None),
                 #[cfg(all(feature = "live", any(test, feature = "test-support")))]
                 test_fail_next_live_close_settlement_deferral: std::sync::atomic::AtomicBool::new(
                     false,
@@ -15310,10 +15761,14 @@ impl MeerkatMachine {
     }
 
     /// Create a driver entry for a session.
+    ///
+    /// `quiescence` is the counter created with `dsl_authority` for the
+    /// session entry this driver is built for.
     fn make_driver(
         &self,
         runtime_id: LogicalRuntimeId,
         dsl_authority: crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         initial_runtime_state: RuntimeState,
         durability_health: Option<DurabilityHealthHandle>,
     ) -> Result<DriverEntry, RuntimeDriverError> {
@@ -15338,6 +15793,7 @@ impl MeerkatMachine {
                         blob_store.clone(),
                         control_projection,
                         dsl_authority,
+                        quiescence,
                         durability_health,
                         Ok(self.execution_custody.clone()),
                     );
@@ -15355,6 +15811,7 @@ impl MeerkatMachine {
                     runtime_id,
                     control_projection,
                     dsl_authority,
+                    quiescence,
                 );
                 driver
                     .set_work_authorization_host(Arc::clone(&self.native_work_authorization_host));
@@ -15605,6 +16062,10 @@ impl MeerkatMachine {
 mod tests;
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod accept_command_end_tests;
+
+#[cfg(test)]
 mod durable_steer_tests;
 
 #[cfg(test)]
@@ -15615,6 +16076,9 @@ mod input_transition_wait_tests;
 
 #[cfg(test)]
 mod queued_input_recall_tests;
+
+#[cfg(test)]
+mod admitted_turn_context_tests;
 
 #[cfg(test)]
 mod completion_cleanup_rule_tests;
@@ -15633,6 +16097,9 @@ mod live_channel_active_read_tests;
 
 #[cfg(test)]
 mod registration_use_tests;
+
+#[cfg(test)]
+mod quiescence_read_tests;
 
 #[cfg(test)]
 mod durability_gate_wait_tests;

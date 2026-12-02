@@ -4073,6 +4073,60 @@ impl std::fmt::Display for LiveClosePublicStatus {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum LiveCloseReplayOutcome {
+    #[default]
+    #[serde(rename = "Clean")]
+    Clean,
+    #[serde(rename = "RowsUnrecorded")]
+    RowsUnrecorded,
+    #[serde(rename = "Interrupted")]
+    Interrupted,
+}
+impl LiveCloseReplayOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::RowsUnrecorded => "RowsUnrecorded",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for LiveCloseReplayOutcome {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Clean" => Ok(Self::Clean),
+            "RowsUnrecorded" => Ok(Self::RowsUnrecorded),
+            "Interrupted" => Ok(Self::Interrupted),
+            other => Err(format!("invalid LiveCloseReplayOutcome value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for LiveCloseReplayOutcome {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for LiveCloseReplayOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum LiveCommandPublicKind {
     #[default]
     #[serde(rename = "SendInput")]
@@ -6395,6 +6449,68 @@ impl std::fmt::Display for MobPeerOverlayCommandKind {
 pub type MobToolCallerProvenance = meerkat_core::service::MobToolCallerProvenance;
 pub type ModelRoutingHandoffRecord =
     meerkat_machine_schema::catalog::dsl::meerkat_machine::ModelRoutingHandoffRecord;
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum NoActionReason {
+    #[default]
+    #[serde(rename = "NothingToDo")]
+    NothingToDo,
+    #[serde(rename = "AlreadyDone")]
+    AlreadyDone,
+    #[serde(rename = "NotAddressedToMe")]
+    NotAddressedToMe,
+    #[serde(rename = "WaitingOnAnother")]
+    WaitingOnAnother,
+    #[serde(rename = "Superseded")]
+    Superseded,
+}
+impl NoActionReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NothingToDo => "NothingToDo",
+            Self::AlreadyDone => "AlreadyDone",
+            Self::NotAddressedToMe => "NotAddressedToMe",
+            Self::WaitingOnAnother => "WaitingOnAnother",
+            Self::Superseded => "Superseded",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for NoActionReason {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NothingToDo" => Ok(Self::NothingToDo),
+            "AlreadyDone" => Ok(Self::AlreadyDone),
+            "NotAddressedToMe" => Ok(Self::NotAddressedToMe),
+            "WaitingOnAnother" => Ok(Self::WaitingOnAnother),
+            "Superseded" => Ok(Self::Superseded),
+            other => Err(format!("invalid NoActionReason value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for NoActionReason {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for NoActionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 #[allow(non_camel_case_types)]
 #[derive(
     Debug,
@@ -15035,6 +15151,11 @@ pub struct State {
     pub compaction_requested: bool,
     pub staged_rollback_ended_run: Option<RunId>,
     pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
+    pub turn_no_action_reason: Option<NoActionReason>,
+    pub live_close_replay_running_channels: std::collections::BTreeSet<String>,
+    pub live_close_replay_outcome_by_channel:
+        std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
+    pub live_close_replay_subject_channel: Option<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16664,6 +16785,19 @@ impl std::fmt::Debug for State {
             .field(
                 "staged_rollback_ended_inputs",
                 &self.staged_rollback_ended_inputs,
+            )
+            .field("turn_no_action_reason", &self.turn_no_action_reason)
+            .field(
+                "live_close_replay_running_channels",
+                &self.live_close_replay_running_channels,
+            )
+            .field(
+                "live_close_replay_outcome_by_channel",
+                &self.live_close_replay_outcome_by_channel,
+            )
+            .field(
+                "live_close_replay_subject_channel",
+                &self.live_close_replay_subject_channel,
             )
             .finish()
     }
@@ -19637,6 +19771,27 @@ pub mod inputs {
         pub retained_dispositions: std::collections::BTreeMap<String, LiveContextRowDisposition>,
         pub retained_append_by_cursor: std::collections::BTreeMap<u64, String>,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResumeDeclaredNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BeginLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20089,6 +20244,10 @@ pub enum Input {
     PeerMessageInputSettled(inputs::PeerMessageInputSettled),
     PeerMarkedInputSessionEnded(inputs::PeerMarkedInputSessionEnded),
     ForgoLiveContextBootstrap(inputs::ForgoLiveContextBootstrap),
+    DeclareNoAction(inputs::DeclareNoAction),
+    ResumeDeclaredNoAction(inputs::ResumeDeclaredNoAction),
+    BeginLiveCloseReplay(inputs::BeginLiveCloseReplay),
+    EndLiveCloseReplay(inputs::EndLiveCloseReplay),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20707,6 +20866,10 @@ impl Input {
             Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
             Self::PeerMarkedInputSessionEnded(_) => InputKind::PeerMarkedInputSessionEnded,
             Self::ForgoLiveContextBootstrap(_) => InputKind::ForgoLiveContextBootstrap,
+            Self::DeclareNoAction(_) => InputKind::DeclareNoAction,
+            Self::ResumeDeclaredNoAction(_) => InputKind::ResumeDeclaredNoAction,
+            Self::BeginLiveCloseReplay(_) => InputKind::BeginLiveCloseReplay,
+            Self::EndLiveCloseReplay(_) => InputKind::EndLiveCloseReplay,
         }
     }
 }
@@ -21148,6 +21311,10 @@ pub enum InputKind {
     PeerMessageInputSettled,
     PeerMarkedInputSessionEnded,
     ForgoLiveContextBootstrap,
+    DeclareNoAction,
+    ResumeDeclaredNoAction,
+    BeginLiveCloseReplay,
+    EndLiveCloseReplay,
 }
 
 pub mod signals {
@@ -22966,6 +23133,17 @@ pub mod effects {
     pub struct InboundPeerIdClaimResolved {
         pub verdict: InboundPeerIdClaimVerdict,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayBegun {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayEnded {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23250,6 +23428,8 @@ pub enum Effect {
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
     InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
+    LiveCloseReplayBegun(effects::LiveCloseReplayBegun),
+    LiveCloseReplayEnded(effects::LiveCloseReplayEnded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23521,6 +23701,8 @@ pub enum EffectKind {
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
     InboundPeerIdClaimResolved,
+    LiveCloseReplayBegun,
+    LiveCloseReplayEnded,
 }
 
 pub mod command_capabilities {
@@ -27023,6 +27205,23 @@ pub enum TransitionId {
     ForgoLiveContextBootstrapIdle,
     ForgoLiveContextBootstrapAttached,
     ForgoLiveContextBootstrapRunning,
+    DeclareNoActionRecorded,
+    ResumeDeclaredNoActionToBoundary,
+    BeginLiveCloseReplayIdle,
+    BeginLiveCloseReplayAttached,
+    BeginLiveCloseReplayRunning,
+    BeginLiveCloseReplayRetired,
+    BeginLiveCloseReplayStopped,
+    EndLiveCloseReplayChannelGoneIdle,
+    EndLiveCloseReplayChannelGoneAttached,
+    EndLiveCloseReplayChannelGoneRunning,
+    EndLiveCloseReplayChannelGoneRetired,
+    EndLiveCloseReplayChannelGoneStopped,
+    EndLiveCloseReplayChannelStillBoundIdle,
+    EndLiveCloseReplayChannelStillBoundAttached,
+    EndLiveCloseReplayChannelStillBoundRunning,
+    EndLiveCloseReplayChannelStillBoundRetired,
+    EndLiveCloseReplayChannelStillBoundStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27590,5 +27789,9 @@ pub fn initial_state() -> State {
         compaction_requested: false,
         staged_rollback_ended_run: None,
         staged_rollback_ended_inputs: Default::default(),
+        turn_no_action_reason: None,
+        live_close_replay_running_channels: Default::default(),
+        live_close_replay_outcome_by_channel: Default::default(),
+        live_close_replay_subject_channel: None,
     }
 }

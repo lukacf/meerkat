@@ -1136,6 +1136,8 @@ pub(crate) struct RemoteTurnIntentReconciler {
 }
 
 impl RemoteTurnIntentReconciler {
+    // The loop's owned parts, each handed over once by its spawner.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_owned(
         mob_id: MobId,
         handle: MobHandle,
@@ -1143,6 +1145,13 @@ impl RemoteTurnIntentReconciler {
         tickets: Arc<RemoteFlowTicketRegistry>,
         recovered_runs: BTreeSet<RunId>,
         event_seed: RemoteTurnEventSeed,
+        // The work guard this loop holds from its spawn: taken by the
+        // spawner before the loop is handed to its task, so the rows a
+        // start recovered count before the first scan has read them.
+        first_scan_guard: super::work_guard::WorkGuard,
+        // Where the loop records, after every scan, whether that scan could
+        // read its store: the idle scan reads it.
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     ) {
         let events_cache = EpochEventCache::from_seed(mob_id.clone(), event_seed);
         let reconciler = Self {
@@ -1152,10 +1161,24 @@ impl RemoteTurnIntentReconciler {
             tickets,
             recovered_runs,
         };
-        reconciler.run(events_cache).await;
+        reconciler
+            .run(events_cache, first_scan_guard, idle_marks)
+            .await;
     }
 
-    async fn run(self, mut events_cache: EpochEventCache) {
+    async fn run(
+        self,
+        mut events_cache: EpochEventCache,
+        first_scan_guard: super::work_guard::WorkGuard,
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
+    ) {
+        // The loop's work guard (see `work_guard`): held from the spawn to
+        // the end of the first scan that proves the loop quiescent (durable
+        // rows and machine custody both empty, no retry backlog, every
+        // recovered run converged, no adopted completion awaited), and again
+        // from the end of any scan that does not prove it (a failed scan
+        // included) to the end of the next one that does.
+        let mut unsettled_work = Some(first_scan_guard);
         let mut completion_waiters = FuturesUnordered::<AdoptedCompletionFuture>::new();
         let mut adopted = BTreeSet::<RemoteTurnKey>::new();
         // A positive bridge ACK means the remote host owns the exact input.
@@ -1277,6 +1300,9 @@ impl RemoteTurnIntentReconciler {
                     for adoption in new_adoptions {
                         completion_waiters.push(adoption.into_future());
                     }
+                    // What the idle scan reads of this loop: whether its
+                    // last scan could read its store.
+                    idle_marks.set_remote_turn_scan_failed(scan_result.is_err());
                     match scan_result {
                         Ok(summary) => {
                             let scan_completed_at = Instant::now();
@@ -1318,9 +1344,24 @@ impl RemoteTurnIntentReconciler {
                             next_scan_after = (next_scan_after * 2).min(RECONCILE_MAX_RETRY_DELAY);
                         }
                     }
+                    if previous_scan_quiescent {
+                        if let Some(work_guard) = unsettled_work.take() {
+                            work_guard.settle();
+                        }
+                    } else if unsettled_work.is_none() {
+                        unsettled_work = Some(
+                            self.handle
+                                .work_guards
+                                .take("remote_turn_intent_reconciler"),
+                        );
+                    }
                     deadline.rearm(Instant::now(), next_scan_after);
                 }
             }
+        }
+        // The actor's queue closed: the loop's proper end.
+        if let Some(work_guard) = unsettled_work.take() {
+            work_guard.settle();
         }
     }
 

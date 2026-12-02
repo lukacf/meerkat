@@ -151,6 +151,7 @@ export const CONSOLE_COMMAND_NAMES = {
   resetIdentity: "resetIdentity",
   stopMemberRun: "stopMemberRun",
   forkMember: "forkMember",
+  readMemberInbox: "readMemberInbox",
   listSchedules: "listSchedules",
   createSchedule: "createSchedule",
   updateSchedule: "updateSchedule",
@@ -280,6 +281,15 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   // `agent_identity` explicitly; the source is the conversation's agent.
   [CONSOLE_COMMAND_NAMES.forkMember]: {
     method: CONSOLE_RPC_METHODS.forkMember,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>([
+      "meta/identity-chat",
+      "meta/identity-inspect",
+    ]),
+  },
+  // An agent's inbox: params carry `identity` explicitly, the agent as the
+  // roster of its door's mob names it. A read, for the person who asks.
+  [CONSOLE_COMMAND_NAMES.readMemberInbox]: {
+    method: CONSOLE_RPC_METHODS.memberInbox,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>([
       "meta/identity-chat",
       "meta/identity-inspect",

@@ -161,6 +161,120 @@ queue is independent of the UI ring. That projection is asynchronous derived
 state, so reconcile available replay/snapshot evidence with current session
 state when completeness matters.
 
+### Scheduled deliveries into stored sessions
+
+A schedule's fire for a session target (`exact_session`, `resumable_session`)
+is delivered into a session the server holds live, and into a session it only
+stores: one an earlier run of the server created, of which this process holds
+no live actor. The server makes the stored session live first, by the
+composition a `meerkat_resume` that names nothing but the session rebuilds it
+with: every setting is the stored one, and the rebuilt session starts with an
+empty MCP router, as from `meerkat_resume`. It runs no turn of its own. The
+scheduled prompt or event is then admitted, and is the only thing added to
+the session, which stays live afterwards. A stored session is made live only
+when a fire is due for it: nothing is loaded when the server starts. Two
+fires for one stored session make one build, and the builds of different
+sessions do not wait for each other.
+
+The rebuild follows `meerkat_resume`'s rule for work the session's earlier
+attachment left unfinished: an input that was admitted earlier and had not
+finished when the session lost its live actor is ended as cancelled when the
+session is rebuilt, and is not run by the rebuilt session; a caller of this
+process that still waits for it is told that the executor attachment was
+replaced.
+
+A fire that is not delivered says why:
+
+- a help session is not rebuilt from storage, as `meerkat_resume` refuses it
+  (`help_session_not_resumable`). The fire fails with the occurrence's
+  failure class `target_materialization_failed` and a detail that names the
+  help session; no input is admitted;
+- a mob member's session that no mob of this server owns, a stored record
+  with no session metadata, a session that another runtime owner serves on
+  the realm, and a session whose durable run is withheld from resume fail the
+  fire the same way, each with its reason in the detail;
+- a hosting claim that cannot be taken now, and an owner that answers busy
+  when asked to wake its member, are "not now", not a failure: the
+  occurrence stays owed and nothing is admitted. So is a busy or unavailable
+  runtime, or a teardown still in progress, where the session service says
+  so with its typed error at the hosting claim, the stored record's attach,
+  the turn admission or the build, and where the runtime says so when the
+  rebuild retires an earlier attachment of the session or commits the new
+  one;
+- a fire that reaches its rebuild while the runtime refuses it the claim of
+  the session as owned (another rebuild of the session, a `meerkat_resume`,
+  holds the claim, or the claim is not vacant) is "not now" too: the
+  occurrence stays owed and nothing is admitted;
+- an owed occurrence follows the schedule's rule for an occurrence whose
+  dispatch was started and not admitted (see
+  [Executor Lease And Crash Recovery](/guides/scheduling#executor-lease-and-crash-recovery)).
+  It is reclaimed when its claim lease has lapsed. Inside the schedule's
+  misfire window the delivery is then tried again, and is made if the
+  session can be made live by then. Past the misfire deadline the occurrence
+  ends `misfired` and nothing is delivered late. With the default 60 second
+  claim lease and the default `skip` grace of 30 seconds the reclaim falls
+  past the deadline, so a schedule that is to deliver after such a wait sets
+  `catch_up_within` with a window longer than the lease;
+- a session the store does not hold, or holds archived, is not made live:
+  nothing is built for it.
+
+Limits:
+
+- of the rebuild's own steps in the runtime, three refusals are typed and
+  classed as above: a claim of the session that the runtime refuses as owned
+  (held by another rebuild, or not vacant), a hosting refusal at that claim
+  (another runtime owner serves the session, or its hosting claim cannot be
+  taken now), and a teardown in progress met when an earlier attachment is
+  retired or the new one is committed. The states of a refused claim are not
+  told apart: a fire stays owed for as long as the runtime refuses the
+  claim, and the schedule's misfire rule ends it as described above. Every
+  other refusal of those steps (the
+  runtime's preparation refused for another reason, the configuration
+  snapshot, a commit refused for another reason) has no typed class on this
+  path. A fire that meets one, whatever its cause, ends as a failed delivery
+  with the failure class `transport_error` and the error's text, and is not
+  driven again;
+- a `meerkat_resume` of the same session and a fire for it are not serialized
+  with each other. The runtime lets one rebuild of a session hold its claim
+  at a time, and a rebuild that is refused the claim discards nothing of the
+  other one, so what a caller sees depends on the order:
+  - a fire that reaches its rebuild while a `meerkat_resume` holds the
+    session's claim stays owed, as above. The claim is the one state of a
+    rebuild in progress that a fire classes. Once that resume has built the
+    session's live actor, and until it commits its attachment, a fire that
+    arrives finds
+    a live actor whose attachment is not committed (the limit for such a
+    session below) and ends as a failed delivery (`transport_error`): it is
+    not driven again, and its input is not admitted;
+  - a `meerkat_resume` that reaches its rebuild while a fire is rebuilding
+    the session is refused with an error and builds nothing;
+  - a rebuild that begins after the other one committed retires the
+    committed attachment and its live actor, as every `meerkat_resume`
+    rebuild does: a `meerkat_resume` that rebuilds after a fire replaces
+    what the fire built, and a fire whose last look at the session came
+    before a `meerkat_resume` committed replaces that resume's attachment.
+    An input or turn of the replaced attachment that had not finished is
+    ended as cancelled;
+- a session whose actor is live in this process while its runtime attachment
+  and its MCP sidecar are not one incarnation is not rebuilt by a fire: the
+  fire ends as a failed delivery with the failure class `transport_error`,
+  and a `meerkat_resume` rebuilds the session;
+- a stored record that cannot be read, and any refusal that has no typed
+  class, end the fire the same way, as a failed delivery with the failure
+  class `transport_error` and the error's text. Such a fire is not driven
+  again;
+- a session a schedule materialized itself and a later `exact_session` target
+  names is rebuilt by this composition, not from the schedule's own create
+  settings;
+- the gate that makes two fires for one stored session one build belongs to
+  the schedule host that is running. A schedule host the server started in
+  place of an earlier one has a gate of its own, so a delivery still in
+  flight on the earlier host does not share it;
+- `meerkat_resume` cleans up the runtime of a session it finds archived. A
+  fire for a session that is archived between the fire's check that the
+  session is there and its read of the stored record builds nothing and
+  runs no such cleanup.
+
 ## Use MCP servers as tools (client)
 
 ### CLI configuration (recommended)
@@ -1182,6 +1296,32 @@ extraction calls.
   resume itself carries is judged after the wake and is answered by the
   typed refusal as everywhere else.
 
+  A plain `meerkat_resume` of a live session that holds a level is judged
+  when its turn starts and is refused in the same typed shape. On a GitHub
+  Copilot account that needs a new sign-in that refusal carries
+  `cause: "new_sign_in_required"` and `retryable: false` (earlier releases
+  answered such a resume `-32603` with the refusal's sentence as text
+  only). A call that has to build a client on such an account fails
+  earlier, at the client's build, and is not a refused level: a
+  `meerkat_run`, and a `meerkat_resume` that rebuilds the session (one that
+  names a level, for one), answer `-32603` with the data
+  `{"cause": "provider_auth", "kind": "user_reauth_required", "provider": ..., "realm_id": ..., "binding_id": ..., "agent_build_failure_cause": "LlmIdentityUnresolvable"}`
+  and no `reasoning_effort_refusal` (`realm_id` and `binding_id` when the
+  session names a binding; after a call created its session the data also
+  names the session). Tell the two apart by the data: a refused level has
+  `kind: "reasoning_effort_refused"`, and the sign-in failure has
+  `cause: "provider_auth"`, where `kind` is the auth kind. For both: sign
+  in again, then send the same call. A running server takes a sign-in made
+  in another process (`rkat auth login copilot` in a terminal); see
+  [A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).
+  A `meerkat_run` that names a level while GitHub refuses the Copilot
+  token exchange without naming a reason answers the same data with
+  `kind: "source_unavailable"` and one more member,
+  `detail: "token_exchange_refused"`, and its message ends with what to
+  do (try again; if it is refused again, sign in again or check the
+  account's access). `detail` is an optional open string, as in
+  [JSON-RPC's reasoning effort refusal data](/api/rpc#reasoning-effort-refusal-data).
+
   A `meerkat_resume` that names the level (this field, set or clear, or the
   `reasoning_effort` key inside `provider_params`) rebuilds the session, and
   a rebuild can end a resume that was accepted behind a running turn. So
@@ -1552,6 +1692,25 @@ close outcome (`swapped`, `skipped`, `swap_failed`, `refreshed`, `closed`,
 `refresh_failed`, `close_failed`) when a `set`/`patch` write fans out to live
 channels. Use the JSON-RPC `config/set` / `config/patch` methods when you need
 the typed live-propagation report.
+
+The `config` of a `set` is a JSON object. Any other value, a JSON array
+included, is refused with `-32602` (`Invalid config: invalid type: ...,
+expected a config object`), and nothing is written; a `null` is answered
+`config is required for action=set`. A `set` refuses a member the typed config
+does not hold by its own rule (`unknown field ...`), at any depth. The `patch`
+of a `patch` is a JSON object too: a patch that is not one (it would replace
+the whole document) and a patch that names a top-level member the config does
+not hold are refused with `-32602` (`Invalid config patch: ...`), and nothing
+is written; a `null` patch is answered `patch is required for action=patch`.
+A `null` for a member the config does not hold is still applied: it removes a
+stale key from the document.
+
+Two limits stand. A section given as a JSON array inside an otherwise valid
+config (`{"retry": []}`) is still read by position by the config type, an
+empty one as the section's defaults. And the tool is handed its arguments as a
+value in which the last of a repeated member is already kept, so a `config` or
+a `patch` that names a member twice is not refused here: the last one is
+written.
 
 A `set` or `patch` that would administer a section the host administers in the
 document itself is refused with `-32602` (invalid params), and nothing is

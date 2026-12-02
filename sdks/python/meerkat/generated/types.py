@@ -2732,6 +2732,31 @@ documents and never wakes or materializes a member."""
 
 
 @dataclass
+class WireNoActionRecord:
+    """The record a session keeps of a run that ended by declaring no action:
+which run, and the reason its agent declared. It is answered while that
+run is the last thing the session holds.
+
+A later server may add members; a reader ignores a member it does not
+know."""
+    reason: str
+    run_id: str
+
+
+@dataclass
+class SessionNoActionRecordParams:
+    """Request payload for `session/no_action_record`."""
+    session_id: str
+    run_id: Optional[str] = None
+
+
+@dataclass
+class SessionNoActionRecordResult:
+    """Response payload for `session/no_action_record`."""
+    record: Optional[WireNoActionRecord] = None
+
+
+@dataclass
 class WireCanonicalPart:
     """One canonical part of a rendering: consecutive byte ranges on character
 boundaries of at most the presenter's part size, each with its own
@@ -4308,6 +4333,7 @@ class MobStandingResult:
     mob_id: str
     standing: WireMobStanding
     causes: Optional[list[WireMobUnknownCause]] = None
+    composed: Optional[WireMobStandingComposed] = None
     counts: Optional[WireMobStandingCounts] = None
     reason: Optional[WireMobStandingReason] = None
 
@@ -4315,11 +4341,31 @@ class MobStandingResult:
 @dataclass
 class WireMobStandingCounts:
     """The four counts an idle close reads, as diagnostics of a `mob/standing`
-answer. All four at zero is not idle: see `standing`."""
+answer. All four at zero is not by itself idle: `standing` says."""
     foreground_owners: int
     parked_admission: int
     roster_transitions: int
     runs: int
+
+
+@dataclass
+class WireMobStandingComposed:
+    """The mark of a standing the host composed, and the mob's own answer
+beside it.
+
+A mob's actor reads its own members and nothing outside them: while a
+member of the mob owns a mob with seated members, the actor answers
+`unknown` with the one cause `owned_mob_members_unread`. A host that
+serves the mob can read it together with the mobs its members own or
+created and answer `idle` or `busy` over all of them. Such an answer
+carries this mark, and an answer that is the mob's own, as its actor
+observed it, never does. The mark holds what the mob's own observation
+said, so the answer keeps both: `unknown` with that cause, or `idle`
+once the sessions that seated those members were registered anew (the
+mob was unloaded and loaded again, or the host restarted). It stands
+only beside a composed `idle` or `busy`."""
+    own_standing: WireMobStanding
+    own_causes: Optional[list[WireMobUnknownCause]] = None
 
 
 @dataclass
@@ -4553,6 +4599,23 @@ only the controlling host knows."""
     page: WireMemberHistoryPageBody
     provenance: WireProjectionProvenance
     placement: Optional[WireHostRef] = None
+
+
+@dataclass
+class MobMemberJobParams:
+    """Request payload for `mob/member_job`: one durable job of one mob member,
+read by member.
+
+`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
+its identity) and `job_id` the job's id, as a retirement names it or a
+job read returned it. The answer is the result of `jobs/get`. A job is
+answered only when the mob's own records hold its origin session as a
+session of that member; every other case (an unknown job, a job of
+another member or another mob, a member or a mob that does not exist, a
+caller the mob does not let read the member's history) is answered
+exactly as `jobs/get` answers an unknown job id."""
+    job_id: str
+    member_ref: WireMemberRef
 
 
 @dataclass
@@ -5460,9 +5523,25 @@ class GoalStatusRequest:
 
 @dataclass
 class GoalStatusResult:
-    """Wire payload for GoalStatusResult."""
+    """The goal status with what the attention weighing ledger holds for the
+goal's binding: the answer of `workgraph/goal/status`.
+
+On the wire it is the goal status object (`item`, with the item's
+targets where one is set, and `attention`) and four more members, under
+the schema name `GoalStatusResult`. A service that knows the read always
+answers the four, each as a typed answer of its own where there is
+nothing to show; one is absent only in an answer from a service that
+does not know the read.
+
+In Rust it is what `WorkGraphService::goal_attention_status` answers. The
+struct `GoalStatusResult`, which `WorkGraphService::goal_status` answers,
+keeps its two members."""
     attention: WorkAttentionBinding
     item: WorkItem
+    attention_continuity: Optional[AttentionContinuityView] = None
+    attention_start_pass: Optional[AttentionStartPass] = None
+    attention_turn_starts: Optional[AttentionTurnStarts] = None
+    attention_weighing: Optional[AttentionWeighingView] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "GoalStatusResult":
@@ -5472,6 +5551,10 @@ class GoalStatusResult:
         data = _expect_wire_object(value, 'GoalStatusResult')
         return cls(
             attention=WorkAttentionBinding.from_wire(_require_wire_field(data, 'attention', 'GoalStatusResult')),
+            attention_continuity=(parse_attention_continuity_view(data['attention_continuity']) if data.get('attention_continuity') is not None else None),
+            attention_start_pass=(parse_attention_start_pass(data['attention_start_pass']) if data.get('attention_start_pass') is not None else None),
+            attention_turn_starts=(_expect_wire_str(data['attention_turn_starts'], 'GoalStatusResult.attention_turn_starts') if data.get('attention_turn_starts') is not None else None),
+            attention_weighing=(parse_attention_weighing_view(data['attention_weighing']) if data.get('attention_weighing') is not None else None),
             item=WorkItem.from_wire(_require_wire_field(data, 'item', 'GoalStatusResult')),
         )
 
@@ -5825,6 +5908,115 @@ item members and, beside them, each target that is set."""
             terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
             title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
             updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
+        )
+
+
+@dataclass
+class WorkWaitStatusPage:
+    """The answer of a status read: the waits, newest first.
+
+Without a `wait_id` the read lists the waits that are still waiting and
+the waits that owe a wake. A wait that ended and owes nothing (its wakes
+were delivered or ended) is not in that list; it is read by its id."""
+    waits: list[WorkWaitStatusRow]
+    truncated: Optional[bool] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitStatusPage":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitStatusPage')
+        return cls(
+            truncated=(_expect_wire_bool(data['truncated'], 'WorkWaitStatusPage.truncated') if data.get('truncated') is not None else None),
+            waits=[WorkWaitStatusRow.from_wire(_item) for _item in _expect_wire_list(_require_wire_field(data, 'waits', 'WorkWaitStatusPage'), 'WorkWaitStatusPage.waits')],
+        )
+
+
+@dataclass
+class WorkWaitStatusRequest:
+    """Which waits a status read answers.
+
+`waiter` names whose waits are read. A host that serves the read to an
+agent binds it to the calling session (or the calling member's owner
+key) and never takes it from the agent; a host or an operator reading a
+whole scope leaves it out."""
+    item_id: Optional[str] = None
+    limit: Optional[int] = None
+    namespace: Optional[str] = None
+    owed_only: Optional[bool] = None
+    realm_id: Optional[str] = None
+    wait_id: Optional[str] = None
+    waiter: Optional[GoalAttentionTarget] = None
+
+
+@dataclass
+class WorkWaitStatusRow:
+    """One wait as the status read shows it: what it waits for and until when,
+how it stands, and how each of its two possible wakes stands
+([`WorkWaitWakeState`]: `not_owed`, `owed`, `delivered`, `undeliverable`,
+`owner_not_found`)."""
+    created_at: str
+    deadline_at: str
+    item_id: str
+    owner_wake: WorkWaitWakeState
+    state: WorkWaitState
+    until: WorkWaitCondition
+    wait_id: str
+    waiter_wake: WorkWaitWakeState
+    ended_at: Optional[str] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitStatusRow":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitStatusRow')
+        return cls(
+            created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.created_at'),
+            deadline_at=_expect_wire_str(_require_wire_field(data, 'deadline_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.deadline_at'),
+            ended_at=(_expect_wire_str(data['ended_at'], 'WorkWaitStatusRow.ended_at') if data.get('ended_at') is not None else None),
+            item_id=_expect_wire_str(_require_wire_field(data, 'item_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.item_id'),
+            owner_wake=parse_work_wait_wake_state(_require_wire_field(data, 'owner_wake', 'WorkWaitStatusRow')),
+            state=parse_work_wait_state(_require_wire_field(data, 'state', 'WorkWaitStatusRow')),
+            until=parse_work_wait_condition(_require_wire_field(data, 'until', 'WorkWaitStatusRow')),
+            wait_id=_expect_wire_str(_require_wire_field(data, 'wait_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.wait_id'),
+            waiter_wake=parse_work_wait_wake_state(_require_wire_field(data, 'waiter_wake', 'WorkWaitStatusRow')),
+        )
+
+
+@dataclass
+class AttentionReconciliationView:
+    """The receipt of one reconciliation of a binding's record: the attributed
+act that took the record out of an attempt nobody could account for and
+left it baselined, or that acknowledged an incomplete end. It is the
+ledger's own receipt for this binding. A receipt says who acted and on
+what; it never says what an ended run did, or that its effects are
+known or safe."""
+    acknowledged_incomplete_end_starts: int
+    at: str
+    item_revision: int
+    kept_marked_item_revision: int
+    principal: str
+    reason: str
+    reconciled_from: AttentionWeighingRecordValue
+    starts: int
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "AttentionReconciliationView":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'AttentionReconciliationView')
+        return cls(
+            acknowledged_incomplete_end_starts=_expect_wire_int(_require_wire_field(data, 'acknowledged_incomplete_end_starts', 'AttentionReconciliationView'), 'AttentionReconciliationView.acknowledged_incomplete_end_starts'),
+            at=_expect_wire_str(_require_wire_field(data, 'at', 'AttentionReconciliationView'), 'AttentionReconciliationView.at'),
+            item_revision=_expect_wire_int(_require_wire_field(data, 'item_revision', 'AttentionReconciliationView'), 'AttentionReconciliationView.item_revision'),
+            kept_marked_item_revision=_expect_wire_int(_require_wire_field(data, 'kept_marked_item_revision', 'AttentionReconciliationView'), 'AttentionReconciliationView.kept_marked_item_revision'),
+            principal=_expect_wire_str(_require_wire_field(data, 'principal', 'AttentionReconciliationView'), 'AttentionReconciliationView.principal'),
+            reason=_expect_wire_str(_require_wire_field(data, 'reason', 'AttentionReconciliationView'), 'AttentionReconciliationView.reason'),
+            reconciled_from=_expect_wire_str(_require_wire_field(data, 'reconciled_from', 'AttentionReconciliationView'), 'AttentionReconciliationView.reconciled_from'),
+            starts=_expect_wire_int(_require_wire_field(data, 'starts', 'AttentionReconciliationView'), 'AttentionReconciliationView.starts'),
         )
 
 
@@ -8584,25 +8776,27 @@ WireMobQuarantineClass = Literal['store_unavailable', 'store_unreadable', 'resum
 # `mob_quarantined` refusal instead.
 WireMobRestoreRetryOutcome = Literal['restored', 'held', 'settled', 'not_quarantined']
 
-# Where a mob stands, as `mob/standing` answers it. The first five words
+# Where a mob stands, as `mob/standing` answers it. The first six words
 # are a served mob's, from what its actor observed; the others say why
 # the mob is not served, and none of them means idle. Two of the first
-# five are also given without counts from the host's own record of a
-# mob that has no actor to ask: see `finished` and `stopped`. No word
-# says idle:
-# a quiet running mob reads `unknown`. The vocabulary may grow: a reader
-# keeps a word it does not know and treats it as unknown, never as idle.
-WireMobStanding = Literal['busy'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
+# six are also given without counts from the host's own record of a
+# mob that has no actor to ask: see `finished` and `stopped`. Only
+# `idle` says idle: a quiet running mob whose evidence was not all read
+# reads `unknown`. The vocabulary may grow: a reader keeps a word it
+# does not know and treats it as unknown, never as idle.
+WireMobStanding = Literal['busy'] | Literal['idle'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
 
 # How a mob finished (`completed`, `destroyed`) or why its admission
 # closed (every other word). The vocabulary may grow: a reader keeps a
 # word it does not know.
 WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['idle_close'] | Literal['last_owner_released'] | Literal['stand_down'] | Literal['shutdown'] | Literal['durability_fail_stop'] | Literal['actor_lost'] | Literal['dispatch_failed'] | str
 
-# One piece of evidence an observation of a quiet mob did not read, so
-# that it answers `unknown` instead of idle. The vocabulary may grow: a
-# reader keeps a cause it does not know.
-WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['peer_delivery_not_traced'] | Literal['handoffs_not_tracked'] | Literal['observation_timed_out'] | Literal['observation_failed'] | str
+# One piece of evidence an observation of a quiet mob could not read,
+# could not validate or found lost, so that it answers `unknown`
+# instead of idle. An `unknown` an observation gives names at least
+# one. The vocabulary may grow: a reader keeps a cause it does not
+# know.
+WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
 
 # Whether a `mob/member_inbox` answer may leave something out because
 # of who asked. It is said from the caller alone, never from whether
@@ -9200,6 +9394,246 @@ WireToolAccessConstraint = WireToolAccessConstraintAllowNames | WireToolAccessCo
 # WorkGraph RPC helper wire type for AttentionDelegatedAuthority.
 AttentionDelegatedAuthority = Literal['add_evidence', 'close_own_review_item', 'request_closure', 'close_if_policy_allows']
 
+# Whether the host's witness carries the ledger: the machine's answer for
+# the ledger's values and the witness's, or the witness's own word that
+# this moment is not settled yet.
+AttentionContinuityVerdict = Literal['carried'] | Literal['not_carried'] | Literal['announcement_outstanding'] | str
+
+# Whether a start can be made in this store at all: the ledger's own
+# counts, the witness's, and the machine's verdict over the two. The host
+# keeps the witness outside the state the ledger lives in, so that a copy
+# of that state put back is told from an ordinary restart. The tag
+# `continuity` says which answer it is.
+class AttentionContinuityViewNoHead(TypedDict, total=False):
+    continuity: Required[Literal['no_head']]
+
+class AttentionContinuityViewRead(TypedDict, total=False):
+    continuity: Required[Literal['read']]
+    enrolled: Required[bool]
+    ledger_epoch: Required[int]
+    ledger_resolutions: Required[int]
+    ledger_starts: Required[int]
+    verdict: Required[AttentionContinuityVerdict]
+    witness: Required[AttentionWitnessView]
+
+class AttentionContinuityViewUnanswered(TypedDict, total=False):
+    continuity: Required[Literal['unanswered']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionContinuityView = AttentionContinuityViewNoHead | AttentionContinuityViewRead | AttentionContinuityViewUnanswered
+
+# Whether the ledger's evidence carries the row, as the machine judged it.
+AttentionLedgerEvidence = Literal['carried'] | Literal['not_carried'] | Literal['not_judged'] | str
+
+# What the host's continuity witness holds for the ledger, as the store
+# handle behind this service read it. The tag `witness` says which answer
+# it is.
+class AttentionWitnessViewNotHeld(TypedDict, total=False):
+    witness: Required[Literal['not_held']]
+
+class AttentionWitnessViewHeld(TypedDict, total=False):
+    epoch: Required[int]
+    names_ledger: Required[bool]
+    resolutions: Required[int]
+    starts: Required[int]
+    witness: Required[Literal['held']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionWitnessView = AttentionWitnessViewNotHeld | AttentionWitnessViewHeld
+
+# Who made the write a record's marked revision stands for. A mark is
+# recorded only for a write whose commit names its writer and whose
+# writer is another than a pursuer of the item: nobody is called
+# "another" without a name. The tag `writer` says which answer it is.
+class AttentionMarkedByViewNotMarked(TypedDict, total=False):
+    writer: Required[Literal['not_marked']]
+
+class AttentionMarkedByViewMember(TypedDict, total=False):
+    owner: Required[WorkOwnerKey]
+    writer: Required[Literal['member']]
+
+class AttentionMarkedByViewHostOperator(TypedDict, total=False):
+    principal: Required[str]
+    writer: Required[Literal['host_operator']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionMarkedByView = AttentionMarkedByViewNotMarked | AttentionMarkedByViewMember | AttentionMarkedByViewHostOperator
+
+# Where a host's newest start-time pass stands for one binding. The tag
+# `pass` says which answer it is.
+class AttentionStartPassNotRun(TypedDict, total=False):
+    pass_: Required[Literal['not_run']]
+    reason: Required[AttentionStartPassNotRunReason]
+
+class AttentionStartPassInProgress(TypedDict, total=False):
+    pass_: Required[Literal['in_progress']]
+    pass_id: Required[str]
+    started_at: Required[str]
+
+class AttentionStartPassComplete(TypedDict, total=False):
+    decision: Required[AttentionStartPassDecision]
+    ended_at: Required[str]
+    pass_: Required[Literal['complete']]
+    pass_id: Required[str]
+    started_at: Required[str]
+
+class AttentionStartPassUnanswered(TypedDict, total=False):
+    pass_: Required[Literal['unanswered']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionStartPass = AttentionStartPassNotRun | AttentionStartPassInProgress | AttentionStartPassComplete | AttentionStartPassUnanswered
+
+# What a completed pass decided for one binding: the answer the pass's one
+# turn-start entry gave for it, as it was given. The tag `kind` says which
+# decision it is. A host records the entry's answer here and translates
+# nothing; the machine's verdicts and the store's refusals keep their own
+# values.
+class AttentionStartPassDecisionNotAsked(TypedDict, total=False):
+    kind: Required[Literal['not_asked']]
+
+class AttentionStartPassDecisionOptedOut(TypedDict, total=False):
+    kind: Required[Literal['opted_out']]
+
+class AttentionStartPassDecisionHandedOver(TypedDict, total=False):
+    kind: Required[Literal['handed_over']]
+    starts: Required[int]
+
+class AttentionStartPassDecisionHandOverRefused(TypedDict, total=False):
+    kind: Required[Literal['hand_over_refused']]
+    starts: Required[int]
+    withdrawn: Required[bool]
+
+class AttentionStartPassDecisionHandOverFailed(TypedDict, total=False):
+    kind: Required[Literal['hand_over_failed']]
+    starts: Required[int]
+
+class AttentionStartPassDecisionUpToDate(TypedDict, total=False):
+    kind: Required[Literal['up_to_date']]
+
+class AttentionStartPassDecisionAlreadyStarted(TypedDict, total=False):
+    kind: Required[Literal['already_started']]
+    starts: NotRequired[Optional[int]]
+
+class AttentionStartPassDecisionClaimLost(TypedDict, total=False):
+    kind: Required[Literal['claim_lost']]
+
+class AttentionStartPassDecisionNotActive(TypedDict, total=False):
+    kind: Required[Literal['not_active']]
+
+class AttentionStartPassDecisionNoRecord(TypedDict, total=False):
+    kind: Required[Literal['no_record']]
+
+class AttentionStartPassDecisionUntrusted(TypedDict, total=False):
+    kind: Required[Literal['untrusted']]
+
+class AttentionStartPassDecisionUnresolved(TypedDict, total=False):
+    kind: Required[Literal['unresolved']]
+
+class AttentionStartPassDecisionEndedIncomplete(TypedDict, total=False):
+    kind: Required[Literal['ended_incomplete']]
+
+class AttentionStartPassDecisionOfferRefused(TypedDict, total=False):
+    kind: Required[Literal['offer_refused']]
+
+class AttentionStartPassDecisionContinuityNotCarried(TypedDict, total=False):
+    kind: Required[Literal['continuity_not_carried']]
+
+class AttentionStartPassDecisionNoLedger(TypedDict, total=False):
+    kind: Required[Literal['no_ledger']]
+
+class AttentionStartPassDecisionUnknownLedgerVersion(TypedDict, total=False):
+    kind: Required[Literal['unknown_ledger_version']]
+    version: Required[int]
+
+class AttentionStartPassDecisionUnreadableRow(TypedDict, total=False):
+    kind: Required[Literal['unreadable_row']]
+
+class AttentionStartPassDecisionStaleRow(TypedDict, total=False):
+    kind: Required[Literal['stale_row']]
+
+class AttentionStartPassDecisionContinuityWitnessFailed(TypedDict, total=False):
+    kind: Required[Literal['continuity_witness_failed']]
+
+class AttentionStartPassDecisionWitnessNotHeld(TypedDict, total=False):
+    kind: Required[Literal['witness_not_held']]
+
+class AttentionStartPassDecisionCommitNotKnown(TypedDict, total=False):
+    kind: Required[Literal['commit_not_known']]
+
+class AttentionStartPassDecisionStoreError(TypedDict, total=False):
+    kind: Required[Literal['store_error']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError
+
+# Why no start-time pass has run for a binding's realm and namespace.
+AttentionStartPassNotRunReason = Literal['no_pass_began'] | Literal['host_does_not_act'] | str
+
+# The machine's answer to the host's switch for one binding. Starting
+# attention turns is opt-in: a host says so in its configuration, and the
+# lifecycle machine is handed that statement as it is. This is what the
+# machine made of it for the binding, whether or not the store has a
+# ledger.
+AttentionTurnStarts = Literal['opted_out'] | Literal['opted_in'] | Literal['not_active'] | Literal['unanswered'] | str
+
+# The value of a binding's weighing record, as the ledger row holds it.
+AttentionWeighingRecordValue = Literal['no_record'] | Literal['never_weighed'] | Literal['baselined'] | Literal['weighed'] | Literal['started'] | Literal['unresolved'] | Literal['ended_incomplete'] | str
+
+# The machine's verdict over the row, the item's revision and the item's
+# claim, in the store's reading at the store's clock. It is what a turn
+# start offered at that moment would have met; it starts nothing.
+AttentionWeighingVerdictValue = Literal['no_record'] | Literal['owed'] | Literal['up_to_date'] | Literal['not_active'] | Literal['started'] | Literal['claim_lost'] | Literal['claim_changed'] | Literal['untrusted'] | Literal['unresolved'] | Literal['opted_out'] | Literal['continuity_not_carried'] | Literal['ended_incomplete'] | str
+
+# What the attention weighing ledger answered for one binding. The tag
+# `ledger` says which answer it is; only `row` carries a record.
+class AttentionWeighingViewNoLedger(TypedDict, total=False):
+    ledger: Required[Literal['no_ledger']]
+
+class AttentionWeighingViewUnknownLedgerVersion(TypedDict, total=False):
+    ledger: Required[Literal['unknown_ledger_version']]
+    version: Required[int]
+
+class AttentionWeighingViewEarlierLedgerVersion(TypedDict, total=False):
+    ledger: Required[Literal['earlier_ledger_version']]
+    version: Required[int]
+
+class AttentionWeighingViewUnreadableLedger(TypedDict, total=False):
+    ledger: Required[Literal['unreadable_ledger']]
+
+class AttentionWeighingViewNoRow(TypedDict, total=False):
+    ledger: Required[Literal['no_row']]
+
+class AttentionWeighingViewUnreadableRow(TypedDict, total=False):
+    ledger: Required[Literal['unreadable_row']]
+
+class AttentionWeighingViewRow(TypedDict, total=False):
+    evidence: Required[AttentionLedgerEvidence]
+    incomplete_end_starts: Required[int]
+    item_revision: Required[int]
+    ledger: Required[Literal['row']]
+    marked_by: Required[AttentionMarkedByView]
+    marked_item_revision: Required[int]
+    reconciliations: Required[list[AttentionReconciliationView]]
+    record: Required[AttentionWeighingRecordValue]
+    row_revision: Required[int]
+    started_claimed_at_utc_ms: Required[int]
+    started_over_item_revision: Required[int]
+    started_over_record: Required[AttentionWeighingRecordValue]
+    starts: Required[int]
+    verdict: Required[AttentionWeighingVerdictValue]
+
+class AttentionWeighingViewUnanswered(TypedDict, total=False):
+    ledger: Required[Literal['unanswered']]
+
+# The variants this SDK knows. A later host may send another: its
+# parser keeps an object whose tag it does not know as it came.
+AttentionWeighingView = AttentionWeighingViewNoLedger | AttentionWeighingViewUnknownLedgerVersion | AttentionWeighingViewEarlierLedgerVersion | AttentionWeighingViewUnreadableLedger | AttentionWeighingViewNoRow | AttentionWeighingViewUnreadableRow | AttentionWeighingViewRow | AttentionWeighingViewUnanswered
+
 # WorkGraph RPC helper wire type for GoalAttentionTarget.
 class GoalAttentionTargetSession(TypedDict, total=False):
     kind: Required[Literal['session']]
@@ -9281,6 +9715,21 @@ WorkOwnerKind = Literal['principal', 'agent', 'session', 'mob', 'label']
 
 # WorkGraph RPC helper wire type for WorkStatus.
 WorkStatus = Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed']
+
+# What a wait is waiting for.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitCondition = Literal['closed'] | str
+
+# How a wait stands, as one word.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitState = Literal['waiting', 'satisfied', 'timed_out'] | str
+
+# How one of a wait's two possible wakes stands.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitWakeState = Literal['not_owed', 'owed', 'delivered', 'undeliverable', 'owner_not_found'] | str
 
 WorkGraphStatus = Literal["open", "in_progress", "blocked", "completed", "cancelled", "failed"]
 
@@ -11398,6 +11847,109 @@ def parse_work_graph_event_kind(value: Any) -> "WorkGraphEventKind":
     return _expect_wire_enum(value, ('created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned',), 'WorkGraphEventKind')
 
 
+def parse_attention_continuity_view(value: Any) -> "AttentionContinuityView":
+    """Wire parser for AttentionContinuityView (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `continuity` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionContinuityView')
+    tag = _expect_wire_str(_require_wire_field(data, 'continuity', 'AttentionContinuityView'), 'AttentionContinuityView.continuity')
+    if tag == 'no_head':
+        parsed_no_head: dict[str, Any] = {'continuity': 'no_head'}
+        return parsed_no_head
+    if tag == 'read':
+        parsed_read: dict[str, Any] = {'continuity': 'read'}
+        parsed_read['enrolled'] = _expect_wire_bool(_require_wire_field(data, 'enrolled', 'AttentionContinuityView'), 'AttentionContinuityView.read.enrolled')
+        parsed_read['ledger_epoch'] = _expect_wire_int(_require_wire_field(data, 'ledger_epoch', 'AttentionContinuityView'), 'AttentionContinuityView.read.ledger_epoch')
+        parsed_read['ledger_resolutions'] = _expect_wire_int(_require_wire_field(data, 'ledger_resolutions', 'AttentionContinuityView'), 'AttentionContinuityView.read.ledger_resolutions')
+        parsed_read['ledger_starts'] = _expect_wire_int(_require_wire_field(data, 'ledger_starts', 'AttentionContinuityView'), 'AttentionContinuityView.read.ledger_starts')
+        parsed_read['verdict'] = _expect_wire_str(_require_wire_field(data, 'verdict', 'AttentionContinuityView'), 'AttentionContinuityView.read.verdict')
+        parsed_read['witness'] = parse_attention_witness_view(_require_wire_field(data, 'witness', 'AttentionContinuityView'))
+        return parsed_read
+    if tag == 'unanswered':
+        parsed_unanswered: dict[str, Any] = {'continuity': 'unanswered'}
+        return parsed_unanswered
+    # A `continuity` this SDK does not know: kept as it came.
+    return dict(data)
+
+
+def parse_attention_start_pass(value: Any) -> "AttentionStartPass":
+    """Wire parser for AttentionStartPass (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `pass` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionStartPass')
+    tag = _expect_wire_str(_require_wire_field(data, 'pass', 'AttentionStartPass'), 'AttentionStartPass.pass')
+    if tag == 'not_run':
+        parsed_not_run: dict[str, Any] = {'pass': 'not_run'}
+        parsed_not_run['reason'] = _expect_wire_str(_require_wire_field(data, 'reason', 'AttentionStartPass'), 'AttentionStartPass.not_run.reason')
+        return parsed_not_run
+    if tag == 'in_progress':
+        parsed_in_progress: dict[str, Any] = {'pass': 'in_progress'}
+        parsed_in_progress['pass_id'] = _expect_wire_str(_require_wire_field(data, 'pass_id', 'AttentionStartPass'), 'AttentionStartPass.in_progress.pass_id')
+        parsed_in_progress['started_at'] = _expect_wire_str(_require_wire_field(data, 'started_at', 'AttentionStartPass'), 'AttentionStartPass.in_progress.started_at')
+        return parsed_in_progress
+    if tag == 'complete':
+        parsed_complete: dict[str, Any] = {'pass': 'complete'}
+        parsed_complete['decision'] = parse_attention_start_pass_decision(_require_wire_field(data, 'decision', 'AttentionStartPass'))
+        parsed_complete['ended_at'] = _expect_wire_str(_require_wire_field(data, 'ended_at', 'AttentionStartPass'), 'AttentionStartPass.complete.ended_at')
+        parsed_complete['pass_id'] = _expect_wire_str(_require_wire_field(data, 'pass_id', 'AttentionStartPass'), 'AttentionStartPass.complete.pass_id')
+        parsed_complete['started_at'] = _expect_wire_str(_require_wire_field(data, 'started_at', 'AttentionStartPass'), 'AttentionStartPass.complete.started_at')
+        return parsed_complete
+    if tag == 'unanswered':
+        parsed_unanswered: dict[str, Any] = {'pass': 'unanswered'}
+        return parsed_unanswered
+    # A `pass` this SDK does not know: kept as it came.
+    return dict(data)
+
+
+def parse_attention_weighing_view(value: Any) -> "AttentionWeighingView":
+    """Wire parser for AttentionWeighingView (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `ledger` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionWeighingView')
+    tag = _expect_wire_str(_require_wire_field(data, 'ledger', 'AttentionWeighingView'), 'AttentionWeighingView.ledger')
+    if tag == 'no_ledger':
+        parsed_no_ledger: dict[str, Any] = {'ledger': 'no_ledger'}
+        return parsed_no_ledger
+    if tag == 'unknown_ledger_version':
+        parsed_unknown_ledger_version: dict[str, Any] = {'ledger': 'unknown_ledger_version'}
+        parsed_unknown_ledger_version['version'] = _expect_wire_int(_require_wire_field(data, 'version', 'AttentionWeighingView'), 'AttentionWeighingView.unknown_ledger_version.version')
+        return parsed_unknown_ledger_version
+    if tag == 'earlier_ledger_version':
+        parsed_earlier_ledger_version: dict[str, Any] = {'ledger': 'earlier_ledger_version'}
+        parsed_earlier_ledger_version['version'] = _expect_wire_int(_require_wire_field(data, 'version', 'AttentionWeighingView'), 'AttentionWeighingView.earlier_ledger_version.version')
+        return parsed_earlier_ledger_version
+    if tag == 'unreadable_ledger':
+        parsed_unreadable_ledger: dict[str, Any] = {'ledger': 'unreadable_ledger'}
+        return parsed_unreadable_ledger
+    if tag == 'no_row':
+        parsed_no_row: dict[str, Any] = {'ledger': 'no_row'}
+        return parsed_no_row
+    if tag == 'unreadable_row':
+        parsed_unreadable_row: dict[str, Any] = {'ledger': 'unreadable_row'}
+        return parsed_unreadable_row
+    if tag == 'row':
+        parsed_row: dict[str, Any] = {'ledger': 'row'}
+        parsed_row['evidence'] = _expect_wire_str(_require_wire_field(data, 'evidence', 'AttentionWeighingView'), 'AttentionWeighingView.row.evidence')
+        parsed_row['incomplete_end_starts'] = _expect_wire_int(_require_wire_field(data, 'incomplete_end_starts', 'AttentionWeighingView'), 'AttentionWeighingView.row.incomplete_end_starts')
+        parsed_row['item_revision'] = _expect_wire_int(_require_wire_field(data, 'item_revision', 'AttentionWeighingView'), 'AttentionWeighingView.row.item_revision')
+        parsed_row['marked_by'] = parse_attention_marked_by_view(_require_wire_field(data, 'marked_by', 'AttentionWeighingView'))
+        parsed_row['marked_item_revision'] = _expect_wire_int(_require_wire_field(data, 'marked_item_revision', 'AttentionWeighingView'), 'AttentionWeighingView.row.marked_item_revision')
+        parsed_row['reconciliations'] = [AttentionReconciliationView.from_wire(_item) for _item in _expect_wire_list(_require_wire_field(data, 'reconciliations', 'AttentionWeighingView'), 'AttentionWeighingView.row.reconciliations')]
+        parsed_row['record'] = _expect_wire_str(_require_wire_field(data, 'record', 'AttentionWeighingView'), 'AttentionWeighingView.row.record')
+        parsed_row['row_revision'] = _expect_wire_int(_require_wire_field(data, 'row_revision', 'AttentionWeighingView'), 'AttentionWeighingView.row.row_revision')
+        parsed_row['started_claimed_at_utc_ms'] = _expect_wire_int(_require_wire_field(data, 'started_claimed_at_utc_ms', 'AttentionWeighingView'), 'AttentionWeighingView.row.started_claimed_at_utc_ms')
+        parsed_row['started_over_item_revision'] = _expect_wire_int(_require_wire_field(data, 'started_over_item_revision', 'AttentionWeighingView'), 'AttentionWeighingView.row.started_over_item_revision')
+        parsed_row['started_over_record'] = _expect_wire_str(_require_wire_field(data, 'started_over_record', 'AttentionWeighingView'), 'AttentionWeighingView.row.started_over_record')
+        parsed_row['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionWeighingView'), 'AttentionWeighingView.row.starts')
+        parsed_row['verdict'] = _expect_wire_str(_require_wire_field(data, 'verdict', 'AttentionWeighingView'), 'AttentionWeighingView.row.verdict')
+        return parsed_row
+    if tag == 'unanswered':
+        parsed_unanswered: dict[str, Any] = {'ledger': 'unanswered'}
+        return parsed_unanswered
+    # A `ledger` this SDK does not know: kept as it came.
+    return dict(data)
+
+
 def parse_work_evidence_kind(value: Any) -> "WorkEvidenceKind":
     """Fail-closed wire parser for WorkEvidenceKind (K21)."""
     return _expect_wire_enum(value, ('host_confirmation', 'principal_confirmation', 'supervisor_confirmation', 'reviewer_confirmation', 'self_attest',), 'WorkEvidenceKind')
@@ -11447,6 +11999,151 @@ def parse_work_attention_target(value: Any) -> "WorkAttentionTarget":
         parsed_lowered_owner['owner_key'] = WorkOwnerKey.from_wire(_require_wire_field(data, 'owner_key', 'WorkAttentionTarget'))
         return parsed_lowered_owner
     raise _wire_parse_error('WorkAttentionTarget', f"unknown `kind` value `{tag}`")
+
+
+def parse_attention_witness_view(value: Any) -> "AttentionWitnessView":
+    """Wire parser for AttentionWitnessView (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `witness` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionWitnessView')
+    tag = _expect_wire_str(_require_wire_field(data, 'witness', 'AttentionWitnessView'), 'AttentionWitnessView.witness')
+    if tag == 'not_held':
+        parsed_not_held: dict[str, Any] = {'witness': 'not_held'}
+        return parsed_not_held
+    if tag == 'held':
+        parsed_held: dict[str, Any] = {'witness': 'held'}
+        parsed_held['epoch'] = _expect_wire_int(_require_wire_field(data, 'epoch', 'AttentionWitnessView'), 'AttentionWitnessView.held.epoch')
+        parsed_held['names_ledger'] = _expect_wire_bool(_require_wire_field(data, 'names_ledger', 'AttentionWitnessView'), 'AttentionWitnessView.held.names_ledger')
+        parsed_held['resolutions'] = _expect_wire_int(_require_wire_field(data, 'resolutions', 'AttentionWitnessView'), 'AttentionWitnessView.held.resolutions')
+        parsed_held['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionWitnessView'), 'AttentionWitnessView.held.starts')
+        return parsed_held
+    # A `witness` this SDK does not know: kept as it came.
+    return dict(data)
+
+
+def parse_attention_start_pass_decision(value: Any) -> "AttentionStartPassDecision":
+    """Wire parser for AttentionStartPassDecision (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `kind` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionStartPassDecision')
+    tag = _expect_wire_str(_require_wire_field(data, 'kind', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.kind')
+    if tag == 'not_asked':
+        parsed_not_asked: dict[str, Any] = {'kind': 'not_asked'}
+        return parsed_not_asked
+    if tag == 'opted_out':
+        parsed_opted_out: dict[str, Any] = {'kind': 'opted_out'}
+        return parsed_opted_out
+    if tag == 'handed_over':
+        parsed_handed_over: dict[str, Any] = {'kind': 'handed_over'}
+        parsed_handed_over['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.handed_over.starts')
+        return parsed_handed_over
+    if tag == 'hand_over_refused':
+        parsed_hand_over_refused: dict[str, Any] = {'kind': 'hand_over_refused'}
+        parsed_hand_over_refused['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.hand_over_refused.starts')
+        parsed_hand_over_refused['withdrawn'] = _expect_wire_bool(_require_wire_field(data, 'withdrawn', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.hand_over_refused.withdrawn')
+        return parsed_hand_over_refused
+    if tag == 'hand_over_failed':
+        parsed_hand_over_failed: dict[str, Any] = {'kind': 'hand_over_failed'}
+        parsed_hand_over_failed['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.hand_over_failed.starts')
+        return parsed_hand_over_failed
+    if tag == 'up_to_date':
+        parsed_up_to_date: dict[str, Any] = {'kind': 'up_to_date'}
+        return parsed_up_to_date
+    if tag == 'already_started':
+        parsed_already_started: dict[str, Any] = {'kind': 'already_started'}
+        if data.get('starts') is not None:
+            parsed_already_started['starts'] = _expect_wire_int(data['starts'], 'AttentionStartPassDecision.already_started.starts')
+        return parsed_already_started
+    if tag == 'claim_lost':
+        parsed_claim_lost: dict[str, Any] = {'kind': 'claim_lost'}
+        return parsed_claim_lost
+    if tag == 'not_active':
+        parsed_not_active: dict[str, Any] = {'kind': 'not_active'}
+        return parsed_not_active
+    if tag == 'no_record':
+        parsed_no_record: dict[str, Any] = {'kind': 'no_record'}
+        return parsed_no_record
+    if tag == 'untrusted':
+        parsed_untrusted: dict[str, Any] = {'kind': 'untrusted'}
+        return parsed_untrusted
+    if tag == 'unresolved':
+        parsed_unresolved: dict[str, Any] = {'kind': 'unresolved'}
+        return parsed_unresolved
+    if tag == 'ended_incomplete':
+        parsed_ended_incomplete: dict[str, Any] = {'kind': 'ended_incomplete'}
+        return parsed_ended_incomplete
+    if tag == 'offer_refused':
+        parsed_offer_refused: dict[str, Any] = {'kind': 'offer_refused'}
+        return parsed_offer_refused
+    if tag == 'continuity_not_carried':
+        parsed_continuity_not_carried: dict[str, Any] = {'kind': 'continuity_not_carried'}
+        return parsed_continuity_not_carried
+    if tag == 'no_ledger':
+        parsed_no_ledger: dict[str, Any] = {'kind': 'no_ledger'}
+        return parsed_no_ledger
+    if tag == 'unknown_ledger_version':
+        parsed_unknown_ledger_version: dict[str, Any] = {'kind': 'unknown_ledger_version'}
+        parsed_unknown_ledger_version['version'] = _expect_wire_int(_require_wire_field(data, 'version', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.unknown_ledger_version.version')
+        return parsed_unknown_ledger_version
+    if tag == 'unreadable_row':
+        parsed_unreadable_row: dict[str, Any] = {'kind': 'unreadable_row'}
+        return parsed_unreadable_row
+    if tag == 'stale_row':
+        parsed_stale_row: dict[str, Any] = {'kind': 'stale_row'}
+        return parsed_stale_row
+    if tag == 'continuity_witness_failed':
+        parsed_continuity_witness_failed: dict[str, Any] = {'kind': 'continuity_witness_failed'}
+        return parsed_continuity_witness_failed
+    if tag == 'witness_not_held':
+        parsed_witness_not_held: dict[str, Any] = {'kind': 'witness_not_held'}
+        return parsed_witness_not_held
+    if tag == 'commit_not_known':
+        parsed_commit_not_known: dict[str, Any] = {'kind': 'commit_not_known'}
+        return parsed_commit_not_known
+    if tag == 'store_error':
+        parsed_store_error: dict[str, Any] = {'kind': 'store_error'}
+        return parsed_store_error
+    # A `kind` this SDK does not know: kept as it came.
+    return dict(data)
+
+
+def parse_attention_marked_by_view(value: Any) -> "AttentionMarkedByView":
+    """Wire parser for AttentionMarkedByView (K21): a variant this SDK knows is parsed
+    fail-closed; an object whose `writer` it does not know is kept as it came.
+    """
+    data = _expect_wire_object(value, 'AttentionMarkedByView')
+    tag = _expect_wire_str(_require_wire_field(data, 'writer', 'AttentionMarkedByView'), 'AttentionMarkedByView.writer')
+    if tag == 'not_marked':
+        parsed_not_marked: dict[str, Any] = {'writer': 'not_marked'}
+        return parsed_not_marked
+    if tag == 'member':
+        parsed_member: dict[str, Any] = {'writer': 'member'}
+        parsed_member['owner'] = WorkOwnerKey.from_wire(_require_wire_field(data, 'owner', 'AttentionMarkedByView'))
+        return parsed_member
+    if tag == 'host_operator':
+        parsed_host_operator: dict[str, Any] = {'writer': 'host_operator'}
+        parsed_host_operator['principal'] = _expect_wire_str(_require_wire_field(data, 'principal', 'AttentionMarkedByView'), 'AttentionMarkedByView.host_operator.principal')
+        return parsed_host_operator
+    # A `writer` this SDK does not know: kept as it came.
+    return dict(data)
+
+
+def parse_work_wait_wake_state(value: Any) -> "WorkWaitWakeState":
+    """Wire parser for WorkWaitWakeState, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitWakeState')
+
+
+def parse_work_wait_state(value: Any) -> "WorkWaitState":
+    """Wire parser for WorkWaitState, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitState')
+
+
+def parse_work_wait_condition(value: Any) -> "WorkWaitCondition":
+    """Wire parser for WorkWaitCondition, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitCondition')
 
 
 def parse_work_owner_kind(value: Any) -> "WorkOwnerKind":

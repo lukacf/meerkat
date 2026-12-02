@@ -64,6 +64,7 @@ from .instructions import (
     parse_session_instruction_write_result,
 )
 from .member_inbox import parse_member_inbox
+from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
@@ -99,6 +100,7 @@ from .generated.types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     ToolDispatchAdmissionSource,
     ToolDispatchSettlementFailure,
     ToolDispatchTerminalErrorKind,
@@ -166,6 +168,7 @@ from .generated.types import (
     MetaJobProgressParams,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -241,6 +244,8 @@ from .generated.types import (
     WireMemberToolDeclaration,
     WorkEventsResult,
     WorkItemsResult,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
     WireLiveProviderInputLatency,
     WireLiveProviderInputLatencyReading,
 )
@@ -2130,6 +2135,43 @@ class MeerkatClient:
         state = result.get("state")
         return state if isinstance(state, dict) else None
 
+    async def no_action_record(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> WireNoActionRecord | None:
+        """Read the session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None``. With ``run_id`` given, the
+        record is answered only if it is that run's; another run's record is
+        never answered in its place. Without it, the answer is the one
+        record the session's stored document holds, and its ``run_id`` says
+        which run that is: compare it with the run you mean. A later run
+        that has stored nothing and that the answering server does not host
+        is not known to the read, so the record can name an earlier run
+        than the session's newest.
+
+        ``None`` means that nothing is on record for the question asked: the
+        run did not declare, or the session holds no record for that run.
+        The answer does not tell the two apart. A session whose first turn
+        has not run answers ``None``; an unknown session is refused as any
+        other read of it.
+
+        ``reason`` is the word the server sent, unchanged. The words this
+        SDK knows are :data:`~meerkat.NO_ACTION_REASONS`; a word outside
+        them is a reason a later server added, not an error. The record
+        shows the session's stored document; it does not say who wrote it.
+        """
+        params: dict[str, Any] = {"session_id": session_id}
+        if run_id is not None:
+            params["run_id"] = run_id
+        result = await self._request("session/no_action_record", params)
+        return parse_no_action_record(
+            result.get("record"), "Invalid session/no_action_record response"
+        )
+
     async def read_session_history(
         self,
         session_id: str,
@@ -3481,6 +3523,23 @@ class MeerkatClient:
         )
         return AttentionListResult.from_wire(raw)
 
+    async def list_workgraph_waits(
+        self,
+        params: WorkWaitStatusRequest | None = None,
+    ) -> WorkWaitStatusPage:
+        """Read how WorkGraph waits and their wakes stand.
+
+        With no params the answer lists, newest first, the waits that are
+        still waiting and the waits that owe a wake. ``waiter`` keeps the
+        waits of one waiter, ``item_id`` the waits on one item and
+        ``owed_only`` the waits that owe a wake. A wait that ended and owes
+        nothing is read by its ``wait_id``. A row holds the wait's own
+        facts: what it waits for, its deadline, how it stands, and how each
+        of its two wakes stands.
+        """
+        raw = await self._request("workgraph/waits", _wire_params(params or {}))
+        return WorkWaitStatusPage.from_wire(raw)
+
     async def mcp_add(
         self,
         session_id: str,
@@ -3750,22 +3809,42 @@ class MeerkatClient:
         """Where a mob stands.
 
         Wraps the ``mob/standing`` RPC. Answers ``{mob_id, standing,
-        reason?, causes?, counts?}``. For a served mob ``standing`` is
-        ``"busy"``, ``"finished"`` (``reason`` ``"completed"`` or
-        ``"destroyed"``), ``"closed"`` (``reason`` says why admission
+        reason?, causes?, counts?, composed?}``. For a served mob ``standing`` is
+        ``"busy"``, ``"idle"``, ``"finished"`` (``reason`` ``"completed"``
+        or ``"destroyed"``), ``"closed"`` (``reason`` says why admission
         closed; closed is not finished), ``"stopped"`` or ``"unknown"``.
-        No word says idle: a quiet running mob answers ``"unknown"``, and
-        ``causes`` names the evidence the read did not have. ``counts`` are
-        the idle close's four counts, as diagnostics: all four at zero is
-        not idle. A mob that is not served answers why (``"dormant"``,
-        ``"loading"``, ``"unloading"``, ``"held"``, ``"quarantined"``,
-        ``"changed"``, ``"set_incomplete"``, ``"absent"``) without counts;
+        ``"idle"`` is said only on evidence: nothing is in flight and
+        every piece of evidence the observation reads was read, found
+        nothing and held still. A quiet running mob whose evidence was not
+        all read answers ``"unknown"``, and ``causes`` names each piece
+        that could not be read, could not be validated or was lost.
+        ``counts`` are the idle close's four counts, as diagnostics: all
+        four at zero is not by itself idle. A mob that is not served
+        answers why (``"dormant"``, ``"loading"``, ``"unloading"``,
+        ``"held"``, ``"quarantined"``, ``"changed"``,
+        ``"set_incomplete"``, ``"absent"``) without counts;
         the read loads nothing. A mob whose actor does not answer within
         the server's bound answers ``"unknown"`` with the cause
-        ``"observation_timed_out"``. The three vocabularies may grow: a
-        word this SDK does not know is returned as sent; treat it as
-        unknown, never as idle. Needs the console owner, as ``mob/list``
-        does.
+        ``"observation_timed_out"``. While a member of the mob owns a mob
+        with members of its own, the mob by itself answers ``"unknown"``
+        with the cause ``"owned_mob_members_unread"``; the host reads the
+        mob together with the mobs its members own or created and, when
+        it could read them all, answers ``"idle"`` when they are all
+        quiet and nothing moved while they were read, or ``"busy"`` when
+        one of them is working. Such an answer carries ``composed``,
+        with what the mob said by itself (``own_standing``,
+        ``own_causes``), and its ``counts`` are still the mob's own. An
+        answer without ``composed`` is the mob's own, with one
+        exception: ``"unknown"`` with ``"owned_mob_members_unread"`` is
+        also the host's word when the mob by itself reads idle and a
+        mob one of its members created could not be read with it (it is
+        not loaded, for one). Read the causes of
+        an answer from its own ``causes``: a composed answer has none,
+        and ``composed["own_causes"]`` are what the mob said by itself,
+        not a reason why the answer is unknown. The three vocabularies
+        may grow: a word this SDK does not know is returned as sent;
+        treat it as unknown, never as idle, with or without
+        ``composed``. Needs the console owner, as ``mob/list`` does.
         """
         return await self._request("mob/standing", {"mob_id": mob_id})
 
@@ -4455,6 +4534,30 @@ class MeerkatClient:
         )
         result = await self._request("mob/member_history", _wire_params(params))
         return self._parse_mob_member_history_result(result)
+
+    async def mob_member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> JobsGetResult:
+        """Read one durable job of a mob member by member.
+
+        ``member_ref`` is the opaque handle returned by spawn and member-list
+        responses. A mob member's background shell jobs are recorded under
+        its mob's realm tag, which :meth:`jobs_get` does not read; this call
+        reads one such job, also after the member is retired. It answers
+        only a job whose origin session the mob's own records hold for that
+        member. Every other case (an unknown job, a job of another member or
+        another mob, a member or a mob that does not exist, a caller the mob
+        does not let read the member's history) raises the same
+        ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
+        The caller's principal must hold the mob's ``ReadHistory`` and
+        ``SubscribeEvents`` scopes.
+        A server of an earlier release answers it as an unknown method.
+        """
+        params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
+        return self._parse_job_get_result(
+            await self._request("mob/member_job", _wire_params(params)),
+            "Invalid mob/member_job response",
+        )
 
     async def mob_hosts(self, mob_id: str) -> list[MobHostStatus]:
         """List tracked member hosts with committed authority facts."""

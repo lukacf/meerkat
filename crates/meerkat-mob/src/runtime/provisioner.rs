@@ -2553,6 +2553,11 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // The shared work guard of the mob actor this backend provisions for
+    // (see `work_guard`), shared by its clones: every owner task this
+    // backend detaches on that actor's side holds a guard from it. A backend
+    // built with no actor behind it keeps a counter of its own.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -3232,6 +3237,11 @@ pub struct MemberSessionDisposalArc {
     /// executor-residency sidecar map (ADJ-23) so disposal clears the same
     /// entries the materializer registered.
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
+    /// The shared work guard the detached owners of this arc's disposal
+    /// steps hold: the mob actor's when a `SessionBackend` of that actor
+    /// owns this arc, otherwise a counter of its own that nobody reads (a
+    /// host's materializer is not the mob actor's side).
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 /// What a durability-degraded registration became ahead of its exact
@@ -3427,7 +3437,14 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions: Arc::new(RwLock::new(HashMap::new())),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// Count this arc's detached owners into `work_guards`.
+    fn with_work_guards(mut self, work_guards: super::work_guard::WorkGuardCounter) -> Self {
+        self.work_guards = work_guards;
+        self
     }
 
     pub(super) fn with_runtime_sessions(
@@ -3440,6 +3457,7 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
     }
 
@@ -3454,6 +3472,7 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: Some(ops_adapter),
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
     }
 
@@ -4148,12 +4167,15 @@ impl MemberSessionDisposalArc {
                 Self::retirement_remaining(session_id, deadline, "runtime_control_retire")?;
             let task_adapter = Arc::clone(adapter);
             let (retire_result_tx, retire_result_rx) = oneshot::channel();
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline: it holds a work
+            // guard from here to its end.
+            let work_guard = self.work_guards.take("runtime_control_retire_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = task_adapter
                     .retire_runtime_control_plane_before(&runtime_id, deadline)
                     .await;
                 let _ = retire_result_tx.send((boundary, result));
-            });
+            }));
             let (boundary, result) = tokio::time::timeout(remaining, retire_result_rx)
                 .await
                 .map_err(|_| {
@@ -4258,7 +4280,11 @@ impl MemberSessionDisposalArc {
             let task_session_id = session_id.clone();
             let task_pending_key = pending_key.clone();
             let task_pending = Arc::clone(&pending);
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline, and lives until
+            // the boundary it acquired is consumed: it holds a work guard
+            // from here to its end.
+            let work_guard = self.work_guards.take("turn_finalization_boundary_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = std::panic::AssertUnwindSafe(
                     RuntimeTurnFinalizationBoundaryLease::acquire(
                         &task_session_service,
@@ -4288,7 +4314,7 @@ impl MemberSessionDisposalArc {
                 }
                 drop(acquisitions);
                 task_pending.completed.notify_waiters();
-            });
+            }));
 
             let (result, consumed_tx) = tokio::time::timeout(remaining, result_rx)
                 .await
@@ -4566,6 +4592,7 @@ impl MemberSessionDisposalArc {
         Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
             self.runtime_adapter.as_ref(),
             self.ops_adapter.as_ref(),
+            &self.work_guards,
             session_id,
             deadline,
         )
@@ -4575,11 +4602,13 @@ impl MemberSessionDisposalArc {
     pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        work_guards: &super::work_guard::WorkGuardCounter,
         session_id: &SessionId,
     ) -> Result<(), SessionError> {
         Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
             runtime_adapter,
             ops_adapter,
+            work_guards,
             session_id,
             Instant::now() + MEMBER_RETIRE_TOTAL_TIMEOUT,
         )
@@ -4750,9 +4779,13 @@ impl MemberSessionDisposalArc {
         }
     }
 
+    /// `work_guards` is the shared work guard of the caller's side (the mob
+    /// actor's for a member retirement): each cancel owner this call
+    /// detaches holds a guard from it to its end.
     pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter_until(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        work_guards: &super::work_guard::WorkGuardCounter,
         session_id: &SessionId,
         deadline: Instant,
     ) -> Result<(), SessionError> {
@@ -4960,12 +4993,13 @@ impl MemberSessionDisposalArc {
                 let task_session_id = session_id.clone();
                 let task_run_id = active_run_id.clone();
                 let (cancel_result_tx, mut cancel_result_rx) = oneshot::channel();
-                cleanup_spawner.spawn_detached(async move {
+                let work_guard = work_guards.take("cooperative_run_cancel_owner");
+                cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                     let result = task_adapter
                         .cancel_after_boundary_run_if_current(&task_session_id, &task_run_id)
                         .await;
                     let _ = cancel_result_tx.send(result);
-                });
+                }));
                 match tokio::time::timeout(callback_wait, &mut cancel_result_rx).await {
                     Ok(Ok(Ok(_))) => {}
                     Ok(Ok(Err(error))) => {
@@ -5023,7 +5057,8 @@ impl MemberSessionDisposalArc {
                 let task_session_id = session_id.clone();
                 let task_run_id = active_run_id.clone();
                 let (hard_cancel_result_tx, mut hard_cancel_result_rx) = oneshot::channel();
-                cleanup_spawner.spawn_detached(async move {
+                let work_guard = work_guards.take("hard_run_cancel_owner");
+                cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                     let result = task_adapter
                         .hard_cancel_run_if_current(
                             &task_session_id,
@@ -5032,7 +5067,7 @@ impl MemberSessionDisposalArc {
                         )
                         .await;
                     let _ = hard_cancel_result_tx.send(result);
-                });
+                }));
                 let retain_hard_cancel_attempt = match tokio::time::timeout(
                     callback_wait,
                     &mut hard_cancel_result_rx,
@@ -5273,7 +5308,10 @@ impl MemberSessionDisposalArc {
             let task_owner = self.clone();
             let task_session_id = session_id.clone();
             let (result_tx, result_rx) = oneshot::channel();
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline: it holds a work
+            // guard from here to its end.
+            let work_guard = self.work_guards.take("archive_then_unregister_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = std::panic::AssertUnwindSafe(
                     task_owner.archive_with_authority_then_unregister_under_boundary(
                         &task_session_id,
@@ -5290,7 +5328,7 @@ impl MemberSessionDisposalArc {
                     )))
                 });
                 let _ = result_tx.send(result);
-            });
+            }));
             tokio::time::timeout(remaining, result_rx)
                 .await
                 .map_err(|_| {
@@ -5905,7 +5943,12 @@ impl SessionBackend {
                 retirements.insert(session_id.clone(), observer.clone());
                 let backend = self.clone();
                 let task_session_id = session_id.clone();
-                tokio::spawn(async move {
+                // The shared owner runs to its end whoever still waits for
+                // it: it holds a work guard from here to its end.
+                let work_guard = self
+                    .work_guards
+                    .take("explicit_resume_exact_attachment_retirement");
+                tokio::spawn(work_guard.settled_after(async move {
                     let result = backend
                         .retire_exact_attachment_for_explicit_resume_owned(
                             &task_session_id,
@@ -5913,7 +5956,7 @@ impl SessionBackend {
                         )
                         .await;
                     let _ = result_tx.send(result);
-                });
+                }));
                 observer
             }
         };
@@ -5986,11 +6029,16 @@ impl SessionBackend {
         }
         let backend = self.clone();
         let task_session_id = session_id.clone();
-        let retirement = tokio::spawn(async move {
+        // The retirement runs to its end past the caller's deadline: it
+        // holds a work guard from here to its end.
+        let work_guard = self
+            .work_guards
+            .take("explicit_resume_live_attachment_retirement");
+        let retirement = tokio::spawn(work_guard.settled_after(async move {
             backend
                 .retire_exact_attachment_for_explicit_resume_owned(&task_session_id, own_live)
                 .await
-        });
+        }));
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(pending)?;
@@ -6557,7 +6605,19 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// Count this backend's detached owners, and its disposal arc's, into
+    /// the mob actor's shared work guard.
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.disposal = self.disposal.with_work_guards(work_guards.clone());
+        self.work_guards = work_guards;
+        self
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -6990,7 +7050,10 @@ impl SessionBackend {
         if let Some(applied_tx) = llm_identity_applied_tx {
             let _ = applied_tx.send(Ok(None));
         }
-        tokio::spawn(async move {
+        // The tail of an admitted direct turn: nothing of the actor holds
+        // it between the turn's terminal and the completion's answer.
+        let work_guard = self.work_guards.take("direct_session_turn_tail");
+        tokio::spawn(work_guard.settled_after(async move {
             let terminal = match task.await {
                 Ok(Ok(result)) => Ok(super::handle::ExactTurnCompletion {
                     session_id: session_id.clone(),
@@ -7011,7 +7074,7 @@ impl SessionBackend {
             } else if let Err(error) = terminal.and_then(super::handle::legacy_exact_turn_result) {
                 tracing::warn!(%session_id, %error, "standalone admitted turn failed");
             }
-        });
+        }));
         Ok(())
     }
 
@@ -7464,7 +7527,11 @@ impl SessionBackend {
             );
             let completion_adapter = Arc::clone(adapter);
             let completion_session_service = Arc::clone(&self.session_service);
-            tokio::spawn(async move {
+            // The tail of an admitted member turn (the committed projection
+            // to the parent, the deferred events, the completion's answer):
+            // nothing of the actor holds it after the admission.
+            let work_guard = self.work_guards.take("member_turn_tail");
+            tokio::spawn(work_guard.settled_after(async move {
                 // The committed terminal comes with the outcome, so a typed
                 // terminal (an expired requeue) is answered from it.
                 let (completion, input_terminal) =
@@ -7502,7 +7569,7 @@ impl SessionBackend {
                 if let Some(completion_tx) = completion_tx {
                     let _ = completion_tx.send(result);
                 }
-            });
+            }));
 
             Ok(admission)
         }
@@ -8668,6 +8735,9 @@ struct AttachedSessionActorRecoveryContext {
         Arc<dyn super::MemberRuntimeRegistrationHook>,
         super::MemberRuntimeBuildIdentity,
     )>,
+    /// The shared work guard of the backend that asked for the recovery:
+    /// the recovery's owner task holds a guard from it.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -8684,6 +8754,7 @@ async fn create_attached_session_actor_recovery_owned(
         actor_witness_slot,
         req,
         surface_check,
+        work_guards,
     } = context;
     boundary.require_session(&session_id)?;
     if prepared.witness().session_id() != &session_id || state.witness() != prepared.witness() {
@@ -8706,7 +8777,10 @@ async fn create_attached_session_actor_recovery_owned(
     let host_runtime = MemberHostRuntime::of_caller();
     let wait_session_id = session_id.clone();
     let (result_tx, result_rx) = oneshot::channel();
-    cleanup_spawner.spawn_detached(async move {
+    // The owner outlives a caller whose own future is dropped: it holds a
+    // work guard from here to its end.
+    let work_guard = work_guards.take("attached_session_actor_recovery_owner");
+    cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
         let _boundary = boundary;
         let create_result = host_runtime
             .materialize(
@@ -8834,7 +8908,7 @@ async fn create_attached_session_actor_recovery_owned(
         // outcome. The actor and attachment remain one valid resumable
         // incarnation; callers resolve the outcome through discovery/retry.
         let _ = result_tx.send(result);
-    });
+    }));
     result_rx.await.map_err(|error| {
         MobError::Internal(format!(
             "owned actor-only recovery for '{wait_session_id}' ended without a result: {error}"
@@ -8967,6 +9041,15 @@ pub(super) struct PreparedServiceActorTransaction {
     // its agent was finished under; recorded by the member's tool-surface
     // gate during actor creation.
     surface_selection: super::registration_hook::MemberSurfaceSelectionSlot,
+    // The shared work guard this transaction's owner tasks count into: the
+    // mob actor's once `carry_work_guard` handed it over, until then a
+    // counter of its own that nobody reads.
+    work_guards: super::work_guard::WorkGuardCounter,
+    // The guard this transaction carries itself, from `carry_work_guard`
+    // until its commit, its awaited abort, or the end of the cleanup its
+    // drop detaches: an armed transaction dropped with its caller's future
+    // counts from before that drop, not from when its cleanup is polled.
+    work_guard: Option<super::work_guard::WorkGuard>,
     armed: bool,
 }
 
@@ -8998,8 +9081,21 @@ impl PreparedServiceActorTransaction {
             settlement_ledger: None,
             pending_attachment_teardowns: PendingAttachmentTeardowns::new(),
             surface_selection: Default::default(),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
+            work_guard: None,
             armed: true,
         })
+    }
+
+    /// Count this transaction into `work_guards`, the shared work guard of
+    /// the mob actor it provisions for: it carries one guard itself from
+    /// here on, and every owner task it detaches holds one of its own.
+    pub(super) fn carry_work_guard(&mut self, work_guards: super::work_guard::WorkGuardCounter) {
+        let carried = work_guards.take("prepared_actor_transaction");
+        if let Some(previous) = self.work_guard.replace(carried) {
+            previous.settle();
+        }
+        self.work_guards = work_guards;
     }
 
     /// The selection this member's agent was finished under, once its
@@ -9161,7 +9257,10 @@ impl PreparedServiceActorTransaction {
         let session_id = self.session_id.clone();
         let wait_session_id = session_id.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The owner outlives a caller whose own future is dropped: it holds
+        // a work guard from here to its end.
+        let work_guard = self.work_guards.take("actor_create_owner");
+        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
             let mut transaction = self;
             let revivable = route.is_revivable();
             let refusals = super::registration_hook::HostRefusalSlot::default();
@@ -9406,7 +9505,7 @@ impl PreparedServiceActorTransaction {
                     let _ = result_tx.send(Err(error));
                 }
             }
-        });
+        }));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned actor create for '{wait_session_id}' ended without a result: {error}"
@@ -9480,7 +9579,10 @@ impl PreparedServiceActorTransaction {
         let session_id = self.session_id.clone();
         let wait_session_id = session_id.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The owner outlives a caller whose own future is dropped: it holds
+        // a work guard from here to its end.
+        let work_guard = self.work_guards.take("attachment_commit_owner");
+        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
             let mut transaction = self;
             // Teardowns handed off while B is still held. They are adopted by
             // the transaction below and joined only after B is released.
@@ -9537,6 +9639,16 @@ impl PreparedServiceActorTransaction {
                             boundary,
                             &mut teardowns,
                             move |_| {
+                                #[cfg(test)]
+                                if provision_finish_test_hooks::take(
+                                    published_actor.session_id(),
+                                    provision_finish_test_hooks::ProvisionFinishFault::AtAttachmentCommit,
+                                ) {
+                                    return Err(MobError::Internal(format!(
+                                        "injected failure of the provision of '{}' at its attachment commit",
+                                        published_actor.session_id()
+                                    )));
+                                }
                                 // A member held before its publication may
                                 // have been closed through its session service
                                 // meanwhile. Its registry revokes the actor's
@@ -9649,7 +9761,7 @@ impl PreparedServiceActorTransaction {
                     let _ = result_tx.send(Err(error));
                 }
             }
-        });
+        }));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned local attachment transaction for '{wait_session_id}' ended without a result: {error}"
@@ -9769,6 +9881,21 @@ impl PreparedServiceActorTransaction {
         pending_attachment_teardowns: PendingAttachmentTeardowns,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        // The comms runtime of the actor this provision built, taken before
+        // anything is cleaned, while that actor is live: B is still held
+        // here (a cleanup that lost B has the live witness alone to go by),
+        // so the session's runtime is this incarnation's. A release below
+        // goes to this runtime and to no other. Looked up by the session's
+        // id after the cleanup, the runtime could be a successor's: two of
+        // the attachment's error ends mean the exact attachment was no
+        // longer current. A provision that built no actor releases nothing.
+        let built_comms = match actor_witness_slot.witness() {
+            Some(actor_witness) if actor_witness.is_live() => session_service
+                .comms_runtime(&session_id)
+                .await
+                .map(|comms| Arc::downgrade(&comms)),
+            _ => None,
+        };
         // Every path inside this call releases B when its future completes.
         let retained = Self::cleanup_retained_parts_under_boundary(
             session_id.clone(),
@@ -9791,6 +9918,22 @@ impl PreparedServiceActorTransaction {
             }
         }
         let outcome = merge_owned_cleanup_outcome(&session_id, retained, teardown_errors);
+        if outcome.is_err()
+            && let Some(comms) = built_comms.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            // This cleanup did not settle, so the session this provision
+            // built may stand: once its executor attachment serves, a
+            // retirement that fails keeps the attachment and its actor, and
+            // no drop ends them. The provision answers an error and no
+            // receipt, so no step of a rebuild is left to release the
+            // listeners it built with their accept held: they are not left
+            // bound and silent (a session built without the hold is left as
+            // it is). This cleanup runs once for its provision. Where the
+            // session is ended all the same (before the attachment is made,
+            // by the prepared claim's drop; while it is pending, by its
+            // teardown), the release changes nothing that lasts.
+            comms.release_held_listeners();
+        }
         record_owned_cleanup_settlement(settlement_ledger.as_ref(), &outcome);
         outcome
     }
@@ -9805,6 +9948,14 @@ impl PreparedServiceActorTransaction {
         committed_runtime_attachment: Option<(Arc<MeerkatMachine>, Arc<RuntimeSessionState>)>,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        if committed_runtime_attachment.is_none()
+            && provision_finish_test_hooks::take_owned_cleanup_fault(&session_id)
+        {
+            return Err(MobError::Internal(format!(
+                "injected failure of the owned cleanup of '{session_id}'"
+            )));
+        }
         let mut boundary = Some(boundary.ok_or_else(|| {
             MobError::Internal(format!(
                 "actor cleanup for '{session_id}' lost its turn-finalization boundary"
@@ -9829,6 +9980,18 @@ impl PreparedServiceActorTransaction {
                     );
                 }
             };
+            // The injected failure takes the same steps as a retirement that
+            // could not be prepared, the last arm below.
+            #[cfg(test)]
+            if provision_finish_test_hooks::take_owned_cleanup_fault(&session_id) {
+                state.mark_retirement_uncertain();
+                drop(boundary.take());
+                let detail = format!(
+                    "injected failure of the owned cleanup of '{session_id}': its exact attachment retirement was not prepared"
+                );
+                retain(detail.clone());
+                return Err(MobError::Internal(detail));
+            }
             match adapter
                 .prepare_executor_attachment_retirement_under_runtime_turn_boundary(
                     &attachment_witness,
@@ -9997,7 +10160,14 @@ impl PreparedServiceActorTransaction {
         let settlement_ledger = self.settlement_ledger.take();
         let cleanup_spawner = self.cleanup_spawner.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The abort's owner holds a work guard of its own from here to its
+        // end; the guard this transaction carried ends with the hand-over,
+        // after the owner's is taken.
+        let work_guard = self.work_guards.take("actor_transaction_abort_owner");
+        if let Some(carried) = self.work_guard.take() {
+            carried.settle();
+        }
+        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
             // The owner both performs the cleanup and publishes its terminal
             // fact. The observer below never writes settlement.
             let result = Self::cleanup_owned_parts(
@@ -10012,7 +10182,7 @@ impl PreparedServiceActorTransaction {
             )
             .await;
             let _ = result_tx.send(result);
-        });
+        }));
         self.armed = false;
         match result_rx.await {
             Ok(result) => result,
@@ -10028,13 +10198,24 @@ impl PreparedServiceActorTransaction {
     pub(super) fn commit(&mut self) {
         self.committed_runtime_attachment.take();
         self.armed = false;
+        // Committed: nothing is left for this transaction to clean up.
+        if let Some(carried) = self.work_guard.take() {
+            carried.settle();
+        }
     }
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl Drop for PreparedServiceActorTransaction {
     fn drop(&mut self) {
+        // The guard this transaction carried: settled here when nothing is
+        // left to clean up, otherwise moved into the detached cleanup below
+        // and settled at that cleanup's end.
+        let carried_work_guard = self.work_guard.take();
         if !self.armed {
+            if let Some(carried) = carried_work_guard {
+                carried.settle();
+            }
             return;
         }
         self.armed = false;
@@ -10056,7 +10237,7 @@ impl Drop for PreparedServiceActorTransaction {
                 self.session_id
             ));
         }
-        self.cleanup_spawner.spawn_detached(async move {
+        let cleanup = async move {
             if let Err(error) = PreparedServiceActorTransaction::cleanup_owned_parts(
                 session_id.clone(),
                 session_service,
@@ -10075,7 +10256,11 @@ impl Drop for PreparedServiceActorTransaction {
                     "cancelled actor materialization cleanup failed"
                 );
             }
-        });
+            if let Some(carried) = carried_work_guard {
+                carried.settle();
+            }
+        };
+        self.cleanup_spawner.spawn_detached(cleanup);
     }
 }
 
@@ -12140,6 +12325,12 @@ mod tests {
             .expect("construct actor transaction");
             let ledger = Arc::new(ProvisionSettlementLedger::default());
             transaction.record_settlement_into(Some(Arc::clone(&ledger)));
+            // The transaction carries one work guard from the hand-over of
+            // the counter.
+            let work_guards = crate::runtime::work_guard::WorkGuardCounter::new();
+            transaction.carry_work_guard(work_guards.clone());
+            assert_eq!(work_guards.open(), 1);
+            assert_eq!(work_guards.total(), 1);
 
             // Start the real abort and then drop its observer future. The
             // owned cleanup task keeps running; only the observation is gone.
@@ -12147,6 +12338,9 @@ mod tests {
             let _ =
                 tokio::time::timeout(std::time::Duration::from_millis(20), &mut abort_future).await;
             drop(abort_future);
+            // The abort took a guard of its own for its owner task, and the
+            // one the transaction carried ended with that hand-over.
+            assert_eq!(work_guards.total(), 2);
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -12160,6 +12354,17 @@ mod tests {
                 );
                 tokio::task::yield_now().await;
             }
+            // The owner task settles its guard at its end, with no observer
+            // left: nothing stays open and nothing is lost.
+            while work_guards.open() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the abort owner must settle its work guard at its end"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(work_guards.lost(), 0);
+            assert_eq!(work_guards.total(), 2);
         }
 
         #[tokio::test]
@@ -14836,6 +15041,9 @@ impl SessionBackend {
                 // Every owner task this transaction spawns now records its
                 // exact cleanup outcome for `provision_member_settled`.
                 transaction.record_settlement_into(backend.settlement_ledger.clone());
+                // And the transaction and its owner tasks count into this
+                // backend's shared work guard.
+                transaction.carry_work_guard(backend.work_guards.clone());
                 Some(transaction)
             }
         } else {
@@ -14936,6 +15144,7 @@ impl SessionBackend {
                             actor_witness_slot: actor_witness_slot.clone(),
                             req: req.create_session,
                             surface_check: attached_surface_check.take(),
+                            work_guards: backend.work_guards.clone(),
                         },
                     )
                 })
@@ -15113,6 +15322,15 @@ impl ProvisionFinish {
         let finalize_result = async {
         #[cfg(test)]
         provision_finish_test_hooks::wait_before_bind(&created_bridge_session_id).await;
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterBindHold,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its bind hold"
+            )));
+        }
         // Runtime-backed paths retain the exact prepared materialization for
         // the subsequent attachment transaction.
         if pre_registered {
@@ -15306,6 +15524,15 @@ impl ProvisionFinish {
             bridge_session_id = %created_bridge_session_id,
             "SessionBackend::provision_member atomically committed attachment and operation"
         );
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterAttachmentServes,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its attachment serves"
+            )));
+        }
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
@@ -15367,6 +15594,18 @@ pub(crate) mod provision_finish_test_hooks {
     pub(crate) enum ProvisionFinishFault {
         /// Right after it bound its generated operation owner.
         AfterGeneratedBind,
+        /// Right after the bind hold, before anything of the finish ran.
+        /// Every provision passes it, whatever it binds: a rebuild of a
+        /// session that rebinds its registry never reaches the generated
+        /// bind.
+        AfterBindHold,
+        /// At the serving commit of its executor attachment, inside the
+        /// commit's own callback: the attachment is made and pending, and
+        /// the refused commit leaves it to its teardown.
+        AtAttachmentCommit,
+        /// Right before it disarms its committed operation, the last step
+        /// before the receipt: its executor attachment serves.
+        AfterAttachmentServes,
     }
 
     static FAULTS: Mutex<Vec<(SessionId, ProvisionFinishFault)>> = Mutex::new(Vec::new());
@@ -15400,6 +15639,66 @@ pub(crate) mod provision_finish_test_hooks {
             }
             None => false,
         }
+    }
+
+    static OWNED_CLEANUP_FAULTS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    /// The next owned cleanup of a failed or cancelled provision of
+    /// `session` does not settle, once: it cleans nothing and answers an
+    /// error. Where the provision's executor attachment serves, it fails as
+    /// a retirement of that attachment that could not be prepared does: the
+    /// retirement is marked uncertain and the attachment is recorded as
+    /// retained. The pending attachments the provision handed to their
+    /// teardown are joined all the same.
+    pub(crate) fn fail_owned_cleanup(session: &SessionId) {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// Whether the cleanup failure armed for `session` has not fired yet.
+    pub(crate) fn owned_cleanup_fault_armed(session: &SessionId) -> bool {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|armed| armed == session)
+    }
+
+    pub(super) fn take_owned_cleanup_fault(session: &SessionId) -> bool {
+        let mut faults = OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match faults.iter().position(|armed| armed == session) {
+            Some(index) => {
+                faults.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run the owned cleanup of a provision of `session` that built no
+    /// actor and lost its turn boundary: the cleanup has nothing of its own
+    /// to clean and answers an error. A row uses it to show what such a
+    /// cleanup leaves alone on a session of that id it did not build.
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) async fn owned_cleanup_of_a_provision_that_built_no_actor(
+        session_service: std::sync::Arc<dyn super::MobSessionService>,
+        session: &SessionId,
+    ) -> Result<(), crate::error::MobError> {
+        super::PreparedServiceActorTransaction::cleanup_owned_parts(
+            session.clone(),
+            session_service,
+            None,
+            None,
+            meerkat_session::LiveSessionActorWitnessSlot::default(),
+            None,
+            super::PendingAttachmentTeardowns::new(),
+            None,
+        )
+        .await
     }
 
     /// A provision held before it binds its operation owner: its session and
@@ -17525,6 +17824,16 @@ impl MultiBackendProvisioner {
         dispatcher: Option<meerkat_runtime::meerkat_machine::MeerkatCompositionSignalDispatcher>,
     ) -> Self {
         self.session.composition_signal_dispatcher = dispatcher;
+        self
+    }
+
+    /// Count the detached owners of this provisioner's session backend into
+    /// the mob actor's shared work guard (see `work_guard`).
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.session = self.session.with_work_guards(work_guards);
         self
     }
 

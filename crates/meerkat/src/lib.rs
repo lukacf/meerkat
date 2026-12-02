@@ -370,6 +370,9 @@ pub use meerkat_schedule::{
     TriggerSpec, UpdateScheduleRequest, dispatch_schedule_list_where, handle_schedule_tools_call,
     schedule_session_creation_not_allowed, schedule_target_not_a_peer, schedule_tools_list,
 };
+/// A schedule's end and the facts of a scheduled wake, and the refusal of a
+/// caller's schedule on a host runnable the host keeps for itself.
+pub use meerkat_schedule::{ReservedHostRunnable, ScheduleWake};
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
@@ -420,8 +423,36 @@ pub use meerkat_workgraph::{
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
     WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
 };
+/// WorkGraph waits: the hosted tool and the lists a surface offers over a
+/// service, the wait and its wakes, and the host side a schedule host
+/// serves them through.
+pub use meerkat_workgraph::{
+    CurrentSessionWorkGraphToolDispatcher, ObserveWaitDeadlineRequest, OpenWorkWaitRequest,
+    RecordWaitWakeDeliveredRequest, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphHostedToolContract,
+    WorkWait, WorkWaitCondition, WorkWaitConditionOutcome, WorkWaitDeadlineObservation,
+    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitHost, WorkWaitId, WorkWaitMachine,
+    WorkWaitMachineState, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor,
+    WorkWaitReceipt, WorkWaitState, WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest,
+    WorkWaitStatusRow, WorkWaitSweep, WorkWaitSweepFailure, WorkWaitSweepFailureCause,
+    WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot,
+    WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome,
+    WorkWaitWakePage, WorkWaitWakeReason, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
+    WorkWaitWakeState, WorkWaitWakeTargetKind, offered_unscoped_workgraph_tools_list,
+    offered_workgraph_tools_list, workgraph_hosted_tool_names,
+};
 pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
+};
+// The attention weighing read's view types, in a statement of their own:
+// the list above is rewritten by several lines of this release, and stays
+// as they write it.
+pub use meerkat_workgraph::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionStartPass, AttentionStartPassDecision,
+    AttentionStartPassNotRunReason, AttentionStartPassSource, AttentionTurnStarts,
+    AttentionWeighingReading, AttentionWeighingRecordValue, AttentionWeighingVerdictValue,
+    AttentionWeighingView, AttentionWitnessView, GoalAttentionStatus,
 };
 
 // AgentFactory and build_agent types
@@ -769,6 +800,12 @@ pub use meerkat_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_tools::{FileTaskStore, ensure_rkat_dir, find_project_root};
+// The limits a host sets on its sessions' shell processes, for
+// `AgentFactory::with_shell_limits`.
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_tools::builtin::shell::{
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+};
 
 // Re-export MCP client
 #[cfg(feature = "mcp")]

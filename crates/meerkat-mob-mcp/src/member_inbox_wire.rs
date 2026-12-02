@@ -21,6 +21,12 @@ use meerkat_mob::{
     MemberInboxRead, MemberInboxSender, MemberInboxUnread, MobId,
 };
 
+/// The refusal for a part of the read whose state this build does not name.
+/// One text for every part, so that the refusal says nothing of which part
+/// it was.
+pub(crate) const UNNAMED_PART_STATE: &str =
+    "a part of the read is in a state this build does not name";
+
 /// How many of the most recently ended inputs `mob/member_inbox` reads when
 /// the request names no number.
 pub const MEMBER_INBOX_DEFAULT_ENDED_TAIL: usize = 16;
@@ -32,46 +38,58 @@ pub const MEMBER_INBOX_DEFAULT_ENDED_TAIL: usize = 16;
 ///
 /// When a word the runtime owns (an input's phase, how an input ended, the
 /// runtime's answer to a hand-off) does not have the form the answer carries
-/// it in. The answer is then refused whole: no row is left out or renamed.
+/// it in, or when a part of the read is in a state this build does not
+/// name. The answer is then refused whole: no row is left out or renamed,
+/// and no part is written as hidden or as unread in its place.
 pub fn member_inbox_result(
     mob_id: &MobId,
     read: &MemberInboxRead,
 ) -> Result<MobMemberInboxResult, String> {
-    Ok(MobMemberInboxResult {
-        mob_id: mob_id.as_str().to_owned(),
-        agent_identity: read.member.as_str().to_owned(),
-        completeness: match read.completeness {
-            MemberInboxCompleteness::Complete => WireMemberInboxCompleteness::Complete,
-            // Any other word of the read, one this build does not name
-            // included, is not "complete".
-            _ => WireMemberInboxCompleteness::MayBeIncomplete,
+    // The parts are written in the answer's own order, so the first word
+    // that has no wire form is the one the refusal names.
+    let completeness = match read.completeness {
+        MemberInboxCompleteness::Complete => WireMemberInboxCompleteness::Complete,
+        // Any other word of the read, one this build does not name
+        // included, is not "complete".
+        _ => WireMemberInboxCompleteness::MayBeIncomplete,
+    };
+    let queued = match &read.arriving {
+        Observed::Observed { value } => WireMemberInboxQueuedPart::Observed {
+            value: value.iter().map(queued_row).collect(),
         },
-        queued: match &read.arriving {
-            Observed::Observed { value } => WireMemberInboxQueuedPart::Observed {
-                value: value.iter().map(queued_row).collect(),
-            },
-            Observed::NotObserved { cause } => WireMemberInboxQueuedPart::NotObserved {
-                cause: unread_cause(*cause),
-            },
-            Observed::Hidden => WireMemberInboxQueuedPart::Hidden,
+        Observed::NotObserved { cause } => WireMemberInboxQueuedPart::NotObserved {
+            cause: unread_cause(*cause),
         },
-        waiting: inputs_part(&read.waiting)?,
-        running: inputs_part(&read.running)?,
-        delivered: match &read.delivered {
-            Observed::Observed { value } => WireMemberInboxDeliveredPart::Observed {
-                value: value
-                    .iter()
-                    .map(delivered_row)
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            Observed::NotObserved { cause } => WireMemberInboxDeliveredPart::NotObserved {
-                cause: unread_cause(*cause),
-            },
-            Observed::Hidden => WireMemberInboxDeliveredPart::Hidden,
+        Observed::Hidden => WireMemberInboxQueuedPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
+    };
+    let waiting = inputs_part(&read.waiting)?;
+    let running = inputs_part(&read.running)?;
+    let delivered = match &read.delivered {
+        Observed::Observed { value } => WireMemberInboxDeliveredPart::Observed {
+            value: value
+                .iter()
+                .map(delivered_row)
+                .collect::<Result<Vec<_>, _>>()?,
         },
-        ended: inputs_part(&read.ended_tail)?,
-        senders: senders(read),
-    })
+        Observed::NotObserved { cause } => WireMemberInboxDeliveredPart::NotObserved {
+            cause: unread_cause(*cause),
+        },
+        Observed::Hidden => WireMemberInboxDeliveredPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
+    };
+    let ended = inputs_part(&read.ended_tail)?;
+    Ok(MobMemberInboxResult::new(
+        mob_id.as_str().to_owned(),
+        read.member.as_str().to_owned(),
+        completeness,
+        queued,
+        waiting,
+        running,
+        delivered,
+        ended,
+        senders(read)?,
+    ))
 }
 
 /// The senders of `read` with their counts, or `None` when neither the
@@ -82,31 +100,39 @@ pub fn member_inbox_result(
 /// A sender's count for a part is written in the state the read says it
 /// in: a number only where the part was observed, the part's cause where it
 /// was not read, hidden where it is hidden. An unread part is never counted
-/// as 0.
-fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
+/// as 0, and a count in a state this build does not name refuses the
+/// answer whole.
+fn senders(read: &MemberInboxRead) -> Result<Option<Vec<WireMemberInboxSenderCounts>>, String> {
     if !(is_observed(&read.arriving) || is_observed(&read.waiting) || is_observed(&read.running)) {
-        return None;
+        return Ok(None);
     }
-    Some(
-        read.senders
-            .iter()
-            .map(|counts| WireMemberInboxSenderCounts {
-                from: sender(Some(&counts.sender)),
-                queued: count_part(&counts.arriving),
-                waiting: count_part(&counts.waiting),
-                running: count_part(&counts.running),
-                delivered_kept: count_part(&counts.delivered_kept),
-            })
-            .collect(),
-    )
+    read.senders
+        .iter()
+        .map(|counts| {
+            let queued = count_part(&counts.arriving)?;
+            let waiting = count_part(&counts.waiting)?;
+            let running = count_part(&counts.running)?;
+            let delivered_kept = count_part(&counts.delivered_kept)?;
+            Ok(WireMemberInboxSenderCounts::new(
+                sender(Some(&counts.sender)),
+                queued,
+                waiting,
+                running,
+                delivered_kept,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
 }
 
 fn is_observed<T>(part: &Observed<T, MemberInboxUnread>) -> bool {
     matches!(part, Observed::Observed { .. })
 }
 
-fn count_part(count: &Observed<usize, MemberInboxUnread>) -> WireMemberInboxCountPart {
-    match count {
+fn count_part(
+    count: &Observed<usize, MemberInboxUnread>,
+) -> Result<WireMemberInboxCountPart, String> {
+    Ok(match count {
         Observed::Observed { value } => WireMemberInboxCountPart::Observed {
             value: u64::try_from(*value).unwrap_or(u64::MAX),
         },
@@ -114,7 +140,8 @@ fn count_part(count: &Observed<usize, MemberInboxUnread>) -> WireMemberInboxCoun
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxCountPart::Hidden,
-    }
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
+    })
 }
 
 fn unread_cause(cause: MemberInboxUnread) -> WireMemberInboxUnreadCause {
@@ -180,12 +207,14 @@ fn own_word<T: serde::Serialize>(value: &T, what: &str) -> Result<String, String
 }
 
 fn queued_row(row: &MemberInboxArriving) -> WireMemberInboxQueuedRow {
-    WireMemberInboxQueuedRow {
-        from: sender(Some(&row.sender)),
-        kind: item_kind(row.kind),
-        interaction_id: row.interaction_id.map(|id| id.0.to_string()),
-        queued_at: row.enqueued_at.and_then(queue_clock),
-    }
+    let interaction_id = row.interaction_id.map(|id| id.0.to_string());
+    let queued_at = row.enqueued_at.and_then(queue_clock);
+    WireMemberInboxQueuedRow::new(
+        sender(Some(&row.sender)),
+        item_kind(row.kind),
+        interaction_id,
+        queued_at,
+    )
 }
 
 fn input_row(row: &MemberInboxInput) -> Result<WireMemberInboxInputRow, String> {
@@ -193,27 +222,27 @@ fn input_row(row: &MemberInboxInput) -> Result<WireMemberInboxInputRow, String> 
         None => None,
         Some(outcome) => match serde_json::to_value(outcome) {
             Ok(serde_json::Value::Object(mut members)) => match members.remove("outcome_type") {
-                Some(serde_json::Value::String(outcome_type)) => {
-                    Some(WireMemberInboxInputOutcome {
-                        outcome_type,
-                        detail: members.into_iter().collect(),
-                    })
-                }
+                Some(serde_json::Value::String(outcome_type)) => Some(
+                    WireMemberInboxInputOutcome::new(outcome_type, members.into_iter().collect()),
+                ),
                 _ => return Err("an input's outcome names no outcome type".to_owned()),
             },
             Ok(other) => return Err(format!("an input's outcome is not an object: {other}")),
             Err(error) => return Err(format!("an input's outcome could not be written: {error}")),
         },
     };
-    Ok(WireMemberInboxInputRow {
-        input_id: row.input_id.to_string(),
-        from: sender(row.sender.as_ref()),
-        phase: own_word(&row.phase, "an input's phase")?,
-        admitted_at: ledger_clock(row.created_at),
-        updated_at: ledger_clock(row.updated_at),
-        admission_sequence: row.admission_sequence,
+    let phase = own_word(&row.phase, "an input's phase")?;
+    let admitted_at = ledger_clock(row.created_at);
+    let updated_at = ledger_clock(row.updated_at);
+    Ok(WireMemberInboxInputRow::new(
+        row.input_id.to_string(),
+        sender(row.sender.as_ref()),
+        phase,
+        admitted_at,
+        updated_at,
+        row.admission_sequence,
         outcome,
-    })
+    ))
 }
 
 fn inputs_part(
@@ -227,30 +256,32 @@ fn inputs_part(
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxInputsPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
     })
 }
 
 fn delivered_row(row: &MemberInboxDelivered) -> Result<WireMemberInboxDeliveredRow, String> {
-    Ok(WireMemberInboxDeliveredRow {
-        from: sender(Some(&row.sender)),
-        kind: item_kind(row.kind),
-        interaction_id: row.interaction_id.map(|id| id.0.to_string()),
-        queued_at: queue_clock(row.enqueued_at),
-        delivered_at: queue_clock(row.delivered_at),
-        outcome: match &row.outcome {
-            PeerIngressDeliveredOutcome::Runtime(answer) => {
-                WireMemberInboxDeliveredOutcome::Runtime {
-                    answer: own_word(answer, "the runtime's answer to a hand-off")?,
-                }
-            }
-            PeerIngressDeliveredOutcome::VolatileHandedOff => {
-                WireMemberInboxDeliveredOutcome::Control
-            }
-            // An outcome this build does not name.
-            _ => WireMemberInboxDeliveredOutcome::NotKnown,
+    let interaction_id = row.interaction_id.map(|id| id.0.to_string());
+    let queued_at = queue_clock(row.enqueued_at);
+    let delivered_at = queue_clock(row.delivered_at);
+    let outcome = match &row.outcome {
+        PeerIngressDeliveredOutcome::Runtime(answer) => WireMemberInboxDeliveredOutcome::Runtime {
+            answer: own_word(answer, "the runtime's answer to a hand-off")?,
         },
-        input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
-    })
+        PeerIngressDeliveredOutcome::VolatileHandedOff => WireMemberInboxDeliveredOutcome::Control,
+        // An outcome this build does not name.
+        _ => WireMemberInboxDeliveredOutcome::NotKnown,
+    };
+    let input_id = row.runtime_input_id.as_ref().map(ToString::to_string);
+    Ok(WireMemberInboxDeliveredRow::new(
+        sender(Some(&row.sender)),
+        item_kind(row.kind),
+        interaction_id,
+        queued_at,
+        delivered_at,
+        outcome,
+        input_id,
+    ))
 }
 
 #[cfg(test)]
@@ -259,7 +290,11 @@ mod tests {
     use super::*;
 
     fn written(count: &Observed<usize, MemberInboxUnread>) -> serde_json::Value {
-        match serde_json::to_value(count_part(count)) {
+        let part = match count_part(count) {
+            Ok(part) => part,
+            Err(refusal) => panic!("a count part of a named state is written: {refusal}"),
+        };
+        match serde_json::to_value(part) {
             Ok(value) => value,
             Err(error) => panic!("a count part serializes: {error}"),
         }

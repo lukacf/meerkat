@@ -7,6 +7,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { MeerkatClient } from "../dist/client.js";
+import { MeerkatError } from "../dist/index.js";
 import { Mob } from "../dist/mob.js";
 
 const CANNED = {
@@ -43,6 +44,19 @@ const CANNED = {
     },
     generation: 1,
     provenance: "controlling_host_verified",
+  },
+  "mob/member_job": {
+    job: {
+      attempt_count: 1,
+      cancel_requested: false,
+      delivery_backlog: 0,
+      job_id: "job-1",
+      phase: "succeeded",
+      restart_class: "non_resumable",
+      runner: { name: "shell", version: "1" },
+      subscription_count: 0,
+      terminal_result: { kind: "succeeded" },
+    },
   },
   "mob/hosts": {
     hosts: [
@@ -218,6 +232,54 @@ describe("Mob console wrappers (phase 7)", () => {
     assert.equal(result.provenance, "controlling_host_verified");
     assert.equal(result.page.complete, false);
     assert.equal(result.page.next_index, 1);
+  });
+
+  it("memberJob issues mob/member_job with the member ref and job id", async () => {
+    const { client, calls } = cannedClient();
+    const mob = new Mob(client, "mob-1");
+    const result = await mob.memberJob("member-ref-1", "job-1");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "mob/member_job");
+    assert.deepEqual(calls[0].params, {
+      member_ref: "member-ref-1",
+      job_id: "job-1",
+    });
+    assert.deepEqual(result, CANNED["mob/member_job"]);
+
+    // The result is the `jobs/get` result: the same server answer reads the
+    // same through both wrappers.
+    client.request = async () => structuredClone(CANNED["mob/member_job"]);
+    assert.deepEqual(await client.jobsGet({ job_id: "job-1" }), result);
+  });
+
+  it("memberJob miss rejects as jobsGet rejects for an unknown job id", async () => {
+    const client = new MeerkatClient();
+    const methods = [];
+    client.request = async (method, params) => {
+      methods.push(method);
+      throw new MeerkatError(
+        "-32602",
+        `detached job ${params.job_id} was not found`,
+      );
+    };
+
+    const byMember = await new Mob(client, "mob-1")
+      .memberJob("member-ref-1", "job-missing")
+      .then(
+        () => assert.fail("mob/member_job answered a missing job"),
+        (error) => error,
+      );
+    const byId = await client.jobsGet({ job_id: "job-missing" }).then(
+      () => assert.fail("jobs/get answered a missing job"),
+      (error) => error,
+    );
+
+    assert.deepEqual(methods, ["mob/member_job", "jobs/get"]);
+    assert.ok(byMember instanceof MeerkatError);
+    assert.ok(byId instanceof MeerkatError);
+    assert.equal(byMember.code, "-32602");
+    assert.equal(byMember.code, byId.code);
+    assert.equal(byMember.message, byId.message);
   });
 
   it("hosts unwraps the roster rows and keeps typed capability facts", async () => {

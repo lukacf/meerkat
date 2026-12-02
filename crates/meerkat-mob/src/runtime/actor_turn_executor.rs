@@ -222,17 +222,40 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
             .await?
             .ok_or_else(|| MobError::MemberNotFound(target.clone()))?;
 
+        // The run dispatches a turn to this member: recorded for the idle
+        // scan before anything is delivered, so that a run whose task is
+        // aborted marks exactly the members it dispatched to (see
+        // `idle_marks`). A member with no session records nothing.
+        if let Some(session_id) = entry.bridge_session_id() {
+            self.handle
+                .idle_marks
+                .note_flow_dispatch(run_id, session_id);
+        }
+
         // DEC-P6F-1: consult the machine BEFORE any delivery. This is a
         // mailbox command round-trip that COMPLETES before any bridge send
         // begins; `dispatch` itself runs on the flow-run task (spawned by
         // `FlowEngine`), never on the actor loop (ADJ-P4-12).
+        // What the machine classifies is an overlay that changes the turn's
+        // tools. The engine's word that the step owes an answer in a form
+        // rides in the same overlay and restricts nothing: it does not make
+        // a step with an autonomous member an overlay step.
+        let overlay_present = turn_tool_overlay.as_ref().is_some_and(|overlay| {
+            overlay.allowed_tools.is_some()
+                || overlay.blocked_tools.is_some()
+                || !overlay.tool_choice_plan.is_empty()
+                || overlay
+                    .dispatch_context
+                    .keys()
+                    .any(|key| key != meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY)
+        });
         let effects = self
             .handle
             .apply_machine_input_effects(mob_dsl::MobMachineInput::ClassifyFlowStepDispatch {
                 run_id: mob_dsl::RunId::from(run_id.to_string()),
                 step_id: mob_dsl::StepId::from(step_id.to_string()),
                 target: mob_dsl::AgentIdentity(target.to_string()),
-                overlay_present: turn_tool_overlay.is_some(),
+                overlay_present,
             })
             .await?;
         let dispatch = effects
@@ -351,15 +374,18 @@ impl ActorFlowTurnExecutor {
                         "autonomous flow dispatch requires MobMachine session binding for '{target}'"
                     ))
                 })?;
-                let injector = self
-                    .provisioner
-                    .interaction_event_injector(&bridge_session_id)
-                    .await
-                    .ok_or_else(|| MobError::MissingMemberCapability {
-                        member_id: target.clone(),
-                        capability: crate::error::MobMemberCapability::InteractionEventInjector,
-                        context: "autonomous flow turn delivery",
-                    })?;
+                let injector = super::idle_marks::marked_interaction_event_injector(
+                    &self.handle.idle_marks,
+                    &*self.provisioner,
+                    &bridge_session_id,
+                    super::idle_marks::HandoverSite::FlowStep,
+                )
+                .await
+                .ok_or_else(|| MobError::MissingMemberCapability {
+                    member_id: target.clone(),
+                    capability: crate::error::MobMemberCapability::InteractionEventInjector,
+                    context: "autonomous flow turn delivery",
+                })?;
                 let subscription = injector
                     .inject_with_subscription(
                         message,
@@ -459,15 +485,28 @@ impl ActorFlowTurnExecutor {
             )
         })?;
 
-        // Fail-closed overlay projection (FLAG-P6F-8 / ADJ-P6-12):
-        // flow-lowered overlays always carry an empty dispatch_context, so
-        // this is lossless for flow steps; anything else is a typed error.
+        // Fail-closed overlay projection (FLAG-P6F-8 / ADJ-P6-12): anything
+        // of the dispatch context that would be lost on the wire is a typed
+        // error. One entry is left behind on purpose: the engine's word that
+        // the step owes an answer in a form
+        // (`TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`). The directive has no
+        // member for it, so the member's host does not get that fact; the
+        // step's output is judged on this side, as it always was.
         let tool_overlay = match turn_tool_overlay {
-            Some(overlay) => Some(overlay.into_public().map_err(|error| {
-                MobError::Internal(format!(
-                    "flow-lowered turn tool overlay failed public projection for '{target}': {error}"
-                ))
-            })?),
+            Some(mut overlay) => {
+                overlay
+                    .dispatch_context
+                    .remove(meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY);
+                if overlay == TurnToolOverlay::default() {
+                    None
+                } else {
+                    Some(overlay.into_public().map_err(|error| {
+                        MobError::Internal(format!(
+                            "flow-lowered turn tool overlay failed public projection for '{target}': {error}"
+                        ))
+                    })?)
+                }
+            }
             None => None,
         };
         let directive = super::bridge_protocol::BridgeTurnDirective {
@@ -673,9 +712,12 @@ impl ActorFlowTurnExecutor {
 
         match disposition {
             mob_dsl::TurnTimeoutDisposition::Detached => {
-                tokio::spawn(async move {
+                // The detached turn's reconciliation outlives the flow step
+                // that timed out: it holds a work guard from here to its end.
+                let work_guard = self.handle.work_guards.take("detached_flow_turn_reconcile");
+                tokio::spawn(work_guard.settled_after(async move {
                     Self::reconcile_detached_turn(bridge_handle, run_id).await;
-                });
+                }));
                 Ok(TimeoutDisposition::Detached)
             }
             // A non-retryable timeout without budget cancels. `Retryable` is

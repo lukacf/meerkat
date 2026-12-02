@@ -1018,11 +1018,16 @@ def test_a_kind_newer_than_this_sdk_is_still_the_typed_error():
 def test_an_archive_refused_while_the_agent_owns_mobs_names_them_in_its_details():
     """An archive of an agent whose session still owns mobs is refused
     ``owns_mobs``, a kind of the family: the details carry how many mobs
-    there are and, for the host and an administrator, which."""
+    there are and, for the host and an administrator, which. Every other
+    caller's carry ``may_be_incomplete`` in the place of the mobs, a member
+    the SDK does not name and keeps among the details."""
     from meerkat_meta import IDENTITY_REFUSAL_KINDS, IdentityRefusedError
 
     detail = "The agent still owns mobs: have it destroy them first. Nothing was changed."
-    for members in ({"count": 2, "mobs": ["team-a", "team-b"]}, {"count": 2}):
+    for members in (
+        {"count": 2, "mobs": ["team-a", "team-b"]},
+        {"count": 2, "may_be_incomplete": True},
+    ):
         error = _rpc_error_from_payload(
             refusal_error("owns_mobs", field="name", retryable=False, detail=detail, **members),
             request_id="1",

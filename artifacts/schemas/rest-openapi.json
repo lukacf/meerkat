@@ -2528,6 +2528,112 @@
         "description": "Session-scoped identity of one committed assistant message occurrence.\n\nThe agent loop mints this id when a provider turn starts, before any\nstreamed delta, and stamps the same value on every live event for that\nmessage (`turn_started`, `text_delta`, `text_complete`, `reasoning_*`,\n`server_tool_content`, `assistant_image_appended`, `turn_completed`) and on\nthe canonical [`BlockAssistantMessage`] it commits. A consumer joins live\nrows to history by this id alone; it never has to compare text or rank.\n\nThe value is opaque. It is never derived from content, so two\nbyte-identical answers always carry different ids, and it is not a\ntimestamp: native builds happen to mint UUIDv7 while browser builds mint\nUUIDv4, so ordering by the id is meaningless. Only `meerkat-core` mints\nids; other crates copy and compare them. Persisted and wire values\nround-trip verbatim through serde.\n\nRetries of the same provider turn (same-model, empty-output, stall,\ntimeout, model fallback, and a re-poll after compaction) reuse the id, so\nan id is on at most one committed message. Rows a live display-text drain\ncommits get their own id when committed. Messages written before this\nfield existed, rows the realtime transcript materializer commits (they\npair with the live transport's realtime observations through\n[`RealtimeMessageOrigin::provider_item_ids`]), and compaction summaries\ncarry none.",
         "type": "string"
       },
+      "AttentionContinuityVerdict": {
+        "anyOf": [
+          {
+            "const": "carried",
+            "description": "The witness names the ledger at the ledger's epoch and with the\nledger's two counts.",
+            "type": "string"
+          },
+          {
+            "const": "not_carried",
+            "description": "It does not: no attention turn starts and none is resolved in this\nstore until a declared restore.",
+            "type": "string"
+          },
+          {
+            "const": "announcement_outstanding",
+            "description": "Not settled yet, ask again: the witness was told of a resolution it\nhas not counted, so for this moment it names nothing. It is the\nwitness's own word, never read from the counts, and it is not \"not\ncarried\": the next act in the store counts the resolution or finds\nthe mismatch, and nothing is closed by this answer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Whether the host's witness carries the ledger: the machine's answer for\nthe ledger's values and the witness's, or the witness's own word that\nthis moment is not settled yet.",
+        "title": "AttentionContinuityVerdict"
+      },
+      "AttentionContinuityView": {
+        "description": "Whether a start can be made in this store at all: the ledger's own\ncounts, the witness's, and the machine's verdict over the two. The host\nkeeps the witness outside the state the ledger lives in, so that a copy\nof that state put back is told from an ordinary restart. The tag\n`continuity` says which answer it is.",
+        "oneOf": [
+          {
+            "description": "No ledger head was read: the store has no ledger, or one this binary\ncannot read. `attention_weighing` says which.",
+            "properties": {
+              "continuity": {
+                "const": "no_head",
+                "type": "string"
+              }
+            },
+            "required": [
+              "continuity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The ledger's head and the witness, as read.",
+            "properties": {
+              "continuity": {
+                "const": "read",
+                "type": "string"
+              },
+              "enrolled": {
+                "description": "Whether a witness was enrolled for the ledger, by its creation\nor by a declared restore.",
+                "type": "boolean"
+              },
+              "ledger_epoch": {
+                "description": "The ledger's epoch. A declared restore raises it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ledger_resolutions": {
+                "description": "The ledger's store-wide count of committed resolutions.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ledger_starts": {
+                "description": "The ledger's store-wide count of committed turn starts.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/AttentionContinuityVerdict",
+                "description": "The machine's verdict over the ledger's values and the\nwitness's, or the witness's own word that this moment is not\nsettled yet."
+              },
+              "witness": {
+                "$ref": "#/components/schemas/AttentionWitnessView",
+                "description": "What the witness holds."
+              }
+            },
+            "required": [
+              "continuity",
+              "ledger_epoch",
+              "ledger_starts",
+              "ledger_resolutions",
+              "enrolled",
+              "witness",
+              "verdict"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store behind this service gave no answer. Nothing is known of\nthe ledger's continuity from this answer.",
+            "properties": {
+              "continuity": {
+                "const": "unanswered",
+                "type": "string"
+              }
+            },
+            "required": [
+              "continuity"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AttentionContinuityView"
+      },
       "AttentionDelegatedAuthority": {
         "enum": [
           "add_evidence",
@@ -2536,6 +2642,31 @@
           "close_if_policy_allows"
         ],
         "type": "string"
+      },
+      "AttentionLedgerEvidence": {
+        "anyOf": [
+          {
+            "const": "carried",
+            "description": "The machine trusted the row: it went on to judge the record.",
+            "type": "string"
+          },
+          {
+            "const": "not_carried",
+            "description": "The machine answered Untrusted: the row is weighed by nothing,\nwhatever it says.",
+            "type": "string"
+          },
+          {
+            "const": "not_judged",
+            "description": "The machine answered before it looked at the evidence: the binding is\nnot Active, or the row holds no record. Trust is not known from this\nreading, in either direction.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Whether the ledger's evidence carries the row, as the machine judged it.",
+        "title": "AttentionLedgerEvidence"
       },
       "AttentionListRequest": {
         "properties": {
@@ -2590,6 +2721,61 @@
         "title": "AttentionListResult",
         "type": "object"
       },
+      "AttentionMarkedByView": {
+        "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is another than a pursuer of the item: nobody is called\n\"another\" without a name. The tag `writer` says which answer it is.",
+        "oneOf": [
+          {
+            "description": "No write by another is marked on the record.",
+            "properties": {
+              "writer": {
+                "const": "not_marked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "writer"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A member, by the owner key its tools write under.",
+            "properties": {
+              "owner": {
+                "$ref": "#/components/schemas/WorkOwnerKey",
+                "description": "The member's owner key."
+              },
+              "writer": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "writer",
+              "owner"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host's operator, by principal.",
+            "properties": {
+              "principal": {
+                "description": "The operator's principal, as the host gave it.",
+                "type": "string"
+              },
+              "writer": {
+                "const": "host_operator",
+                "type": "string"
+              }
+            },
+            "required": [
+              "writer",
+              "principal"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AttentionMarkedByView"
+      },
       "AttentionProjectionPolicy": {
         "properties": {
           "include_parent_context": {
@@ -2604,6 +2790,919 @@
           }
         },
         "type": "object"
+      },
+      "AttentionReconciliationView": {
+        "description": "The receipt of one reconciliation of a binding's record: the attributed\nact that took the record out of an attempt nobody could account for and\nleft it baselined, or that acknowledged an incomplete end. It is the\nledger's own receipt for this binding. A receipt says who acted and on\nwhat; it never says what an ended run did, or that its effects are\nknown or safe.",
+        "properties": {
+          "acknowledged_incomplete_end_starts": {
+            "description": "The count of the start whose incomplete end this act acknowledged;\n`0` when it acknowledged none. Acknowledged means seen by the\nprincipal, never resolved: the effects of that run stay unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "at": {
+            "description": "When the act was made: the store's clock reading for it, as the\nreceipt keeps it (UTC).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "item_revision": {
+            "description": "The item revision the actor read and fenced the act by. An act that\nbaselined the record left it at this revision. An acknowledgment\nthat kept a named mark (`kept_marked_item_revision` is not `0`)\nleft the record at the revision it stood at: this is then the\nfence only.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kept_marked_item_revision": {
+            "description": "The revision of the write by a named writer that was marked when\nthis act acknowledged an incomplete end, and that the act kept\nowed; `0` when it kept none (every ordinary reconciliation, and\nevery acknowledgment taken with no mark). It is the machine's own\nword for the act: it reads the same after the owed turn started\nand the row's mark is spent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "principal": {
+            "description": "Who reconciled, as the act gave it.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, as the act gave it.",
+            "type": "string"
+          },
+          "reconciled_from": {
+            "$ref": "#/components/schemas/AttentionWeighingRecordValue",
+            "description": "The record's value before the act. `started`, `unresolved` or\n`ended_incomplete`: the act took the record out of that attempt\n(baselined at `item_revision`, unless it was an acknowledgment that\nkept a named mark). Any other value: the act only acknowledged an\nincomplete end on a record that had moved on, and left that value\nas it was."
+          },
+          "starts": {
+            "description": "The count of the attempt that was reconciled.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_revision",
+          "starts",
+          "reconciled_from",
+          "acknowledged_incomplete_end_starts",
+          "kept_marked_item_revision",
+          "principal",
+          "reason",
+          "at"
+        ],
+        "title": "AttentionReconciliationView",
+        "type": "object"
+      },
+      "AttentionStartPass": {
+        "description": "Where a host's newest start-time pass stands for one binding. The tag\n`pass` says which answer it is.",
+        "oneOf": [
+          {
+            "description": "The host reports its passes, and no start-time pass has run for the\nbinding's realm and namespace. `reason` says why.",
+            "properties": {
+              "pass": {
+                "const": "not_run",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/components/schemas/AttentionStartPassNotRunReason"
+              }
+            },
+            "required": [
+              "pass",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A pass began and has not completed: it is still running, or it\nended before it had asked for every binding. It names no decision.",
+            "properties": {
+              "pass": {
+                "const": "in_progress",
+                "type": "string"
+              },
+              "pass_id": {
+                "description": "The pass's identity, minted once when it began.",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pass",
+              "pass_id",
+              "started_at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The pass asked for every eligible binding and ended.",
+            "properties": {
+              "decision": {
+                "$ref": "#/components/schemas/AttentionStartPassDecision",
+                "description": "What this pass decided for this binding."
+              },
+              "ended_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "pass": {
+                "const": "complete",
+                "type": "string"
+              },
+              "pass_id": {
+                "description": "The pass's identity, minted once when it began.",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pass",
+              "pass_id",
+              "started_at",
+              "ended_at",
+              "decision"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host installed no source of passes on this service: nothing is\nknown of a pass. It is not \"not run\".",
+            "properties": {
+              "pass": {
+                "const": "unanswered",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pass"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AttentionStartPass"
+      },
+      "AttentionStartPassDecision": {
+        "description": "What a completed pass decided for one binding: the answer the pass's one\nturn-start entry gave for it, as it was given. The tag `kind` says which\ndecision it is. A host records the entry's answer here and translates\nnothing; the machine's verdicts and the store's refusals keep their own\nvalues.",
+        "oneOf": [
+          {
+            "description": "The pass did not ask for this binding: it was not among the bindings\nthe pass found eligible.",
+            "properties": {
+              "kind": {
+                "const": "not_asked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The pass asked, and the lifecycle machine answered that the host has\nnot opted in to starting attention turns. Nothing was handed over\nand nothing was written.",
+            "properties": {
+              "kind": {
+                "const": "opted_out",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The start was committed and the turn was handed over. `starts` is\nthe count of the attempt: the binding's start count after it.",
+            "properties": {
+              "kind": {
+                "const": "handed_over",
+                "type": "string"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "starts"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The start was committed and the member's session refused the turn\nin the same call. `starts` is the count of the attempt, and\n`withdrawn` says whether the withdrawal of that start was accepted:\nwhen it was, the turn is owed again under the next count; when it\nwas not, the record is still started.",
+            "properties": {
+              "kind": {
+                "const": "hand_over_refused",
+                "type": "string"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "starts",
+              "withdrawn"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The start was committed and handing the turn over failed with no\nword that the turn did not run: the record stays started. `starts`\nis the count of the attempt.",
+            "properties": {
+              "kind": {
+                "const": "hand_over_failed",
+                "type": "string"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "starts"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record is weighed at the item's revision: no turn is owed.",
+            "properties": {
+              "kind": {
+                "const": "up_to_date",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A start is outstanding: no second turn starts before its\ncompletion. `starts` is that start's count, when the row gives it.",
+            "properties": {
+              "kind": {
+                "const": "already_started",
+                "type": "string"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record's claim is lost: nothing starts.",
+            "properties": {
+              "kind": {
+                "const": "claim_lost",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding is not Active.",
+            "properties": {
+              "kind": {
+                "const": "not_active",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding has no record: it is never called owed.",
+            "properties": {
+              "kind": {
+                "const": "no_record",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The ledger's evidence does not carry the binding's row.",
+            "properties": {
+              "kind": {
+                "const": "untrusted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record is unresolved: an earlier start was left behind.",
+            "properties": {
+              "kind": {
+                "const": "unresolved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by another than a pursuer is marked past it: nothing\nstarts. The item waits for such a write or for an operator.",
+            "properties": {
+              "kind": {
+                "const": "ended_incomplete",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is owed and the machine refused this offer of a start.",
+            "properties": {
+              "kind": {
+                "const": "offer_refused",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host's continuity witness does not carry the ledger: nothing\nstarts in this store until a declared restore.",
+            "properties": {
+              "kind": {
+                "const": "continuity_not_carried",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has no weighing ledger.",
+            "properties": {
+              "kind": {
+                "const": "no_ledger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has a weighing ledger of a version this binary does not\nknow.",
+            "properties": {
+              "kind": {
+                "const": "unknown_ledger_version",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding's row cannot be read as a record this binary knows.",
+            "properties": {
+              "kind": {
+                "const": "unreadable_row",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding's row was written by another writer since it was read.",
+            "properties": {
+              "kind": {
+                "const": "stale_row",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host's continuity witness failed: it could not make the start's\nintent durable, or could not be told of the commit. Nothing was\nhanded over. The witness's own word is in the host's log.",
+            "properties": {
+              "kind": {
+                "const": "continuity_witness_failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store handle holds no witness for a ledger that has one\nenrolled: the act is the witness holder's, and was refused.",
+            "properties": {
+              "kind": {
+                "const": "witness_not_held",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The start's commit call failed, and whether the start is recorded\nis not known. It says nothing more: the `attention_weighing` row of\nthe same answer says what the ledger holds now.",
+            "properties": {
+              "kind": {
+                "const": "commit_not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store failed. The failure itself is in the host's log.",
+            "properties": {
+              "kind": {
+                "const": "store_error",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AttentionStartPassNotRunReason": {
+        "anyOf": [
+          {
+            "const": "no_pass_began",
+            "description": "The host reports its passes, and none has begun for that realm and\nnamespace.",
+            "type": "string"
+          },
+          {
+            "const": "host_does_not_act",
+            "description": "The host stated, when it attached, that it does not act for this\nmob: no pass runs in this process.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why no start-time pass has run for a binding's realm and namespace."
+      },
+      "AttentionTurnStarts": {
+        "anyOf": [
+          {
+            "const": "opted_out",
+            "description": "The machine answered OptedOut: the host has not opted in. No\nattention turn starts for this binding, whatever its record says.",
+            "type": "string"
+          },
+          {
+            "const": "opted_in",
+            "description": "The host has opted in: the machine went past the switch and judged\nthe binding's record. What it found is the ledger's answer.",
+            "type": "string"
+          },
+          {
+            "const": "not_active",
+            "description": "The binding is not Active: the machine answered that before it\nlooked at the host's switch.",
+            "type": "string"
+          },
+          {
+            "const": "unanswered",
+            "description": "The store behind this service gave no answer (it does not offer the\nread, or the read failed). Nothing is known of the switch from this\nanswer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "The machine's answer to the host's switch for one binding. Starting\nattention turns is opt-in: a host says so in its configuration, and the\nlifecycle machine is handed that statement as it is. This is what the\nmachine made of it for the binding, whether or not the store has a\nledger.",
+        "title": "AttentionTurnStarts"
+      },
+      "AttentionWeighingRecordValue": {
+        "anyOf": [
+          {
+            "const": "no_record",
+            "description": "The row holds the machine's \"no record\" value. No arm of the machine\nwrites it into a row; it is shown as itself if a row ever holds it.",
+            "type": "string"
+          },
+          {
+            "const": "never_weighed",
+            "description": "The record was marked unweighed: a turn is owed whatever the item's\nrevision is.",
+            "type": "string"
+          },
+          {
+            "const": "baselined",
+            "description": "The record began with its binding, at the item's revision of that\nmoment. No turn was started for it yet.",
+            "type": "string"
+          },
+          {
+            "const": "weighed",
+            "description": "A started turn completed: the record is weighed at `item_revision`.",
+            "type": "string"
+          },
+          {
+            "const": "started",
+            "description": "A turn start is committed and its completion is not recorded. It says\nattempted: whether the turn ran is not recorded.",
+            "type": "string"
+          },
+          {
+            "const": "unresolved",
+            "description": "The binding was created beside a start of its item that nobody could\naccount for. Nothing is owed and nothing starts.",
+            "type": "string"
+          },
+          {
+            "const": "ended_incomplete",
+            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by another than a pursuer is marked past the started revision\nor an operator reconciles the record.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "The value of a binding's weighing record, as the ledger row holds it."
+      },
+      "AttentionWeighingVerdictValue": {
+        "anyOf": [
+          {
+            "const": "no_record",
+            "description": "The binding has no record: it is never called owed.",
+            "type": "string"
+          },
+          {
+            "const": "owed",
+            "description": "A turn is owed for the item's revision.",
+            "type": "string"
+          },
+          {
+            "const": "up_to_date",
+            "description": "The record is weighed at the item's revision: no turn is owed.",
+            "type": "string"
+          },
+          {
+            "const": "not_active",
+            "description": "The binding is not Active. The machine judges nothing else of it.",
+            "type": "string"
+          },
+          {
+            "const": "started",
+            "description": "A start is outstanding: no second turn starts before its completion.",
+            "type": "string"
+          },
+          {
+            "const": "claim_lost",
+            "description": "The record is bound to a claim its target no longer holds, or\nanother owner holds the item.",
+            "type": "string"
+          },
+          {
+            "const": "claim_changed",
+            "description": "The target holds a live claim the record is not bound to yet.",
+            "type": "string"
+          },
+          {
+            "const": "untrusted",
+            "description": "The ledger's evidence does not carry the row: it is of another epoch\nthan the ledger's, names another item or target than its binding's,\nor stands ahead of its item.",
+            "type": "string"
+          },
+          {
+            "const": "unresolved",
+            "description": "The record is unresolved: an earlier start was left behind.",
+            "type": "string"
+          },
+          {
+            "const": "opted_out",
+            "description": "The host has not opted in to starting attention turns: nothing\nstarts, whatever the record says. A row's `verdict` is asked with\nthe switch on and never gives it.",
+            "type": "string"
+          },
+          {
+            "const": "continuity_not_carried",
+            "description": "The host's continuity witness does not carry the ledger: nothing\nstarts until a declared restore. A row's `verdict` is asked as if\nthe witness carried the ledger and never gives it.",
+            "type": "string"
+          },
+          {
+            "const": "ended_incomplete",
+            "description": "The record's start ended incomplete and no write by another than a\npursuer is marked past the started revision: nothing is owed and\nnothing starts, whether or not the item has moved since. The\nmachine cannot tell another's write from the ended run's own, so a\nmoved item with no marked writer waits here. With such a mark the\nverdict is `owed`, for one turn under the next count.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "The machine's verdict over the row, the item's revision and the item's\nclaim, in the store's reading at the store's clock. It is what a turn\nstart offered at that moment would have met; it starts nothing.",
+        "title": "AttentionWeighingVerdictValue"
+      },
+      "AttentionWeighingView": {
+        "description": "What the attention weighing ledger answered for one binding. The tag\n`ledger` says which answer it is; only `row` carries a record.",
+        "oneOf": [
+          {
+            "description": "The store has no weighing ledger: nothing is recorded for any binding\nand nothing starts.",
+            "properties": {
+              "ledger": {
+                "const": "no_ledger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ledger"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has a weighing ledger of a version this binary does not\nknow. This binary neither reads nor writes it: it is not \"no\nledger\", and nothing starts.",
+            "properties": {
+              "ledger": {
+                "const": "unknown_ledger_version",
+                "type": "string"
+              },
+              "version": {
+                "description": "The version the store records for its ledger.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "ledger",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has a weighing ledger of an earlier version, which a\nhost's start migrates. Until one has, this binary neither reads nor\nwrites it: it is not \"no ledger\", and nothing starts.",
+            "properties": {
+              "ledger": {
+                "const": "earlier_ledger_version",
+                "type": "string"
+              },
+              "version": {
+                "description": "The version the store records for its ledger.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "ledger",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has a weighing ledger whose head cannot be read. Nothing\nis known of its rows from this answer.",
+            "properties": {
+              "ledger": {
+                "const": "unreadable_ledger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ledger"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store has the ledger and the binding has no row in it: the\nbinding has no record. It is older than the ledger, or its row is\ngone. This is not evidence that no start was attempted.",
+            "properties": {
+              "ledger": {
+                "const": "no_row",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ledger"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding has a row and it cannot be read as a record this binary\nknows. It is closed: never read as \"no record\".",
+            "properties": {
+              "ledger": {
+                "const": "unreadable_row",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ledger"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The binding's row.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/AttentionLedgerEvidence",
+                "description": "Whether the ledger's evidence carries the row."
+              },
+              "incomplete_end_starts": {
+                "description": "The marker of unknown effects: the count of the latest start\nwhose run ended incomplete, `0` for none or once an operator's\nact acknowledged it. It is kept through a later start, its\ncompletion and an ordinary reconciliation, so it can stand\nbeside any record value. While it is not `0` the effects of\nthat start's run are not known, whatever the record says now.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "item_revision": {
+                "description": "The item revision the record was baselined, weighed or started\nat. 0 while the record carries none (never weighed, unresolved).\nFor an `ended_incomplete` record it is the revision the ended\nstart was decided at: the item of the same answer carries its\nrevision now, so a reader sees whether the item moved since.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ledger": {
+                "const": "row",
+                "type": "string"
+              },
+              "marked_by": {
+                "$ref": "#/components/schemas/AttentionMarkedByView",
+                "description": "Who made the write `marked_item_revision` stands for, by name.\n`not_marked` exactly while `marked_item_revision` is `0`."
+              },
+              "marked_item_revision": {
+                "description": "The item revision at which a write by another than a pursuer\nwas last marked while a start was outstanding or after it\nended incomplete; `0` for none. `0` beside an `ended_incomplete`\nrecord whose item moved past `item_revision` reads \"moved\nsince, writer not known\": a write nobody observed is not\nmarked, and nothing is inferred for it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reconciliations": {
+                "description": "The receipts of this binding's reconciliations, in the order\nthey were made. Empty when its record was never reconciled.",
+                "items": {
+                  "$ref": "#/components/schemas/AttentionReconciliationView"
+                },
+                "type": "array"
+              },
+              "record": {
+                "$ref": "#/components/schemas/AttentionWeighingRecordValue",
+                "description": "The record's value."
+              },
+              "row_revision": {
+                "description": "The count of the row's writes.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "started_claimed_at_utc_ms": {
+                "description": "The time (`claimed_at`, in milliseconds) of the claim the latest\nstart was made under: the item's `claimed_at_utc_ms` of that\nmoment. 0 with no start yet, or for a start made with no claim.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "started_over_item_revision": {
+                "description": "The item revision the record stood at when such a start was\nmade; `0` while no such start stands.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "started_over_record": {
+                "$ref": "#/components/schemas/AttentionWeighingRecordValue",
+                "description": "For a start made while an incomplete end stands unacknowledged:\nthe record value that start was made over (`ended_incomplete`,\n`baselined` or `weighed`); `no_record` while no such start\nstands. A start that proves to have started nothing puts the\nrecord back there. While such a start is outstanding,\n`marked_item_revision` and `marked_by` still say whose write it\nwas made for."
+              },
+              "starts": {
+                "description": "The turn starts committed for this binding.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/AttentionWeighingVerdictValue",
+                "description": "The machine's verdict for the row in this reading, with the\nhost's switch on: the record's own reading. It is what a turn\nstart meets once the host has opted in; `attention_turn_starts`\nsays whether it has."
+              }
+            },
+            "required": [
+              "ledger",
+              "record",
+              "starts",
+              "item_revision",
+              "started_claimed_at_utc_ms",
+              "incomplete_end_starts",
+              "marked_item_revision",
+              "marked_by",
+              "started_over_record",
+              "started_over_item_revision",
+              "row_revision",
+              "evidence",
+              "verdict",
+              "reconciliations"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The store behind this service gave no answer: it does not offer the\nread (a backend or a wrapper without it), or the read failed.\nNothing is known of a ledger from this answer.",
+            "properties": {
+              "ledger": {
+                "const": "unanswered",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ledger"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AttentionWeighingView"
+      },
+      "AttentionWitnessView": {
+        "description": "What the host's continuity witness holds for the ledger, as the store\nhandle behind this service read it. The tag `witness` says which answer\nit is.",
+        "oneOf": [
+          {
+            "description": "This store handle holds no witness. For the machine it names\nnothing, so nothing starts through this handle.",
+            "properties": {
+              "witness": {
+                "const": "not_held",
+                "type": "string"
+              }
+            },
+            "required": [
+              "witness"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What the witness's reading that settles nothing gives: its values\nas they are stored, or, while it names nothing, zero counts that\nare not its stored counts (where it was told of a resolution it\nhas not counted, the epoch is still its own). A read settles\nnone of the witness's pending intents.",
+            "properties": {
+              "epoch": {
+                "description": "The ledger epoch the witness is seated at.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "names_ledger": {
+                "description": "Whether the witness names this ledger. False when it is absent,\nunreadable, of an unknown version, another ledger's, or\nunseated, and for the moment in which it was told of a\nresolution it has not counted (the verdict then says\n`announcement_outstanding`).",
+                "type": "boolean"
+              },
+              "resolutions": {
+                "description": "The witness's count of committed resolutions (completions,\nwithdrawals and reconciliations).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "starts": {
+                "description": "The witness's count of committed turn starts.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "witness": {
+                "const": "held",
+                "type": "string"
+              }
+            },
+            "required": [
+              "witness",
+              "names_ledger",
+              "epoch",
+              "starts",
+              "resolutions"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AuthBindingRef": {
         "description": "Session-facing reference to a binding inside a realm.\n\n`AuthBindingRef` is purely structural — it does NOT carry a `\"realm:binding\"`\nstring form. Wave-b deleted `parse` and `Display` so that no code path\naccidentally ferries the opaque join through the runtime. CLI input that\narrives as `\"realm:binding[:profile]\"` must be split at the CLI boundary\nand constructed field-by-field.",
@@ -11223,12 +12322,59 @@
         "type": "object"
       },
       "GoalStatusResult": {
+        "description": "The goal status with what the attention weighing ledger holds for the\ngoal's binding: the answer of `workgraph/goal/status`.\n\nOn the wire it is the goal status object (`item`, with the item's\ntargets where one is set, and `attention`) and four more members, under\nthe schema name `GoalStatusResult`. A service that knows the read always\nanswers the four, each as a typed answer of its own where there is\nnothing to show; one is absent only in an answer from a service that\ndoes not know the read.\n\nIn Rust it is what `WorkGraphService::goal_attention_status` answers. The\nstruct `GoalStatusResult`, which `WorkGraphService::goal_status` answers,\nkeeps its two members.",
         "properties": {
           "attention": {
-            "$ref": "#/components/schemas/WorkAttentionBinding"
+            "$ref": "#/components/schemas/WorkAttentionBinding",
+            "description": "The goal's attention binding."
+          },
+          "attention_continuity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttentionContinuityView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the host's continuity witness carries the store's ledger:\nthe ledger's epoch and its counts of committed starts and\nresolutions, the witness's, and the lifecycle machine's verdict over\nthem, or the witness's own word that a resolution it was told of is\nnot counted yet (`announcement_outstanding`: not settled, read\nagain). While it is `not_carried` no attention turn starts in the\nstore."
+          },
+          "attention_start_pass": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttentionStartPass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the host's newest start-time recovery pass stands for this\nbinding, by the pass's identity, and what it decided for the binding\nonce it completed. A pass that did not run (`not_run`), one that has\nnot completed (`in_progress`) and a host that reports no passes\n(`unanswered`) are answers of their own: none of them names a\ndecision."
+          },
+          "attention_turn_starts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttentionTurnStarts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lifecycle machine's answer to the host's switch for this\nbinding: `opted_out` while the host has not opted in to starting\nattention turns, whatever the ledger holds and whether or not the\nstore has one."
+          },
+          "attention_weighing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttentionWeighingView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the attention weighing ledger holds for this binding: its\nrecord, the turn starts committed for it, and whether the ledger's\nevidence carries it. Every \"nothing here\" case is an answer of its\nown (`no_ledger`, `no_row`, `unreadable_row`)."
           },
           "item": {
-            "$ref": "#/components/schemas/WorkItem"
+            "$ref": "#/components/schemas/WorkItem",
+            "description": "The goal's item, with its targets."
           }
         },
         "required": [
@@ -17400,8 +18546,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -17434,6 +18587,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/components/schemas/Provider",
@@ -20061,6 +21222,24 @@
         "required": [
           "model"
         ],
+        "type": "object"
+      },
+      "SessionNoActionRecordResult": {
+        "description": "Response payload for `session/no_action_record`.",
+        "properties": {
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WireNoActionRecord"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: no run declared, something was stored after\nthe declared run (a later run's first committed round included), a\nlater run is running on the server that answers, the stored record\nis not consistent with the session, or the request named another\nrun.\n\nA later run that has stored nothing and that the answering server\ndoes not host (its process ended, or another process hosts it) is\nnot known to the read: the record of the earlier run is then still\nanswered, under the earlier run's id."
+          }
+        },
+        "title": "SessionNoActionRecordResult",
         "type": "object"
       },
       "SessionTargetBinding": {
@@ -26812,6 +27991,24 @@
           }
         ]
       },
+      "WireNoActionRecord": {
+        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+        "properties": {
+          "reason": {
+            "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "reason"
+        ],
+        "type": "object"
+      },
       "WireNonPortableResourceKind": {
         "description": "Merged vocabulary of resources that cannot cross hosts (A4).\n\nNo `ScheduleTools` kind (DEC-6): A3-final permits schedule tools on\nremote members, so no producer for that kind can exist — the wire and\nmachine vocabularies agree on these six.",
         "enum": [
@@ -32589,6 +33786,44 @@
           }
         },
         "summary": "Continue session with new message"
+      }
+    },
+    "/sessions/{id}/no_action_record": {
+      "get": {
+        "operationId": "get_sessions_id_no_action_record",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNoActionRecordResult"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WireError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "summary": "Read the session's no-action record: the id and the reason of a run that ended by declaring no action"
       }
     },
     "/sessions/{id}/peer-response-terminal": {

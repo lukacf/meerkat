@@ -170,8 +170,10 @@ from .types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -445,10 +447,19 @@ from .types import (
     WorkItemFilter,
     WorkItemOwner,
     WorkItemView,
+    WorkWaitCondition,
+    WorkWaitState,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
+    WorkWaitStatusRow,
+    WorkWaitWakeState,
 )
 
 # Error hierarchy
 from .reasoning_effort import (
+    REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
     REASONING_EFFORT_CLEAR,
     REASONING_EFFORT_LEVELS,
     REASONING_EFFORT_REFUSAL_REASONS,
@@ -471,6 +482,7 @@ from .member_inbox import (
     member_inbox_is_complete,
     member_inbox_part_value,
 )
+from .no_action import NO_ACTION_REASONS, is_known_no_action_reason
 from .errors import (
     WIRE_AUTH_ERROR_DETAILS,
     WIRE_AUTH_ERROR_REASONS,
@@ -724,8 +736,10 @@ __all__ = [
     "WireCompactionRequestOutcome",
     "RecallInputResult",
     "WireQueuedInputRecall",
+    "WireNoActionRecord",
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
+    "MobMemberJobParams",
     "MobMemberLiveChannelParams",
     "MobMemberLiveControlParams",
     "MobMemberLiveOpenParams",
@@ -1003,6 +1017,9 @@ __all__ = [
     "MOB_QUARANTINE_CLASSES",
     "MobQuarantinedRefusal",
     "mob_quarantined",
+    "REASONING_CAUSE_NEW_SIGN_IN_REQUIRED",
+    "REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED",
+    "REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE",
     "REASONING_EFFORT_CLEAR",
     "REASONING_EFFORT_LEVELS",
     "REASONING_EFFORT_REFUSAL_REASONS",
@@ -1022,6 +1039,8 @@ __all__ = [
     "MEMBER_INBOX_PARTS",
     "member_inbox_is_complete",
     "member_inbox_part_value",
+    "NO_ACTION_REASONS",
+    "is_known_no_action_reason",
     "BinaryIntegrityError",
     "CapabilityUnavailableError",
     "HostUnavailableError",

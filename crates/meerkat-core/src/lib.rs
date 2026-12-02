@@ -131,6 +131,7 @@ pub mod model_defaults;
 pub mod model_fallback;
 pub mod model_profile;
 pub mod model_registry;
+pub mod no_action;
 pub mod oauth_identity;
 pub mod observed;
 pub mod operation_account;
@@ -191,6 +192,8 @@ pub mod state;
 pub mod storage_diagnostics;
 pub mod storage_durability;
 pub mod storage_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_work;
 pub mod streaming_tool;
 pub mod structured_output;
 pub mod surface_metadata;
@@ -492,6 +495,10 @@ pub use model_registry::{
     ModelCapability, ModelProfileWitness, ModelRegistry, ModelRegistryEntry, SelfHostedServerRef,
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
 };
+pub use no_action::{
+    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRecord,
+    NoActionRefusal,
+};
 pub use oauth_identity::OAuthProviderIdentity;
 pub use observed::Observed;
 pub use operation_account::{
@@ -559,11 +566,14 @@ pub use realtime_transcript_sidecar::{
     RealtimeTranscriptSnapshotReasonV1,
 };
 pub use reasoning_effort::{
-    AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
-    ReasoningEffortRefusal, ReasoningEffortRefusalReason, ReasoningEffortReport,
-    ReasoningEffortResolution, ReasoningEffortSent, ReasoningFactsSource, ReasoningLevelFacts,
+    AccountLevelStatement, ModelApi, REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED, REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
+    ReasoningBackend, ReasoningEffortCause, ReasoningEffortDecidedBy, ReasoningEffortRefusal,
+    ReasoningEffortRefusalReason, ReasoningEffortReport, ReasoningEffortResolution,
+    ReasoningEffortSent, ReasoningEffortUnavailable, ReasoningFactsSource, ReasoningLevelFacts,
     ReasoningResolveInput, ReasoningResolveMode, ReasoningRoute, ReasoningRouteObservation,
-    direct_route_observation, resolve_reasoning_effort, supported_reasoning_levels,
+    UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
+    supported_reasoning_levels,
 };
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
@@ -818,8 +828,9 @@ pub use web_search::*;
 
 // === Provider auth v2 (landed ahead of wiring) ===
 pub use auth::{
-    AnthropicAuthMetadata, AnthropicRouteHints, AuthConstraints, AuthError, AuthErrorKind,
-    AuthErrorSummary, AuthLease, AuthMetadata, AuthMetadataDefaults, AuthRefreshReason,
+    AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED, AnthropicAuthMetadata, AnthropicRouteHints,
+    AuthConstraints, AuthError, AuthErrorKind, AuthErrorSummary, AuthFailureDetail,
+    AuthFailureDetailSlot, AuthLease, AuthMetadata, AuthMetadataDefaults, AuthRefreshReason,
     AuthRouteHints, AuthStatus, AuthStatusPhase, CredentialObservation, GoogleAuthMetadata,
     GoogleRouteHints, HttpAuthorizationContent, HttpAuthorizationReceipt, HttpAuthorizationRequest,
     HttpAuthorizationResponse, HttpAuthorizationResponseAction, HttpAuthorizer,
@@ -850,6 +861,7 @@ pub use auth::{
     rehydrate_marked_tokens_for_status_for_identity,
     rehydrate_marked_tokens_for_status_for_identity_with_guard,
     rehydrate_marked_tokens_for_status_with_guard, retain_auth_login_lifecycle_exclusion,
+    take_marked_tokens_over_refused_credential_for_identity,
     try_acquire_auth_login_lifecycle_guard,
 };
 #[cfg(not(target_arch = "wasm32"))]

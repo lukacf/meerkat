@@ -694,7 +694,11 @@ impl super::MobHandle {
             ),
         );
         let (answer_tx, answer_rx) = crate::tokio::sync::oneshot::channel();
-        crate::tokio::spawn(async move {
+        // Between the actor's answer to the spawn and the command that
+        // reports the attempt's end only this bare task carries the
+        // construction: it holds a work guard from here to its end.
+        let work_guard = self.work_guards.take("held_construction_owner");
+        crate::tokio::spawn(work_guard.settled_after(async move {
             owner
                 .hold_construction(
                     HeldConstructionStart {
@@ -708,7 +712,7 @@ impl super::MobHandle {
                     answer_tx,
                 )
                 .await;
-        });
+        }));
         answer_rx
             .await
             .map_err(|_| MobError::ActorReplyChannelClosed)?

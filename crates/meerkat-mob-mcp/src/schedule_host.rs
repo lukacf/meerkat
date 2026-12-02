@@ -599,6 +599,13 @@ pub(crate) trait ScheduleMobRuntime: Send + Sync {
         fork_context: ForkContext,
         options: HelperOptions,
     ) -> Result<(), MobError>;
+
+    /// Whether this runtime holds the mob `mob_id`, read from what it
+    /// already knows: nothing is loaded and nothing is started. The default
+    /// states no fact.
+    async fn mob_holding(&self, _mob_id: &MobId) -> meerkat::surface::MobIdentityHolding {
+        meerkat::surface::MobIdentityHolding::CannotSay
+    }
 }
 
 #[async_trait]
@@ -794,6 +801,38 @@ impl ScheduleMobRuntime for MobMcpState {
             .await
             .map(|_| ())
             .map_err(|error| MobError::Internal(error.to_string()))
+    }
+
+    async fn mob_holding(&self, mob_id: &MobId) -> meerkat::surface::MobIdentityHolding {
+        MobMcpState::mob_holding(self, mob_id).await
+    }
+}
+
+impl MobMcpState {
+    /// Whether this host holds the mob `mob_id`, read from the hosted set's
+    /// records as they stand. Nothing is loaded, restored or started: the
+    /// census of the stores from before is not taken here, and a mob that
+    /// is stored and not loaded stays so.
+    ///
+    /// A live record of the mob, loaded or not, running or stopped, says it
+    /// is held; so does this host's own record that it destroyed the mob
+    /// (a delivery is then asked, and answers for the mob). With neither,
+    /// the mob is not held here only when the set says that no mob can
+    /// still turn up that no record names; until then this host cannot
+    /// say.
+    pub(crate) async fn mob_holding(&self, mob_id: &MobId) -> meerkat::surface::MobIdentityHolding {
+        use meerkat::surface::MobIdentityHolding::{CannotSay, HeldHere, NotHeldHere};
+        // Read before the records: a mob that turns up between the two
+        // reads is then answered as one this host cannot speak of yet.
+        let all_mobs_known = self.hosted.all_mobs_known();
+        let hosted = self.hosted.read().await;
+        if hosted.knows(mob_id) || hosted.destroyed_here(mob_id) {
+            HeldHere
+        } else if all_mobs_known {
+            NotHeldHere
+        } else {
+            CannotSay
+        }
     }
 }
 
@@ -1476,6 +1515,23 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             .deliver_identity_target(occurrence, schedule_identity, binding)
             .await?
             .map(ExistingDeliveryAnswer::Dispatch))
+    }
+
+    /// Whether this host holds the mob of the member `binding` names, from
+    /// the hosted set's records as they stand: a live record of the mob,
+    /// loaded or not, or this host's own record that it destroyed it, says
+    /// it is held. Nothing is loaded and nothing is started. An identity
+    /// that is no mob member's is not this host's to speak of.
+    async fn identity_holding(
+        &self,
+        binding: &IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
+            return meerkat::surface::MobIdentityHolding::CannotSay;
+        };
+        self.runtime
+            .mob_holding(&MobId::from(identity.mob_id.as_str()))
+            .await
     }
 }
 

@@ -2127,6 +2127,7 @@ rust_library(
             "workgraph",
         ],
         "//conditions:default": [
+            "__meerkat-test-scripted-copilot",
             "anthropic",
             "atif",
             "comms",
@@ -2236,6 +2237,7 @@ rust_library(
     crate_name = "meerkat",
     crate_root = "src/lib.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -2363,6 +2365,7 @@ rust_test(
     crate_name = "meerkat",
     crate_root = "src/lib.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -2550,6 +2553,7 @@ rust_test(
     crate_name = "admission_fence_sites",
     crate_root = "tests/admission_fence_sites.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -2745,6 +2749,7 @@ rust_test(
     crate_name = "agent_builder_policy_canary",
     crate_root = "tests/agent_builder_policy_canary.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -2914,6 +2919,7 @@ rust_test(
     crate_name = "agent_factory_auth_binding",
     crate_root = "tests/agent_factory_auth_binding.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3046,6 +3052,7 @@ rust_test(
     crate_name = "anthropic_stop_reasons",
     crate_root = "tests/anthropic_stop_reasons.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3179,6 +3186,7 @@ rust_test(
     crate_name = "anthropic_structured_output_bounds",
     crate_root = "tests/anthropic_structured_output_bounds.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3312,6 +3320,7 @@ rust_test(
     crate_name = "atif_reexport",
     crate_root = "tests/atif_reexport.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3444,6 +3453,7 @@ rust_test(
     crate_name = "brain_swap_history_read_classification",
     crate_root = "tests/brain_swap_history_read_classification.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3576,6 +3586,7 @@ rust_test(
     crate_name = "brain_swap_pre_dequeue_loop",
     crate_root = "tests/brain_swap_pre_dequeue_loop.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3709,6 +3720,7 @@ rust_test(
     crate_name = "brain_swap_realization_saga",
     crate_root = "tests/brain_swap_realization_saga.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3841,6 +3853,7 @@ rust_test(
     crate_name = "brain_swap_surface_parity",
     crate_root = "tests/brain_swap_surface_parity.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -3992,6 +4005,7 @@ rust_test(
     crate_name = "callback_resume_ordinary_continuation",
     crate_root = "tests/callback_resume_ordinary_continuation.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4124,6 +4138,7 @@ rust_test(
     crate_name = "catalog_control_agent_boundary",
     crate_root = "tests/catalog_control_agent_boundary.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4256,6 +4271,7 @@ rust_test(
     crate_name = "cold_restart_resume",
     crate_root = "tests/cold_restart_resume.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4389,6 +4405,7 @@ rust_test(
     crate_name = "cold_restart_resume_after_compaction",
     crate_root = "tests/cold_restart_resume_after_compaction.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4522,6 +4539,7 @@ rust_test(
     crate_name = "command_hook_confinement",
     crate_root = "tests/command_hook_confinement.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4655,6 +4673,7 @@ rust_test(
     crate_name = "compact_now",
     crate_root = "tests/compact_now.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4787,6 +4806,7 @@ rust_test(
     crate_name = "compaction_context_window",
     crate_root = "tests/compaction_context_window.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -4919,6 +4939,7 @@ rust_test(
     crate_name = "compaction_handover",
     crate_root = "tests/compaction_handover.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5051,6 +5072,7 @@ rust_test(
     crate_name = "compaction_ownership_gaps",
     crate_root = "tests/compaction_ownership_gaps.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5183,6 +5205,7 @@ rust_test(
     crate_name = "consent_notice_delivery",
     crate_root = "tests/consent_notice_delivery.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5315,6 +5338,7 @@ rust_test(
     crate_name = "continuation_delivery",
     crate_root = "tests/continuation_delivery.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5447,6 +5471,7 @@ rust_test(
     crate_name = "continuation_submit",
     crate_root = "tests/continuation_submit.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5579,6 +5604,7 @@ rust_test(
     crate_name = "credential_command_routes",
     crate_root = "tests/credential_command_routes.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5712,6 +5738,7 @@ rust_test(
     crate_name = "e2e_shell",
     crate_root = "tests/e2e_shell.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5847,6 +5874,7 @@ rust_test(
     crate_name = "embedded_skill_registration",
     crate_root = "tests/embedded_skill_registration.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -5979,6 +6007,7 @@ rust_test(
     crate_name = "factory_build_agent",
     crate_root = "tests/factory_build_agent.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6112,6 +6141,7 @@ rust_test(
     crate_name = "gemini_stop_reasons",
     crate_root = "tests/gemini_stop_reasons.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6245,6 +6275,7 @@ rust_test(
     crate_name = "governed_peer_binder",
     crate_root = "tests/governed_peer_binder.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6378,6 +6409,7 @@ rust_test(
     crate_name = "governed_peer_requester",
     crate_root = "tests/governed_peer_requester.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6511,6 +6543,7 @@ rust_test(
     crate_name = "governed_peer_send_ticket",
     crate_root = "tests/governed_peer_send_ticket.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6643,6 +6676,7 @@ rust_test(
     crate_name = "governed_realm",
     crate_root = "tests/governed_realm.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6776,6 +6810,7 @@ rust_test(
     crate_name = "governed_realm_account_binding",
     crate_root = "tests/governed_realm_account_binding.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -6908,6 +6943,7 @@ rust_test(
     crate_name = "hook_source_trust",
     crate_root = "tests/hook_source_trust.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7041,6 +7077,7 @@ rust_test(
     crate_name = "host_confinement",
     crate_root = "tests/host_confinement.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7174,6 +7211,7 @@ rust_test(
     crate_name = "host_launch_sites",
     crate_root = "tests/host_launch_sites.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7388,6 +7426,7 @@ rust_test(
     crate_name = "integration",
     crate_root = "tests/integration.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7519,6 +7558,7 @@ rust_test(
     crate_name = "job_composition",
     crate_root = "tests/job_composition.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7652,6 +7692,7 @@ rust_test(
     crate_name = "job_delivery_projector",
     crate_root = "tests/job_delivery_projector.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7787,6 +7828,7 @@ rust_test(
     crate_name = "job_surface",
     crate_root = "tests/job_surface.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -7919,6 +7961,7 @@ rust_test(
     crate_name = "live_meerkat_regression",
     crate_root = "tests/live_meerkat_regression.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8054,6 +8097,7 @@ rust_test(
     crate_name = "live_meerkat_user_flows",
     crate_root = "tests/live_meerkat_user_flows.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8187,6 +8231,7 @@ rust_test(
     crate_name = "live_pipeline_unit",
     crate_root = "tests/live_pipeline_unit.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8319,6 +8364,7 @@ rust_test(
     crate_name = "live_staleness_under_tail",
     crate_root = "tests/live_staleness_under_tail.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8452,6 +8498,7 @@ rust_test(
     crate_name = "live_video_uri_surface_smoke",
     crate_root = "tests/live_video_uri_surface_smoke.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8583,6 +8630,7 @@ rust_test(
     crate_name = "mcp_confinement_feedback",
     crate_root = "tests/mcp_confinement_feedback.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8715,6 +8763,7 @@ rust_test(
     crate_name = "mcp_oauth_host_canary",
     crate_root = "tests/mcp_oauth_host_canary.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8836,6 +8885,140 @@ rust_test(
 )
 
 rust_test(
+    name = "no_action_terminal_test",
+    aliases = aliases(
+        package_name = "crates/meerkat",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "no_action_terminal",
+    crate_root = "tests/no_action_terminal.rs",
+    crate_features = [
+        "__meerkat-test-scripted-copilot",
+        "anthropic",
+        "atif",
+        "comms",
+        "copilot",
+        "gemini",
+        "integration-real-tests",
+        "jsonl-store",
+        "live",
+        "live-webrtc",
+        "local-authorization",
+        "mcp",
+        "meerkat-mcp?/test-support",
+        "memory-store",
+        "memory-store-session",
+        "openai",
+        "openai-live",
+        "openai-realtime",
+        "schedule",
+        "session-compaction",
+        "session-store",
+        "skills",
+        "test-mcp-oauth-fixtures",
+        "test-realtime-fixtures",
+        "workgraph",
+        "workspace-tests",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "embedded_skills/meerkat-cli-reference/SKILL.md",
+        "embedded_skills/meerkat-platform/SKILL.md",
+        "embedded_skills/meerkat-platform/references/api_reference.md",
+        "embedded_skills/meerkat-platform/references/hooks_models_hooks.md",
+        "embedded_skills/meerkat-platform/references/hooks_models_model_operations.md",
+        "embedded_skills/meerkat-platform/references/hooks_models_turn_control.md",
+        "embedded_skills/meerkat-platform/references/live_comms_mobs_comms.md",
+        "embedded_skills/meerkat-platform/references/live_comms_mobs_live.md",
+        "embedded_skills/meerkat-platform/references/live_comms_mobs_mobs.md",
+        "embedded_skills/meerkat-platform/references/mcp_tools_skills_mcp.md",
+        "embedded_skills/meerkat-platform/references/mcp_tools_skills_skills.md",
+        "embedded_skills/meerkat-platform/references/mcp_tools_skills_tools.md",
+        "embedded_skills/meerkat-platform/references/migration_0_5.md",
+        "embedded_skills/meerkat-platform/references/migration_0_9.md",
+        "embedded_skills/meerkat-platform/references/mobs.md",
+        "embedded_skills/meerkat-platform/references/providers_and_auth_credentials.md",
+        "embedded_skills/meerkat-platform/references/providers_and_auth_models.md",
+        "embedded_skills/meerkat-platform/references/security.md",
+        "embedded_skills/meerkat-platform/references/security_governance.md",
+        "embedded_skills/meerkat-platform/references/sessions_runtime_surfaces_api_changes.md",
+        "embedded_skills/meerkat-platform/references/sessions_runtime_surfaces_sessions.md",
+        "embedded_skills/meerkat-platform/references/sessions_runtime_surfaces_storage_config.md",
+        "src/surface/request_execution.rs",
+        "tests/fixtures/anthropic_refusal_stop_details.sse",
+    ],
+    srcs = [
+        "tests/no_action_terminal.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "no_action_terminal",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        ":package_runfiles",
+        "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "MEERKAT_MCP_TEST_SERVER": "$(rootpath //tests/fixtures/mcp-test-server:mcp_test_server_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat:meerkat_anthropic_agent_factory_build",
+        "//crates/meerkat:meerkat_atif_agent_factory_build",
+        "//crates/meerkat:meerkat_authorization_agent_factory_build",
+        "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_capabilities_agent_factory_build",
+        "//crates/meerkat:meerkat_client_agent_factory_build",
+        "//crates/meerkat:meerkat_comms_agent_factory_build",
+        "//crates/meerkat:meerkat_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_copilot_agent_factory_build",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_gemini_agent_factory_build",
+        "//crates/meerkat:meerkat_hooks_agent_factory_build",
+        "//crates/meerkat:meerkat_jobs_agent_factory_build",
+        "//crates/meerkat:meerkat_live_agent_factory_build",
+        "//crates/meerkat:meerkat_llm_core_agent_factory_build",
+        "//crates/meerkat:meerkat_mcp_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_memory_agent_factory_build",
+        "//crates/meerkat:meerkat_models_agent_factory_build",
+        "//crates/meerkat:meerkat_openai_agent_factory_build",
+        "//crates/meerkat:meerkat_providers_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_sandbox_agent_factory_build",
+        "//crates/meerkat:meerkat_schedule_agent_factory_build",
+        "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_skills_agent_factory_build",
+        "//crates/meerkat:meerkat_sqlite_agent_factory_build",
+        "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_tools_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_with_runtime_test_support",
+        "//crates/meerkat:meerkat_workgraph_agent_factory_build",
+        "//tests/fixtures/mcp-test-server:mcp_test_server",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "openai_stop_reasons_test",
     aliases = aliases(
         package_name = "crates/meerkat",
@@ -8847,6 +9030,7 @@ rust_test(
     crate_name = "openai_stop_reasons",
     crate_root = "tests/openai_stop_reasons.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -8980,6 +9164,7 @@ rust_test(
     crate_name = "persistence_contract",
     crate_root = "tests/persistence_contract.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9112,6 +9297,7 @@ rust_test(
     crate_name = "predicate_schedule",
     crate_root = "tests/predicate_schedule.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9244,6 +9430,7 @@ rust_test(
     crate_name = "realm_config_write_lock",
     crate_root = "tests/realm_config_write_lock.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9377,6 +9564,7 @@ rust_test(
     crate_name = "reasoning_effort_routes",
     crate_root = "tests/reasoning_effort_routes.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9510,6 +9698,7 @@ rust_test(
     crate_name = "run_requester",
     crate_root = "tests/run_requester.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9642,6 +9831,7 @@ rust_test(
     crate_name = "runtime_delivery_callback_hold",
     crate_root = "tests/runtime_delivery_callback_hold.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9774,6 +9964,7 @@ rust_test(
     crate_name = "runtime_delivery_hosting",
     crate_root = "tests/runtime_delivery_hosting.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -9906,6 +10097,7 @@ rust_test(
     crate_name = "runtime_delivery_owner",
     crate_root = "tests/runtime_delivery_owner.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10038,6 +10230,7 @@ rust_test(
     crate_name = "runtime_delivery_surface",
     crate_root = "tests/runtime_delivery_surface.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10170,6 +10363,7 @@ rust_test(
     crate_name = "schedule_host_typed_mapping",
     crate_root = "tests/schedule_host_typed_mapping.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10303,6 +10497,7 @@ rust_test(
     crate_name = "sdk_agentfactory",
     crate_root = "tests/sdk_agentfactory.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10436,6 +10631,7 @@ rust_test(
     crate_name = "sdk_config_ephemeral",
     crate_root = "tests/sdk_config_ephemeral.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10569,6 +10765,7 @@ rust_test(
     crate_name = "sdk_structured_output",
     crate_root = "tests/sdk_structured_output.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10702,6 +10899,7 @@ rust_test(
     crate_name = "service_call",
     crate_root = "tests/service_call.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10835,6 +11033,7 @@ rust_test(
     crate_name = "session_runtime_admission",
     crate_root = "tests/session_runtime_admission.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -10967,6 +11166,7 @@ rust_test(
     crate_name = "session_runtime_builder",
     crate_root = "tests/session_runtime_builder.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11099,6 +11299,7 @@ rust_test(
     crate_name = "session_runtime_live_orchestration",
     crate_root = "tests/session_runtime_live_orchestration.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11232,6 +11433,7 @@ rust_test(
     crate_name = "session_runtime_llm_reconfigure",
     crate_root = "tests/session_runtime_llm_reconfigure.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11364,6 +11566,7 @@ rust_test(
     crate_name = "session_runtime_recovery",
     crate_root = "tests/session_runtime_recovery.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11496,6 +11699,7 @@ rust_test(
     crate_name = "session_runtime_runtime_state",
     crate_root = "tests/session_runtime_runtime_state.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11628,6 +11832,7 @@ rust_test(
     crate_name = "session_runtime_staged_promotion",
     crate_root = "tests/session_runtime_staged_promotion.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11760,6 +11965,7 @@ rust_test(
     crate_name = "smoke_meerkat_sdk",
     crate_root = "tests/smoke_meerkat_sdk.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -11895,6 +12101,7 @@ rust_test(
     crate_name = "standalone_turn_lifecycle",
     crate_root = "tests/standalone_turn_lifecycle.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12028,6 +12235,7 @@ rust_test(
     crate_name = "stock_governed_prompt",
     crate_root = "tests/stock_governed_prompt.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12161,6 +12369,7 @@ rust_test(
     crate_name = "stock_host_supplied_stores",
     crate_root = "tests/stock_host_supplied_stores.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12294,6 +12503,7 @@ rust_test(
     crate_name = "storage_provider_seam",
     crate_root = "tests/storage_provider_seam.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12427,6 +12637,7 @@ rust_test(
     crate_name = "structured_output_null_stored_rows",
     crate_root = "tests/structured_output_null_stored_rows.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12559,6 +12770,7 @@ rust_test(
     crate_name = "tool_process_custody_restart",
     crate_root = "tests/tool_process_custody_restart.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12692,6 +12904,7 @@ rust_test(
     crate_name = "turn_projection_cost",
     crate_root = "tests/turn_projection_cost.rs",
     crate_features = [
+        "__meerkat-test-scripted-copilot",
         "anthropic",
         "atif",
         "comms",
@@ -12859,6 +13072,7 @@ test_suite(
         ":mcp_oauth_host_canary_test",
         ":meerkat_host_store_fence_unit_test",
         ":meerkat_unit_test",
+        ":no_action_terminal_test",
         ":openai_stop_reasons_test",
         ":persistence_contract_test",
         ":predicate_schedule_test",

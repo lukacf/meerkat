@@ -138,7 +138,7 @@ impl MobActor {
                 incarnation_id: self.identity_reconcile_incarnation_id.clone(),
                 members: bound,
             });
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("shutdown_teardown", async move {
                 let settled = futures::future::join_all(targets.into_iter().map(
                     |(session_id, retained, queued_inputs)| {
                         let adapter = Arc::clone(&adapter);

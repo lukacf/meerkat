@@ -203,6 +203,7 @@ export type {
   WireCompactionRequestOutcome,
   RecallInputResult,
   WireQueuedInputRecall,
+  WireNoActionRecord,
   WireRunStopReceipt,
   WireRunStopContributor,
   MobLifecycleAction,
@@ -321,6 +322,12 @@ export type {
   WorkItemOwner,
   WorkItemRef,
   WorkItemView,
+  WorkWaitCondition,
+  WorkWaitState,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
+  WorkWaitStatusRow,
+  WorkWaitWakeState,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -340,6 +347,7 @@ export {
   parseWorkGraphSnapshot,
   parseWorkItem,
   parseWorkItemView,
+  parseWorkWaitStatusPage,
 } from "./types.js";
 
 export {
@@ -413,6 +421,9 @@ export {
   type MobQuarantinedRefusal,
 } from "./mob-errors.js";
 export {
+  REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+  REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+  REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
   REASONING_EFFORT_LEVELS,
   REASONING_EFFORT_REFUSAL_REASONS,
   REASONING_EFFORT_REFUSED_KIND,
@@ -438,6 +449,11 @@ export {
   type MemberInboxPart,
   type MemberInboxPartState,
 } from "./member-inbox.js";
+export {
+  NO_ACTION_REASONS,
+  isKnownNoActionReason,
+  type KnownNoActionReason,
+} from "./no-action.js";
 export { BinaryIntegrityError } from "./binary-errors.js";
 export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
@@ -512,6 +528,7 @@ export type {
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,

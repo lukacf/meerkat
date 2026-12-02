@@ -1480,10 +1480,16 @@ pub(crate) struct OperatorInstructionDeliveryReconciler {
 /// (`None` when MobMachine had nothing to deliver).
 type DeliveryAttempt = (AgentIdentity, Option<DeliveryResult>);
 
+/// A delivery attempt's end with the work guard the delivery has held since
+/// it entered its lane (see `work_guard`): the guard goes on into the
+/// feedback of a settled outcome and ends when that feedback has landed.
+type GuardedDeliveryAttempt = (DeliveryAttempt, super::work_guard::WorkGuard);
+
 #[cfg(not(target_arch = "wasm32"))]
-type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = DeliveryAttempt> + Send>>;
+type DeliveryFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = GuardedDeliveryAttempt> + Send>>;
 #[cfg(target_arch = "wasm32")]
-type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = DeliveryAttempt>>>;
+type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = GuardedDeliveryAttempt>>>;
 
 /// One delivery wave's feedback to the actor: the members it carries and
 /// whether it reached MobMachine.
@@ -1498,7 +1504,7 @@ type FeedbackFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Feedbac
 enum DeliveryWake {
     Closed,
     MachineChanged,
-    Settled(DeliveryAttempt),
+    Settled(GuardedDeliveryAttempt),
     Fed(FeedbackResult),
     ScanDue,
 }
@@ -1648,11 +1654,12 @@ impl OperatorInstructionDeliveryReconciler {
                 continue;
             }
             lanes.in_flight.insert(identity.clone());
-            pool.push(Box::pin(Self::deliver_one(
-                self.handle.clone(),
-                Arc::clone(&self.shared),
-                identity,
-            )));
+            // A delivery in flight holds a work guard, taken here where it
+            // enters its lane and carried to the end of its feedback.
+            let work_guard = self.handle.work_guards.take("member_instruction_delivery");
+            let delivery =
+                Self::deliver_one(self.handle.clone(), Arc::clone(&self.shared), identity);
+            pool.push(Box::pin(async move { (delivery.await, work_guard) }));
         }
         lanes
             .retry
@@ -1732,7 +1739,7 @@ impl OperatorInstructionDeliveryReconciler {
     /// and feed their outcomes to MobMachine in one batch (one journal row
     /// for the recorded ones). The feedback runs beside the lanes, so a
     /// delivery in flight keeps moving while the actor answers it.
-    fn settle(&self, first: DeliveryAttempt, lanes: &mut DeliveryLanes) {
+    fn settle(&self, first: GuardedDeliveryAttempt, lanes: &mut DeliveryLanes) {
         let mut settled = vec![first];
         while let Some(Some(next)) = lanes.live.next().now_or_never() {
             settled.push(next);
@@ -1746,12 +1753,19 @@ impl OperatorInstructionDeliveryReconciler {
         let owed = self.owed_generations();
         let mut outcomes = Vec::new();
         let mut members = Vec::new();
-        for (identity, result) in settled {
+        // The guards of the deliveries whose outcome goes to MobMachine:
+        // they end when the feedback below has landed.
+        let mut feeding_guards = Vec::new();
+        for ((identity, result), work_guard) in settled {
             lanes.in_flight.remove(&identity);
             match result {
                 // MobMachine had nothing to deliver now.
-                None => back_off(&mut lanes.retry, &owed, &identity),
+                None => {
+                    back_off(&mut lanes.retry, &owed, &identity);
+                    work_guard.settle();
+                }
                 Some(DeliveryResult::Settled(outcome)) => {
+                    feeding_guards.push(work_guard);
                     lanes.retry.remove(&identity);
                     self.shared.clear_failure(
                         &identity,
@@ -1772,6 +1786,7 @@ impl OperatorInstructionDeliveryReconciler {
                     );
                     self.shared.record_failure(&identity, failure);
                     back_off(&mut lanes.retry, &owed, &identity);
+                    work_guard.settle();
                 }
             }
         }
@@ -1781,6 +1796,9 @@ impl OperatorInstructionDeliveryReconciler {
         let handle = self.handle.clone();
         lanes.feedback.push(Box::pin(async move {
             let result = handle.settle_member_instruction_deliveries(outcomes).await;
+            for work_guard in feeding_guards {
+                work_guard.settle();
+            }
             (members, result)
         }));
     }

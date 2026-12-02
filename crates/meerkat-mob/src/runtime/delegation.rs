@@ -1182,6 +1182,18 @@ impl DelegationExecutionService {
         seat: Option<&RunSeat>,
     ) -> Result<DelegationExecutionHandle, DelegationExecutionError> {
         tracing::debug!("delegation service received a bounded execution request");
+        // The wiring below marks the inboxes it sends its notices to, and
+        // the idle scan ends such a mark on an empty read only when no work
+        // guard stood beside that read (`idle_marks`). A bounded run holds
+        // its own guard across this call and hands in its seat; any other
+        // caller runs this in its own future, so the seating and wiring
+        // hold a guard here, to every way out of the call. A caller that
+        // drops the future ends it as cancelled by the caller.
+        let _seating = seat.is_none().then(|| {
+            self.handle
+                .work_guards
+                .take_caller_held("delegation_seating")
+        });
         let DelegationExecutionRequest {
             identity,
             task,
@@ -1754,7 +1766,10 @@ impl DelegationExecutionService {
         let max_run = bounds.max_run;
         let answer_by = max_run.saturating_add(bounds.end_within);
         let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(self.clone().own_run(request, bounds, answer_tx));
+        // The run goes on after the caller is answered, to end its helper:
+        // it holds a work guard from here to its end.
+        let work_guard = self.handle.work_guards.take("delegation_run");
+        tokio::spawn(work_guard.settled_after(self.clone().own_run(request, bounds, answer_tx)));
         match tokio::time::timeout(answer_by, answer_rx).await {
             Ok(Ok(answer)) => answer,
             // The run's task ended without answering: it unwound, or its
@@ -2268,6 +2283,36 @@ impl DelegationExecutionService {
             return false;
         }
 
+        // The notice below goes into the parent's inbox. The parent is wired
+        // as an external peer and this site holds no session of it; where a
+        // member of this mob hosted here carries the parent's peer id, the
+        // parent is that member, and its inbox is marked for the idle scan
+        // (see `idle_marks`): the object handed in with the delegation, and
+        // the member's object as it is looked up before and after the send.
+        // A parent outside this mob is no member of it: nothing is marked.
+        let parent_member_session = self
+            .handle
+            .roster()
+            .await
+            .list()
+            .find(|entry| entry.peer_id() == Some(parent.peer_id))
+            .and_then(|entry| entry.bridge_session_id().cloned());
+        let mark_parent_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            if let Some(session_id) = parent_member_session.as_ref() {
+                self.handle.idle_marks.note_inbox_handover(
+                    session_id,
+                    object,
+                    None,
+                    super::idle_marks::HandoverSite::HelperParentNotice,
+                );
+            }
+        };
+        mark_parent_inbox(&parent.comms_runtime);
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let notify_parent = notify_peer_added(
             &helper_runtime,
             &parent.comms_name,
@@ -2276,8 +2321,37 @@ impl DelegationExecutionService {
             &peer_description,
         )
         .await;
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let (parent_peer, parent_role, parent_description) =
             synthetic_parent_peer_added_fields(&parent.comms_name);
+        // The notice below goes into the helper's inbox. It is addressed by
+        // the helper's comms name, so it lands in the object that holds the
+        // name when it is sent: the object read above is marked for the idle
+        // scan (see `idle_marks`), and the helper's object is looked up
+        // again before and after the send and marked too (one mark when they
+        // are one object), so a handle replaced once around the send is
+        // covered whichever side it fell on.
+        let mark_helper_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            self.handle.idle_marks.note_inbox_handover(
+                &helper_bridge_session_id,
+                object,
+                None,
+                super::idle_marks::HandoverSite::HelperWiring,
+            );
+        };
+        mark_helper_inbox(&helper_runtime);
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         let notify_helper = notify_peer_added(
             &parent.comms_runtime,
             &helper_comms_name,
@@ -2286,6 +2360,14 @@ impl DelegationExecutionService {
             &parent_description,
         )
         .await;
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         if !(notify_parent && notify_helper) {
             tracing::warn!(
                 mob_id = %self.handle.definition().id,

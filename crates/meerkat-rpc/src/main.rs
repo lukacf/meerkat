@@ -302,6 +302,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cli = Cli::parse();
+    // The host's limits on its sessions' shell processes, read once from
+    // the four operational variables. A variable that is set to something
+    // the host cannot take refuses the start, before any realm or state
+    // work.
+    let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
     // Refused before any realm or state work: a host callback base is an
     // exact https URL or nothing.
     let mcp_registered_redirect_base = cli
@@ -391,8 +396,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
         if let Some(governance) = persistence.stock_governance().cloned() {
-            return serve_stock_governed_jsonl(&cli, layout, &locator, persistence, governance)
-                .await;
+            return serve_stock_governed_jsonl(
+                &cli,
+                layout,
+                &locator,
+                persistence,
+                governance,
+                shell_limits,
+            )
+            .await;
         }
         if persistence
             .runtime_adapter()
@@ -587,6 +599,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     // are the ones declared.
     factory = factory
         .with_host_confinement(&host_confinement)
+        .with_shell_limits(shell_limits)
         .with_protected_host_inputs(
             &host_inputs,
             &meerkat::HostConfinement::realm_documents(&realm_paths.root),
@@ -595,6 +608,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 cli.user_config_root.as_deref(),
             ),
         );
+    // The limits in force, as the factory holds them.
+    tracing::info!("{}", factory.shell_limits());
 
     let skill_runtime = factory.build_skill_runtime(&config).await?;
 
@@ -900,6 +915,7 @@ async fn serve_stock_governed_jsonl(
     locator: &meerkat_core::RealmLocator,
     persistence: meerkat::PersistenceBundle,
     governance: Arc<meerkat::governed_realm::stock::StockGovernance>,
+    shell_limits: meerkat::ShellHostLimits,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cli.tcp.is_some() || cli.live_ws.is_some() || governed_live_webrtc(cli) {
         return Err(format!(
@@ -1083,11 +1099,14 @@ async fn serve_stock_governed_jsonl(
     let reviewer_factory = AgentFactory::new(realm_paths.root.clone())
         .runtime_root(realm_paths.root.clone())
         .with_host_confinement(&host_confinement)
+        .with_shell_limits(shell_limits)
         .with_protected_host_inputs(
             &host_inputs,
             &meerkat::HostConfinement::realm_documents(&realm_paths.root),
             &convention_sources,
         );
+    // The limits in force, as the factory holds them.
+    tracing::info!("{}", reviewer_factory.shell_limits());
     let setup = meerkat_rpc::governed_jsonl::stock::stock_governed_jsonl_setup_reviewed(
         &governance,
         config,

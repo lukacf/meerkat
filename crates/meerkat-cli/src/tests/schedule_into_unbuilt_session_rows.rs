@@ -12,10 +12,10 @@ use super::*;
 
 /// What an `rkat run` composes over a realm's persistence, with one session
 /// whose first turn ran on a scripted model and is stored.
-struct RunComposition {
-    service: Arc<CliPersistentService>,
-    runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
-    session_id: SessionId,
+pub(super) struct RunComposition {
+    pub(super) service: Arc<CliPersistentService>,
+    pub(super) runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+    pub(super) session_id: SessionId,
 }
 
 fn a_scripted_model() -> Arc<dyn LlmClient> {
@@ -51,21 +51,44 @@ struct RunStack {
     service: Arc<CliPersistentService>,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     sessions: Arc<dyn meerkat::SessionStore>,
+    /// Whether the run has the WorkGraph tools; its session records them
+    /// as on.
+    workgraph_tools: bool,
 }
 
 fn a_run_stack(scope: &RuntimeScope, persistence: PersistenceBundle) -> RunStack {
+    a_run_stack_with(scope, persistence, false)
+}
+
+/// [`a_run_stack`]; with `workgraph_tools` the run has the WorkGraph tools
+/// over the realm's store, as a run that turns them on composes them.
+fn a_run_stack_with(
+    scope: &RuntimeScope,
+    persistence: PersistenceBundle,
+    workgraph_tools: bool,
+) -> RunStack {
     let sessions = persistence.session_store();
     let factory = AgentFactory::new(scope.locator.state_root.join("sessions"))
         .session_store(persistence.session_store())
         .builtins(false)
         .shell(false);
+    let factory = if workgraph_tools {
+        factory.workgraph(true)
+    } else {
+        factory
+    };
+    let default_workgraph_tools = workgraph_tools.then(|| {
+        Arc::new(meerkat::WorkGraphToolSurface::new(
+            scoped_workgraph_service(scope, &persistence),
+        )) as Arc<dyn AgentToolDispatcher>
+    });
     let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
         factory,
         Config::default(),
         persistence,
         scope.locator.state_root.join("config_state.json"),
         None,
-        None,
+        default_workgraph_tools,
         Some(scope),
     )
     .expect("compose the CLI runtime-backed service");
@@ -73,6 +96,7 @@ fn a_run_stack(scope: &RuntimeScope, persistence: PersistenceBundle) -> RunStack
         service,
         runtime_adapter,
         sessions,
+        workgraph_tools,
     }
 }
 
@@ -83,8 +107,16 @@ impl RunStack {
             service,
             runtime_adapter,
             sessions,
+            workgraph_tools,
         } = self;
-        one_turn_in(service, runtime_adapter, sessions, help_run).await
+        one_turn_in(
+            service,
+            runtime_adapter,
+            sessions,
+            help_run,
+            workgraph_tools,
+        )
+        .await
     }
 }
 
@@ -93,6 +125,7 @@ async fn one_turn_in(
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     sessions: Arc<dyn meerkat::SessionStore>,
     help_run: bool,
+    workgraph_tools: bool,
 ) -> RunComposition {
     let session = Session::new();
     let session_id = session.id().clone();
@@ -112,6 +145,9 @@ async fn one_turn_in(
     if help_run {
         let (key, value) = meerkat::help::help_session_metadata_entry();
         build.initial_metadata_entries.insert(key, value);
+    }
+    if workgraph_tools {
+        build.override_workgraph = meerkat_core::ToolCategoryOverride::Enable;
     }
     service
         .create_session(CreateSessionRequest {
@@ -177,7 +213,7 @@ async fn one_turn_in(
 impl RunComposition {
     /// The run ends: its runtime releases the session and its composition
     /// is dropped. The session stays in the realm's store.
-    async fn end(self) -> SessionId {
+    pub(super) async fn end(self) -> SessionId {
         unregister_cli_runtime_session(&self.runtime_adapter, &self.session_id)
             .await
             .expect("the run releases its session");
@@ -194,19 +230,48 @@ impl RunComposition {
 
 /// A session an earlier rkat process ran and stored; that process has
 /// ended. Answers the stored session's id.
-async fn a_session_an_earlier_process_stored(scope: &RuntimeScope) -> SessionId {
+pub(super) async fn a_session_an_earlier_process_stored(scope: &RuntimeScope) -> SessionId {
     let (_, persistence) = create_persistence_bundle(scope)
         .await
         .expect("the realm's persistence opens");
     a_run_with_one_turn(scope, persistence).await.end().await
 }
 
+/// A session an earlier rkat process ran with the WorkGraph tools on and
+/// stored, the tools recorded as on in the session; that process has ended.
+/// Answers the stored session's id.
+pub(super) async fn a_session_an_earlier_process_stored_with_the_workgraph_tools(
+    scope: &RuntimeScope,
+) -> SessionId {
+    let (_, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    a_run_stack_with(scope, persistence, true)
+        .one_turn(false)
+        .await
+        .end()
+        .await
+}
+
+/// A help session an earlier rkat process ran and stored, marked as a help
+/// session as the help entry points mark theirs; that process has ended.
+/// Answers the stored session's id.
+pub(super) async fn a_help_session_an_earlier_process_stored(scope: &RuntimeScope) -> SessionId {
+    let (_, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    a_run_with_one_turn_as(scope, persistence, true)
+        .await
+        .end()
+        .await
+}
+
 /// rkat's persistent surface over a realm's persistence, with its schedule
 /// host started, and the realm's schedules. A session the host resumes is
 /// built with a scripted model, as a process with a provider would build it
 /// with that provider's.
-struct Surface {
-    state: Arc<CliPersistentSurfaceState>,
+pub(super) struct Surface {
+    pub(super) state: Arc<CliPersistentSurfaceState>,
     schedules: meerkat::ScheduleService,
     sessions: Arc<dyn meerkat::SessionStore>,
 }
@@ -218,7 +283,7 @@ async fn the_persistent_surface(scope: &RuntimeScope) -> Surface {
     the_persistent_surface_over(scope, manifest, persistence).await
 }
 
-async fn the_persistent_surface_over(
+pub(super) async fn the_persistent_surface_over(
     scope: &RuntimeScope,
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
@@ -235,7 +300,7 @@ async fn the_persistent_surface_over(
     .await
 }
 
-async fn the_persistent_surface_with(
+pub(super) async fn the_persistent_surface_with(
     scope: &RuntimeScope,
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
@@ -262,7 +327,7 @@ async fn the_persistent_surface_with(
 /// A run with the mob tools and the persistent surface it builds, composed
 /// in the command's own order: the run's session service and runtime first,
 /// the surface second, then the run's session and its first turn.
-async fn a_run_and_the_surface_it_builds(
+pub(super) async fn a_run_and_the_surface_it_builds(
     scope: &RuntimeScope,
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
@@ -343,7 +408,7 @@ impl Surface {
     }
 
     /// The texts of the user messages the realm's store holds for a session.
-    async fn stored_user_texts(&self, session_id: &SessionId) -> Vec<String> {
+    pub(super) async fn stored_user_texts(&self, session_id: &SessionId) -> Vec<String> {
         meerkat::SessionStore::load(self.sessions.as_ref(), session_id)
             .await
             .expect("session store read")
@@ -357,9 +422,56 @@ impl Surface {
             .collect()
     }
 
+    /// Whether the session's record holds the WorkGraph tools as on, as off,
+    /// or holds no choice.
+    pub(super) async fn stored_workgraph_tools(
+        &self,
+        session_id: &SessionId,
+    ) -> meerkat_core::ToolCategoryOverride {
+        meerkat::SessionStore::load(self.sessions.as_ref(), session_id)
+            .await
+            .expect("session store read")
+            .expect("the session is stored")
+            .session_metadata()
+            .expect("the stored session has its metadata")
+            .tooling
+            .workgraph
+    }
+
+    /// What the schedule host's session host states about a session a wake
+    /// is owed to.
+    pub(super) async fn wake_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> meerkat::surface::WakeSessionStanding {
+        self.state
+            .schedule_session_host
+            .as_ref()
+            .expect("the surface runs a schedule host")
+            .wake_session_standing(session_id)
+            .await
+            .expect("the session host states a standing")
+    }
+
+    /// When the occurrence a schedule has yet to fire is due, by the
+    /// schedule's id as text; `None` when it has none to fire.
+    pub(super) async fn next_due(
+        &self,
+        schedule_id: &str,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let schedule_id = meerkat::ScheduleId::parse(schedule_id).expect("a schedule id");
+        self.schedules
+            .list_occurrences(&schedule_id)
+            .await
+            .expect("occurrences of the schedule")
+            .into_iter()
+            .find(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Pending)
+            .map(|occurrence| occurrence.due_at_utc)
+    }
+
     /// Whether this host holds a live copy of a session: in a stack it made
     /// a stored session live in, or in the surface's own service.
-    async fn holds_live(&self, session_id: &SessionId) -> bool {
+    pub(super) async fn holds_live(&self, session_id: &SessionId) -> bool {
         self.state.resumed_sessions.serving(session_id).is_some()
             || self
                 .state
@@ -827,12 +939,14 @@ async fn a_fire_into_a_stored_session_whose_record_is_refused_fails_with_its_rea
 
 /// A scripted model whose call says that it was entered and then waits until
 /// the row lets it go on. It records the tools each call was offered.
+#[cfg(feature = "mob")]
 struct HeldModel {
     entered: tokio::sync::watch::Sender<bool>,
     release: tokio::sync::watch::Receiver<bool>,
     tools: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+#[cfg(feature = "mob")]
 #[async_trait]
 impl LlmClient for HeldModel {
     fn project_replay_messages(
@@ -890,12 +1004,15 @@ impl LlmClient for HeldModel {
 /// run's realm holds exactly one registered run session, and once the run
 /// has returned it holds none. A fire for that session after the command
 /// returned is delivered the stored way, in the surface the command built.
+/// The run command builds that surface only with the mob feature, so the row
+/// is compiled only with it.
 ///
 /// What this row does not show: no schedule fires while the command runs.
 /// While the model call is held the session is busy, and a fire's probe
 /// would answer so. That a fire into a registered session is delivered into
 /// the run's own live session is shown by the rows above, whose rig
 /// registers by the same two steps the command takes.
+#[cfg(feature = "mob")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
     let state_root = tempfile::tempdir().expect("tempdir");

@@ -471,7 +471,8 @@ enum RetirementQuiesce {
     AfterDetach,
 }
 
-/// Wait, in the quiesce that follows a retiring member's ingress detach,
+/// Send what the retiring member's session still owes for ended peer inputs
+/// and wait, in the quiesce that follows the member's ingress detach,
 /// until no answer the session owes for an ended peer input has
 /// its send in flight, for at most the retirement's named bound for it
 /// (`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`, a third of a retire's budget) and
@@ -485,13 +486,39 @@ enum RetirementQuiesce {
 /// its own, so the wait has one: when it passes, the retirement goes on, and
 /// a send still in flight then may meet a peer that drops it.
 ///
+/// Before it waits it has the runtime send what is still owed, through the
+/// member's own comms runtime
+/// (`MeerkatMachine::send_owed_peer_end_answers_before_wire_removal`): the
+/// answer for an input a run had taken, which that run's terminal made
+/// owed when the retirement cancelled the run, and the answer for an input
+/// recalled just before the retirement, are sent by the observer of the
+/// input's own end, which may not have got to them yet. The runtime's pass
+/// claims and sends what the observer has not claimed; the observer's own
+/// send is counted like the pass's, so the wait covers whoever claimed. The
+/// pass and the wait share the one bound. The stage hands the pass the
+/// member's comms runtime: the ingress detach ended the session's drain,
+/// and with it the runtime's own hold of the comms runtime it served.
+///
+/// That call of the runtime first ends the session for the records it
+/// holds marked (an input abandoned with its effect in the session's
+/// history while the session lived on), so that their answers are owed and
+/// sent here and not at the runtime's retire, which the archive runs after
+/// the member is gone from its peers' trust. It is therefore made only for
+/// a retirement that ends the session. Its sends run in work the runtime's
+/// cleanup runtime owns, so the bound here drops the wait and never a
+/// claimed send; where that cleanup runtime cannot be started the call does
+/// nothing, the answers stay owed, and the stage only waits.
+///
 /// It is private to the retirement's stages and has one call, in the quiesce
-/// after the detach: the earlier quiesces do not wait (nothing between them
-/// and that one takes the wire away), and the path that ends a session,
+/// after the detach, for a retirement that ends the session: the earlier
+/// quiesces do not wait (nothing between them and that one takes the wire
+/// away), a retirement that keeps the session for the member's next
+/// incarnation returns before it, and the path that ends a session,
 /// which shares the quiesce's cancels, never does.
 #[cfg(feature = "runtime-adapter")]
 async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
     adapter: Option<&Arc<meerkat_runtime::MeerkatMachine>>,
+    comms: Option<&Arc<dyn CoreCommsRuntime>>,
     session: &SessionId,
     deadline: Instant,
 ) {
@@ -500,10 +527,15 @@ async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
     };
     let bound = super::super::provisioner::MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
         .min(deadline.saturating_duration_since(Instant::now()));
-    if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session))
-        .await
-        .is_err()
-    {
+    let sent_and_waited = async {
+        if let Some(comms) = comms {
+            adapter
+                .send_owed_peer_end_answers_before_wire_removal(session, comms)
+                .await;
+        }
+        adapter.wait_owed_peer_end_answer_sends(session).await;
+    };
+    if tokio::time::timeout(bound, sent_and_waited).await.is_err() {
         #[cfg(test)]
         retirement_stage_test_hooks::record_owed_answer_send_wait_at_its_bound(session);
         tracing::warn!(
@@ -1164,6 +1196,13 @@ impl MobActor {
         continuation.pending_slots = slots.into();
         for slot in &continuation.pending_slots {
             if let Some(task) = slot.task.as_ref() {
+                // A retirement over a spawn still in flight: the mob keeps
+                // running, and what the aborted task started is unaccounted
+                // until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    &slot.spawn.admitted_bridge_session_id,
+                );
                 task.abort();
             }
         }
@@ -1697,6 +1736,11 @@ impl MobActor {
         match stored {
             Ok(stored) => {
                 self.roster.write().await.apply_event(&stored);
+                // The edge ended with its member: a wake contact a host
+                // gave for its peer ends with it, while the member's
+                // runtime may still be there to clear.
+                let member = continuation.entry.agent_identity.clone();
+                self.end_wake_contacts_of_ended_edges(&member).await;
                 Box::pin(self.retirement_next_external_edge(continuation)).await;
             }
             Err(error) => {
@@ -1885,6 +1929,7 @@ impl MobActor {
             plans.push((identity, plan));
         }
         let provisioner = self.provisioner.clone();
+        let idle_marks = Arc::clone(&self.idle_marks);
         let bridge = self.supervisor_bridge.clone();
         let expected_name = self.comms_name_for(&continuation.entry);
         let rollback_profile = continuation
@@ -1908,6 +1953,17 @@ impl MobActor {
                     RetirementEndpointPlan::Refused(error) => Err(error),
                     RetirementEndpointPlan::Local { entry, member_ref, comms_name, recorded } => async {
                         if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
+                            // The notices of this retirement, or of this spawn rollback, are
+                            // addressed to this object: marked for the idle scan (see
+                            // `idle_marks`), as the wiring resolvers mark theirs.
+                            if let Some(session_id) = entry.bridge_session_id() {
+                                idle_marks.note_inbox_handover(
+                                    session_id,
+                                    &comms,
+                                    None,
+                                    crate::runtime::idle_marks::HandoverSite::RetirementNotices,
+                                );
+                            }
                             let public_key = comms.public_key().ok_or_else(|| MobError::WiringError(format!(
                                 "retirement endpoint requires public key for '{}'", entry.agent_identity,
                             )))?;
@@ -5132,6 +5188,9 @@ impl MobActor {
         let adapter = self.runtime_adapter.clone();
         #[cfg(feature = "runtime-adapter")]
         let ops = self.session_ops_adapter.clone();
+        // The cancel owners this step detaches hold this actor's work guard.
+        #[cfg(feature = "runtime-adapter")]
+        let work_guards = self.work_guards.clone();
         let stage = match quiesce {
             RetirementQuiesce::BeforeAdmission | RetirementQuiesce::BeforeDetach => {
                 "retire-runtime-quiesce"
@@ -5153,23 +5212,24 @@ impl MobActor {
                 #[cfg(feature = "runtime-adapter")]
                 if let Some(session) = session.as_ref() {
                     super::super::provisioner::MemberSessionDisposalArc::cancel_active_runtime_turn_before_retire_with_adapter_until(
-                        adapter.as_ref(), Some(&ops), session, deadline,
+                        adapter.as_ref(), Some(&ops), &work_guards, session, deadline,
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
                     // The member's ingress is detached: nothing more is
                     // admitted, and the cancels above ended what the member
                     // accepted between the earlier quiesce and the detach.
-                    // Every cancel of this retirement sent what it made owed
-                    // in work the runtime owns, and the detach is of the
-                    // ingress only: the member's own sends still leave. The
-                    // stages after this one remove the member from its
-                    // peers' trust: wait, for the retirement's named bound,
-                    // until none of those sends is in flight. This is the
-                    // one wait of a drive of a retirement.
+                    // The detach is of the ingress only: the member's own
+                    // sends still leave. The stages after this one remove
+                    // the member from its peers' trust: have the runtime
+                    // send what the session still owes, through the member's
+                    // comms runtime, and wait, both for the retirement's one
+                    // named bound, until none of those sends is in flight.
+                    // This is the one wait of a drive of a retirement.
                     if quiesce == RetirementQuiesce::AfterDetach {
+                        let comms = provisioner.comms_runtime(&member_ref).await;
                         wait_for_owed_peer_end_answer_sends_before_trust_removal(
-                            adapter.as_ref(), session, deadline,
+                            adapter.as_ref(), comms.as_ref(), session, deadline,
                         ).await;
                     }
                 }
@@ -5978,6 +6038,12 @@ impl MobActor {
         result: Result<(), MobError>,
     ) -> ActorCommandFuture<'_, ()> {
         boxed_arm_future(move || async move {
+            // Whatever the retirement answered, the wake contacts of this
+            // member's external edges the machine no longer holds end here:
+            // a retirement that failed after an edge was gone ends that
+            // edge's contact too, and one that put an edge back leaves it.
+            let member = continuation.entry.agent_identity.clone();
+            self.end_wake_contacts_of_ended_edges(&member).await;
             if let Some(rollback) = continuation.rollback.as_mut() {
                 if let Err(error) = result {
                     rollback.failure = Some(error);
@@ -6123,7 +6189,7 @@ impl MobActor {
                     .await;
                     if !self.respawn_topology_reply_withheld {
                         let roster = self.roster.clone();
-                        self.actor_io_tasks.spawn(async move {
+                        self.spawn_work("respawn_reply_after_retirement", async move {
                             if let Some(result) = Self::complete_respawn(
                                 roster,
                                 identity,

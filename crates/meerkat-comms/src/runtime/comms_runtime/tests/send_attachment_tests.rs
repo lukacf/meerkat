@@ -935,3 +935,6 @@ fn the_two_tools_gain_the_attachments_argument() {
     assert_eq!(names(entry, "required"), ["blob_id"]);
     assert_eq!(entry["additionalProperties"], json!(false));
 }
+
+mod send_attachment_delivery_rows;
+mod send_attachment_with_a_brief_rows;

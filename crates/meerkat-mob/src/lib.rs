@@ -234,7 +234,7 @@ pub use provenance::MobProvenance;
 pub use storage::{
     MobDefinitionProjectionHealth, MobDefinitionRevision, MobDefinitionSnapshot,
     MobDefinitionSnapshotReadError, MobEventsPage, MobStorage, MobStoredCreationReadError,
-    MobStoredEventsReadError, StoredMobCreation,
+    MobStoredEventsReadError, MobStoredOwnerReadError, StoredMobCreation, StoredMobOwner,
 };
 pub use workgraph_attention::{
     lower_agent_identity_attention_target, lower_agent_identity_owner_key,
@@ -302,6 +302,13 @@ pub use machines::mob_host_binding_authority::{
 /// selection without depending on the authorization contracts crate itself.
 #[cfg(feature = "runtime-adapter")]
 pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::EvidenceId};
+/// The answer of [`MobSessionService::removed_actor_exits_read`], re-exported
+/// so that a wrapper of a session service in another crate can name it.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+pub use meerkat_session::RemovedActorExitsRead;
 pub use profile::{
     Profile, ProfileBinding, ProfileSource, ResumeOverrideField, SpawnTooling, ToolConfig,
     UnsupportedProfileKey,
@@ -498,8 +505,10 @@ pub use runtime::{
 pub use runtime::{MemberRespawn, MemberRotationRecord, ReleaseOutcome, RotationTarget};
 #[cfg(feature = "runtime-adapter")]
 pub use runtime::{MemberToolGrant, MemberToolGrantError};
+pub use runtime::{
+    MobAccountedWork, MobFinished, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
+};
 pub use runtime::{MobBeforeActivation, MobLifecycleObservation, MobReadHandle};
-pub use runtime::{MobFinished, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread};
 pub use runtime::{MobpackCallableConfig, MobpackRunOutcome, MobpackRunSpec};
 pub use runtime::{SpawnBasePromptSource, StaticSpawnBasePromptSource};
 

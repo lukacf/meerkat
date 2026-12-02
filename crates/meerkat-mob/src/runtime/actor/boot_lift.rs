@@ -701,7 +701,7 @@ impl MobActor {
             &self.definition.id,
             &member.agent_identity,
         );
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_boot_member_wake_watch", async move {
             let failure = match outcome_rx.await {
                 Ok(Ok(_)) => None,
                 Ok(Err(failure)) => Some(failure.into_mob_error(&member.agent_identity)),
@@ -969,7 +969,7 @@ impl MobActor {
         for member in unprepared {
             let resume_attempt = resume_attempt.clone();
             let command_tx = command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("explicit_resume_boot_member_prepared", async move {
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(
                         MobCommand::ResumeLifecycleBootMembersPrepared {
@@ -1083,7 +1083,7 @@ impl MobActor {
                 .collect::<Vec<_>>();
             let resume_attempt = resume_attempt.clone();
             let command_tx = command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("explicit_resume_boot_members_rebuild", async move {
                 let prepared = futures::future::join_all(rebuilds).await;
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(

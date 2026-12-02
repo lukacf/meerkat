@@ -12,6 +12,7 @@ use rusqlite::{
 };
 
 use crate::WorkGraphError;
+use crate::attention_weighing_view::{AttentionIncompleteEndsView, AttentionWeighingReading};
 use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
@@ -27,6 +28,11 @@ use crate::types::{
     WorkGraphEventKind, WorkGraphFact, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace,
 };
 use crate::types::{WorkAdmission, WorkAdmissionKey, WorkItemAdmissionState};
+use crate::wait::{
+    WorkWait, WorkWaitDeadlineObservation, WorkWaitDeadlineOutcome, WorkWaitId, WorkWaitPage,
+    WorkWaitPageCursor, WorkWaitStatus, WorkWaitWakeDeliveryOutcome, WorkWaitWakeRecipientKind,
+};
+use crate::wait_host::WorkWaitTimerSlot;
 use crate::{ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine};
 
 #[cfg(target_arch = "wasm32")]
@@ -41,6 +47,10 @@ use tokio::sync::RwLock;
 #[allow(dead_code)]
 mod attention_weighing;
 pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
+// What the service's verbs that name their writer build a write's mark from.
+pub(crate) use attention_weighing::{
+    AttentionWriteAttribution, AttentionWriter, the_writers_sessions,
+};
 // The continuity witness the ledger's rows keep in memory and the ledger's
 // own answers, for the rows of other modules of this crate.
 #[cfg(test)]
@@ -103,6 +113,7 @@ pub struct WorkGraphNamespaceRead {
 /// configured one. The default is a host that stated nothing: opted out, no
 /// place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionLedgerHostStart {
     /// `true` when the host opted in to starting attention turns. The store
     /// hands the fact on; whether anything starts is the machine's to say.
@@ -115,10 +126,28 @@ pub struct AttentionLedgerHostStart {
 /// witness's own directory (outside the data a restore puts back) and the
 /// label the host gives this store there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionWitnessPlace {
     pub state_root: std::path::PathBuf,
     pub directory: std::path::PathBuf,
     pub store_label: String,
+}
+
+impl AttentionWitnessPlace {
+    /// The place, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        state_root: std::path::PathBuf,
+        directory: std::path::PathBuf,
+        store_label: String,
+    ) -> Self {
+        Self {
+            state_root,
+            directory,
+            store_label,
+        }
+    }
 }
 
 /// Who made a new attention binding, as the authenticated operation that
@@ -129,6 +158,7 @@ pub struct AttentionWitnessPlace {
 /// that pursues its item and was made by another than its target owes its
 /// first turn at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionBindingCreator {
     /// The creating act did not say. Nothing is owed by the creation. A
     /// replacement made so, in place of a binding that was owed a turn
@@ -146,6 +176,7 @@ pub enum AttentionBindingCreator {
 /// its ledger, not a failure of its start. Nothing starts until a declared
 /// restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionTurnsClosed {
     /// The ledger exists and no continuity witness is enrolled for it.
     LedgerExistsClosed,
@@ -161,6 +192,7 @@ pub enum AttentionTurnsClosed {
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionLedgerHostStartOutcome {
     /// The store keeps no attention weighing ledger of its own and took
     /// nothing: the host's opt-in was not read and no witness is held. A
@@ -350,7 +382,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// which; a caller neither reports the write as not made nor makes it
     /// again on that answer. The default below cannot tell that case
     /// apart: a store with no ledger answers it as `Write`, as
-    /// `update_item_cas` answers it.
+    /// `update_item_cas` answers it. So does a store's handle that holds
+    /// no continuity witness, at each of these methods: nothing is marked
+    /// through it, and a host that did not opt in is answered the store's
+    /// error, as the method without the suffix answers it.
     ///
     /// Two of the five have one more answer. `Ok(None)` from the claim and
     /// from the readiness observation is the answer of the methods they
@@ -551,7 +586,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// attention weighing ledger overrides it and hands the creator to the
     /// ledger with the binding's first record; the default is a store with
     /// no ledger, for which the creator decides nothing. `insert_goal`
-    /// itself is this act with the creator not stated. The default drops
+    /// itself is this act with the creator not stated. A store's handle
+    /// that holds no continuity witness states no creator either, here and
+    /// at the siblings below: through it the binding begins as the method
+    /// that states no creator begins it. The default drops
     /// the creator: a store that wraps a store with a ledger must forward
     /// this method and its two siblings below, or every creation through
     /// it is recorded as not stated.
@@ -791,6 +829,40 @@ pub trait WorkGraphStore: Send + Sync {
         _filter: AttentionPruneRequest,
     ) -> Result<u64, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// One reading of a binding's attention weighing, for a reader: the
+    /// machine's answer to the host's switch (`turn_starts_enabled`, the
+    /// host's statement as the raw value the machine takes), and what the
+    /// ledger holds for the binding: its record, its counts, and whether
+    /// the ledger's evidence carries it. It writes nothing and creates no
+    /// ledger. A store without a ledger, a ledger this binary cannot read,
+    /// a binding without a row and a row that cannot be read are answers,
+    /// not errors. A store that does not offer the read answers
+    /// `unanswered`, which says nothing about a ledger or the switch.
+    async fn read_attention_weighing(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _binding_id: &WorkAttentionBindingId,
+        _turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        Ok(AttentionWeighingReading::unanswered())
+    }
+
+    /// The records of one realm and namespace whose weighing record still
+    /// carries the marker of an incomplete end nobody acknowledged, read
+    /// in one snapshot. It writes nothing and creates no ledger. A store
+    /// without a ledger and a ledger this binary cannot read are answers,
+    /// not errors, and a row that cannot be read is named. A store that
+    /// does not offer the read answers `unanswered`, which says nothing
+    /// about any record.
+    async fn read_attention_incomplete_ends(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        Ok(AttentionIncompleteEndsView::Unanswered)
     }
 
     async fn insert_edge(
@@ -1056,19 +1128,317 @@ pub trait WorkGraphStore: Send + Sync {
 
     /// `insert_goal_with_targets` with who made the binding: the targets of
     /// `insert_goal_with_targets` and the creator of `insert_goal_created_by`
-    /// in one write. A store that does not provide it refuses: a goal is
-    /// never created first and given its targets by a second write.
+    /// in one write. The default drops the creator and calls
+    /// `insert_goal_with_targets`, as its siblings' defaults call the
+    /// methods they are named after: the goal is one write either way, and
+    /// a store with no form that takes targets refuses there.
     async fn insert_goal_with_targets_created_by(
         &self,
-        _item: WorkItem,
-        _item_event: WorkGraphEvent,
-        _attention: WorkAttentionBinding,
-        _attention_event: WorkGraphEvent,
-        _targets: WorkItemTargets,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
         _creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+            .await
+    }
+
+    /// The sequence of the event that the write of `item_id` to `revision`
+    /// appended, or `None` when the newest events hold no such event.
+    ///
+    /// Every write of an item appends one event whose payload carries the
+    /// item as the write left it, so an item's revision names that event:
+    /// the oldest event of the item that carries the revision. A mutation's
+    /// receipt hands this sequence to its caller as the place to continue
+    /// the event feed from.
+    ///
+    /// The read is for a write just made, and it never reads a scope's
+    /// history: it looks only at events within 256 sequence numbers of the
+    /// newest one (the built-in stores count back from the store's newest
+    /// event, this default from the scope's). An event further back is not
+    /// found, and the receipt is then answered without a sequence.
+    ///
+    /// The default asks [`Self::latest_event_seq`] for the scope's newest
+    /// sequence and [`Self::list_events`] for the events after the window's
+    /// floor. Every receipt reads it, so a store that serves writes should
+    /// answer both from an index, as the built-in stores do.
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        let scope = |after_seq| WorkGraphEventFilter {
+            realm_id: Some(realm_id.to_string()),
+            namespace: Some(namespace.clone()),
+            all_namespaces: false,
+            after_seq,
+            limit: None,
+        };
+        let Some(newest) = self.latest_event_seq(scope(None)).await? else {
+            return Ok(None);
+        };
+        let events = self
+            .list_events(scope(Some(newest.saturating_sub(ITEM_WRITE_EVENT_WINDOW))))
+            .await?;
+        Ok(item_revision_event_seq_in(
+            events.iter().rev(),
+            item_id,
+            revision,
+        ))
+    }
+
+    /// Every edge of one namespace that starts or ends at one of `item_ids`.
+    ///
+    /// A read of one item's links asks it for the item and then for the
+    /// items linked to it, and reads no list of the namespace's items and
+    /// no history. The default filters [`Self::list_edges`], which reads
+    /// every edge of the namespace; a store that serves reads should select
+    /// in the store. The bundled memory store filters the edges it holds,
+    /// and the bundled SQLite store passes over the namespace's edge rows by
+    /// their two id columns and decodes only the rows that match.
+    async fn list_edges_touching(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_ids: &[WorkItemId],
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        let mut edges = self.list_edges(realm_id, namespace).await?;
+        edges.retain(|edge| edge_touches(edge, item_ids));
+        Ok(edges)
+    }
+
+    /// Record a newly opened wait on an existing item that is not yet
+    /// terminal. A second insert of the same wait id is a conflict.
+    ///
+    /// The wait methods have refusing defaults: a store that does not hold
+    /// waits answers that it does not support them, and nothing is opened.
+    /// A store that holds waits also ends, in the commit that makes an item
+    /// terminal, every wait still waiting on that item as satisfied.
+    async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
+        let _ = wait;
         Err(unsupported(self.kind()))
     }
+
+    async fn get_wait(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Apply a trusted host's clock observation to one wait, reading the
+    /// wait and its item and writing the wait in one commit. `None` means
+    /// the scope holds no such wait.
+    async fn observe_wait_deadline_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkWaitDeadlineObservation>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, observed_at);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Record that a host delivered one owed wake of a wait, in one commit.
+    /// `None` means the scope holds no such wait.
+    async fn record_wait_wake_delivered_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, recipient);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Up to `limit` waits of one namespace that owe a wake not yet recorded
+    /// as delivered and not ended as undeliverable, oldest first. A store
+    /// without waits holds none.
+    async fn list_waits_with_undelivered_wakes(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let _ = (realm_id, namespace, limit);
+        Ok(Vec::new())
+    }
+
+    /// Up to `limit` waits of one namespace that are still waiting, oldest
+    /// first. A store without waits holds none.
+    async fn list_waiting_waits(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let _ = (realm_id, namespace, limit);
+        Ok(Vec::new())
+    }
+
+    /// Host seam: one page of the waits of the WHOLE store, every realm and
+    /// namespace, that are still waiting and whose deadline is at or before
+    /// `observed_at`, by deadline, then wait id, realm and namespace. `after`
+    /// is the cursor an earlier page of this list answered. The list names
+    /// candidates only; each wait is judged by
+    /// [`Self::observe_wait_deadline_atomically`]. A store without waits
+    /// holds none, and reading the list adds nothing to it.
+    async fn list_due_waiting_waits_store_wide(
+        &self,
+        observed_at: DateTime<Utc>,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let _ = (observed_at, after, limit);
+        Ok(WorkWaitPage::default())
+    }
+
+    /// Host seam: one page of the waits of the WHOLE store, every realm and
+    /// namespace, that owe a wake neither recorded as delivered nor ended as
+    /// undeliverable, by realm,
+    /// namespace and wait id. `after` is the cursor an earlier page of this
+    /// list answered. A store without waits holds none, and reading the list
+    /// adds nothing to it.
+    async fn list_waits_with_undelivered_wakes_store_wide(
+        &self,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let _ = (after, limit);
+        Ok(WorkWaitPage::default())
+    }
+
+    /// Where this store keeps the timer a host lends to its waits. `None`
+    /// is a store that can hold no timer: no wait is opened through a tool
+    /// over it, because nothing would fire the deadline.
+    fn wait_timer_slot(&self) -> Option<&WorkWaitTimerSlot> {
+        None
+    }
+
+    /// Record, in one commit, that one owed wake of a wait can never be
+    /// delivered because its recipient can never be woken. The wake ends: it
+    /// is no longer owed and no later report delivers it. `None` means the
+    /// scope holds no such wait.
+    async fn record_wait_wake_undeliverable_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, recipient);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Host seam: record on a wait, in one commit, the id of the schedule a
+    /// host armed to carry the wait's wakes
+    /// ([`WorkWait::wake_carrier_schedule_id`]), or remove it with `None`.
+    /// The wait's lifecycle state and its revision stay as they are. `None`
+    /// as the answer means the scope holds no such wait.
+    async fn record_wait_wake_carrier_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        carrier_schedule_id: Option<&str>,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, carrier_schedule_id);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Record, in one commit, a host's report at `observed_at` that no host
+    /// can find the owner of one owed wake of a wait. The wait machine
+    /// decides: the wake ends only when `observed_at` is at or after the
+    /// wait's deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`], and an
+    /// earlier report changes nothing. `None` means the scope holds no such
+    /// wait.
+    async fn record_wait_wake_owner_not_found_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, recipient, observed_at);
+        Err(unsupported(self.kind()))
+    }
+
+    /// Record, in one commit, a host's report at `observed_at` that it holds
+    /// the recipient of one owed wake of a wait and will never deliver the
+    /// wake to it. The wait machine decides: the wake ends, as
+    /// undeliverable, only when `observed_at` is at or after the wait's
+    /// deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`], and an
+    /// earlier report changes nothing. `None` means the scope holds no such
+    /// wait.
+    async fn record_wait_wake_never_delivered_here_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let _ = (realm_id, namespace, wait_id, recipient, observed_at);
+        Err(unsupported(self.kind()))
+    }
+}
+
+/// How far back from the newest event
+/// [`WorkGraphStore::item_revision_event_seq`] looks, in sequence numbers.
+///
+/// The read is made right after the write whose event it names, so that
+/// event is the newest or a few behind it. The window is what bounds the
+/// read when no earlier revision of the item ends it, as after a create.
+const ITEM_WRITE_EVENT_WINDOW: i64 = 256;
+
+/// Whether `edge` starts or ends at one of `item_ids`.
+fn edge_touches(edge: &WorkEdge, item_ids: &[WorkItemId]) -> bool {
+    item_ids
+        .iter()
+        .any(|id| edge.from_id == *id || edge.to_id == *id)
+}
+
+/// The revision of the item an item event carries in its payload, when it
+/// carries one.
+fn event_item_revision(event: &WorkGraphEvent) -> Option<u64> {
+    event
+        .payload
+        .get("item")
+        .and_then(|item| item.get("revision"))
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// Walk an item's events from the newest backwards and answer the sequence
+/// of the oldest one that carries `revision`: the event the write to that
+/// revision appended. The walk ends at the first event of an earlier
+/// revision. Events of other items are passed over.
+fn item_revision_event_seq_in<'a>(
+    newest_first: impl Iterator<Item = &'a WorkGraphEvent>,
+    item_id: &WorkItemId,
+    revision: u64,
+) -> Option<i64> {
+    let mut found = None;
+    for event in newest_first {
+        if event.item_id.as_ref() != Some(item_id) {
+            continue;
+        }
+        match event_item_revision(event) {
+            Some(at) if at == revision => found = event.seq,
+            Some(at) if at < revision => break,
+            Some(_) | None => {}
+        }
+    }
+    found
 }
 
 /// The face of a store that records, in the mutation that appends an event,
@@ -1384,6 +1754,7 @@ fn recorded_admission_state(key: String, digest: String) -> WorkItemAdmissionSta
 #[derive(Default)]
 pub struct MemoryWorkGraphStore {
     inner: Arc<RwLock<MemoryWorkGraphState>>,
+    wait_timer: WorkWaitTimerSlot,
     /// The caller this view of the store writes for: the actor recorded
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
@@ -1442,6 +1813,7 @@ struct MemoryWorkGraphState {
     edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEventRecord>,
     next_event_seq: i64,
+    waits: BTreeMap<(String, WorkNamespace, WorkWaitId), WorkWait>,
 }
 
 impl MemoryWorkGraphStore {
@@ -1681,6 +2053,8 @@ impl MemoryWorkGraphStore {
             Some(update) => update.applied_to(&held),
             None => held,
         };
+        let ended_waits = guard.waits_ended_by(&item)?;
+        let wakes_owed = !ended_waits.is_empty();
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.put_item_targets(key.clone(), next.clone());
         guard.items.insert(key, item.clone());
@@ -1689,6 +2063,11 @@ impl MemoryWorkGraphStore {
                 .with_previous_labels(previous_labels),
         )?;
         guard.apply_item_write_marks(marks);
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok((item, next))
     }
 }
@@ -2155,8 +2534,11 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             let event = attention_transition_event(&stopped, observed_at);
             stopped_attention.push((stopped, event));
         }
+        let ended_waits = guard.waits_ended_by(&terminal)?;
+        let wakes_owed = !ended_waits.is_empty();
         guard.items.insert(key, terminal.clone());
         guard.append_event(self.recorded(item_event))?;
+        guard.put_waits(ended_waits);
         for (binding, event) in stopped_attention {
             let key = attention_key(
                 &binding.work_ref.realm_id,
@@ -2165,6 +2547,10 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             );
             guard.attention.insert(key, binding);
             guard.append_event(self.recorded(event))?;
+        }
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
         }
         Ok(Some(terminal))
     }
@@ -2915,6 +3301,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect();
         let marks =
             guard.item_write_marks(&item, expected_previous_revision, &updated, &written_by)?;
+        let ended_waits = guard.waits_ended_by(&item)?;
+        let wakes_owed = !ended_waits.is_empty();
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
         guard.append_event(
@@ -2931,7 +3319,281 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.append_event(self.recorded_for(event, &written_by))?;
         }
         guard.apply_item_write_marks(marks);
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok(item)
+    }
+
+    async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
+        crate::WorkWaitMachine::validate_projection(&wait)?;
+        let mut guard = self.inner.write().await;
+        let Some(item) = guard
+            .items
+            .get(&item_key(&wait.realm_id, &wait.namespace, &wait.item_id))
+        else {
+            return Err(WorkGraphError::not_found(
+                wait.realm_id.clone(),
+                wait.namespace.clone(),
+                wait.item_id.clone(),
+            ));
+        };
+        refuse_wait_on_terminal_item(item)?;
+        let key = wait_key(&wait.realm_id, &wait.namespace, &wait.wait_id);
+        if guard.waits.contains_key(&key) {
+            return Err(WorkGraphError::Conflict(format!(
+                "work wait {} already exists",
+                wait.wait_id
+            )));
+        }
+        guard.waits.insert(key, wait.clone());
+        Ok(wait)
+    }
+
+    async fn get_wait(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .waits
+            .get(&wait_key(realm_id, namespace, wait_id))
+            .cloned())
+    }
+
+    async fn observe_wait_deadline_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkWaitDeadlineObservation>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let item = guard
+            .items
+            .get(&item_key(realm_id, namespace, &wait.item_id))
+            .ok_or_else(|| {
+                WorkGraphError::not_found(
+                    realm_id.to_string(),
+                    namespace.clone(),
+                    wait.item_id.clone(),
+                )
+            })?;
+        let observation = observe_wait_deadline_over_item(wait, item, observed_at)?;
+        guard.waits.insert(key, observation.wait.clone());
+        Ok(Some(observation))
+    }
+
+    async fn record_wait_wake_delivered_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let (wait, outcome) = crate::WorkWaitMachine::record_wake_delivered(wait, recipient)?;
+        guard.waits.insert(key, wait.clone());
+        Ok(Some((wait, outcome)))
+    }
+
+    async fn record_wait_wake_undeliverable_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let (wait, outcome) = crate::WorkWaitMachine::record_wake_undeliverable(wait, recipient)?;
+        guard.waits.insert(key, wait.clone());
+        Ok(Some((wait, outcome)))
+    }
+
+    async fn list_waits_with_undelivered_wakes(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let mut waits: Vec<WorkWait> = guard
+            .waits
+            .values()
+            .filter(|wait| {
+                wait.realm_id == realm_id
+                    && &wait.namespace == namespace
+                    && !wait.undelivered_wakes().is_empty()
+            })
+            .cloned()
+            .collect();
+        waits.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.wait_id.cmp(&right.wait_id))
+        });
+        waits.truncate(limit);
+        Ok(waits)
+    }
+
+    async fn list_waiting_waits(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let mut waits: Vec<WorkWait> = guard
+            .waits
+            .values()
+            .filter(|wait| {
+                wait.realm_id == realm_id
+                    && &wait.namespace == namespace
+                    && wait.status == WorkWaitStatus::Waiting
+            })
+            .cloned()
+            .collect();
+        waits.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.wait_id.cmp(&right.wait_id))
+        });
+        waits.truncate(limit);
+        Ok(waits)
+    }
+
+    async fn list_due_waiting_waits_store_wide(
+        &self,
+        observed_at: DateTime<Utc>,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let observed_at_utc_ms = crate::wait_machine::observation_millis(observed_at)?;
+        let after = after.map(WorkWaitPageCursor::due_position).transpose()?;
+        let guard = self.inner.read().await;
+        let mut due: Vec<(u64, &WorkWait)> = guard
+            .waits
+            .values()
+            .filter(|wait| wait.status == WorkWaitStatus::Waiting)
+            .filter_map(|wait| Some((wait.machine_state.deadline_utc_ms?, wait)))
+            .filter(|(deadline_utc_ms, wait)| {
+                *deadline_utc_ms <= observed_at_utc_ms
+                    && after.is_none_or(|after| due_wait_position(*deadline_utc_ms, wait) > after)
+            })
+            .collect();
+        due.sort_by(|(left_deadline, left), (right_deadline, right)| {
+            due_wait_position(*left_deadline, left).cmp(&due_wait_position(*right_deadline, right))
+        });
+        let listed = due
+            .into_iter()
+            .take(limit.saturating_add(1))
+            .map(|(_, wait)| wait.clone())
+            .collect();
+        Ok(WorkWaitPage::of_listed(
+            listed,
+            limit,
+            WorkWaitPageCursor::after_due,
+        ))
+    }
+
+    async fn list_waits_with_undelivered_wakes_store_wide(
+        &self,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let after = after.map(WorkWaitPageCursor::owed_position).transpose()?;
+        let guard = self.inner.read().await;
+        let mut owing: Vec<&WorkWait> = guard
+            .waits
+            .values()
+            .filter(|wait| {
+                !wait.undelivered_wakes().is_empty()
+                    && after.is_none_or(|after| owed_wait_position(wait) > after)
+            })
+            .collect();
+        owing.sort_by(|left, right| owed_wait_position(left).cmp(&owed_wait_position(right)));
+        let listed = owing
+            .into_iter()
+            .take(limit.saturating_add(1))
+            .cloned()
+            .collect();
+        Ok(WorkWaitPage::of_listed(listed, limit, |wait| {
+            Some(WorkWaitPageCursor::after_owed(wait))
+        }))
+    }
+
+    async fn record_wait_wake_carrier_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        carrier_schedule_id: Option<&str>,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get_mut(&key) else {
+            return Ok(None);
+        };
+        wait.wake_carrier_schedule_id = carrier_schedule_id.map(str::to_string);
+        Ok(Some(wait.clone()))
+    }
+
+    async fn record_wait_wake_owner_not_found_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let (wait, outcome) =
+            crate::WorkWaitMachine::record_wake_owner_not_found(wait, recipient, observed_at)?;
+        guard.waits.insert(key, wait.clone());
+        Ok(Some((wait, outcome)))
+    }
+
+    async fn record_wait_wake_never_delivered_here_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        let mut guard = self.inner.write().await;
+        let key = wait_key(realm_id, namespace, wait_id);
+        let Some(wait) = guard.waits.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let (wait, outcome) =
+            crate::WorkWaitMachine::record_wake_never_delivered_here(wait, recipient, observed_at)?;
+        guard.waits.insert(key, wait.clone());
+        Ok(Some((wait, outcome)))
+    }
+
+    fn wait_timer_slot(&self) -> Option<&WorkWaitTimerSlot> {
+        Some(&self.wait_timer)
     }
 
     async fn get_attention(
@@ -3025,6 +3687,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             !(in_scope && binding.status.is_terminal() && !kept_for_its_record)
         });
         Ok((before - guard.attention.len()) as u64)
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading(realm_id, namespace, binding_id, turn_starts_enabled)
+            .await
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace).await
     }
 
     async fn insert_edge(
@@ -3150,6 +3831,48 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .max())
     }
 
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        // The events are held in sequence order: the window is the tail.
+        let window = usize::try_from(ITEM_WRITE_EVENT_WINDOW).unwrap_or(usize::MAX);
+        Ok(item_revision_event_seq_in(
+            guard
+                .events
+                .iter()
+                .rev()
+                .take(window)
+                .map(|record| &record.event)
+                .filter(|event| event.realm_id == realm_id && event.namespace == *namespace),
+            item_id,
+            revision,
+        ))
+    }
+
+    async fn list_edges_touching(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_ids: &[WorkItemId],
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.realm_id == realm_id
+                    && edge.namespace == *namespace
+                    && edge_touches(edge, item_ids)
+            })
+            .cloned()
+            .collect())
+    }
+
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
         Some(self)
     }
@@ -3161,6 +3884,10 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
     fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
         Arc::new(Self {
             inner: Arc::clone(&self.inner),
+            // The view shares the timer slot of the store it is a view of:
+            // a write through a caller's view tells the host's timer as a
+            // write through the store does.
+            wait_timer: self.wait_timer.clone(),
             actor: Some(actor),
         })
     }
@@ -3340,6 +4067,30 @@ impl MemoryWorkGraphState {
             attention,
         }
     }
+
+    /// The waits a commit of `item` ends (see
+    /// [`waits_ended_by_terminal_item`]).
+    fn waits_ended_by(&self, item: &WorkItem) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let waiting = self
+            .waits
+            .values()
+            .filter(|wait| {
+                wait.realm_id == item.realm_id
+                    && wait.namespace == item.namespace
+                    && wait.item_id == item.id
+                    && wait.status == WorkWaitStatus::Waiting
+            })
+            .cloned()
+            .collect();
+        waits_ended_by_terminal_item(item, waiting)
+    }
+
+    fn put_waits(&mut self, waits: Vec<WorkWait>) {
+        for wait in waits {
+            let key = wait_key(&wait.realm_id, &wait.namespace, &wait.wait_id);
+            self.waits.insert(key, wait);
+        }
+    }
 }
 
 fn item_key(
@@ -3368,6 +4119,95 @@ fn attention_key(
     id: &WorkAttentionBindingId,
 ) -> (String, WorkNamespace, WorkAttentionBindingId) {
     (realm_id.to_string(), namespace.clone(), id.clone())
+}
+
+fn wait_key(
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    id: &WorkWaitId,
+) -> (String, WorkNamespace, WorkWaitId) {
+    (realm_id.to_string(), namespace.clone(), id.clone())
+}
+
+/// Where a waiting wait stands in the store-wide list of due waits: its
+/// deadline, then wait id, realm and namespace (see
+/// [`WorkWaitPageCursor::due_position`]).
+fn due_wait_position(deadline_utc_ms: u64, wait: &WorkWait) -> (u64, &str, &str, &str) {
+    (
+        deadline_utc_ms,
+        wait.wait_id.as_str(),
+        wait.realm_id.as_str(),
+        wait.namespace.as_str(),
+    )
+}
+
+/// Where a wait stands in the store-wide list of waits that owe a wake:
+/// realm, namespace, wait id (see [`WorkWaitPageCursor::owed_position`]).
+fn owed_wait_position(wait: &WorkWait) -> (&str, &str, &str) {
+    (
+        wait.realm_id.as_str(),
+        wait.namespace.as_str(),
+        wait.wait_id.as_str(),
+    )
+}
+
+/// A wait is opened only on an item that is not yet terminal: on a closed
+/// item there is nothing to wait for, and nothing would ever end the wait
+/// but its deadline.
+pub(crate) fn refuse_wait_on_terminal_item(item: &WorkItem) -> Result<(), WorkGraphError> {
+    if WorkGraphMachine::classify_terminality(item)? {
+        return Err(WorkGraphError::InvalidTransition(format!(
+            "work item {} is already closed; there is nothing to wait for",
+            item.id
+        )));
+    }
+    Ok(())
+}
+
+/// The waits a commit of `item` ends: when `item` is terminal, every wait
+/// still waiting on it, satisfied at the item's own update time. Computed
+/// before the commit writes anything, so a refusal writes nothing.
+fn waits_ended_by_terminal_item(
+    item: &WorkItem,
+    waiting: Vec<WorkWait>,
+) -> Result<Vec<WorkWait>, WorkGraphError> {
+    if waiting.is_empty() || !WorkGraphMachine::classify_terminality(item)? {
+        return Ok(Vec::new());
+    }
+    waiting
+        .into_iter()
+        .map(|wait| {
+            crate::WorkWaitMachine::observe_condition_met(wait, item.updated_at)
+                .map(|(wait, _, _)| wait)
+        })
+        .collect()
+}
+
+/// One deadline observation over the wait and its item as one commit reads
+/// them. An item that is terminal although its wait still waits (a terminal
+/// write that did not pass a wait-ending commit) satisfies the wait here
+/// instead of timing it out.
+fn observe_wait_deadline_over_item(
+    wait: WorkWait,
+    item: &WorkItem,
+    observed_at: DateTime<Utc>,
+) -> Result<WorkWaitDeadlineObservation, WorkGraphError> {
+    if wait.status == WorkWaitStatus::Waiting && WorkGraphMachine::classify_terminality(item)? {
+        let (wait, _, wakes) = crate::WorkWaitMachine::observe_condition_met(wait, observed_at)?;
+        return Ok(WorkWaitDeadlineObservation {
+            wait,
+            outcome: WorkWaitDeadlineOutcome::Satisfied,
+            wakes,
+        });
+    }
+    let owner = item.owner.as_ref().map(|owner| owner.key.clone());
+    let (wait, outcome, wakes) =
+        crate::WorkWaitMachine::observe_deadline(wait, observed_at, owner)?;
+    Ok(WorkWaitDeadlineObservation {
+        wait,
+        outcome,
+        wakes,
+    })
 }
 
 fn execution_binding_key(
@@ -3853,6 +4693,10 @@ pub struct SqliteWorkGraphStore {
     // witness and whenever.
     attention_continuity_witness:
         Arc<std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>>,
+    /// Held by this store handle, never by the file: a host lends its timer
+    /// to the handle it serves through, and a reopened file starts without
+    /// one.
+    wait_timer: WorkWaitTimerSlot,
     /// The caller this view of the store writes for: the actor recorded
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
@@ -3865,6 +4709,7 @@ impl SqliteWorkGraphStore {
         let store = Self {
             path: path.into(),
             attention_continuity_witness: Arc::new(std::sync::OnceLock::new()),
+            wait_timer: WorkWaitTimerSlot::new(),
             actor: None,
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
@@ -4011,6 +4856,72 @@ impl SqliteWorkGraphStore {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
+        self.with_connection_checking(&[&WORKGRAPH_DOMAIN], f)
+    }
+
+    /// A connection for an operation on waits. The waits' domain is checked
+    /// beside the WorkGraph domain before the connection's first mutating
+    /// pragma, whether or not the file carries it yet: a file without the
+    /// domain passes while it holds none of the domain's objects, and a wait
+    /// table that differs from the domain's schema is refused. Opening this
+    /// connection provisions nothing.
+    fn with_waits_connection<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
+    ) -> Result<T, WorkGraphError> {
+        self.with_connection_checking(&[&WORKGRAPH_DOMAIN, &WORKGRAPH_WAITS_DOMAIN], f)
+    }
+
+    /// Observe waits: `None` when the file does not carry the waits' domain,
+    /// since a store where no wait was opened holds none. The domain and its
+    /// schema are judged in the observation's own snapshot.
+    fn with_waits_observation<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, WorkGraphError>,
+    ) -> Result<Option<T>, WorkGraphError> {
+        self.with_observation(|conn| {
+            if !waits_domain_present(conn)? {
+                return Ok(None);
+            }
+            f(conn).map(Some)
+        })
+    }
+
+    /// After a commit that ended a wait, tell the host's timer, if one is
+    /// installed, that wakes may be owed. Called once the connection of the
+    /// commit is closed; it cannot fail the commit it follows.
+    fn wakes_may_be_owed_after_commit(&self, ended_waits: &std::cell::Cell<bool>) {
+        if ended_waits.get() {
+            self.wait_timer.wakes_may_be_owed();
+        }
+    }
+
+    /// [`Self::wakes_may_be_owed_after_commit`] for an item write that
+    /// carries a mark for the attention weighing ledger, once its
+    /// transaction has ended: told when the write committed, and when its
+    /// commit call failed, so that whether it committed is not known (a
+    /// notice that finds nothing costs the wait host one pass). That the
+    /// commit call failed is the transaction's own fact and is kept apart
+    /// from the ledger's typed answer, which a handle that holds no
+    /// continuity witness is not given: the notice is the same through
+    /// every handle. A write that is known to be refused, the one let go
+    /// for a mark it could not make included, tells nothing.
+    fn wakes_may_be_owed_after_marked_write<T>(
+        &self,
+        written: &Result<T, WorkGraphError>,
+        commit_call_failed: &std::cell::Cell<bool>,
+        ended_waits: &std::cell::Cell<bool>,
+    ) {
+        if written.is_ok() || commit_call_failed.get() {
+            self.wakes_may_be_owed_after_commit(ended_waits);
+        }
+    }
+
+    fn with_connection_checking<T>(
+        &self,
+        schema_preflight: &'static [&'static meerkat_sqlite::SchemaDomain],
+        f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
+    ) -> Result<T, WorkGraphError> {
         // Per-operation fence guard: lives exactly as long as the connection
         // it admits.
         let _guard = self.operation_guard()?;
@@ -4018,7 +4929,7 @@ impl SqliteWorkGraphStore {
             &self.path,
             meerkat_sqlite::ConnectionProfile::Primary { create: false },
             meerkat_sqlite::OpenOptions {
-                schema_preflight: &[&WORKGRAPH_DOMAIN],
+                schema_preflight,
                 ..Default::default()
             },
         )
@@ -4195,6 +5106,10 @@ impl SqliteWorkGraphStore {
         written_by: &AttentionItemWriteMark,
     ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -4226,7 +5141,8 @@ impl SqliteWorkGraphStore {
                 Some(update) => update.applied_to(&held),
                 None => held,
             };
-            let changed = update_item_row_tx(&tx, &item, expected_previous_revision, &next)?;
+            let changed =
+                update_item_row_tx(&tx, &item, expected_previous_revision, &next, &ended_waits)?;
             if changed == 0 {
                 let actual = current_revision_tx(&tx, &item.realm_id, &item.namespace, &item.id)?;
                 return match actual {
@@ -4259,15 +5175,21 @@ impl SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                commit_call_failed.set(true);
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok((item, next))
         });
+        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 }
@@ -4320,6 +5242,7 @@ impl SqliteWorkGraphStore {
             // only when the file has the ledger.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &attention,
                 Some(&item),
                 recreated,
@@ -4649,11 +5572,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(Some(item))
@@ -4785,11 +5712,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(Some(item))
@@ -4805,7 +5736,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         expected_revision: u64,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.with_connection(|conn| {
+        let ended_waits = std::cell::Cell::new(false);
+        let reconciled = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -4881,7 +5813,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 let event = attention_transition_event(&stopped, observed_at);
                 stopped_attention.push((stopped, expected_revision, event));
             }
-            let changed = update_item_tx(&tx, &terminal, previous.revision)?;
+            let changed =
+                update_item_noting_waits_tx(&tx, &terminal, previous.revision, &ended_waits)?;
             if changed == 0 {
                 return Err(WorkGraphError::StaleRevision {
                     id: terminal.id.clone(),
@@ -4904,7 +5837,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(Some(terminal))
-        })
+        })?;
+        self.wakes_may_be_owed_after_commit(&ended_waits);
+        Ok(reconciled)
     }
 
     async fn get_item(
@@ -5465,6 +6400,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // only when the file has the ledger.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &attention,
                 Some(&item),
                 false,
@@ -5587,6 +6523,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // row stays as it is.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &replacement,
                 None,
                 false,
@@ -5628,6 +6565,10 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -5654,7 +6595,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges.iter(),
                 &mut item_event,
             )?;
-            let changed = update_item_tx(&tx, &item, expected_previous_revision)?;
+            let changed =
+                update_item_noting_waits_tx(&tx, &item, expected_previous_revision, &ended_waits)?;
             if changed == 0 {
                 let actual = current_revision_tx(&tx, &item.realm_id, &item.namespace, &item.id)?;
                 return match actual {
@@ -5717,16 +6659,383 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                commit_call_failed.set(true);
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(item)
         });
+        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
+    }
+
+    async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
+        crate::WorkWaitMachine::validate_projection(&wait)?;
+        let missing_item = || {
+            WorkGraphError::not_found(
+                wait.realm_id.clone(),
+                wait.namespace.clone(),
+                wait.item_id.clone(),
+            )
+        };
+        self.with_waits_connection(|conn| {
+            // Refuse before provisioning: a wait on an item that is missing
+            // or already terminal opens nothing, so it must not be what
+            // adds the waits' domain to the file.
+            let item = select_item(conn, &wait.realm_id, &wait.namespace, &wait.item_id)?
+                .ok_or_else(missing_item)?;
+            refuse_wait_on_terminal_item(&item)?;
+            // The ONLY place the `workgraph-waits` ledger row is stamped:
+            // recording a wait marks the file, opening the store, reading
+            // waits or updating items does not.
+            meerkat_sqlite::apply_domain_migrations(conn, &WORKGRAPH_WAITS_DOMAIN).map_err(
+                |err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())),
+            )?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            // The item as this commit reads it decides; the read above only
+            // kept a refusal from provisioning.
+            let item = select_item(&tx, &wait.realm_id, &wait.namespace, &wait.item_id)?
+                .ok_or_else(missing_item)?;
+            refuse_wait_on_terminal_item(&item)?;
+            if select_wait(&tx, &wait.realm_id, &wait.namespace, &wait.wait_id)?.is_some() {
+                return Err(WorkGraphError::Conflict(format!(
+                    "work wait {} already exists",
+                    wait.wait_id
+                )));
+            }
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))
+        })?;
+        Ok(wait)
+    }
+
+    async fn get_wait(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        self.with_waits_observation(|conn| select_wait(conn, realm_id, namespace, wait_id))
+            .map(Option::flatten)
+    }
+
+    async fn observe_wait_deadline_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkWaitDeadlineObservation>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            let item = select_item(&tx, realm_id, namespace, &wait.item_id)?.ok_or_else(|| {
+                WorkGraphError::not_found(
+                    realm_id.to_string(),
+                    namespace.clone(),
+                    wait.item_id.clone(),
+                )
+            })?;
+            let observation = observe_wait_deadline_over_item(wait, &item, observed_at)?;
+            write_wait_tx(&tx, &observation.wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some(observation))
+        })
+    }
+
+    async fn record_wait_wake_delivered_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            let (wait, outcome) = crate::WorkWaitMachine::record_wake_delivered(wait, recipient)?;
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some((wait, outcome)))
+        })
+    }
+
+    async fn record_wait_wake_undeliverable_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            let (wait, outcome) =
+                crate::WorkWaitMachine::record_wake_undeliverable(wait, recipient)?;
+            // The row's count of owed wakes is written from the wait: an
+            // ended wake leaves the count, and with the last one the wait
+            // leaves the owed index.
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some((wait, outcome)))
+        })
+    }
+
+    async fn list_waits_with_undelivered_wakes(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_waits_observation(|conn| {
+            select_waits(
+                conn,
+                "SELECT wait_json FROM workgraph_waits
+                  WHERE realm_id = ?1 AND namespace = ?2 AND undelivered_wakes > 0
+                  ORDER BY created_at_utc ASC, wait_id ASC
+                  LIMIT ?3",
+                params![realm_id, namespace.as_str(), limit],
+            )
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    async fn list_waiting_waits(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        limit: usize,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_waits_observation(|conn| {
+            select_waits(
+                conn,
+                "SELECT wait_json FROM workgraph_waits
+                  WHERE realm_id = ?1 AND namespace = ?2 AND waiting = 1
+                  ORDER BY created_at_utc ASC, wait_id ASC
+                  LIMIT ?3",
+                params![realm_id, namespace.as_str(), limit],
+            )
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    async fn list_due_waiting_waits_store_wide(
+        &self,
+        observed_at: DateTime<Utc>,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let observed_at_utc_ms =
+            i64::try_from(crate::wait_machine::observation_millis(observed_at)?)
+                .unwrap_or(i64::MAX);
+        // No deadline is negative, so the position before every row is one
+        // with a negative deadline.
+        let (after_deadline, after_wait, after_realm, after_namespace) =
+            match after.map(WorkWaitPageCursor::due_position).transpose()? {
+                Some((deadline_utc_ms, wait_id, realm_id, namespace)) => (
+                    i64::try_from(deadline_utc_ms).unwrap_or(i64::MAX),
+                    wait_id,
+                    realm_id,
+                    namespace,
+                ),
+                None => (-1, "", "", ""),
+            };
+        if limit == 0 {
+            return Ok(WorkWaitPage::default());
+        }
+        let fetch = wait_page_fetch_limit(limit);
+        self.with_waits_observation(|conn| {
+            select_wait_page(
+                conn,
+                "SELECT realm_id, namespace, wait_id, deadline_utc_ms, wait_json
+                   FROM workgraph_waits
+                  WHERE waiting = 1 AND deadline_utc_ms <= ?1
+                    AND (deadline_utc_ms, wait_id, realm_id, namespace) > (?2, ?3, ?4, ?5)
+                  ORDER BY deadline_utc_ms ASC, wait_id ASC, realm_id ASC, namespace ASC
+                  LIMIT ?6",
+                params![
+                    observed_at_utc_ms,
+                    after_deadline,
+                    after_wait,
+                    after_realm,
+                    after_namespace,
+                    fetch
+                ],
+                limit,
+                |deadline_utc_ms| crate::wait::WorkWaitPageList::Due { deadline_utc_ms },
+            )
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    async fn list_waits_with_undelivered_wakes_store_wide(
+        &self,
+        after: Option<&WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<WorkWaitPage, WorkGraphError> {
+        let after = after.map(WorkWaitPageCursor::owed_position).transpose()?;
+        if limit == 0 {
+            return Ok(WorkWaitPage::default());
+        }
+        let fetch = wait_page_fetch_limit(limit);
+        self.with_waits_observation(|conn| match after {
+            Some((after_realm, after_namespace, after_wait)) => select_wait_page(
+                conn,
+                "SELECT realm_id, namespace, wait_id, deadline_utc_ms, wait_json
+                   FROM workgraph_waits
+                  WHERE undelivered_wakes > 0
+                    AND (realm_id, namespace, wait_id) > (?1, ?2, ?3)
+                  ORDER BY realm_id ASC, namespace ASC, wait_id ASC
+                  LIMIT ?4",
+                params![after_realm, after_namespace, after_wait, fetch],
+                limit,
+                |_| crate::wait::WorkWaitPageList::OwedWakes,
+            ),
+            None => select_wait_page(
+                conn,
+                "SELECT realm_id, namespace, wait_id, deadline_utc_ms, wait_json
+                   FROM workgraph_waits
+                  WHERE undelivered_wakes > 0
+                  ORDER BY realm_id ASC, namespace ASC, wait_id ASC
+                  LIMIT ?1",
+                params![fetch],
+                limit,
+                |_| crate::wait::WorkWaitPageList::OwedWakes,
+            ),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    async fn record_wait_wake_carrier_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        carrier_schedule_id: Option<&str>,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(mut wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            // The carrier's id is no lifecycle fact: the row's revision and
+            // its count of owed wakes are written as they were.
+            wait.wake_carrier_schedule_id = carrier_schedule_id.map(str::to_string);
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some(wait))
+        })
+    }
+
+    async fn record_wait_wake_owner_not_found_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            let (wait, outcome) =
+                crate::WorkWaitMachine::record_wake_owner_not_found(wait, recipient, observed_at)?;
+            // The row's count of owed wakes is written from the wait: an
+            // ended wake leaves the count, and with the last one the wait
+            // leaves the owed index. A report that came too early changes
+            // nothing of the wait and writes the row as it was.
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some((wait, outcome)))
+        })
+    }
+
+    async fn record_wait_wake_never_delivered_here_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+        self.with_waits_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if !waits_domain_present(&tx)? {
+                return Ok(None);
+            }
+            let Some(wait) = select_wait(&tx, realm_id, namespace, wait_id)? else {
+                return Ok(None);
+            };
+            let (wait, outcome) = crate::WorkWaitMachine::record_wake_never_delivered_here(
+                wait,
+                recipient,
+                observed_at,
+            )?;
+            // As for a report that no host finds the owner: the row's count
+            // of owed wakes is written from the wait, and a report that came
+            // too early writes the row as it was.
+            write_wait_tx(&tx, &wait)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(Some((wait, outcome)))
+        })
+    }
+
+    fn wait_timer_slot(&self) -> Option<&WorkWaitTimerSlot> {
+        Some(&self.wait_timer)
     }
 
     async fn get_attention(
@@ -5841,6 +7150,30 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         })
     }
 
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading_at(
+            realm_id,
+            namespace,
+            binding_id,
+            turn_starts_enabled,
+            Utc::now(),
+        )
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace)
+    }
+
     async fn insert_edge(
         &self,
         edge: WorkEdge,
@@ -5924,6 +7257,27 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         self.with_observation(|conn| latest_sqlite_event_seq(conn, &filter))
     }
 
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        self.with_observation(|conn| {
+            sqlite_item_revision_event_seq(conn, realm_id, namespace, item_id, revision)
+        })
+    }
+
+    async fn list_edges_touching(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_ids: &[WorkItemId],
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        self.with_observation(|conn| sqlite_edges_touching(conn, realm_id, namespace, item_ids))
+    }
+
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
         Some(self)
     }
@@ -5936,6 +7290,10 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
         Arc::new(Self {
             path: self.path.clone(),
             attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
+            // The view shares the timer slot of the store handle it is a
+            // view of: a write through a caller's view tells the host's
+            // timer as a write through the handle does.
+            wait_timer: self.wait_timer.clone(),
             actor: Some(actor),
         })
     }
@@ -5950,6 +7308,103 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
     ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
         self.with_observation(|conn| list_sqlite_public_event_records(conn, &filter))
     }
+}
+
+/// The SQLite read of [`WorkGraphStore::list_edges_touching`]: one pass over
+/// the namespace's edge rows by their two id columns, decoding only the
+/// edges that start or end at one of `item_ids`. No item and no event is
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_edges_touching(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_ids: &[WorkItemId],
+) -> Result<Vec<WorkEdge>, WorkGraphError> {
+    if item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted = item_ids
+        .iter()
+        .map(WorkItemId::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut stmt = conn
+        .prepare(
+            "SELECT from_id, to_id, edge_json FROM workgraph_edges
+             WHERE realm_id = ?1 AND namespace = ?2
+             ORDER BY edge_kind ASC, from_id ASC, to_id ASC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut rows = stmt
+        .query(params![realm_id, namespace.as_str()])
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut edges = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+    {
+        let from_id = row
+            .get::<_, String>(0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let to_id = row
+            .get::<_, String>(1)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        if wanted.contains(from_id.as_str()) || wanted.contains(to_id.as_str()) {
+            edges.push(
+                row_json::<WorkEdge>(row, 2)
+                    .map_err(|err| WorkGraphError::Store(err.to_string()))?,
+            );
+        }
+    }
+    Ok(edges)
+}
+
+/// The SQLite read of [`WorkGraphStore::item_revision_event_seq`]: the
+/// item's events among the store's newest, from the newest backwards, until
+/// the walk passes the revision or leaves the window. The scope's index on
+/// the sequence bounds the rows the read visits to the window, whatever the
+/// length of the history.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_item_revision_event_seq(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+    revision: u64,
+) -> Result<Option<i64>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, event_json FROM workgraph_events \
+             WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3 \
+             AND seq > (SELECT COALESCE(MAX(seq), 0) FROM workgraph_events) - ?4 \
+             ORDER BY seq DESC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut rows = stmt
+        .query(params![
+            realm_id,
+            namespace.as_str(),
+            item_id.as_str(),
+            ITEM_WRITE_EVENT_WINDOW
+        ])
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut found = None;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+    {
+        let seq = row
+            .get::<_, i64>(0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let event = row_json::<WorkGraphEvent>(row, 1)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        match event_item_revision(&event) {
+            Some(at) if at == revision => found = Some(seq),
+            Some(at) if at < revision => break,
+            Some(_) | None => {}
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6209,6 +7664,122 @@ fn initialize_current_workgraph_schema(tx: &Transaction<'_>) -> Result<(), rusql
     migration_0004_item_admissions(tx)
 }
 
+/// Waits on work items. One row per wait; the row's JSON carries the wait's
+/// machine state, and the two flag columns let the close of an item find the
+/// waits still waiting on it and a host find the wakes it has yet to deliver
+/// without reading every row. The deadline column and the two partial
+/// indexes serve the store-wide host lists: the waiting waits in deadline
+/// order, and the waits that owe a wake in key order.
+#[cfg(not(target_arch = "wasm32"))]
+fn migration_0001_workgraph_waits(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
+        r"
+        CREATE TABLE IF NOT EXISTS workgraph_waits (
+            realm_id TEXT NOT NULL,
+            namespace TEXT NOT NULL,
+            wait_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            waiting INTEGER NOT NULL CHECK (waiting IN (0, 1)),
+            undelivered_wakes INTEGER NOT NULL CHECK (undelivered_wakes >= 0),
+            revision INTEGER NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            deadline_utc_ms INTEGER NOT NULL CHECK (deadline_utc_ms >= 0),
+            wait_json TEXT NOT NULL,
+            PRIMARY KEY (realm_id, namespace, wait_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workgraph_waits_item_waiting
+            ON workgraph_waits (realm_id, namespace, item_id, waiting);
+        CREATE INDEX IF NOT EXISTS idx_workgraph_waits_undelivered
+            ON workgraph_waits (realm_id, namespace, undelivered_wakes, created_at_utc, wait_id);
+        CREATE INDEX IF NOT EXISTS idx_workgraph_waits_due
+            ON workgraph_waits (deadline_utc_ms, wait_id, realm_id, namespace)
+            WHERE waiting = 1;
+        CREATE INDEX IF NOT EXISTS idx_workgraph_waits_owed
+            ON workgraph_waits (realm_id, namespace, wait_id)
+            WHERE undelivered_wakes > 0;
+        ",
+    )
+}
+
+/// The waits' own schema domain, beside [`WORKGRAPH_DOMAIN`] in the WorkGraph
+/// store's file.
+///
+/// It is NOT applied by [`SqliteWorkGraphStore::open`]: the first wait that
+/// the store records provisions it (`insert_wait`, and nothing else), so only
+/// a file where a wait was opened carries the domain row and the wait table.
+/// A store that never opens a wait does not carry it and stays at the
+/// WorkGraph domain's own schema, which a wait never changes. A binary that
+/// does not know the domain leaves it alone as a foreign co-tenant: the
+/// WorkGraph domain is unchanged, and such a binary still opens the file. It
+/// ends no wait, so a wait it leaves pending is taken up by the next host
+/// that knows waits ([`crate::WorkGraphService::observe_waiting_waits`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub const WORKGRAPH_WAITS_DOMAIN: meerkat_sqlite::SchemaDomain = meerkat_sqlite::SchemaDomain {
+    name: "workgraph-waits",
+    migrations: &[meerkat_sqlite::Migration {
+        version: 1,
+        name: "waits",
+        apply: migration_0001_workgraph_waits,
+    }],
+    initialize_current: migration_0001_workgraph_waits,
+    allowed_existing_versions: &[1],
+    bridge_recoverable_versions: &[],
+    released_predecessors: &[],
+    owned_objects: &[
+        meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Table,
+            name: "workgraph_waits",
+        },
+        meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Index,
+            name: "idx_workgraph_waits_item_waiting",
+        },
+        meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Index,
+            name: "idx_workgraph_waits_undelivered",
+        },
+        meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Index,
+            name: "idx_workgraph_waits_due",
+        },
+        meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Index,
+            name: "idx_workgraph_waits_owed",
+        },
+    ],
+    retired_objects: &[],
+};
+
+/// Whether the file behind `conn` carries the waits' domain, judged in
+/// `conn`'s own snapshot together with the domain's schema: `false` is a
+/// store that holds no waits, `true` is a wait table that matches the
+/// domain's schema, and a wait table that does not is refused like any other
+/// schema mismatch.
+#[cfg(not(target_arch = "wasm32"))]
+fn waits_domain_present(conn: &Connection) -> Result<bool, WorkGraphError> {
+    meerkat_sqlite::preflight_domain_version(conn, &WORKGRAPH_WAITS_DOMAIN)
+        .map(|version| version.is_some())
+        .map_err(|err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())))
+}
+
+/// The item update's question, asked inside its own transaction: does this
+/// file's ledger name the waits' domain? Only the ledger row is asked, so a
+/// file whose ledger does not name the domain gets exactly the item update
+/// and nothing else; when the row is there, the wait table is checked
+/// against the domain's schema before the update reads it.
+#[cfg(not(target_arch = "wasm32"))]
+fn waits_domain_stamped_tx(tx: &Transaction<'_>) -> Result<bool, WorkGraphError> {
+    let stamped = meerkat_sqlite::domain_version(tx, WORKGRAPH_WAITS_DOMAIN.name)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+        .is_some();
+    if stamped {
+        meerkat_sqlite::preflight_schema_eligibility(tx, &WORKGRAPH_WAITS_DOMAIN).map_err(
+            |err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())),
+        )?;
+    }
+    Ok(stamped)
+}
+
 /// Exact keyed item admission index. One row per admitted key; the item row
 /// itself carries the machine-owned admission identity, this table makes the
 /// key unique per realm/namespace and lets a replay find its item.
@@ -6381,34 +7952,313 @@ fn update_item_tx(
     item: &WorkItem,
     expected_previous_revision: u64,
 ) -> Result<usize, WorkGraphError> {
+    update_item_noting_waits_tx(
+        tx,
+        item,
+        expected_previous_revision,
+        &std::cell::Cell::new(false),
+    )
+}
+
+/// [`update_item_tx`] for a commit that can make an item terminal:
+/// `ended_waits` is set when this update ended a wait, so that the store can
+/// tell the host's timer after the commit.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_item_noting_waits_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    expected_previous_revision: u64,
+    ended_waits: &std::cell::Cell<bool>,
+) -> Result<usize, WorkGraphError> {
     let held = select_item_targets(tx, &item.realm_id, &item.namespace, &item.id)?;
-    update_item_row_tx(tx, item, expected_previous_revision, &held)
+    update_item_row_tx(tx, item, expected_previous_revision, &held, ended_waits)
 }
 
 /// A revision-checked rewrite of an item's row with the targets it then has.
+/// `ended_waits` is set when this update ended a wait.
 #[cfg(not(target_arch = "wasm32"))]
 fn update_item_row_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
     expected_previous_revision: u64,
     targets: &WorkItemTargets,
+    ended_waits: &std::cell::Cell<bool>,
 ) -> Result<usize, WorkGraphError> {
     let json = stored_item_json(item, targets)?;
-    tx.execute(
-        "UPDATE workgraph_items
+    let changed = tx
+        .execute(
+            "UPDATE workgraph_items
             SET revision = ?4, updated_at_utc = ?5, item_json = ?6
           WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3 AND revision = ?7",
+            params![
+                item.realm_id,
+                item.namespace.as_str(),
+                item.id.as_str(),
+                item.revision,
+                item.updated_at.to_rfc3339(),
+                json,
+                expected_previous_revision,
+            ],
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    // Every update of an item row passes here, so every commit that makes
+    // an item terminal ends the waits still waiting on it. The waits are
+    // read only for such a commit: an update that leaves the item open
+    // reads none. A file without the waits' domain holds no wait, and
+    // nothing of it is read or written.
+    if changed == 1 && waits_domain_stamped_tx(tx)? && WorkGraphMachine::classify_terminality(item)?
+    {
+        let (waiting, unreadable) = list_waiting_waits_of_closing_item_tx(tx, item)?;
+        for row in &unreadable {
+            // A row that does not read is passed over and left stored as it
+            // is: this commit neither ends it nor owes it a wake. The line
+            // names the item and the row's key, and nothing the row holds.
+            tracing::warn!(
+                realm_id = %item.realm_id,
+                namespace = %item.namespace,
+                item_id = %item.id,
+                wait_id = %row.wait_id,
+                "a wait row of the item being closed does not read: it is passed over and left stored as it is"
+            );
+        }
+        for wait in waits_ended_by_terminal_item(item, waiting)? {
+            write_wait_tx(tx, &wait)?;
+            ended_waits.set(true);
+        }
+    }
+    Ok(changed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_wait_tx(tx: &Transaction<'_>, wait: &WorkWait) -> Result<(), WorkGraphError> {
+    crate::WorkWaitMachine::validate_projection(wait)?;
+    let json = serde_json::to_string(wait).map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let undelivered = i64::try_from(wait.undelivered_wakes().len())
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    // `validate_projection` holds the deadline to the wait's lifecycle
+    // state, so a wait without one does not reach this write.
+    let deadline_utc_ms = wait
+        .machine_state
+        .deadline_utc_ms
+        .and_then(|deadline| i64::try_from(deadline).ok())
+        .ok_or_else(|| {
+            WorkGraphError::Store(format!(
+                "work wait {} has no deadline the store can record",
+                wait.wait_id
+            ))
+        })?;
+    tx.execute(
+        "INSERT INTO workgraph_waits
+            (realm_id, namespace, wait_id, item_id, waiting, undelivered_wakes, revision,
+             created_at_utc, deadline_utc_ms, wait_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(realm_id, namespace, wait_id) DO UPDATE SET
+            waiting = excluded.waiting,
+            undelivered_wakes = excluded.undelivered_wakes,
+            revision = excluded.revision,
+            wait_json = excluded.wait_json",
         params![
-            item.realm_id,
-            item.namespace.as_str(),
-            item.id.as_str(),
-            item.revision,
-            item.updated_at.to_rfc3339(),
+            wait.realm_id,
+            wait.namespace.as_str(),
+            wait.wait_id.as_str(),
+            wait.item_id.as_str(),
+            i64::from(wait.status == WorkWaitStatus::Waiting),
+            undelivered,
+            wait.revision(),
+            wait.created_at.to_rfc3339(),
+            deadline_utc_ms,
             json,
-            expected_previous_revision,
         ],
     )
+    .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_wait(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    wait_id: &WorkWaitId,
+) -> Result<Option<WorkWait>, WorkGraphError> {
+    conn.query_row(
+        "SELECT wait_json FROM workgraph_waits
+          WHERE realm_id = ?1 AND namespace = ?2 AND wait_id = ?3",
+        params![realm_id, namespace.as_str(), wait_id.as_str()],
+        |row| row_json(row, 0),
+    )
+    .optional()
     .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// The waits still waiting on `item`, for the commit that makes it terminal,
+/// read as the store-wide lists read a row ([`wait_of_row`]): a row whose
+/// wait cannot be read, does not match its lifecycle state or does not carry
+/// the key of its row is reported as unreadable under that key and is not
+/// among the waits. One such row hides no other wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_waiting_waits_of_closing_item_tx(
+    conn: &Connection,
+    item: &WorkItem,
+) -> Result<(Vec<WorkWait>, Vec<crate::wait::WorkWaitUnreadable>), WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT realm_id, namespace, wait_id, wait_json FROM workgraph_waits
+              WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3 AND waiting = 1
+              ORDER BY created_at_utc ASC, wait_id ASC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![item.realm_id, item.namespace.as_str(), item.id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    // Read apart from the key, so that a wait column that is
+                    // not text is this row's failure only.
+                    row.get::<_, String>(3).map_err(|err| err.to_string()),
+                ))
+            },
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut waits = Vec::new();
+    let mut unreadable = Vec::new();
+    for row in rows {
+        let (realm_id, namespace, wait_id, json) =
+            row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        match wait_of_row(&realm_id, &namespace, &wait_id, json) {
+            Ok(wait) => waits.push(wait),
+            Err(reason) => {
+                unreadable.push(unreadable_wait_row(realm_id, namespace, wait_id, &reason));
+            }
+        }
+    }
+    Ok((waits, unreadable))
+}
+
+/// The wait one row of the wait table holds, as a list that steps over a row
+/// it cannot read judges it: the wait column read as text, the wait decoded,
+/// matching its lifecycle state and carrying the key of its row.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_of_row(
+    realm_id: &str,
+    namespace: &str,
+    wait_id: &str,
+    json: Result<String, String>,
+) -> Result<WorkWait, String> {
+    let wait = serde_json::from_str::<WorkWait>(&json?).map_err(|err| err.to_string())?;
+    crate::WorkWaitMachine::validate_projection(&wait).map_err(|err| err.to_string())?;
+    if wait.realm_id != realm_id
+        || wait.namespace.as_str() != namespace
+        || wait.wait_id.as_str() != wait_id
+    {
+        return Err("the wait does not carry the key of its row".to_string());
+    }
+    Ok(wait)
+}
+
+/// The report of a wait row that does not read, under the row's key.
+#[cfg(not(target_arch = "wasm32"))]
+fn unreadable_wait_row(
+    realm_id: String,
+    namespace: String,
+    wait_id: String,
+    reason: &str,
+) -> crate::wait::WorkWaitUnreadable {
+    crate::wait::WorkWaitUnreadable {
+        realm_id,
+        namespace,
+        wait_id,
+        error: WorkGraphError::Store(format!("work wait row is unreadable: {reason}")),
+    }
+}
+
+/// The waits one query over the wait table selects, in the query's order.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_waits(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<WorkWait>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(params, |row| row_json::<WorkWait>(row, 0))
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut waits = Vec::new();
+    for row in rows {
+        waits.push(row.map_err(|err| WorkGraphError::Store(err.to_string()))?);
+    }
+    Ok(waits)
+}
+
+/// The row count a page query asks for: one more than the page holds, so
+/// that the page knows whether the list goes on.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_page_fetch_limit(limit: usize) -> i64 {
+    i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
+}
+
+/// One page of a store-wide list of waits. `sql` selects, in list order,
+/// the row key (realm, namespace, wait id), the deadline column and the wait
+/// JSON of one row more than `limit`.
+///
+/// A row whose wait cannot be read, does not match its lifecycle state or
+/// does not carry the key of its row is reported as unreadable under that
+/// key and counted in the page, so the cursor moves past it: one bad row
+/// hides no other wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_wait_page(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    limit: usize,
+    list_at: impl Fn(u64) -> crate::wait::WorkWaitPageList,
+) -> Result<WorkWaitPage, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                // Read apart from the key, so that a wait column that is not
+                // text is this row's failure only.
+                row.get::<_, String>(4).map_err(|err| err.to_string()),
+            ))
+        })
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut page = WorkWaitPage::default();
+    let mut last = None;
+    for (read, row) in rows.enumerate() {
+        let (realm_id, namespace, wait_id, deadline_utc_ms, json) =
+            row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        if read == limit {
+            // The extra row: the list goes on after this page.
+            page.next = last;
+            break;
+        }
+        last = Some(WorkWaitPageCursor {
+            list: list_at(u64::try_from(deadline_utc_ms).unwrap_or_default()),
+            realm_id: realm_id.clone(),
+            namespace: namespace.clone(),
+            wait_id: wait_id.clone(),
+        });
+        match wait_of_row(&realm_id, &namespace, &wait_id, json) {
+            Ok(wait) => page.waits.push(wait),
+            Err(reason) => {
+                page.unreadable
+                    .push(unreadable_wait_row(realm_id, namespace, wait_id, &reason));
+            }
+        }
+    }
+    Ok(page)
 }
 
 /// The row an event names for its item, as the event recorded it: used when
@@ -8926,6 +10776,146 @@ mod tests {
         );
     }
 
+    /// Every write of an item names its own event: for each revision the
+    /// item went through, the store answers the sequence of the event that
+    /// revision's write appended, as the event feed holds it, and nothing
+    /// for a revision the item never had, for another scope, or for an item
+    /// the ledger does not hold.
+    async fn an_item_revision_names_the_event_of_its_write(
+        store: std::sync::Arc<dyn WorkGraphStore>,
+    ) {
+        let namespace = WorkNamespace::default();
+        let service = WorkGraphService::with_scope(store.clone(), "realm", namespace.clone());
+        let retitle = |item: &crate::WorkItem, title: &str| crate::types::UpdateWorkItemRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            title: Some(title.to_string()),
+            description: None,
+            priority: None,
+            completion_policy: None,
+            labels: None,
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+        };
+        let mut other = service
+            .create(CreateWorkItemRequest {
+                title: "another item".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("another item");
+        let mut item = service
+            .create(CreateWorkItemRequest {
+                title: "written three times".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+        let mut revisions = vec![item.revision];
+        for title in ["second title", "third title"] {
+            // A write of another item lies between two writes of this one,
+            // so the read has to pass over events that are not the item's.
+            other = service
+                .update(retitle(&other, title))
+                .await
+                .expect("update another item");
+            item = service.update(retitle(&item, title)).await.expect("update");
+            revisions.push(item.revision);
+        }
+
+        let events = store
+            .list_events(WorkGraphEventFilter {
+                realm_id: Some("realm".to_string()),
+                namespace: Some(namespace.clone()),
+                all_namespaces: false,
+                after_seq: None,
+                limit: None,
+            })
+            .await
+            .expect("events");
+        let mut answered_seqs = Vec::new();
+        for revision in &revisions {
+            let in_the_feed = events
+                .iter()
+                .find(|event| {
+                    event.item_id.as_ref() == Some(&item.id)
+                        && event.payload["item"]["revision"] == json!(revision)
+                })
+                .and_then(|event| event.seq);
+            assert!(
+                in_the_feed.is_some(),
+                "the feed holds an event of the write to revision {revision}"
+            );
+            let answered = store
+                .item_revision_event_seq("realm", &namespace, &item.id, *revision)
+                .await
+                .expect("the event of a revision");
+            assert_eq!(
+                answered, in_the_feed,
+                "revision {revision} names the event its write appended"
+            );
+            assert_eq!(
+                super::item_revision_event_seq_in(events.iter().rev(), &item.id, *revision),
+                in_the_feed,
+                "the trait's own read over the listed events agrees at revision {revision}"
+            );
+            answered_seqs.push(answered);
+        }
+        assert!(
+            answered_seqs.windows(2).all(|pair| pair[0] < pair[1]),
+            "a later write's event follows an earlier one's: {answered_seqs:?}"
+        );
+
+        assert_eq!(
+            store
+                .item_revision_event_seq("realm", &namespace, &item.id, item.revision + 1)
+                .await
+                .expect("a revision the item never had"),
+            None
+        );
+        assert_eq!(
+            store
+                .item_revision_event_seq("another-realm", &namespace, &item.id, item.revision)
+                .await
+                .expect("another realm"),
+            None
+        );
+        assert_eq!(
+            store
+                .item_revision_event_seq(
+                    "realm",
+                    &namespace,
+                    &WorkItemId::generated(),
+                    item.revision
+                )
+                .await
+                .expect("an item the ledger does not hold"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_item_revision_names_the_event_of_its_write() {
+        an_item_revision_names_the_event_of_its_write(std::sync::Arc::new(
+            MemoryWorkGraphStore::new(),
+        ))
+        .await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_item_revision_names_the_event_of_its_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        an_item_revision_names_the_event_of_its_write(std::sync::Arc::new(
+            crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3")).expect("open"),
+        ))
+        .await;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn sqlite_persistence_survives_restart() {
@@ -9677,5 +11667,140 @@ mod legacy_schema_tests {
             meerkat_sqlite::domain_version(&conn, WORKGRAPH_DOMAIN.name).expect("ledger"),
             None
         );
+    }
+}
+
+// The wait notice after an item write whose commit call fails, through a
+// handle that holds the continuity witness. The same case through a handle
+// that holds none is a row of the wait host target.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod wait_notice_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+
+    use super::{KeptWitness, SqliteWorkGraphStore, WorkGraphStore};
+    use crate::{
+        CloseWorkItemRequest, OpenWorkWaitRequest, WorkGraphError, WorkGraphService, WorkItemId,
+        WorkNamespace, WorkStatus, WorkWaitStatus, WorkWaitTimer, WorkWaitTimerArmed,
+        WorkWaitTimerError, WorkWaitTimerRequest, handle_unscoped_workgraph_tools_call,
+    };
+
+    /// A host's timer that counts how often it is told that wakes may be
+    /// owed. No row here asks it to arm a deadline.
+    #[derive(Default)]
+    struct CountingTimer {
+        told: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkWaitTimer for CountingTimer {
+        async fn arm(
+            &self,
+            _request: &WorkWaitTimerRequest,
+        ) -> Result<WorkWaitTimerArmed, WorkWaitTimerError> {
+            Err(WorkWaitTimerError::refused("no row here arms a deadline"))
+        }
+
+        fn wakes_may_be_owed(&self) {
+            self.told.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A close that ends a wait and whose commit call fails tells the timer
+    /// once through a handle that holds the continuity witness too. Such a
+    /// handle's marked writes answer that the commit is not known and its
+    /// plain close answers the store's failure; the notice follows neither
+    /// answer but the commit call itself.
+    ///
+    /// The failure is SQLite's own, as in the wait host target's row for a
+    /// handle with no witness: a deferred foreign key that every later
+    /// update of an item row violates is checked at the commit call and
+    /// nowhere before it. This kind commits nothing, so the wait still
+    /// waits afterwards.
+    #[tokio::test]
+    async fn a_failed_commit_call_of_a_close_tells_the_timer_once_with_the_witness_held() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store = SqliteWorkGraphStore::open(&path).expect("open the store");
+        store
+            .hold_attention_continuity_witness(Arc::new(KeptWitness::default()))
+            .expect("the store takes its witness");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(store);
+        let timer = Arc::new(CountingTimer::default());
+        store
+            .wait_timer_slot()
+            .expect("the store keeps a timer slot")
+            .install(timer.clone());
+        let service = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            "realm-a",
+            WorkNamespace::new("default").expect("namespace"),
+        );
+        let created = handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({ "title": "report somebody waits for" }),
+        )
+        .await
+        .expect("create the item");
+        let waited = &created["item"];
+        let id: WorkItemId = serde_json::from_value(waited["id"].clone()).expect("the item's id");
+        let expected_revision = waited["revision"].as_u64().expect("the item's revision");
+        let request: OpenWorkWaitRequest = serde_json::from_value(json!({
+            "id": waited["id"],
+            "until": "closed",
+            "deadline_at": Utc::now() + Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+        }))
+        .expect("wait request");
+        let wait = service.open_wait(request).await.expect("open the wait");
+
+        rusqlite::Connection::open(&path)
+            .expect("open the file to make its commit calls fail")
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("install the refusal of commit calls");
+
+        let refused = service
+            .close(CloseWorkItemRequest {
+                id: id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision,
+                status: WorkStatus::Completed,
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(WorkGraphError::Store(_))),
+            "the close whose commit call failed answers the store's failure: {refused:?}"
+        );
+        assert_eq!(
+            timer.told.load(Ordering::SeqCst),
+            1,
+            "a close that ended a wait and whose commit is not known tells the timer once"
+        );
+
+        // What this kind of failure leaves: nothing was committed.
+        let stored = store
+            .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored");
+        assert_eq!(stored.status, WorkWaitStatus::Waiting);
+        let item = service.get(None, None, id).await.expect("the item");
+        assert_eq!(item.revision, expected_revision, "the item was not moved");
     }
 }

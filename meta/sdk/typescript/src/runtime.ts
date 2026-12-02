@@ -446,14 +446,17 @@ import {
   supportsFlowRunIdempotencyKey,
   HOSTED_MOBS,
   MOB_ADDRESSING,
+  MOB_STANDING,
   parseHostedMob,
   parseMobDestroyResult,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobStanding,
   type HostedMob,
   type MobDestroyResult,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobStanding,
 } from "./types.js";
 
 // -- Request ID counter ---------------------------------------------------
@@ -935,7 +938,9 @@ export class IdentitiesHandle {
    * memory stay, messages to it are refused, and
    * {@link IdentitiesHandle.unarchive} brings it back. An agent that still
    * owns mobs it created is not archived: the call is refused `owns_mobs`
-   * (`details.count`, and `details.mobs` for the host), and nothing is
+   * (`details.count`, and `details.mobs` for the host, or
+   * `details.may_be_incomplete` for a caller that is not given the mobs),
+   * and nothing is
    * changed; have the agent destroy its mobs first, or keep the agent. Like
    * any agent that
    * leaves, it is owed the harvest and distillation of its last
@@ -1202,8 +1207,8 @@ export class JobsHandle {
  * The mobs of the host this runtime talks to (`meta/mobs/*`).
  *
  * `create` adds a mob to the host, `list` and `get` read what the host has,
- * `lifecycle` stops or resumes one, `redefine` replaces its definition and
- * `destroy` removes it. Each call asks the gateway: nothing is kept between
+ * `standing` says whether one is idle, `lifecycle` stops or resumes one,
+ * `redefine` replaces its definition and `destroy` removes it. Each call asks the gateway: nothing is kept between
  * calls, so an entry is what the gateway said when it was asked. To work
  * with one of the mobs, name it: `runtime.mob(entry.mobId)`.
  *
@@ -1268,6 +1273,50 @@ export class MobsHandle {
     if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
     const raw = await this.call("meta/mobs/get", { mob_id: mobId });
     return parseHostedMob(asWireRecord(raw).mob);
+  }
+
+  /**
+   * Where one mob of the host stands (`meta/mobs/standing`): idle, busy, or
+   * not known to be either, as Meerkat itself answers it for the mob.
+   *
+   * `result.isIdle` is true only for the word `idle`: nothing is in flight
+   * in the mob and every piece of evidence of that was read. `busy` is a mob
+   * with work in flight or owed. `unknown` is a mob with nothing counted in
+   * flight whose evidence was not all read: `result.causes` names each piece
+   * that was missing, and it is never empty for an `unknown`. A mob that is
+   * not loaded is answered from the host's records (`dormant`, `stopped`,
+   * `quarantined`, `held`) without counts, and nothing is loaded for the
+   * call.
+   *
+   * A loaded mob's actor is asked on its own loop, and the gateway bounds
+   * the wait for the answer. A mob whose members own no mob with members is
+   * asked once: the call costs that mob one command. A mob whose members do
+   * is read together with the loaded mobs they own, each asked once or
+   * twice, under the same bound, and the answer may then carry `composed`.
+   * The call speaks to the stdio
+   * gateway as its host, which reads Meerkat's verdict. A Console answers a
+   * caller who is no administrator of its access configuration
+   * `members_not_visible` for a loaded mob, without asking the mob.
+   *
+   * The gateway must advertise the `mob_standing` feature capability beside
+   * `hosted_mobs`; without it the call rejects with
+   * {@link CapabilityUnavailableError} and sends nothing. A mob the host
+   * does not have rejects with `RpcError` (data `kind` `foreign_mob_target`).
+   */
+  async standing(mobId: string): Promise<MobStanding> {
+    if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
+    const method = "meta/mobs/standing";
+    await this.runtime._requireFeature(
+      HOSTED_MOBS,
+      method,
+      "this gateway does not serve the mobs of a host (meta/mobs/*)",
+    );
+    await this.runtime._requireFeature(
+      MOB_STANDING,
+      method,
+      "this gateway does not answer a mob's standing (meta/mobs/standing)",
+    );
+    return parseMobStanding(await this.runtime._rpc(method, { mob_id: mobId }));
   }
 
   /**
@@ -7093,7 +7142,20 @@ export class MobHandle {
     remoteCommsName: string,
     remotePeerId: string,
     remoteAddress: string,
-    options?: { remotePubkeyB64?: string },
+    options?: {
+      remotePubkeyB64?: string;
+      /**
+       * The wake contact the peer's gateway gave beside the member's
+       * endpoint (`peerInfo`'s `wake_contact_*` values), passed on as it
+       * was given.
+       */
+      remoteWakeContact?: {
+        name: string;
+        peerId: string;
+        address: string;
+        pubkeyB64: string;
+      };
+    },
   ): Promise<void> {
     const params: Record<string, unknown> = {
       local_member_id: localMemberId,
@@ -7103,6 +7165,13 @@ export class MobHandle {
     };
     if (options?.remotePubkeyB64) {
       params.remote_pubkey_b64 = options.remotePubkeyB64;
+    }
+    if (options?.remoteWakeContact) {
+      params.remote_wake_contact_name = options.remoteWakeContact.name;
+      params.remote_wake_contact_peer_id = options.remoteWakeContact.peerId;
+      params.remote_wake_contact_address = options.remoteWakeContact.address;
+      params.remote_wake_contact_pubkey_b64 =
+        options.remoteWakeContact.pubkeyB64;
     }
     await this._runtime._rpc("meta/cross_mob/wire_local", params);
   }
@@ -7177,15 +7246,49 @@ export class MobHandle {
     const bySocket = [localInfo, remoteInfo].every(
       (info) => Boolean(info.dialable_address) && Boolean(info.pubkey_b64),
     );
+    // The wake contact a gateway gives with a socket member's endpoint:
+    // four values, present together or not at all (an older gateway gives
+    // none, and none is passed on).
+    const wakeContactOf = (info: Record<string, string>) =>
+      info.wake_contact_name &&
+      info.wake_contact_peer_id &&
+      info.wake_contact_address &&
+      info.wake_contact_pubkey_b64
+        ? {
+            name: info.wake_contact_name,
+            peerId: info.wake_contact_peer_id,
+            address: info.wake_contact_address,
+            pubkeyB64: info.wake_contact_pubkey_b64,
+          }
+        : undefined;
     const describe = (
       info: Record<string, string>,
-    ): [string, string, string, { remotePubkeyB64?: string } | undefined] =>
+    ): [
+      string,
+      string,
+      string,
+      (
+        | {
+            remotePubkeyB64?: string;
+            remoteWakeContact?: {
+              name: string;
+              peerId: string;
+              address: string;
+              pubkeyB64: string;
+            };
+          }
+        | undefined
+      ),
+    ] =>
       bySocket
         ? [
             info.comms_name,
             info.peer_id,
             info.dialable_address,
-            { remotePubkeyB64: info.pubkey_b64 },
+            {
+              remotePubkeyB64: info.pubkey_b64,
+              remoteWakeContact: wakeContactOf(info),
+            },
           ]
         : [info.comms_name, info.peer_id, info.address, undefined];
     const remotePeer = describe(remoteInfo);

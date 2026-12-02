@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ae|audits-af|audits-ag|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ae|audits-af|audits-ag|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -32,6 +32,7 @@ set -euo pipefail
 #   audits-z        hand-written audit shard Z
 #   audits-aa       hand-written audit shard AA
 #   audits-ab       hand-written audit shard AB
+#   audits-ac       hand-written audit shard AC
 #   audits-ae       hand-written audit shard AE
 #   audits-af       hand-written audit shard AF
 #   audits-ag       hand-written audit shard AG
@@ -41,10 +42,16 @@ set -euo pipefail
 #   audits-al       hand-written audit shard AL
 #   audits-am       hand-written audit shard AM
 #   audits-at       hand-written audit shard AT
+#   audits-av       hand-written audit shard AV
+#   audits-az       hand-written audit shard AZ
+#   audits-ba       hand-written audit shard BA
+#   audits-bb       hand-written audit shard BB
+#   audits-bc       hand-written audit shard BC
+#   audits-bd       hand-written audit shard BD
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the thirty-seven parts as separate targets
+# Bazel runs the forty-four parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -59,18 +66,21 @@ set -euo pipefail
 # machine_verify_audits_w_tlc_test, machine_verify_audits_x_tlc_test,
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
 # machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
-# machine_verify_audits_ae_tlc_test, machine_verify_audits_af_tlc_test,
-# machine_verify_audits_ag_tlc_test, machine_verify_audits_ai_tlc_test,
-# machine_verify_audits_aj_tlc_test, machine_verify_audits_ak_tlc_test,
-# machine_verify_audits_al_tlc_test, machine_verify_audits_am_tlc_test,
-# machine_verify_audits_at_tlc_test) so the
+# machine_verify_audits_ac_tlc_test, machine_verify_audits_ae_tlc_test,
+# machine_verify_audits_af_tlc_test, machine_verify_audits_ag_tlc_test,
+# machine_verify_audits_ai_tlc_test, machine_verify_audits_aj_tlc_test,
+# machine_verify_audits_ak_tlc_test, machine_verify_audits_al_tlc_test,
+# machine_verify_audits_am_tlc_test, machine_verify_audits_at_tlc_test,
+# machine_verify_audits_av_tlc_test, machine_verify_audits_az_tlc_test,
+# machine_verify_audits_ba_tlc_test, machine_verify_audits_bb_tlc_test,
+# machine_verify_audits_bc_tlc_test, machine_verify_audits_bd_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the thirty-six audit shards, one
+# exactly `all`. CI's tlc-audits job runs the forty-three audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ae|audits-af|audits-ag|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ae|audits-af|audits-ag|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -79,13 +89,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ae..audits-ag, audits-ai..audits-am or audits-at may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ac, audits-ae..audits-ag, audits-ai..audits-am, audits-at, audits-av, audits-az or audits-ba..audits-bd may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ae..audits-ag, audits-ai..audits-am, audits-at) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ac, audits-ae..audits-ag, audits-ai..audits-am, audits-at, audits-av, audits-az, audits-ba..audits-bd) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ae..audits-ag, audits-ai..audits-am, audits-at, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ac, audits-ae..audits-ag, audits-ai..audits-am, audits-at, audits-av, audits-az, audits-ba..audits-bd, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -216,7 +226,18 @@ fi
 # then requires TLC to reach a durable join of the late Steer input once per
 # content input kind (five short runs), so the invariants are not vacuous for
 # any of them, and substitutes a small run contributor bound for the generated
-# 256 (three short runs), so the join the contributor guard refuses is explored.
+# 256 (four runs), so the join the contributor guard refuses is explored.
+# The audit admits the late input as every content kind, and makes each of
+# its two whole-space runs (the safety run; the run under a contributor bound
+# of one) once per group of kinds: as a Prompt, and as each of the four other
+# kinds. The two runs of a pair together reach every state one run over the
+# five kinds reaches (the runner checks what that stands on before it runs
+# TLC), and the lane runs the audit as its four parts in shards of their own
+# (--part safety-a and --part safety-b: one safety run and the join runs of
+# its kinds; --part capacity-a: the bound-of-one run of the first group and
+# the two contributor bound goal runs; --part capacity-b: the bound-of-one
+# run of the second group); see the single-part block at the end of this
+# script.
 durable_steer_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
 if [[ ! -x "${durable_steer_audit}" ]]; then
   echo "error: durable in-turn steer audit runner is missing from workspace runfiles: ${durable_steer_audit}" >&2
@@ -366,21 +387,28 @@ fi
 # another run, the attachment, the start and resume of the kept run or the
 # start of a new one, the runtime's settlement of the kept run as cancelled or
 # as a refused resume, a stop of it, the abandonment of an input, the holds
-# and releases, the start of an unregister, a retire, an executor exit and a
-# destroy (and a run marked before the runtime initializes), under every
-# generated invariant plus six action properties (a settle changes nothing
-# but the stop it records; an accepted settle records the stop of exactly the
-# marked run, only with no run current; no settle is accepted while the
-# registration drains; a refused settle records nothing; a run whose settle
-# was accepted never resumes, and is never settled as a refused resume) and
-# one invariant (Running always has a run current). It requires eleven
-# witnesses reached and refuses eight seeded defects (--mutants): an accept
-# of a run other than the marked one, an accept with no run marked, an accept
-# with a run current, an accept while the registration drains, an accept that
-# records no stop, a busy settle that records the stop, a resume that ignores
-# the stop, and a settlement of a stopped run as a refused resume. 10 steps
-# reach every witness and mutant. It runs in shard audits-b, the lighter of
-# audits-b and audits-c; not yet measured on a hosted runner.
+# and releases, the start of an unregister, a retire, a retired runtime's
+# two drain starts and its recovery of an unresolved completion result, an
+# executor exit and a destroy (and a run marked before the runtime
+# initializes), under every generated invariant plus seven action properties
+# (a settle changes nothing but the stop it records; an accepted settle
+# records the stop of exactly the marked run, only with no run current; no
+# settle is accepted while the registration drains; a refused settle records
+# nothing; a run whose settle was accepted never resumes, and is never
+# settled as a refused resume; a retired runtime starts a drain run only
+# while no run is marked resumable) and one invariant (Running always has a
+# run current). It requires fifteen witnesses reached and refuses ten seeded
+# defects (--mutants): an accept of a run other than the marked one, an
+# accept with no run marked, an accept with a run current, an accept while
+# the registration drains, an accept that records no stop, a busy settle
+# that records the stop, a resume that ignores the stop, a settlement of a
+# stopped run as a refused resume, and each of the two retired drain starts
+# taken while a run is marked. 11 steps reach every witness and mutant; the
+# lane runs 11 (twenty-six TLC runs, 181-200 s locally with 8 TLC workers on a
+# loaded host, against 138-146 s for the twenty runs at bound 10 before the
+# drain starts were added; two readings under load 294 and 200 at their
+# end, not counted). It runs in shard audits-b, the lighter of audits-b
+# and audits-c; not yet measured on a hosted runner.
 retained_run_settle_audit="${workspace_root}/specs/machines/meerkat_machine/retained_run_settle_audit.sh"
 if [[ ! -x "${retained_run_settle_audit}" ]]; then
   echo "error: retained-run settle audit runner is missing from workspace runfiles: ${retained_run_settle_audit}" >&2
@@ -388,7 +416,7 @@ if [[ ! -x "${retained_run_settle_audit}" ]]; then
 fi
 if run_part audits-b; then
   echo "running bounded retained-run settle TLC audit"
-  TLC_WORKERS="${tlc_workers}" "${retained_run_settle_audit}" "${RETAINED_RUN_SETTLE_AUDIT_MAX_STEPS:-10}" --mutants
+  TLC_WORKERS="${tlc_workers}" "${retained_run_settle_audit}" "${RETAINED_RUN_SETTLE_AUDIT_MAX_STEPS:-11}" --mutants
 fi
 
 # Keeping queued inputs across a graceful stop: an unregister records the
@@ -550,6 +578,32 @@ if run_part audits-f; then
   TLC_WORKERS="${tlc_workers}" "${live_media_health_audit}" "${LIVE_MEDIA_HEALTH_AUDIT_MAX_STEPS:-20}"
 fi
 
+# The replay a live channel's close detaches (BeginLiveCloseReplay,
+# EndLiveCloseReplay and the three state members they write) needs a bound
+# live channel, which the ci sweep never reaches. A hand-written audit over
+# the same generated model registers a session, binds its runtime, and
+# explores, over two channels in Attached and (after a run starts) Running,
+# the admitted open, the begin, the recorded close, the abandoned open and
+# both arms of the end with each outcome, under every generated invariant
+# (the replay's two among them) plus four action properties of its own (a
+# channel enters the running set only while bound; an outcome is written
+# once; an end keeps an outcome only for a gone channel; the subject is the
+# channel admitted last). It proves seven states reachable and each of the
+# six arms firing by requiring a counterexample, and with --mutants refuses
+# six seeded defects. Twenty TLC runs over 757 distinct states at the
+# default bound: 223 s locally with 4 TLC workers on a loaded host (load
+# above 400), nearly all of it JVM starts and model parses; not yet measured
+# on a hosted runner.
+live_close_replay_audit="${workspace_root}/specs/machines/meerkat_machine/live_close_replay_audit.sh"
+if [[ ! -x "${live_close_replay_audit}" ]]; then
+  echo "error: live close replay audit runner is missing from workspace runfiles: ${live_close_replay_audit}" >&2
+  exit 1
+fi
+if run_part audits-aa; then
+  echo "running bounded live close replay TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${live_close_replay_audit}" "${LIVE_CLOSE_REPLAY_AUDIT_MAX_STEPS:-10}" --mutants
+fi
+
 # Bounded audit of a durable worker start that resolves after its channel
 # closed (Turbo S S104 R7): from an authorized worker start it explores the
 # close and close settlement, start resolution through the operation's own
@@ -672,6 +726,36 @@ fi
 if run_part audits-ab; then
   echo "running bounded tool grant gate TLC audit"
   TLC_WORKERS="${tlc_workers}" "${tool_grant_gate_audit}" "${TOOL_GRANT_GATE_AUDIT_MAX_STEPS:-5}" --mutants
+fi
+
+# no_action_declaration_audit.sh keeps the generated MeerkatMachine model
+# unchanged and drives a conversation run through one tool round to its
+# boundary and its end, for two runs and two reasons, with a turn's
+# declaration of no action (DeclareNoActionRecorded) and the resumed run
+# that goes past its model request (ResumeDeclaredNoActionToBoundary) offered
+# for either run at every step, the run's three terminals (RunCancelled,
+# RunFailed, RunCompleted), the commit, and the binding of the next run after
+# it by a prepare or by a retired session's drain. The generated ci.cfg binds
+# no run id, so the sweep enables none of
+# these arms; this audit is where they are checked: a declared turn asks no
+# model again and starts no extraction, the reason stands only while the
+# round waits, at its boundary or beside a completed turn, a failed run and
+# the next run's binding clear it, and it names the run that declared it (a
+# history variable of the audit, no field of the machine). One round registers
+# a barrier operation, so a declaration made while that operation is out is
+# driven too, and the agent loop's own order (the declaration before the
+# round's registration) is witnessed to its completion. The audit's header
+# names the arms that write the reason and are not driven. It requires
+# twenty-one witnesses reached and refuses eighteen seeded defects (--mutants).
+# 8 steps reach every witness. It runs in shard audits-av.
+no_action_declaration_audit="${workspace_root}/specs/machines/meerkat_machine/no_action_declaration_audit.sh"
+if [[ ! -x "${no_action_declaration_audit}" ]]; then
+  echo "error: no-action declaration audit runner is missing from workspace runfiles: ${no_action_declaration_audit}" >&2
+  exit 1
+fi
+if run_part audits-av; then
+  echo "running bounded no-action declaration TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${no_action_declaration_audit}" "${NO_ACTION_DECLARATION_AUDIT_MAX_STEPS:-10}" --mutants
 fi
 
 # The empty-resume retirement verdict (a recovered registration whose resume
@@ -801,6 +885,42 @@ fi
 if run_part audits-aa; then
   echo "running bounded grant custody end TLC audit"
   TLC_WORKERS="${tlc_workers}" "${grant_custody_end_audit}" "${GRANT_CUSTODY_END_AUDIT_MAX_STEPS:-6}" --mutants
+fi
+
+# The AuthMachine stored-publication adoption (a shell that read the
+# credential's stored record asks ResolveStoredPublicationAdoption with the
+# record's publication time and restores the lease from the record only on
+# Take) needs two publication times to tell a later record from the lease's
+# own, which the auth ci sweep (one time) never has. A hand-written audit
+# over the same generated model explores every AuthMachine action over two
+# times, OAuth flow membership left out, under every generated invariant plus
+# two invariants: exactly one verdict is enabled, and it is Take exactly for
+# a lease that requires a new sign-in for a credential it holds that was
+# published strictly earlier; and no record published at or before the
+# lease's own time is taken. Three action properties complete "a record is
+# taken at most once" and bind the restore: a restore of a refused lease
+# makes the record's time the lease's own; a refusal keeps the lease's
+# publication; and a restore that gives a lease another publication than the
+# last one it carried (the credential it holds, or the one it withdrew)
+# advances the lease's generation, so a late refusal of the earlier
+# publication names a superseded one. It requires its two witnesses reached
+# (a refused lease restored from a later record by a restore arm; a lease
+# that took a later publication and was refused again) and with --mutants
+# refuses six seeded defects, each by one named property, so every property
+# fails on a defect of its own: the Take arm without its strict order, the
+# Keep arm that misses the record at the lease's own time, a restore that
+# keeps the lease's own time, a refusal that advances the generation, a
+# restore that keeps the generation, and a restore that advances it only
+# over a held credential. 4 steps reach every witness and every mutant.
+# It runs alone in shard audits-ac.
+stored_publication_adoption_audit="${workspace_root}/specs/machines/auth/stored_publication_adoption_audit.sh"
+if [[ ! -x "${stored_publication_adoption_audit}" ]]; then
+  echo "error: stored-publication adoption audit runner is missing from workspace runfiles: ${stored_publication_adoption_audit}" >&2
+  exit 1
+fi
+if run_part audits-ac; then
+  echo "running bounded AuthMachine stored-publication adoption TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${stored_publication_adoption_audit}" "${STORED_PUBLICATION_ADOPTION_AUDIT_MAX_STEPS:-4}" --mutants
 fi
 
 # The requester batch rule (inputs of different requesters never share a
@@ -1700,6 +1820,33 @@ if run_part audits-c; then
   TLC_WORKERS="${tlc_workers}" "${approval_grant_audit}" "${APPROVAL_GRANT_AUDIT_MAX_STEPS:-6}" --mutants
 fi
 
+# The latest-wins rule for peer messages (a later peer message supersedes
+# the earlier input its admission names only at its own acceptance, and only
+# when that input is still tracked, still waits in a lane, is not joined to a
+# live boundary and has the later message's batch key) is model-checked by a
+# hand-written audit over the generated MeerkatMachine model: an earlier peer
+# message beside a going run or in an idle session, a later input through
+# the three admission arms with every offer the driver could make, also
+# after it is tracked, its acceptance, SupersedeInput in both directions, a
+# run taking a message and giving it back, the live-boundary join and the
+# abandonment of a message, for two messages and for a chain of three, under
+# every generated invariant plus eight step properties and two state
+# invariants. It requires sixteen witnesses reached, three stated limits
+# among them (a replaced message stays ended when its replacer ends
+# undelivered, also along a chain of three; a run takes the later message of
+# a key first, for each pair of lanes), and refuses thirteen seeded defects
+# with three controls (--mutants). 14 steps reach every witness but the
+# chain's, which the runner makes at 15.
+peer_message_supersede_audit="${workspace_root}/specs/machines/meerkat_machine/peer_message_supersede_audit.sh"
+if [[ ! -x "${peer_message_supersede_audit}" ]]; then
+  echo "error: peer message supersede audit runner is missing from workspace runfiles: ${peer_message_supersede_audit}" >&2
+  exit 1
+fi
+if run_part audits-az; then
+  echo "running bounded peer message supersede TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${peer_message_supersede_audit}" "${PEER_MESSAGE_SUPERSEDE_AUDIT_MAX_STEPS:-14}" --mutants
+fi
+
 # Whether an owed attention turn may start, and what a start, its end, a
 # write and a reconciliation leave of the weighing record
 # (WorkAttentionLifecycleMachine), is model-checked by a hand-written audit
@@ -1835,7 +1982,16 @@ run_machine_verify() {
 # --mutants (0.9.11), from audits-r, which it joined as the lighter of
 # audits-b and audits-c: 114 s locally with 4 TLC workers, not yet measured
 # on a hosted runner, about 140-215 s at audits-r's 1.24-1.88x, so about
-# 655-900 s;
+# 655-900 s; 878 s on pull-request run 46604490683. The durable in-turn steer
+# audit then moved to audits-ba, audits-bb, audits-bc and audits-bd, with its
+# whole-space runs over every content kind: the two audits left took
+# 181-207 s locally with 8 TLC workers, about 175-270 s hosted by the figures
+# above (an estimate); with the retired drain starts the retained-run settle
+# audit runs twenty-six TLC runs at bound 11 where it ran twenty at bound 10:
+# 181-200 s alone locally with 8 TLC workers on a loaded host, against
+# 138-146 s before (two readings under load 294 and 200 at their end, not
+# counted), 43-54 s more; the two audits then take about 225-260 s locally,
+# about 220-340 s hosted at the same factors (an estimate, not a measurement);
 # audits-c = materialization-rollback keep with --mutants 267-309, live
 # worker start after close 25-29, approval entered-step with --mutants
 # 20-24: 656-663 s with the run-start hold audit (242-293), which moved to
@@ -1897,11 +2053,23 @@ run_machine_verify() {
 # from audits-h: 387 s and 499 s of those shards on pull-request runs
 # 44819129634 and 44838991962, so about 410-520 s, and about 605 s at the
 # pace of those shards' slowest runs (298 s locally with 4 TLC
-# workers);
+# workers), and the live close replay audit with --mutants (twenty small
+# runs, 223 s locally with 4 TLC workers on a loaded host, not yet measured
+# hosted). The four audits together: 449-517 s locally with 8 TLC workers
+# on a loaded host. An estimate, not a measurement: about 495-955 s at
+# 1.1-1.85x. The top of that range is above the 720 s a shard is sized
+# to; they are short runs, none near the 900 s per-run cap: the shard
+# stays one, and if its first hosted run passes 720 s the live close
+# replay audit moves to a shard of its own; that run replaces the
+# estimate;
 # audits-ab = the created identity runner's downgrade cycle run, from
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
+# audits-ac = the AuthMachine stored-publication adoption audit with
+# --mutants, alone (nine runs: 227 s locally with 4 TLC workers on a
+# loaded host, 200 s of it the whole-space run; not yet measured on a
+# hosted runner);
 # audits-at = member residency's seeded defects (--mutants --part mutants),
 # alone: seventy-two TLC runs, 400 s locally with 4 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:
@@ -1910,6 +2078,44 @@ run_machine_verify() {
 # the 720 s a shard is sized to and under the pull request budget: the shard
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
+# audits-av = the no-action declaration audit with --mutants, alone:
+# forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
+# It has not run on a hosted runner. An estimate, not a measurement: about
+# 350-580 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
+# audits-az = the peer message supersede audit with --mutants, alone:
+# thirty-nine TLC runs, 358-423 s locally with 8 TLC workers on a loaded
+# host. It has not run on a hosted runner. An estimate, not a measurement:
+# about 395-785 s at that 1.1-1.85x. The top of that range is above the
+# 720 s a shard is sized to; they are short runs, none near the 900 s
+# per-run cap: the shard stays one, and if its first hosted run passes
+# 720 s the seeded defects move to a shard of their own; that run replaces
+# the estimate;
+# audits-ba = the durable in-turn steer audit's safety run that admits the
+# late input as a Prompt, with that kind's join run (--part safety-a), alone:
+# 621198 distinct states (8.2 million generated), 99-130 s locally with 8 TLC
+# workers on a loaded host. It has not run on a hosted runner. An estimate,
+# not a measurement: about 190-345 s at 1.93-2.66x (audits-b took 878 s
+# hosted and 456 s locally with the Prompt-only safety run in it);
+# audits-bb = its run under a contributor bound of one for a Prompt, with
+# the two contributor bound goal runs (--part capacity-a), alone: 556452
+# distinct states (7.0 million generated), 91-116 s locally; about
+# 175-310 s at that factor, an estimate, not yet measured on a hosted
+# runner;
+# audits-bc = its safety run over the four other content kinds, with their
+# join runs (--part safety-b), alone: 621198 distinct states (10.3 million
+# generated), 160-225 s locally; about 310-600 s at that factor, an
+# estimate, not yet measured on a hosted runner;
+# audits-bd = its run under a contributor bound of one for the four other
+# content kinds (--part capacity-b), alone: 556452 distinct states (8.8
+# million generated), 105-143 s locally; about 205-380 s at that factor, an
+# estimate, not yet measured on a hosted runner. Each of the two pairs was
+# one run over the five kinds (the safety run 1114612 distinct states, the
+# bound-of-one run 985120; with the other runs of their parts 280-338 s and
+# 219-314 s locally, about 540-900 s and 420-835 s at that factor, past the
+# 720 s a shard is sized to, each one TLC run under the 900 s per-run cap),
+# cut by group of kinds: the two runs of a pair share the 127784 states
+# reached without the late admission, and 2 x 621198 - 127784 = 1114612,
+# 2 x 556452 - 127784 = 985120;
 # audits-ae, audits-af and audits-ag = the attention turn start audit's
 # three whole-space runs (--part space-a, space-b, space-c), one each and
 # alone: each explores 1274304 distinct states
@@ -2030,10 +2236,48 @@ run_machine_verify() {
 # to stay within about 720 s hosted. audits-n, one audit part, reaches
 # 745-776 s and gets shorter only when its part splits. A new audit
 # joins the lightest shard, or a new shard when it would take that shard
-# past about 720 s hosted. Shard of the two audits the
-# `all` lane runs concurrently with machine-verify below:
-durable_steer_shard="audits-b"
+# past about 720 s hosted. Shards of the two audits the
+# `all` lane runs concurrently with machine-verify below (the durable
+# in-turn steer audit runs as its four parts, a shard each). The readers of
+# this file take a `<name>_shard` assignment as the shard of the runner
+# `<name>_audit`, so the steer runner stands here under the name of each of
+# its four parts:
+durable_steer_safety_a_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
+durable_steer_safety_b_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
+durable_steer_capacity_a_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
+durable_steer_capacity_b_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
+durable_steer_safety_a_shard="audits-ba"
+durable_steer_capacity_a_shard="audits-bb"
+durable_steer_safety_b_shard="audits-bc"
+durable_steer_capacity_b_shard="audits-bd"
 live_context_outbox_shard="audits-d"
+# usage: durable_steer_part <part> <workers>; one part of the durable in-turn
+# steer audit (safety-a: the safety run that admits the late input as a
+# Prompt, and that kind's join run; safety-b: the safety run over the four
+# other content kinds, and their join runs; capacity-a: the run under a
+# contributor bound of one for a Prompt, and the two contributor bound goal
+# runs; capacity-b: the run under a contributor bound of one for the four
+# other content kinds).
+durable_steer_part() {
+  case "$1" in
+    safety-a)
+      TLC_WORKERS="$2" "${durable_steer_safety_a_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part safety-a
+      ;;
+    safety-b)
+      TLC_WORKERS="$2" "${durable_steer_safety_b_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part safety-b
+      ;;
+    capacity-a)
+      TLC_WORKERS="$2" "${durable_steer_capacity_a_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part capacity-a
+      ;;
+    capacity-b)
+      TLC_WORKERS="$2" "${durable_steer_capacity_b_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part capacity-b
+      ;;
+    *)
+      echo "error: unknown durable in-turn steer part '$1'" >&2
+      return 2
+      ;;
+  esac
+}
 
 # A single part runs on its own (Bazel gives each part its own executor):
 # machine-verify takes every worker, and an audit shard runs its scheduled
@@ -2043,9 +2287,25 @@ if [[ "${lane_part}" != "all" ]]; then
     TLC_WORKERS="${tlc_workers}" run_machine_verify
     exit $?
   fi
-  if [[ "${lane_part}" == "${durable_steer_shard}" ]]; then
-    echo "running bounded durable in-turn steer TLC audit"
-    TLC_WORKERS="${tlc_workers}" "${durable_steer_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}"
+  # Each of the steer audit's blocks names its shard in words too
+  # (`run_part <shard>`, as every other block of this script: the
+  # machine-authority lane's row looks for that text for every shard) and
+  # runs only where that is the shard its variable above assigns.
+  if run_part audits-ba && [[ "${lane_part}" == "${durable_steer_safety_a_shard}" ]]; then
+    echo "running bounded durable in-turn steer Prompt safety TLC audit"
+    durable_steer_part safety-a "${tlc_workers}"
+  fi
+  if run_part audits-bc && [[ "${lane_part}" == "${durable_steer_safety_b_shard}" ]]; then
+    echo "running bounded durable in-turn steer other-kinds safety TLC audit"
+    durable_steer_part safety-b "${tlc_workers}"
+  fi
+  if run_part audits-bb && [[ "${lane_part}" == "${durable_steer_capacity_a_shard}" ]]; then
+    echo "running bounded durable in-turn steer Prompt capacity TLC audit"
+    durable_steer_part capacity-a "${tlc_workers}"
+  fi
+  if run_part audits-bd && [[ "${lane_part}" == "${durable_steer_capacity_b_shard}" ]]; then
+    echo "running bounded durable in-turn steer other-kinds capacity TLC audit"
+    durable_steer_part capacity-b "${tlc_workers}"
   fi
   if [[ "${lane_part}" == "${live_context_outbox_shard}" ]]; then
     echo "running bounded live-context outbox TLC audit"
@@ -2070,8 +2330,14 @@ fi
 min_heap_mb_per_job=4096
 if (( tlc_workers < 4 * audit_workers )) \
   || (( total_heap_mb > 0 && total_heap_mb < 3 * min_heap_mb_per_job )); then
-  echo "running bounded durable in-turn steer TLC audit"
-  TLC_WORKERS="${tlc_workers}" "${durable_steer_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}"
+  echo "running bounded durable in-turn steer Prompt safety TLC audit"
+  durable_steer_part safety-a "${tlc_workers}"
+  echo "running bounded durable in-turn steer other-kinds safety TLC audit"
+  durable_steer_part safety-b "${tlc_workers}"
+  echo "running bounded durable in-turn steer Prompt capacity TLC audit"
+  durable_steer_part capacity-a "${tlc_workers}"
+  echo "running bounded durable in-turn steer other-kinds capacity TLC audit"
+  durable_steer_part capacity-b "${tlc_workers}"
   echo "running bounded live-context outbox TLC audit"
   TLC_WORKERS="${tlc_workers}" "${live_context_outbox_audit}" "${LIVE_CONTEXT_OUTBOX_AUDIT_MAX_STEPS:-20}"
   TLC_WORKERS="${tlc_workers}" run_machine_verify
@@ -2095,8 +2361,15 @@ fi
 lane_logs="$(mktemp -d "${TMPDIR:-/tmp}/machine-verify-lane.XXXXXX")"
 trap 'rm -rf "${lane_logs}"' EXIT
 echo "machine-verify lane: audits run concurrently (${audit_workers} workers each), machine-verify gets $(( tlc_workers - 2 * audit_workers )) workers"
-TLC_WORKERS="${audit_workers}" JAVA_TOOL_OPTIONS="${audit_java_tool_options}" \
-  "${durable_steer_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" >"${lane_logs}/steer.log" 2>&1 &
+# The steer audit's four parts run one after the other in one job; each
+# starts only when the one before it passed, and its log exists only then.
+(
+  export JAVA_TOOL_OPTIONS="${audit_java_tool_options}"
+  durable_steer_part safety-a "${audit_workers}" >"${lane_logs}/steer-safety-a.log" 2>&1 \
+    && durable_steer_part safety-b "${audit_workers}" >"${lane_logs}/steer-safety-b.log" 2>&1 \
+    && durable_steer_part capacity-a "${audit_workers}" >"${lane_logs}/steer-capacity-a.log" 2>&1 \
+    && durable_steer_part capacity-b "${audit_workers}" >"${lane_logs}/steer-capacity-b.log" 2>&1
+) &
 steer_pid=$!
 TLC_WORKERS="${audit_workers}" JAVA_TOOL_OPTIONS="${audit_java_tool_options}" \
   "${live_context_outbox_audit}" "${LIVE_CONTEXT_OUTBOX_AUDIT_MAX_STEPS:-20}" >"${lane_logs}/live.log" 2>&1 &
@@ -2114,8 +2387,20 @@ wait "${steer_pid}" || steer_status=$?
 live_status=0
 wait "${live_pid}" || live_status=$?
 
-echo "running bounded durable in-turn steer TLC audit"
-cat "${lane_logs}/steer.log"
+echo "running bounded durable in-turn steer Prompt safety TLC audit"
+cat "${lane_logs}/steer-safety-a.log"
+if [[ -e "${lane_logs}/steer-safety-b.log" ]]; then
+  echo "running bounded durable in-turn steer other-kinds safety TLC audit"
+  cat "${lane_logs}/steer-safety-b.log"
+fi
+if [[ -e "${lane_logs}/steer-capacity-a.log" ]]; then
+  echo "running bounded durable in-turn steer Prompt capacity TLC audit"
+  cat "${lane_logs}/steer-capacity-a.log"
+fi
+if [[ -e "${lane_logs}/steer-capacity-b.log" ]]; then
+  echo "running bounded durable in-turn steer other-kinds capacity TLC audit"
+  cat "${lane_logs}/steer-capacity-b.log"
+fi
 echo "running bounded live-context outbox TLC audit"
 cat "${lane_logs}/live.log"
 cat "${lane_logs}/machine-verify.log"

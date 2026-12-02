@@ -2213,6 +2213,15 @@ pub struct MobMemberPeerEndpoint {
     pub descriptor: TrustedPeerDescriptor,
     /// Who owns the endpoint.
     pub owner: MobMemberEndpointOwner,
+    /// The mob's wake contact: the mob's own identity, which is served
+    /// whether or not the member is built. A peer in another process that
+    /// holds this member's endpoint records the contact beside it
+    /// (`meerkat_comms::Router::set_peer_wake_contact`); a send of that peer
+    /// which finds nothing listening at the member's address then asks the
+    /// contact to make the member ready. The mob wakes the member only for a
+    /// peer one of the member's external peer edges names. `None` when the
+    /// mob's identity has no address another process can dial.
+    pub wake_contact: Option<TrustedPeerDescriptor>,
 }
 
 /// Identity-native owner reference for external-member observation and hooks.
@@ -6733,6 +6742,14 @@ pub struct MobHandle {
     /// actor asks: this handle asks it to compose the seat of a store-owned
     /// identity before it sends that identity's fresh spawn.
     pub(super) member_build_preparer: Option<Arc<dyn super::MemberBuildPreparer>>,
+    /// The mob actor's shared work guard (see `work_guard`), carried by
+    /// every handle of the mob: the handle's own tasks that carry an
+    /// obligation of the mob between two commands take a guard from it.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// The mob actor's marks for the idle scan (see `idle_marks`), carried
+    /// by every handle of the mob: a handle's own tasks that hand an item
+    /// to a member's inbox, or start a flow run's turn, record it there.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)
@@ -6870,7 +6887,9 @@ impl MobHandle {
     /// on its serialized admission path, the facts an idle close
     /// ([`Self::close_if_idle`]) is decided on: what is in flight, the
     /// foreground owner leases, and why admission is closed when it is.
-    /// Nothing is closed, no owner is taken and nothing is waited for: a
+    /// Nothing is closed and no owner is taken. One read may wait, under a
+    /// fixed bound: the scan asks a store about a member whose session the
+    /// runtime does not hold, for two seconds at most in one observation. A
     /// mob that reads idle may be busy, or closed, when the caller next
     /// acts, and a command the actor admits after the observation is
     /// admitted as before.
@@ -6890,8 +6909,12 @@ impl MobHandle {
     /// machine records as held or owed, and what the observation did not
     /// read, and [`MobIdleObservation::standing`](super::MobIdleObservation::standing)
     /// puts them together as one typed answer: busy, finished, closed,
-    /// stopped, or unknown with each piece of evidence it did not read.
-    /// That answer is never "idle" in this release: `is_idle()` keeps its
+    /// stopped, idle, or unknown with each piece of evidence it did not
+    /// read. It says idle only from an observation whose scan ran (a
+    /// running mob with admission open, no foreground lease, the counts
+    /// idle and the machine holding nothing) and found every member read,
+    /// nothing unfinished and nothing moved between its two passes; an
+    /// observation whose scan did not run says so. `is_idle()` keeps its
     /// meaning (what an idle close would have closed), which is true of a
     /// Stopped mob and of a Completed one, and does not know what was not
     /// read.
@@ -6902,6 +6925,8 @@ impl MobHandle {
     pub async fn observe_idle(
         &self,
     ) -> Result<super::admission_close::MobIdleObservation, MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_idle_observation_test_gate(&self.definition.id).await;
         self.send_actor_command(|reply_tx| MobCommand::ObserveIdle { reply_tx })
             .await?
     }
@@ -6994,6 +7019,47 @@ impl MobHandle {
             key,
             target_comms,
             peer,
+            reply_tx,
+        })
+        .await?
+    }
+
+    /// Record the wake contact of the external peer `external_peer_name` of
+    /// the member `local`, or clear it with `None`.
+    ///
+    /// The peer is a member of a mob in another process, and the contact is
+    /// what that mob gives beside the member's endpoint
+    /// ([`MobMemberPeerEndpoint::wake_contact`]). A send of `local` to that
+    /// peer that finds nothing listening at the peer's address then asks
+    /// the contact once to make the peer ready. The contact gets no trust
+    /// row: a message it signs gains no admission at `local`.
+    ///
+    /// This is a cache the host supplies, not a fact of the mob. The host
+    /// holds the link and the contact that came with it, and gives the
+    /// contact again whenever it may have been lost. The mob keeps it in
+    /// its process for an edge it holds (the member must be wired to that
+    /// peer), sets it on the member's comms runtime now when the member is
+    /// built and whenever the peer's trust row is installed again, and ends
+    /// it with the edge, once the edge has ended. The mob judges that by
+    /// the edges it holds, not by a call's answer: an unwire that fails and
+    /// leaves the edge leaves the contact with it, one that fails after
+    /// the edge was gone ends the contact, and a later edge of the same
+    /// member name and peer name takes no earlier contact. A mob that starts
+    /// again holds none: until the host gives it again, nothing is asked. A
+    /// set the member's runtime refuses leaves no record.
+    pub async fn record_external_peer_wake_contact(
+        &self,
+        local: &AgentIdentity,
+        external_peer_name: &str,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        let key = mob_dsl::ExternalPeerKey::new(
+            mob_dsl::AgentIdentity::from_domain(local),
+            mob_dsl::PeerName::from(external_peer_name),
+        );
+        self.send_actor_command(|reply_tx| MobCommand::RecordExternalPeerWakeContact {
+            key,
+            contact,
             reply_tx,
         })
         .await?
@@ -10329,6 +10395,39 @@ impl MobHandle {
             .await?)
     }
 
+    /// The site labels of this mob's open work guards, sorted. Test support
+    /// only: it lets a row say which guarded work an observation counted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn open_work_guard_labels_for_test(&self) -> Vec<&'static str> {
+        self.work_guards.open_labels()
+    }
+
+    /// The mark of this mob's guarded work, for a reader that takes it
+    /// twice and compares: the number of work guards the mob ever handed
+    /// out, when none of them is open now, and `None` while one is open.
+    /// Two equal marks say that no guard was open at either reading and
+    /// none was taken between them, so no guarded work of this mob was in
+    /// flight at any time from the first reading to the second. It is the
+    /// comparison the mob's own idle scan makes between its two passes,
+    /// where a moved total reads as evidence that moved. Nothing is
+    /// decided on it here.
+    #[doc(hidden)]
+    pub fn guarded_work_quiet_mark(&self) -> Option<u64> {
+        let reading = self.work_guards.reading();
+        (reading.open == 0).then_some(reading.total)
+    }
+
+    /// Take a work guard of this mob and settle it at once: guarded work
+    /// that began and ended and leaves nothing open. Test support only: it
+    /// lets a row of another crate move the mob's guarded work between two
+    /// readings. No product path calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_and_settle_work_guard_for_test(&self, label: &'static str) {
+        self.work_guards.take(label).settle();
+    }
+
     /// Mob ID.
     pub fn mob_id(&self) -> &MobId {
         &self.definition.id
@@ -11895,8 +11994,9 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_retire_member`, `mob_wire`, `mob_unwire`, `mob_list_members`,
-    /// `council` and `mob_destroy` (the members its report names).
+    /// `mob_member_inbox`, `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_list_members`, `council` and `mob_destroy` (the members its
+    /// report names).
     ///
     /// A hidden member is one the caller's tools answer exactly as a member
     /// the mob does not hold: a tool that names it answers member not
@@ -14085,10 +14185,12 @@ impl MobHandle {
             Some(MobMemberEndpointStatus::Local(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Local,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(MobMemberEndpointStatus::Host(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Host,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(
                 MobMemberEndpointStatus::LocalUnavailable { .. }
@@ -19633,6 +19735,36 @@ impl MobHandle {
         (entered_rx, release_tx)
     }
 
+    /// Hold the next [`Self::observe_idle`] of the mob `mob_id`, through any
+    /// handle in this process, before the mob's actor is asked. The first
+    /// receiver resolves when an observation reaches the gate; sending on
+    /// (or dropping) the returned sender lets it go on. Nothing else of the
+    /// mob is held: its actor serves every other command meanwhile. It lets
+    /// a row make one mob late for a read that asks several mobs. Exposed
+    /// only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_idle_observation_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's observation.
+        let replaced = IDLE_OBSERVATION_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Hold the next member turn admission of `identity` at `stage`. The
     /// first receiver resolves when an admission reaches the gate; sending on
     /// (or dropping) the returned sender lets it go on. Test builds only.
@@ -21531,7 +21663,11 @@ impl MobHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         let supervisor = self.clone();
         let child = fork.agent_identity.clone();
-        let supervisor_task = tokio::spawn(async move {
+        // Between the child's run and the command that ends a failed or
+        // overdue child only this task carries it: it holds a work guard
+        // from here to its end.
+        let work_guard = self.work_guards.take("detached_fork_child_supervisor");
+        let supervisor_task = tokio::spawn(work_guard.settled_after(async move {
             let wait = turn.wait_bounded(result_spec);
             let outcome = match max_run {
                 None => match wait.await {
@@ -21561,7 +21697,7 @@ impl MobHandle {
             // The forker may have stopped listening; the child's fate above
             // does not depend on it.
             let _ = outcome_tx.send(outcome);
-        });
+        }));
         // The supervisor now owns the run; the handle goes to the caller,
         // armed until the caller takes it.
         let run = ForkChildRun {
@@ -23078,6 +23214,73 @@ impl MobHandle {
         identity: &AgentIdentity,
     ) -> Result<(), MobError> {
         self.wake_member(identity, mob_dsl::MemberWakeCause::HostDelivery)
+            .await
+    }
+
+    /// The mob's wake contact (see [`MobMemberPeerEndpoint::wake_contact`]):
+    /// the descriptor of the mob's supervisor runtime, whose inbox is served
+    /// for as long as the mob runs, at the address another process dials.
+    /// `None` when that runtime has no socket address.
+    async fn peer_wake_contact(&self) -> Option<TrustedPeerDescriptor> {
+        self.supervisor_bridge.routable_descriptor().await
+    }
+
+    /// The mob's verdict on a peer wake ask: a sender in another process,
+    /// whose verified signing key has the id `signer`, asks the mob to make
+    /// the member whose endpoint has the id `recipient` ready for an
+    /// envelope.
+    ///
+    /// The member is found by its endpoint's peer id; MobMachine then
+    /// decides whether one of that member's external peer edges names the
+    /// signer (`ResolvePeerWakeAdmission`). Answers the member of an ask the
+    /// mob admits. An ask for a peer id no member holds, from a signer no
+    /// edge names, or to a mob that is not running answers `None`; nothing
+    /// is changed either way.
+    pub(crate) async fn resolve_peer_wake_admission(
+        &self,
+        recipient: &meerkat_core::comms::PeerId,
+        signer: &meerkat_core::comms::PeerId,
+    ) -> Option<AgentIdentity> {
+        let recipient = mob_dsl::PeerId(recipient.as_str());
+        let signer = mob_dsl::PeerId(signer.as_str());
+        let member = self
+            .machine_state_watch_rx
+            .borrow()
+            .member_peer_ids
+            .iter()
+            .find_map(|(identity, peer_id)| (*peer_id == recipient).then(|| identity.clone()))?;
+        let effects = self
+            .apply_machine_input_effects(mob_dsl::MobMachineInput::ResolvePeerWakeAdmission {
+                agent_identity: member.clone(),
+                signer_peer_id: signer.clone(),
+            })
+            .await
+            .ok()?;
+        effects
+            .into_iter()
+            .any(|effect| {
+                matches!(
+                    effect,
+                    mob_dsl::MobMachineEffect::PeerWakeAdmissionResolved {
+                        agent_identity,
+                        signer_peer_id,
+                        linked: true,
+                    } if agent_identity == member && signer_peer_id == signer
+                )
+            })
+            .then(|| AgentIdentity::from(member.0.as_str()))
+    }
+
+    /// Wake `identity` for a peer wake ask the mob admitted
+    /// ([`Self::resolve_peer_wake_admission`]): `WakeMember` with cause
+    /// PeerDelivery, as a peer send in this process applies it. Its own
+    /// verdict stands: a member that is live already stays as it is, and a
+    /// wake in flight is joined.
+    pub(crate) async fn wake_member_for_peer_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(), MobError> {
+        self.wake_member(identity, mob_dsl::MemberWakeCause::PeerDelivery)
             .await
     }
 
@@ -26304,6 +26507,25 @@ type MemberStatusReadTestGate = (
 static MEMBER_STATUS_READ_TEST_GATE: std::sync::Mutex<
     std::collections::BTreeMap<AgentIdentity, MemberStatusReadTestGate>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Armed gates of [`MobHandle::arm_idle_observation_test_gate`], one per
+/// mob.
+#[cfg(any(test, feature = "test-support"))]
+static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_idle_observation_test_gate(mob_id: &MobId) {
+    let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
 
 /// Where a test holds one member turn admission (see
 /// [`MobHandle::arm_member_turn_admission_test_gate`]).

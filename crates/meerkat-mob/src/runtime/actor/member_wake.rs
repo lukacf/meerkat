@@ -1453,7 +1453,7 @@ impl MobActor {
                 let _ = reply_tx.send(Err(failure));
             }
             MemberWakeAdmission::Pending(answer) => {
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("wake_member_reply", async move {
                     let answer = answer.await.unwrap_or(Err(MemberWakeFailure::Refused(
                         crate::MemberWakeRefusal::MobUnavailable,
                     )));
@@ -1551,7 +1551,7 @@ impl MobActor {
         let bound = self.member_residency.wake_timeout;
         let command_tx = self.command_tx.clone();
         let agent_identity = identity.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_service("member_wake_bound_timer", async move {
             tokio::time::sleep(bound).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(MobCommand::MemberWakeTimedOut {
@@ -1747,7 +1747,7 @@ impl MobActor {
         retry.armed = true;
         let command_tx = self.command_tx.clone();
         let agent_identity = identity.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("owed_member_wake_retry", async move {
             tokio::time::sleep(delay).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(
@@ -1797,7 +1797,7 @@ impl MobActor {
         retry.armed = true;
         let command_tx = self.command_tx.clone();
         let agent_identity = identity.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_build_preparation_retry", async move {
             tokio::time::sleep(delay).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(
@@ -2049,7 +2049,7 @@ impl MobActor {
         retry.retries = retry.retries.saturating_add(1);
         retry.armed = true;
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("owed_edge_repair_retry", async move {
             tokio::time::sleep(delay).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(MobCommand::RepairOwedEdge {
@@ -2262,7 +2262,7 @@ impl MobActor {
                 let _ = reply_tx.send(Err(failure.into_mob_error(&identity)));
             }
             MemberWakeAdmission::Pending(answer) => {
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("revive_missing_member_reply", async move {
                     let result = MemberWakeAdmission::Pending(answer)
                         .settled_for_host(&identity)
                         .await
@@ -2365,7 +2365,7 @@ impl MobActor {
                     }
                     MemberReleaseTarget::KeepMaterialized { .. } => None,
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("release_member", async move {
                     let result = match target {
                         MemberReleaseTarget::Close { adapter, .. } => {
                             release_member_registration(adapter, registration, &identity).await

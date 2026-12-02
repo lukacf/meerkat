@@ -34,6 +34,11 @@ struct AnsweringRuntime {
     queue: Arc<TestPeerIngressQueue>,
     peer_handle: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
     answers: std::sync::Mutex<Vec<(InteractionId, PeerId, PeerInputEndOutcome)>>,
+    /// Answers claimed and handed to the transport.
+    claimed: std::sync::atomic::AtomicUsize,
+    /// A transport the row answers when it chooses: a claimed answer's send
+    /// waits for one permit. `None` answers at once.
+    transport: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl AnsweringRuntime {
@@ -41,16 +46,40 @@ impl AnsweringRuntime {
         candidates: impl IntoIterator<Item = PeerInputCandidate>,
         peer_handle: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
     ) -> Arc<Self> {
+        Self::over(candidates, peer_handle, None)
+    }
+
+    /// The same runtime with its transport parked until the row adds a
+    /// permit to `transport`.
+    fn with_a_parked_transport(
+        candidates: impl IntoIterator<Item = PeerInputCandidate>,
+        peer_handle: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
+        transport: Arc<tokio::sync::Semaphore>,
+    ) -> Arc<Self> {
+        Self::over(candidates, peer_handle, Some(transport))
+    }
+
+    fn over(
+        candidates: impl IntoIterator<Item = PeerInputCandidate>,
+        peer_handle: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
+        transport: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             notify: Arc::new(tokio::sync::Notify::new()),
             queue: TestPeerIngressQueue::new(candidates),
             peer_handle,
             answers: std::sync::Mutex::new(Vec::new()),
+            claimed: std::sync::atomic::AtomicUsize::new(0),
+            transport,
         })
     }
 
     fn answers(&self) -> Vec<(InteractionId, PeerId, PeerInputEndOutcome)> {
         self.answers.lock().expect("answers mutex").clone()
+    }
+
+    fn claimed(&self) -> usize {
+        self.claimed.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -89,6 +118,14 @@ impl CommsRuntime for AnsweringRuntime {
         self.peer_handle
             .end_answer_claimed(corr_id, owed.addressee)
             .map_err(|error| SendError::Validation(error.to_string()))?;
+        self.claimed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The frame is with the transport from here.
+        if let Some(transport) = &self.transport
+            && let Ok(answered) = transport.acquire().await
+        {
+            answered.forget();
+        }
         self.answers.lock().expect("answers mutex").push((
             in_reply_to,
             owed.addressee,
@@ -979,7 +1016,9 @@ async fn a_bridge_with_no_completion_to_wait_for_ends_the_sender_record_of_its_d
         id,
         Some(subscriber),
         None,
+        None,
         Some(PeerInputEnd {
+            session_id: session_id.clone(),
             settles_message_from: Some(sender),
         }),
     );
@@ -999,5 +1038,77 @@ async fn a_bridge_with_no_completion_to_wait_for_ends_the_sender_record_of_its_d
     );
 }
 
+/// THE OBSERVER'S SEND IS COUNTED FOR THE SESSION. A plain peer message is
+/// accepted and stays queued; a reset ends it while the session lives on,
+/// so no pass of an end sends its answer: the observer of the input's own
+/// end claims it and hands it to the transport, which the row parks.
+///
+/// - While that send is with the transport, a caller that waits for the
+///   session's sends in flight still waits.
+/// - Once the transport answers, the wait ends and the answer was sent,
+///   once.
+#[tokio::test]
+async fn an_answer_the_observer_of_an_inputs_end_is_sending_is_counted_for_the_session() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    let handle = peer_handle(&adapter, &session_id).await;
+    let message = actionable_message_candidate(1);
+    let message_id = message.interaction.id;
+    let sender = message.from_peer_id().expect("the message's sender");
+    let transport = Arc::new(tokio::sync::Semaphore::new(0));
+    let runtime = AnsweringRuntime::with_a_parked_transport(
+        [message],
+        handle.clone(),
+        Arc::clone(&transport),
+    );
+    let drain = spawn_authorized_test_comms_drain(
+        adapter.clone(),
+        session_id.clone(),
+        runtime.clone(),
+        Duration::from_mins(1),
+    )
+    .await;
+    until("the drain admitted the message", async || {
+        admitted_inputs(&adapter, &session_id).await == 1
+    })
+    .await;
+
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    crate::traits::RuntimeControlPlane::reset(adapter.as_ref(), &runtime_id)
+        .await
+        .expect("reset");
+    until("the observer claimed the answer", async || {
+        runtime.claimed() == 1
+    })
+    .await;
+
+    let still_waiting = tokio::time::timeout(
+        Duration::from_millis(300),
+        adapter.wait_owed_peer_end_answer_sends(&session_id),
+    )
+    .await
+    .is_err();
+    transport.add_permits(1);
+    let settled = tokio::time::timeout(BOUND, adapter.wait_owed_peer_end_answer_sends(&session_id))
+        .await
+        .is_ok();
+    until("the transport answered the send", async || {
+        runtime.answers().len() == 1
+    })
+    .await;
+    assert_eq!(
+        (still_waiting, settled, runtime.answers()),
+        (true, true, vec![(message_id, sender, EndedWithoutRun)]),
+        "(a waiter for the session's sends in flight still waits while the observer's send is \
+         with the transport, the wait ended once the transport answered, answers sent)"
+    );
+    drain.abort();
+}
+
 /// A loop that stops by itself, and the path of its watcher.
+mod latest_brief;
 mod loop_stops_by_itself;

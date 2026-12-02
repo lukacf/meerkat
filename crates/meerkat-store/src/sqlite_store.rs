@@ -12000,6 +12000,53 @@ mod tests {
         );
     }
 
+    /// A read of the store that a task was awaiting when it was aborted is
+    /// counted by the task's store work owner until its blocking work has
+    /// returned: the store's two transaction runners hand their work over
+    /// through the claim-holding runner, which counts it. The listing is
+    /// held on its blocking thread at the head read's interleaving point.
+    #[tokio::test]
+    async fn a_read_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+        use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+        const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let store = SqliteSessionStore::open(&path).unwrap();
+        let _ = committed_head_with_a_metadata_change(&store).await;
+        let (entered, has_entered) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        head_read_interleaving::arm(&path, move || {
+            let _ = entered.send(());
+            let _ = released.recv_timeout(HANG_GUARD);
+        });
+        let owner = StoreWorkOwner::new();
+        let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+            store.list(SessionFilter::default()).await.map(|_| ())
+        }));
+        tokio::task::spawn_blocking(move || has_entered.recv_timeout(HANG_GUARD))
+            .await
+            .expect("the wait for the read's start returns")
+            .expect("the listing reached its head read");
+        assert_eq!(owner.in_flight(), 1, "counted while it runs");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            (
+                owner.in_flight(),
+                tokio::time::timeout(std::time::Duration::from_millis(50), owner.settled())
+                    .await
+                    .is_ok()
+            ),
+            (1, false),
+            "still counted after its task was aborted"
+        );
+        release.send(()).expect("the read is still there");
+        tokio::time::timeout(HANG_GUARD, owner.settled())
+            .await
+            .expect("the read returns once it is released");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
     /// The same for `load_meta`.
     #[tokio::test]
     async fn load_meta_reads_one_snapshot_across_a_concurrent_commit() {

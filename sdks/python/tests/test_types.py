@@ -618,6 +618,7 @@ def test_multi_host_contracts_and_member_live_types_are_public_and_closed():
         MobHostsResult,
         MobMemberHistoryParams,
         MobMemberHistoryResult,
+        MobMemberJobParams,
         MobMemberLiveChannelParams,
         MobMemberLiveControlParams,
         MobMemberLiveOpenParams,
@@ -673,6 +674,7 @@ def test_multi_host_contracts_and_member_live_types_are_public_and_closed():
         "MobHostsResult": MobHostsResult,
         "MobMemberHistoryParams": MobMemberHistoryParams,
         "MobMemberHistoryResult": MobMemberHistoryResult,
+        "MobMemberJobParams": MobMemberJobParams,
         "MobMemberLiveChannelParams": MobMemberLiveChannelParams,
         "MobMemberLiveControlParams": MobMemberLiveControlParams,
         "MobMemberLiveOpenParams": MobMemberLiveOpenParams,
@@ -5075,6 +5077,105 @@ async def test_client_workgraph_wrappers_use_expected_rpc_methods():
             "session_id": "019e63c2-0000-7000-8000-000000000030",
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_client_workgraph_waits_wrapper_reads_the_typed_page():
+    client = MeerkatClient()
+    calls = []
+    timestamp = "2026-12-01T12:00:00Z"
+    waiter = {
+        "kind": "session",
+        "session_id": "019e63c2-0000-7000-8000-000000000030",
+    }
+    row = {
+        "wait_id": "wait-1",
+        "item_id": "prep-dentist-ride",
+        "until": "closed",
+        "deadline_at": timestamp,
+        "created_at": timestamp,
+        "state": "timed_out",
+        "ended_at": timestamp,
+        "waiter_wake": "owed",
+        "owner_wake": "not_owed",
+    }
+    answers = [
+        {"waits": [row], "truncated": False},
+        {"waits": [], "truncated": False},
+        {"waits": [{"wait_id": "only-an-id"}], "truncated": False},
+    ]
+
+    async def fake_request(method, params):
+        calls.append((method, params))
+        return answers[len(calls) - 1]
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    owed = await client.list_workgraph_waits({"waiter": waiter, "owed_only": True})
+    everything = await client.list_workgraph_waits()
+
+    assert owed.waits[0].wait_id == "wait-1"
+    assert owed.waits[0].item_id == "prep-dentist-ride"
+    assert owed.waits[0].until == "closed"
+    assert owed.waits[0].state == "timed_out"
+    assert owed.waits[0].ended_at == timestamp
+    assert owed.waits[0].waiter_wake == "owed"
+    assert owed.waits[0].owner_wake == "not_owed"
+    assert owed.truncated is False
+    assert everything.waits == []
+    assert calls == [
+        ("workgraph/waits", {"waiter": waiter, "owed_only": True}),
+        ("workgraph/waits", {}),
+    ]
+
+    # The generated parser refuses a row that lacks the wait's own facts.
+    with pytest.raises(MeerkatError) as excinfo:
+        await client.list_workgraph_waits()
+    assert excinfo.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_client_workgraph_waits_keeps_a_status_word_it_does_not_know():
+    # The three words of a wait row are status words of a read; the server's
+    # vocabularies may grow. A word this SDK does not know is kept as it is
+    # and the rest of the list is answered. A value that is no word at all
+    # is still refused.
+    client = MeerkatClient()
+    timestamp = "2026-12-01T12:00:00Z"
+    row = {
+        "wait_id": "wait-1",
+        "item_id": "prep-dentist-ride",
+        "until": "claimed",
+        "deadline_at": timestamp,
+        "created_at": timestamp,
+        "state": "held_by_host",
+        "waiter_wake": "parked",
+        "owner_wake": "not_owed",
+    }
+    known = dict(row, wait_id="wait-2", until="closed", state="waiting", waiter_wake="not_owed")
+    answers = [
+        {"waits": [row, known], "truncated": False},
+        {"waits": [dict(row, state=7)], "truncated": False},
+    ]
+    calls = []
+
+    async def fake_request(method, params):
+        calls.append(method)
+        return answers[len(calls) - 1]
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    page = await client.list_workgraph_waits()
+    assert page.waits[0].until == "claimed"
+    assert page.waits[0].state == "held_by_host"
+    assert page.waits[0].waiter_wake == "parked"
+    assert page.waits[0].owner_wake == "not_owed"
+    assert page.waits[1].wait_id == "wait-2"
+    assert page.waits[1].state == "waiting"
+
+    with pytest.raises(MeerkatError) as excinfo:
+        await client.list_workgraph_waits()
+    assert excinfo.value.code == "INVALID_RESPONSE"
 
 
 @pytest.mark.asyncio

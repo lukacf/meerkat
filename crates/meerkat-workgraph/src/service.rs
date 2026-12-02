@@ -7,6 +7,10 @@ use meerkat_core::SessionId;
 use meerkat_core::service::WorkGraphNamespaceGrant;
 use serde_json::json;
 
+use crate::attention_start_pass::{AttentionStartPass, AttentionStartPassSource};
+use crate::attention_weighing_view::{
+    AttentionIncompleteEndsView, AttentionWeighingReading, GoalAttentionStatus,
+};
 use crate::feed::{
     WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage, event_passes_feed,
 };
@@ -17,7 +21,7 @@ use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
     WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
 };
-use crate::targets::WorkItemTargets;
+use crate::targets::{WorkItemTargets, WorkItemView};
 use crate::types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionListRequest, AttentionListResult, AttentionPauseRequest,
@@ -164,6 +168,19 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
+    /// The host's start-time passes, when the host reports them
+    /// (`crate::attention_start_pass`). Asked by the goal status read only.
+    attention_start_pass_source: Option<Arc<dyn AttentionStartPassSource>>,
+    /// The host's opt-in to the attention weighing ledger beside the durable
+    /// store the host opened, as the host put them here
+    /// (`crate::attention_ledger_opt_in`). Carried, never judged here.
+    pub(crate) attention_ledger_host: crate::AttentionLedgerHost,
+    /// The session one call was dispatched in, as the host's dispatch names
+    /// it. Set only by [`Self::for_session_caller`], on the copy it makes
+    /// for that one call; no request carries it, and a copy made by
+    /// [`Self::for_caller`] holds none. Read in one place: where the mark
+    /// of an item write is built ([`Self::item_write_mark`]).
+    call_session: Option<SessionId>,
 }
 
 /// Resolves a `Session` attention target to the mob member that owns the
@@ -222,6 +239,9 @@ impl WorkGraphService {
                 namespace: default_namespace.as_str().to_string(),
             },
             attention_realm_resolver: None,
+            attention_start_pass_source: None,
+            attention_ledger_host: crate::AttentionLedgerHost::default(),
+            call_session: None,
         }
     }
 
@@ -242,6 +262,25 @@ impl WorkGraphService {
         self.attention_realm_resolver.clone()
     }
 
+    /// Install the host's source of start-time passes, so the goal status
+    /// read can say where the host's newest pass stands for a binding and
+    /// what it decided. Without one the read answers `unanswered` for the
+    /// pass. A rescoped copy of this service (see
+    /// `meerkat_mob::mob_scoped_workgraph_service`) should carry the source
+    /// along with [`Self::attention_start_pass_source`].
+    #[must_use]
+    pub fn with_attention_start_pass_source(
+        mut self,
+        source: Arc<dyn AttentionStartPassSource>,
+    ) -> Self {
+        self.attention_start_pass_source = Some(source);
+        self
+    }
+
+    pub fn attention_start_pass_source(&self) -> Option<Arc<dyn AttentionStartPassSource>> {
+        self.attention_start_pass_source.clone()
+    }
+
     /// A copy of this service bound to `caller`, the host's key of the
     /// session or person a call is made for. The copy writes through the
     /// store's view for `caller`
@@ -260,6 +299,8 @@ impl WorkGraphService {
         if let Some(attributed) = self.store.attributed() {
             bound.store = attributed.for_actor(caller);
         }
+        // The session of a call belongs to the copy made for that call.
+        bound.call_session = None;
         Ok(bound)
     }
 
@@ -277,6 +318,10 @@ impl WorkGraphService {
     /// installed resolver ([`Self::with_attention_realm_resolver`]) knows
     /// one, and the session itself otherwise. A resolver that cannot answer
     /// refuses the call.
+    ///
+    /// The copy also holds the session itself as the session of the call:
+    /// an item write through it is the caller's own for a binding that
+    /// names that session.
     pub async fn for_session_caller(&self, session_id: &SessionId) -> Result<Self, WorkGraphError> {
         let member = match self.attention_realm_resolver.as_ref() {
             Some(resolver) => resolver.member_owner_key_for_session(session_id).await?,
@@ -286,7 +331,9 @@ impl WorkGraphService {
             Some(member) => member,
             None => WorkOwnerKey::session(session_id.to_string())?,
         };
-        self.for_caller(caller).await
+        let mut bound = self.for_caller(caller).await?;
+        bound.call_session = Some(session_id.clone());
+        Ok(bound)
     }
 
     /// The actor a feed read leaves out: the bound caller when the filter
@@ -323,6 +370,9 @@ impl WorkGraphService {
             default_namespace,
             namespace_grant,
             attention_realm_resolver: None,
+            attention_start_pass_source: None,
+            attention_ledger_host: crate::AttentionLedgerHost::default(),
+            call_session: None,
         })
     }
 
@@ -617,13 +667,30 @@ impl WorkGraphService {
             json!({ "attention": attention }),
         );
         let (item, attention) = if recreated {
+            // A re-creation is unresolved whoever makes it: no creator is
+            // stated for it.
             self.store
                 .insert_goal_recreated(item, item_event, attention, attention_event)
                 .await?
         } else {
-            self.store
-                .insert_goal(item, item_event, attention, attention_event)
-                .await?
+            match self.binding_creator(&attention.target).await {
+                Some(creator) => {
+                    self.store
+                        .insert_goal_created_by(
+                            item,
+                            item_event,
+                            attention,
+                            attention_event,
+                            creator,
+                        )
+                        .await?
+                }
+                None => {
+                    self.store
+                        .insert_goal(item, item_event, attention, attention_event)
+                        .await?
+                }
+            }
         };
         Ok(GoalCreateResult { item, attention })
     }
@@ -670,10 +737,27 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let attention = self
-            .store
-            .insert_attention_for_existing_item(attention, request.expected_item_revision, event)
-            .await?;
+        let attention = match self.binding_creator(&attention.target).await {
+            Some(creator) => {
+                self.store
+                    .insert_attention_for_existing_item_created_by(
+                        attention,
+                        request.expected_item_revision,
+                        event,
+                        creator,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .insert_attention_for_existing_item(
+                        attention,
+                        request.expected_item_revision,
+                        event,
+                    )
+                    .await?
+            }
+        };
         Ok(GoalCreateResult { item, attention })
     }
 
@@ -713,6 +797,80 @@ impl WorkGraphService {
         Ok((GoalStatusResult { item, attention }, targets))
     }
 
+    /// The goal status with what the attention weighing ledger holds for
+    /// the binding: the goal's item with its targets, its binding, the
+    /// lifecycle machine's answer to the host's switch, the ledger's record,
+    /// whether the host's witness carries the ledger, and where the host's
+    /// newest start-time pass stands. [`Self::goal_status`] answers the item
+    /// and the binding alone, as it always did.
+    ///
+    /// The four attention members are always answered, each as a typed
+    /// answer of its own where there is nothing to show. The read has the
+    /// goal status read's authorization and no other, and writes nothing.
+    pub async fn goal_attention_status(
+        &self,
+        request: GoalStatusRequest,
+    ) -> Result<GoalAttentionStatus, WorkGraphError> {
+        let (GoalStatusResult { item, attention }, targets) = self
+            .read_goal_status(request, ItemTargetsRead::WithItems)
+            .await?;
+        // The ledger is read only after the binding and its item were: a
+        // caller the item read refuses is told nothing of the ledger. The
+        // read writes nothing, and it never fails this read: a ledger that
+        // cannot be read is an answer inside it. The host's opt-in is handed
+        // to the read as it is handed to every decision.
+        let reading = match self
+            .store
+            .read_attention_weighing(
+                &attention.work_ref.realm_id,
+                &attention.work_ref.namespace,
+                &attention.binding_id,
+                self.attention_turn_starts_enabled(),
+            )
+            .await
+        {
+            Ok(reading) => reading,
+            Err(error) => {
+                tracing::warn!(
+                    binding_id = %attention.binding_id,
+                    %error,
+                    "the attention weighing read failed; the goal status answers without it"
+                );
+                AttentionWeighingReading::unanswered()
+            }
+        };
+        // The host's newest start-time pass, for this binding. A host that
+        // reports no passes is answered as such: never as a pass that did
+        // not run, and never as a decision.
+        let attention_start_pass = match self.attention_start_pass_source.as_ref() {
+            Some(source) => {
+                source
+                    .start_pass(
+                        &attention.work_ref.realm_id,
+                        &attention.work_ref.namespace,
+                        &attention.binding_id,
+                    )
+                    .await
+            }
+            None => AttentionStartPass::Unanswered,
+        };
+        Ok(GoalAttentionStatus::new(
+            WorkItemView::new(item, targets),
+            attention,
+            reading,
+            attention_start_pass,
+        ))
+    }
+
+    /// The host's switch for starting attention turns, as the raw value the
+    /// machine takes: `true` when the host opted in. It is the opt-in the
+    /// host put on this service ([`Self::attention_ledger_opt_in`]), read
+    /// from the host's configuration; a service whose host put nothing
+    /// there is opted out, which is also the configuration's default.
+    fn attention_turn_starts_enabled(&self) -> bool {
+        self.attention_ledger_opt_in().is_opted_in()
+    }
+
     pub async fn attention_binding(
         &self,
         request: AttentionBindingRequest,
@@ -730,6 +888,27 @@ impl WorkGraphService {
                 )
             })?;
         Ok(AttentionBindingResult { attention })
+    }
+
+    /// The records of this service's realm and namespace that still carry
+    /// the marker of an incomplete end nobody acknowledged: a start whose
+    /// run ended without completing after a model request was staged, with
+    /// effects unknown, whatever the record says now. An operator finds
+    /// them here without knowing their bindings; the goal status read of a
+    /// listed binding says the rest. It has the namespace grant's
+    /// authorization, as every list read of this service has, and writes
+    /// nothing. Unlike the goal status read it does not hide a failed
+    /// read: an operator's list that cannot be read is an error, never an
+    /// empty list.
+    pub async fn attention_incomplete_ends(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        self.store
+            .read_attention_incomplete_ends(&realm_id, &namespace)
+            .await
     }
 
     pub async fn list_attention(
@@ -1004,16 +1183,31 @@ impl WorkGraphService {
             now,
             replacement_payload,
         );
-        let (previous, attention) = self
-            .store
-            .reassign_attention_cas(
-                previous,
-                expected_previous_revision,
-                previous_event,
-                replacement,
-                replacement_event,
-            )
-            .await?;
+        let (previous, attention) = match self.binding_creator(&replacement.target).await {
+            Some(creator) => {
+                self.store
+                    .reassign_attention_cas_created_by(
+                        previous,
+                        expected_previous_revision,
+                        previous_event,
+                        replacement,
+                        replacement_event,
+                        creator,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .reassign_attention_cas(
+                        previous,
+                        expected_previous_revision,
+                        previous_event,
+                        replacement,
+                        replacement_event,
+                    )
+                    .await?
+            }
+        };
         Ok(AttentionReassignResult {
             previous,
             attention,
@@ -1615,17 +1809,41 @@ impl WorkGraphService {
     }
 
     pub async fn claim(&self, request: ClaimWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
+        self.claim_write(request).await.map(|(item, _)| item)
+    }
+
+    /// [`Self::claim`] with what the call did to the item it answers. A
+    /// claim of a parent whose failed or cancelled child its policy
+    /// propagates claims nothing: the parent is closed by that child, and
+    /// the closed item is the call's answer.
+    pub(crate) async fn claim_write(
+        &self,
+        request: ClaimWorkItemRequest,
+    ) -> Result<(WorkItem, ClaimWrite), WorkGraphError> {
         let now = self.store.get_store_time_utc().await?;
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let item_id = request.id.clone();
         let expected_revision = request.expected_revision;
-        if let Some(claimed) = self
-            .store
-            .claim_item_atomically(&realm_id, &namespace, request, now)
-            .await?
+        let claimed = match self
+            .item_write_mark(&realm_id, &namespace, &item_id, now)
+            .await
         {
-            return Ok(claimed);
+            Some(written_by) => {
+                self.store
+                    .claim_item_atomically_written_by(
+                        &realm_id, &namespace, request, now, written_by,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .claim_item_atomically(&realm_id, &namespace, request, now)
+                    .await?
+            }
+        };
+        if let Some(claimed) = claimed {
+            return Ok((claimed, ClaimWrite::Claimed));
         }
         let terminal = self
             .propagate_parent_join(&realm_id, &namespace, &item_id, expected_revision, now)
@@ -1635,7 +1853,121 @@ impl WorkGraphService {
                     "work item {item_id} child-join propagation was no longer applicable"
                 ))
             })?;
-        Ok(terminal)
+        Ok((terminal, ClaimWrite::ClosedByChildJoin))
+    }
+
+    /// The edges that start or end at `item_id`, in the store's order. One
+    /// read of the store's edges by the item's id: no item is read.
+    pub(crate) async fn item_edges(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(Some(realm_id.to_string()), Some(namespace.clone()))?;
+        self.store
+            .list_edges_touching(&realm_id, &namespace, std::slice::from_ref(item_id))
+            .await
+    }
+
+    /// The item at the other end of each of `edges`, which are edges of
+    /// `item_id`, with whether that item is ready now as [`Self::ready`]
+    /// judges it.
+    ///
+    /// Every item is read by its id, through [`Self::get`]; an edge whose
+    /// other item that read does not answer is left out. Readiness needs,
+    /// of each linked item, its own children and blockers: their edges are
+    /// one more read of the store's edges by the linked ids, and those
+    /// items are read by id too. Nothing here reads a list of a namespace's
+    /// items or its history; the edges are found as the store's
+    /// `list_edges_touching` finds them.
+    pub(crate) async fn linked_items(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        edges: Vec<WorkEdge>,
+    ) -> Result<Vec<ItemLink>, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(Some(realm_id.to_string()), Some(namespace.clone()))?;
+        let other_end = |edge: &WorkEdge| {
+            if edge.from_id == *item_id {
+                edge.to_id.clone()
+            } else {
+                edge.from_id.clone()
+            }
+        };
+        let mut linked = BTreeMap::<WorkItemId, WorkItem>::new();
+        for edge in &edges {
+            let other_id = other_end(edge);
+            if linked.contains_key(&other_id) {
+                continue;
+            }
+            match self
+                .get(
+                    Some(realm_id.clone()),
+                    Some(namespace.clone()),
+                    other_id.clone(),
+                )
+                .await
+            {
+                Ok(other) => {
+                    linked.insert(other_id, other);
+                }
+                Err(WorkGraphError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if linked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let observed_at = self.store.get_store_time_utc().await?;
+        let linked_ids = linked.keys().cloned().collect::<Vec<_>>();
+        // The edges that decide a linked item's readiness: its children's
+        // parent edges and its blockers' blocks edges, both ending at it.
+        let deciding = self
+            .store
+            .list_edges_touching(&realm_id, &namespace, &linked_ids)
+            .await?
+            .into_iter()
+            .filter(|edge| {
+                matches!(edge.kind, WorkEdgeKind::Parent | WorkEdgeKind::Blocks)
+                    && linked.contains_key(&edge.to_id)
+            })
+            .collect::<Vec<_>>();
+        let mut near = BTreeMap::<WorkItemId, WorkItem>::new();
+        for edge in &deciding {
+            if linked.contains_key(&edge.from_id) || near.contains_key(&edge.from_id) {
+                continue;
+            }
+            if let Some(item) = self
+                .store
+                .get_item(&realm_id, &namespace, &edge.from_id)
+                .await?
+            {
+                near.insert(edge.from_id.clone(), item);
+            }
+        }
+        let observed = linked
+            .values()
+            .chain(near.values())
+            .cloned()
+            .collect::<Vec<_>>();
+        let graph = NamespaceGraphIndex::new(&observed, &deciding);
+        let mut links = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let Some(other) = linked.get(&other_end(&edge)) else {
+                continue;
+            };
+            let ready = graph.is_ready(other, observed_at)?;
+            links.push(ItemLink {
+                edge,
+                other: other.clone(),
+                ready,
+            });
+        }
+        Ok(links)
     }
 
     pub async fn release(
@@ -1652,8 +1984,7 @@ impl WorkGraphService {
             .await?;
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::release_item(item, request, now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -1708,8 +2039,7 @@ impl WorkGraphService {
             }),
             ..event
         };
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -1728,7 +2058,13 @@ impl WorkGraphService {
             .ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, request.id.clone()))?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
-        self.store.update_item_cas(item, expected, event).await
+        match self.clock_of_a_named_write().await? {
+            Some(marked_at) => {
+                self.update_item_as_written(item, expected, event, marked_at)
+                    .await
+            }
+            None => self.store.update_item_cas(item, expected, event).await,
+        }
     }
 
     /// Trusted host seam for a Schedule-owned readiness sweep. The caller
@@ -1743,11 +2079,28 @@ impl WorkGraphService {
         let item_id = request.id.clone();
         let expected_revision = request.expected_revision;
         let observed_at = request.observed_at;
-        if let Some(observed) = self
-            .store
-            .observe_readiness_atomically(&realm_id, &namespace, request)
-            .await?
-        {
+        let written_by = match self.clock_of_a_named_write().await? {
+            Some(marked_at) => {
+                self.item_write_mark(&realm_id, &namespace, &item_id, marked_at)
+                    .await
+            }
+            None => None,
+        };
+        let observed = match written_by {
+            Some(written_by) => {
+                self.store
+                    .observe_readiness_atomically_written_by(
+                        &realm_id, &namespace, request, written_by,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .observe_readiness_atomically(&realm_id, &namespace, request)
+                    .await?
+            }
+        };
+        if let Some(observed) = observed {
             return Ok(observed);
         }
         self.propagate_parent_join(
@@ -1763,6 +2116,294 @@ impl WorkGraphService {
                 "work item {item_id} child-join propagation was no longer applicable"
             ))
         })
+    }
+
+    /// Open a wait on one item: `waiter` is told when the item reaches the
+    /// condition, or when `deadline_at` passes first. WorkGraph records the
+    /// wait and starts no timer; a host that offers this arms the deadline
+    /// and reports it through [`Self::observe_wait_deadline`].
+    pub async fn open_wait(
+        &self,
+        request: crate::wait::OpenWorkWaitRequest,
+    ) -> Result<crate::wait::WorkWait, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let now = self.store.get_store_time_utc().await?;
+        if request.deadline_at <= now {
+            return Err(WorkGraphError::InvalidInput(
+                "a wait's deadline_at must be after the current time".to_string(),
+            ));
+        }
+        let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
+            wait_id: crate::wait::WorkWaitId::generated(),
+            realm_id,
+            namespace,
+            item_id: request.id,
+            waiter: request.waiter,
+            until: request.until,
+            deadline_at: request.deadline_at,
+            created_at: now,
+        })?;
+        self.store.insert_wait(wait).await
+    }
+
+    /// Where the store behind this service keeps the timer a host lends to
+    /// its waits; `None` for a store that can hold none.
+    pub fn wait_timer_slot(&self) -> Option<&crate::wait_host::WorkWaitTimerSlot> {
+        self.store.wait_timer_slot()
+    }
+
+    /// The timer a host has installed for the waits of this service's store,
+    /// if any. `workgraph_wait` is offered and served only while there is
+    /// one.
+    pub fn wait_timer(&self) -> Option<Arc<dyn crate::wait_host::WorkWaitTimer>> {
+        self.store
+            .wait_timer_slot()
+            .and_then(crate::wait_host::WorkWaitTimerSlot::installed)
+    }
+
+    /// Open a wait whose deadline the host's installed timer fires.
+    ///
+    /// The wait is refused as [`Self::open_wait`] refuses it (an unknown or
+    /// closed item, a deadline that has passed), then the timer arms the
+    /// deadline under the id the wait will have, and only then is the wait
+    /// recorded. A store without a timer, and a timer that does not arm,
+    /// open no wait. [`Self::open_wait`] stays for an embedder that observes
+    /// deadlines by itself.
+    pub async fn open_wait_with_timer(
+        &self,
+        request: crate::wait::OpenWorkWaitRequest,
+    ) -> Result<crate::wait_host::WorkWaitReceipt, crate::wait_host::WorkWaitOpenError> {
+        let Some(timer) = self.wait_timer() else {
+            return Err(crate::wait_host::WorkWaitOpenError::TimerNotInstalled);
+        };
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let now = self.store.get_store_time_utc().await?;
+        if request.deadline_at <= now {
+            return Err(WorkGraphError::InvalidInput(
+                "a wait's deadline_at must be after the current time".to_string(),
+            )
+            .into());
+        }
+        // The store judges the item again in the commit that records the
+        // wait; this read keeps a wait that would be refused there from
+        // arming a timer first.
+        let item = self
+            .store
+            .get_item(&realm_id, &namespace, &request.id)
+            .await?
+            .ok_or_else(|| {
+                WorkGraphError::not_found(realm_id.clone(), namespace.clone(), request.id.clone())
+            })?;
+        crate::store::refuse_wait_on_terminal_item(&item)?;
+        let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
+            wait_id: crate::wait::WorkWaitId::generated(),
+            realm_id,
+            namespace,
+            item_id: request.id,
+            waiter: request.waiter,
+            until: request.until,
+            deadline_at: request.deadline_at,
+            created_at: now,
+        })?;
+        let armed = timer
+            .arm(&crate::wait_host::WorkWaitTimerRequest {
+                wait_id: wait.wait_id.clone(),
+                realm_id: wait.realm_id.clone(),
+                namespace: wait.namespace.clone(),
+                item_id: wait.item_id.clone(),
+                deadline_at: wait.deadline_at,
+                waiter: wait.waiter.clone(),
+            })
+            .await?;
+        // If this write fails (the item closed in between, the store is
+        // unavailable), the timer armed above has no wait: an orphan. It
+        // fires once, finds no wait under its id, and the host completes it
+        // quietly; nothing is owed for it.
+        let wait = self.store.insert_wait(wait).await?;
+        Ok(crate::wait_host::WorkWaitReceipt {
+            wait,
+            timer_schedule_id: armed.timer_schedule_id,
+            waiter_wake: armed.waiter_wake,
+            delivered_recipient_kinds: armed.delivered_recipient_kinds,
+        })
+    }
+
+    /// Trusted host seam for a Schedule-owned wait deadline. No timer is
+    /// started here; the caller names the wait and supplies the observation
+    /// time, and WorkGraph judges the deadline from its own durable wait and
+    /// the item as it stands, in one commit. The answer lists the wakes this
+    /// observation made due; they stay owed on the wait until the host
+    /// reports each delivered.
+    pub async fn observe_wait_deadline(
+        &self,
+        request: crate::wait::ObserveWaitDeadlineRequest,
+    ) -> Result<crate::wait::WorkWaitDeadlineObservation, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        self.store
+            .observe_wait_deadline_atomically(
+                &realm_id,
+                &namespace,
+                &request.wait_id,
+                request.observed_at,
+            )
+            .await?
+            .ok_or_else(|| unknown_wait(&request.wait_id, &realm_id, &namespace))
+    }
+
+    /// Trusted host seam: the wakes of this service's namespace that are
+    /// owed and not yet recorded as delivered, oldest wait first. A host
+    /// delivers from this list, under each wake's `wake_key`, and reports
+    /// each delivery with [`Self::record_wait_wake_delivered`]; a wake it
+    /// could not report (a crash between the two) is listed again and
+    /// delivered under the same key.
+    pub async fn undelivered_wait_wakes(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        limit: usize,
+    ) -> Result<Vec<crate::wait::WorkWaitWake>, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        Ok(self
+            .store
+            .list_waits_with_undelivered_wakes(&realm_id, &namespace, limit)
+            .await?
+            .iter()
+            .flat_map(crate::wait::WorkWait::undelivered_wakes)
+            .collect())
+    }
+
+    /// Trusted host seam for a host that starts: every wait of this
+    /// service's namespace that is still waiting (oldest first, at most
+    /// `limit`) is observed once at `observed_at`, each through the same
+    /// commit as [`Self::observe_wait_deadline`]. A wait whose deadline has
+    /// passed times out, a wait whose item is already terminal is satisfied,
+    /// and a wait that is neither stays as it is. The answer holds only the
+    /// observations that ended a wait; their wakes stay owed on the wait
+    /// until the host reports each delivered.
+    pub async fn observe_waiting_waits(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<crate::wait::WorkWaitDeadlineObservation>, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        let waiting = self
+            .store
+            .list_waiting_waits(&realm_id, &namespace, limit)
+            .await?;
+        let mut ended = Vec::new();
+        for wait in waiting {
+            // The list only names candidates; each wait is judged again, with
+            // its item, in the observation's own commit. A wait that another
+            // host ended in between answers that it had already ended, and
+            // is not this observation's to report.
+            let Some(observation) = self
+                .store
+                .observe_wait_deadline_atomically(&realm_id, &namespace, &wait.wait_id, observed_at)
+                .await?
+            else {
+                continue;
+            };
+            if observation.outcome.ended_the_wait() {
+                ended.push(observation);
+            }
+        }
+        Ok(ended)
+    }
+
+    /// How waits stand and how their wakes stand: a read of facts each wait
+    /// already holds, in this service's scope.
+    ///
+    /// A request that names a `wait_id` is answered that one wait. A wait of
+    /// another waiter than the request's is answered exactly as a wait that
+    /// does not exist: one read of the store in both cases, and the same
+    /// refusal. Without a `wait_id` the answer lists, newest first, the
+    /// waits that are still waiting and the waits that owe a wake; a wait
+    /// that ended and owes nothing is read by its id.
+    pub async fn wait_status(
+        &self,
+        request: crate::wait_status::WorkWaitStatusRequest,
+    ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
+        use crate::wait_status::{
+            WORK_WAIT_STATUS_SCAN_LIMIT, WorkWaitStatusPage, WorkWaitStatusRow,
+        };
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        if let Some(wait_id) = &request.wait_id {
+            let wait = self
+                .store
+                .get_wait(&realm_id, &namespace, wait_id)
+                .await?
+                .filter(|wait| {
+                    request
+                        .waiter
+                        .as_ref()
+                        .is_none_or(|waiter| &wait.waiter == waiter)
+                })
+                .ok_or_else(|| unknown_wait(wait_id, &realm_id, &namespace))?;
+            let waits = if request.asks_for(&wait) {
+                vec![WorkWaitStatusRow::of(&wait)]
+            } else {
+                Vec::new()
+            };
+            return Ok(WorkWaitStatusPage {
+                waits,
+                truncated: false,
+            });
+        }
+        let waiting = self
+            .store
+            .list_waiting_waits(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
+            .await?;
+        let owing = self
+            .store
+            .list_waits_with_undelivered_wakes(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
+            .await?;
+        let looked_at_every_wait = waiting.len() < WORK_WAIT_STATUS_SCAN_LIMIT
+            && owing.len() < WORK_WAIT_STATUS_SCAN_LIMIT;
+        let mut asked_for = BTreeMap::new();
+        for wait in waiting.into_iter().chain(owing) {
+            if request.asks_for(&wait) {
+                asked_for.insert(wait.wait_id.clone(), wait);
+            }
+        }
+        let mut waits: Vec<crate::wait::WorkWait> = asked_for.into_values().collect();
+        waits.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.wait_id.cmp(&a.wait_id))
+        });
+        let limit = request.effective_limit();
+        let truncated = !looked_at_every_wait || waits.len() > limit;
+        waits.truncate(limit);
+        Ok(WorkWaitStatusPage {
+            waits: waits.iter().map(WorkWaitStatusRow::of).collect(),
+            truncated,
+        })
+    }
+
+    /// Trusted host seam: one owed wake was delivered.
+    pub async fn record_wait_wake_delivered(
+        &self,
+        request: crate::wait::RecordWaitWakeDeliveredRequest,
+    ) -> Result<crate::wait::WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let (_, outcome) = self
+            .store
+            .record_wait_wake_delivered_atomically(
+                &realm_id,
+                &namespace,
+                &request.wait_id,
+                request.recipient,
+            )
+            .await?
+            .ok_or_else(|| unknown_wait(&request.wait_id, &realm_id, &namespace))?;
+        Ok(outcome)
     }
 
     pub async fn update(&self, request: UpdateWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
@@ -1795,8 +2436,7 @@ impl WorkGraphService {
         }
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -1837,8 +2477,7 @@ impl WorkGraphService {
             .await?;
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::escalate_policy(item, request, now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -1853,8 +2492,7 @@ impl WorkGraphService {
         let item = self.get(realm_id, namespace, id).await?;
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::block_item(item, expected_revision, now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -1870,15 +2508,32 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::close_item(item, request, now)?;
         let attention_updates = self.attention_stop_updates_for_item(&item, now).await?;
-        let closed = self
-            .store
-            .update_item_and_attention_cas(
-                item,
-                expected_previous_revision,
-                event,
-                attention_updates,
-            )
-            .await?;
+        let closed = match self
+            .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
+            .await
+        {
+            Some(written_by) => {
+                self.store
+                    .update_item_and_attention_cas_written_by(
+                        item,
+                        expected_previous_revision,
+                        event,
+                        attention_updates,
+                        written_by,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .update_item_and_attention_cas(
+                        item,
+                        expected_previous_revision,
+                        event,
+                        attention_updates,
+                    )
+                    .await?
+            }
+        };
         // Dependent readiness and parent joins are derived from the committed
         // graph by the next atomic claim/readiness observation. Returning from
         // this method never reports failure after the close already committed.
@@ -2289,8 +2944,7 @@ impl WorkGraphService {
             .await?;
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::add_evidence(item, request, now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -2455,6 +3109,23 @@ impl WorkGraphService {
             .await
     }
 
+    /// The sequence of the event that the write which left `item` at its
+    /// revision appended, as the store holds it: `None` when the ledger
+    /// holds no event for that write.
+    ///
+    /// Only for the item a write of this service just returned. It is a
+    /// store read by key that passes no judgment of what the caller may
+    /// read: handed an id and a revision a caller named, it would answer
+    /// for an item that caller is not given.
+    pub(crate) async fn item_write_event_seq(
+        &self,
+        item: &WorkItem,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        self.store
+            .item_revision_event_seq(&item.realm_id, &item.namespace, &item.id, item.revision)
+            .await
+    }
+
     fn scope(
         &self,
         realm_id: Option<String>,
@@ -2550,13 +3221,31 @@ impl WorkGraphService {
     }
 }
 
-/// Per-call indexes over one namespace observation, built once by `ready` and
-/// `snapshot`: items by id, the children of each parent (`parent` edges point
-/// from the child to the parent) and the blockers of each blocked item
-/// (`blocks` edges), both in edge order. The readiness inputs are counted
-/// from them instead of scanning every item or edge for each item, so a read
-/// costs about the items plus the edges it observes. The counts the machine
-/// receives do not change.
+/// What [`WorkGraphService::claim_write`] did with the item it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimWrite {
+    /// The item was claimed.
+    Claimed,
+    /// Nothing was claimed: a failed or cancelled child closed the item
+    /// under its child join policy.
+    ClosedByChildJoin,
+}
+
+/// One link of an item: the edge, the item at its other end, and whether
+/// that item is ready now.
+pub(crate) struct ItemLink {
+    pub(crate) edge: WorkEdge,
+    pub(crate) other: WorkItem,
+    pub(crate) ready: bool,
+}
+
+/// Per-call indexes over one observation, built once by `ready`, `snapshot`
+/// and a read of an item's links: items by id, the children of each parent
+/// (`parent` edges point from the child to the parent) and the blockers of
+/// each blocked item (`blocks` edges), both in edge order. The readiness
+/// inputs are counted from them instead of scanning every item or edge for
+/// each item, so a read costs about the items plus the edges it observes.
+/// The counts the machine receives do not change.
 struct NamespaceGraphIndex<'a> {
     items_by_id: BTreeMap<&'a WorkItemId, &'a WorkItem>,
     children_by_parent: BTreeMap<&'a WorkItemId, Vec<&'a WorkItemId>>,
@@ -2974,6 +3663,251 @@ fn reject_reserved_evidence_refs(evidence_refs: &[WorkEvidenceRef]) -> Result<()
 }
 
 impl WorkGraphService {
+    /// What an item write of this service value carries for the attention
+    /// weighing ledger, when the host bound the value to a caller
+    /// ([`Self::for_caller`]): that caller as the writer, read at `now`,
+    /// with the sessions the host says are the caller's own, so that a
+    /// binding which names one of them is the writer's own record. A
+    /// person's principal names the host's operator by that principal;
+    /// every other key names a member. `None` for a value bound to nobody:
+    /// such a write names nobody and goes through the store's method
+    /// without the suffix, as it did before the ledger existed.
+    ///
+    /// Nothing here refuses the write: what the host cannot say is left
+    /// out ([`Self::sessions_the_host_says_are`]).
+    async fn item_write_mark(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::store::AttentionItemWriteMark> {
+        use crate::store::{AttentionWriteAttribution, AttentionWriter};
+        let caller = self.caller()?;
+        let writer = match caller.kind {
+            crate::types::WorkOwnerKind::Principal => AttentionWriter::HostOperator {
+                principal: caller.id.clone(),
+            },
+            crate::types::WorkOwnerKind::Agent
+            | crate::types::WorkOwnerKind::Session
+            | crate::types::WorkOwnerKind::Mob
+            | crate::types::WorkOwnerKind::Label => AttentionWriter::Member(caller.clone()),
+        };
+        let mark = crate::store::AttentionItemWriteMark::new(
+            AttentionWriteAttribution::AnotherThanAPursuer { writer },
+            now,
+        );
+        let sessions = self
+            .sessions_the_host_says_are(caller, realm_id, namespace, item_id)
+            .await;
+        Some(mark.with_the_writers_sessions(sessions))
+    }
+
+    /// The sessions the host says are `caller`'s own, for the mark of one
+    /// write of the item `item_id`.
+    ///
+    /// A value made for one call ([`Self::for_session_caller`]) holds the
+    /// session that call was dispatched in, and that session is the
+    /// caller's: nothing is read and nobody is asked. A binding that names
+    /// another session of the same member is then another's for the write.
+    ///
+    /// A value with no session of a call asks the host's resolver instead,
+    /// about each binding of the item that names a session and is neither
+    /// stopped nor superseded; with no resolver installed nothing is read
+    /// and no session is the caller's. The bindings are read before the
+    /// write's own transaction, in one read of the namespace's bindings. A
+    /// binding made in between is not in the answer. A session the
+    /// resolver cannot answer for is left out, and so is every session
+    /// when that read fails.
+    ///
+    /// Whatever is left out is nobody's own: in a store that keeps the
+    /// ledger for this handle the binding that names it is then another's
+    /// for the write, so one more turn is owed, never one excused, and a
+    /// member's own write can so owe its own session-bound record a turn.
+    /// The write itself is never refused for it.
+    async fn sessions_the_host_says_are(
+        &self,
+        caller: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+    ) -> Vec<WorkOwnerKey> {
+        if let Some(session_id) = self.call_session.as_ref() {
+            return WorkOwnerKey::session(session_id.to_string())
+                .map(|session| vec![session])
+                .unwrap_or_default();
+        }
+        let Some(resolver) = self.attention_realm_resolver.as_deref() else {
+            return Vec::new();
+        };
+        let bindings = match self
+            .store
+            .list_attention(AttentionListRequest {
+                realm_id: Some(realm_id.to_string()),
+                namespace: Some(namespace.clone()),
+                target: None,
+                status: None,
+            })
+            .await
+        {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                tracing::warn!(
+                    item_id = %item_id,
+                    error = %error,
+                    "the attention bindings of a written item could not be read; no session is taken as the writer's own"
+                );
+                return Vec::new();
+            }
+        };
+        let mut sessions: Vec<WorkOwnerKey> = Vec::new();
+        for binding in bindings
+            .iter()
+            .filter(|binding| &binding.work_ref.item_id == item_id)
+            .filter(|binding| {
+                !matches!(
+                    binding.status,
+                    WorkAttentionStatus::Stopped | WorkAttentionStatus::Superseded
+                )
+            })
+        {
+            match crate::store::the_writers_sessions(
+                Some(resolver),
+                caller,
+                None,
+                std::slice::from_ref(binding),
+            )
+            .await
+            {
+                Ok(own) => {
+                    for session in own {
+                        if !sessions.contains(&session) {
+                            sessions.push(session);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        item_id = %item_id,
+                        binding_id = binding.binding_id.as_str(),
+                        error = %error,
+                        "the host could not say whose session a binding of a written item names; the session is left out"
+                    );
+                }
+            }
+        }
+        sessions
+    }
+
+    /// Who made a binding created through this service value, when the
+    /// host bound the value to a caller ([`Self::for_caller`]). The caller
+    /// is the target when the target is known to be that caller: the
+    /// target's owner key is of the caller's kind and equal to it, or the
+    /// target is a session that the host's resolver says is the caller's.
+    /// It is another than the target when the target is known to be
+    /// somebody else: a key of the caller's kind that differs, a session
+    /// the resolver says is another's, and a person against a member, in
+    /// either direction (a principal's key is never a member's key). Where
+    /// the target cannot be told (a session with no resolver here or one
+    /// the resolver does not know, against a key of another kind; a
+    /// member's key against a mob's or a label's), nothing is stated: a
+    /// target that makes its own binding never owes itself a start for
+    /// want of knowing. `None` for a value bound to nobody: the binding is
+    /// then made through the store's method that states no creator, as it
+    /// was before.
+    ///
+    /// The doubt is resolved the other way here than for a write's mark.
+    /// A creator that is not stated owes nothing: on a host with no
+    /// resolver a goal that a member hands to another member's session
+    /// begins baselined and its first turn is not owed. A write through a
+    /// session the host cannot tie to its writer is another's, and a turn
+    /// is owed for it ([`Self::sessions_the_host_says_are`]).
+    ///
+    /// A resolver that fails is no case of its own here: every creating
+    /// verb asks the same resolver about the same session first, for the
+    /// realm rule of its target, and refuses the binding when it cannot
+    /// answer, so the resolver has answered for that session when this is
+    /// asked.
+    async fn binding_creator(
+        &self,
+        target: &crate::types::WorkAttentionTarget,
+    ) -> Option<crate::store::AttentionBindingCreator> {
+        use crate::store::AttentionBindingCreator;
+        use crate::types::{WorkAttentionTarget, WorkOwnerKind};
+        let caller: &WorkOwnerKey = self.caller()?;
+        if let Ok(key) = target.owner_key()
+            && key.kind == caller.kind
+        {
+            return Some(if &key == caller {
+                AttentionBindingCreator::Target
+            } else {
+                AttentionBindingCreator::AnotherThanTheTarget
+            });
+        }
+        // A person is never a member: a principal against a key that is
+        // neither a principal nor a session is somebody else. A session is
+        // left to the resolver below, since the host may know whose it is.
+        if let Ok(key) = target.owner_key()
+            && (caller.kind == WorkOwnerKind::Principal || key.kind == WorkOwnerKind::Principal)
+            && caller.kind != WorkOwnerKind::Session
+            && key.kind != WorkOwnerKind::Session
+        {
+            return Some(AttentionBindingCreator::AnotherThanTheTarget);
+        }
+        if let WorkAttentionTarget::Session { session_id } = target
+            && let Some(resolver) = self.attention_realm_resolver.as_ref()
+            && let Ok(Some(owner)) = resolver.member_owner_key_for_session(session_id).await
+        {
+            return Some(if &owner == caller {
+                AttentionBindingCreator::Target
+            } else {
+                AttentionBindingCreator::AnotherThanTheTarget
+            });
+        }
+        Some(AttentionBindingCreator::NotStated)
+    }
+
+    /// The clock a write's mark is read at, for the two verbs that take
+    /// their observation time from the request and read no clock of their
+    /// own: the store's clock, as every other verb's mark is read at, and
+    /// never the request's time. `None` for a value bound to nobody, which
+    /// builds no mark: nothing is read for it.
+    async fn clock_of_a_named_write(
+        &self,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, WorkGraphError> {
+        match self.caller() {
+            Some(_) => Ok(Some(self.store.get_store_time_utc().await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One revision-checked update of an item by this service value: through
+    /// the store's method that carries who writes when the host bound the
+    /// value to a caller ([`Self::item_write_mark`]), through the method
+    /// without the suffix otherwise.
+    async fn update_item_as_written(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        match self
+            .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
+            .await
+        {
+            Some(written_by) => Ok(self
+                .store
+                .update_item_cas_written_by(item, expected_previous_revision, event, written_by)
+                .await?),
+            None => {
+                self.store
+                    .update_item_cas(item, expected_previous_revision, event)
+                    .await
+            }
+        }
+    }
+
     /// A binding whose target is a mob member is only ever resolved by that
     /// member's turns in the mob realm (`mob.<mob_id>`): the mob runtime
     /// rescopes its WorkGraph service there and the member's attention overlay
@@ -3013,6 +3947,16 @@ impl WorkGraphService {
         }
         Ok(())
     }
+}
+
+fn unknown_wait(
+    wait_id: &crate::wait::WorkWaitId,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+) -> WorkGraphError {
+    WorkGraphError::InvalidInput(format!(
+        "work wait {wait_id} is not known in realm '{realm_id}' namespace '{namespace}'"
+    ))
 }
 
 fn validate_completion_policy(policy: &WorkCompletionPolicy) -> Result<(), WorkGraphError> {

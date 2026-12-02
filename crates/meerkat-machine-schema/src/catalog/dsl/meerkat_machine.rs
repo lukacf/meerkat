@@ -5103,7 +5103,7 @@ macro_rules! meerkat_catalog_machine_dsl {
 
             // --- A job's end that wakes the agent that started it ---
             //
-            // Facts of this process, declared last: none is persisted, and
+            // Facts of this process, appended after the earlier fields: none is persisted, and
             // each starts at its default after a restart.
             //
             // Consecutive job-end turns admitted since the last

@@ -133,10 +133,10 @@ block, a close, added evidence, a policy escalation, a goal's close request or
 confirmation) is the item as that write left it, with its target read after
 the write. A set or a clear that lands between the two is the target that
 answer shows. A surface that answers such a write with the whole item (the
-WorkGraph tools, `rkat workgraph goal-confirm` and `goal-close`) asks the
-service's `written_item_answer`, which never fails: where the read after the
-write fails it answers the item without a target and `targets_not_read`
-beside it, described with the tools' whole answer below. A
+WorkGraph tools, Meta's WorkGraph methods, `rkat workgraph goal-confirm` and
+`goal-close`) asks the service's `written_item_answer`, which never fails:
+where the read after the write fails it answers the item without a target and
+`targets_not_read` beside it, described with the tools' whole answer below. A
 create and an update answer from their own write: the target they wrote, and
 for an update that names no target the target the item keeps. Nothing is read
 after such a write, so its answer never fails for a later read.

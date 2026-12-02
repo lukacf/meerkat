@@ -6441,7 +6441,11 @@ the host wrote for it, as a member of the mob (`target: "member"`), by an
 identity (`"identity"`), by one of its sessions (`"session"`), or as the
 source of a fork helper (`"fork_helper"`). A schedule that names an agent by
 its name alone, without a mob, is listed on the view of the default mob's
-agent of that name only. Each has `schedule_id`,
+agent of that name only. A schedule on a host runnable is never among
+`other_schedules`: the timer and the carrier of a work item wait
+(`meerkat.workgraph.wait.v1`, `meerkat.workgraph.wait.carrier.v1`, see
+[Work item waits](/concepts/scheduling#work-item-waits)) are the host's.
+Each has `schedule_id`,
 `identity`, `name`, `target`, `content` (the text it sends, when it sends
 text), `trigger`, `phase`, `revision`, `created_at_utc`, `updated_at_utc`
 and `next_due_at_utc`. They are listed to read: the Console's create,
@@ -6563,7 +6567,10 @@ Known limits:
   schedule that names the host runnable (`meta.console.scheduled_send`), and
   an application cannot register a host runnable or callback under that
   name. A schedule a Rust embedder writes to the store directly is not
-  checked. The Console lists console schedules only.
+  checked. The Console lists console schedules only. The carrier of a work
+  item wait is the host's own schedule in the same way: an agent's schedule
+  tools do not list it and answer its id as an id no schedule holds (see
+  [Work item waits](/concepts/scheduling#work-item-waits)).
 - **One Console sends them.** Fires go through the Console router built
   last, under its decisions and visibility policy. A schedule host on a
   gateway that serves no Console and drains the same store fails their

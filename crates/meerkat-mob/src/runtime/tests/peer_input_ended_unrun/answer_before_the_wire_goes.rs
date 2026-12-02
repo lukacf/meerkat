@@ -886,3 +886,121 @@ async fn a_retirement_answers_a_run_held_message_whose_observer_has_not_looked_y
          returned, what the sender was shown about the message)"
     );
 }
+
+/// A MESSAGE THE MEMBER ACCEPTS BETWEEN THE RETIREMENT'S FIRST CANCELS AND
+/// ITS INGRESS DETACH, ITS ANSWER HELD BETWEEN ITS CLAIM AND ITS SEND. As in
+/// the row of a message accepted before the ingress detach: a first message
+/// is queued, the retirement is held where it is about to detach the
+/// member's ingress, the sender sends a second message and the receiver
+/// holds it as an input. The answer for the second message is then held
+/// right after its claim, whoever claims it, and the retirement is let go:
+/// the cancels that follow the detach end the second message.
+///
+/// - The retirement does not return while that answer stands claimed and
+///   unsent: it has not gone on to remove the receiver from the sender's
+///   trust. After the detach the session's drain serves no comms runtime, so
+///   the cancel's own pass has none to send through; the answer is claimed
+///   by the retirement's send of what the session still owes or by the
+///   observer of the input's end, and either send is counted for the
+///   session.
+/// - Once the hold is let go the retirement returns, and the sender's model
+///   is shown one notice for each of the two messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_does_not_take_the_wire_away_while_the_answer_for_a_message_accepted_before_the_detach_is_unsent()
+ {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    send_to_the_receiver(&trio, Sent::Message)
+        .await
+        .expect("the receiver accepts the first message");
+    let receiver = AgentIdentity::from(RECEIVER);
+    let detach =
+        crate::runtime::actor::retirement_stage_hold::install(&receiver, "retire-ingress-detach");
+    let mut retiring = tokio::spawn({
+        let handle = trio.handle.clone();
+        async move {
+            handle
+                .retire(receiver)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    let at_the_detach = tokio::time::timeout(Duration::from_secs(30), detach.entered())
+        .await
+        .is_ok();
+
+    let second = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the second message"),
+    );
+    let sender = trio.sender_comms.public_key().to_peer_id();
+    let key = format!("peer-ingress:{sender}:{second}");
+    let held_as_an_input = tokio::time::timeout(STEP, async {
+        loop {
+            if let Ok(Some(_)) =
+                <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::input_state_by_idempotency_key(
+                    &trio.service.runtime_adapter,
+                    &trio.sid_receiver,
+                    &key,
+                )
+                .await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
+        meerkat_core::PeerCorrelationId::from_uuid(second),
+    );
+    detach.release();
+    let claimed = tokio::time::timeout(STEP, held.reached()).await.is_ok();
+
+    // The second message's answer stands claimed and unsent: does the
+    // retirement go on to its end, past the removal of the receiver from
+    // the sender's trust?
+    let returned_while_held = tokio::time::timeout(HELD_UNDER_THE_WAIT, &mut retiring).await;
+    held.release();
+    let (returned_while_held, retired) = match returned_while_held {
+        Ok(retired) => (true, retired.expect("the retirement's task is not dropped")),
+        Err(_) => (
+            false,
+            tokio::time::timeout(Duration::from_mins(1), retiring)
+                .await
+                .expect("the retirement returns once the answer is sent")
+                .expect("the retirement's task is not dropped"),
+        ),
+    };
+
+    let notice = message_notice();
+    let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let shown: Vec<String> = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .into_iter()
+        .filter(|text| mentions_the_outcome(text))
+        .collect();
+    assert_eq!(
+        (
+            at_the_detach,
+            held_as_an_input,
+            claimed,
+            returned_while_held,
+            retired,
+            shown.len(),
+            shown.iter().all(|text| *text == notice),
+        ),
+        // Each notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, twice for each message.
+        (true, true, true, false, Ok(()), 4, true),
+        "(the retirement reached its ingress detach, the receiver held the second message as \
+         an input before the detach, the second message's answer was claimed, the retirement \
+         returned while that answer stood claimed and unsent, the retirement's answer, how \
+         many texts about the two messages the sender was shown, each is the notice)"
+    );
+}

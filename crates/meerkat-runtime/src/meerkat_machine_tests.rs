@@ -56315,6 +56315,14 @@ fn summarize_runtime_parity_command_result(result: &MeerkatMachineCommandResult)
                 handle.is_some()
             )
         }
+        MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed) => {
+            format!(
+                "accept_admitted_then_failed:{:?}:handle={}:error={}",
+                failed.outcome,
+                failed.completion.is_some(),
+                failed.error
+            )
+        }
         MeerkatMachineCommandResult::Unit => "unit".to_string(),
         MeerkatMachineCommandResult::Bool(value) => format!("bool:{value}"),
         MeerkatMachineCommandResult::Spawned(value) => format!("spawned:{value}"),

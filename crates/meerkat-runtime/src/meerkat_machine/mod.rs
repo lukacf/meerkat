@@ -97,8 +97,174 @@ pub(crate) enum PeerIngressAcceptFinalization {
         /// accepted it, or answered it as a duplicate of an input it holds.
         /// False where the machine rejected the delivery.
         admission_stands: bool,
+        /// The error the accept command returned after the delivery's input
+        /// stood admitted ([`AdmittedThenFailed`]). The claim is finalized
+        /// by the admission all the same: the receipt records what the
+        /// store holds, and the delivery is not offered again.
+        failed_after_admission: Option<RuntimeDriverError>,
+        /// What the machine holds for the end of the input the delivery is
+        /// a duplicate of ([`AcceptCommandEnd::Answered`]'s `stored_end`).
+        stored_end: Option<crate::completion::CompletionOutcome>,
     },
     MechanismError(RuntimeDriverError),
+}
+
+/// An input that stands admitted whose accept command then returned an
+/// error.
+///
+/// `outcome` is the admission's own answer: `Accepted`, or `Deduplicated`
+/// for a delivery of an input admitted before; never `Rejected`.
+/// `completion` is the waiter registered for the input before the error,
+/// where one was. An error at the read of the seed's terminality comes
+/// before any registration and none is made for it: whether the input can
+/// still end is exactly what was not read, and a waiter for an input that
+/// has already ended is answered only when the session's registry goes. A
+/// caller that holds a stream for the input's end therefore still reads a
+/// failure in that one case, never a guessed completion.
+#[derive(Debug)]
+pub(crate) struct AdmittedThenFailed {
+    pub(crate) outcome: AcceptOutcome,
+    pub(crate) completion: Option<crate::completion::CompletionHandle>,
+    pub(crate) error: RuntimeDriverError,
+    /// What the machine holds for the end of the input this delivery is a
+    /// duplicate of, as on [`AcceptCommandEnd::Answered`].
+    pub(crate) stored_end: Option<crate::completion::CompletionOutcome>,
+}
+
+/// How the accept command ended, for a caller inside this crate that can
+/// use the completion of an input whose command failed after it was
+/// admitted. The released accept functions read the error alone, as
+/// before: through [`Self::into_released`], or through the command door
+/// that turns the same end into its error.
+#[derive(Debug)]
+pub(crate) enum AcceptCommandEnd {
+    /// The admission answered and every step after it ran.
+    Answered {
+        outcome: AcceptOutcome,
+        completion: Option<crate::completion::CompletionHandle>,
+        /// The outcome the machine holds for the end of the input this
+        /// delivery is a duplicate of. A duplicate of an input that has
+        /// ended is answered no completion, since there is nothing left to
+        /// wait for; a caller that holds a stream for the input's end can
+        /// ask what that end was
+        /// ([`MeerkatMachine::read_stored_end_of_duplicate`]). `None`
+        /// until it is asked, and where the machine holds no outcome for
+        /// the input or the reader does not release it to this caller.
+        /// It is a value the machine's reader answered, not a completion:
+        /// no waiter is made for it and no released accept function
+        /// answers it.
+        stored_end: Option<crate::completion::CompletionOutcome>,
+    },
+    /// The input stands admitted and a later step of the command failed.
+    AdmittedThenFailed(AdmittedThenFailed),
+    /// Nothing is known to be admitted: the command was refused before its
+    /// admission write, the write answered a refusal, or the write's outcome
+    /// is not known (it passed the store's commit outcome deadline, or it
+    /// answered an error that may follow a committed write). No completion
+    /// is guessed for an outcome that is not known: the next admission under
+    /// the same key answers from what the store holds.
+    Failed(RuntimeDriverError),
+}
+
+impl AcceptCommandEnd {
+    /// The end of an accept command from the unflattened result of the
+    /// ingress dispatch. `caller` names the accept for the internal error
+    /// of a result that is no accept's.
+    pub(crate) fn from_command_result(
+        result: Result<MeerkatMachineCommandResult, RuntimeDriverError>,
+        caller: &str,
+    ) -> Self {
+        match result {
+            Ok(MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            }) => Self::Answered {
+                outcome,
+                completion: handle,
+                stored_end: None,
+            },
+            Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => {
+                Self::AdmittedThenFailed(failed)
+            }
+            Ok(other) => Self::Failed(RuntimeDriverError::Internal(format!(
+                "unexpected {caller} result: {other:?}"
+            ))),
+            Err(error) => Self::Failed(error),
+        }
+    }
+
+    /// What a released accept function answers: the admission's answer and
+    /// its completion, or the error. An input that was admitted before the
+    /// error answers the error alone, since the released signature carries
+    /// no completion beside one; a later admission under the same key
+    /// answers the duplicate.
+    pub(crate) fn into_released(
+        self,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        match self {
+            Self::Answered {
+                outcome,
+                completion,
+                stored_end: _,
+            } => Ok((outcome, completion)),
+            Self::AdmittedThenFailed(failed) => Err(failed.error),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// The input this delivery is a duplicate of, where the command
+    /// answered no completion for it.
+    pub(crate) fn duplicate_without_completion(&self) -> Option<&InputId> {
+        let (outcome, completion) = match self {
+            Self::Answered {
+                outcome,
+                completion,
+                ..
+            } => (outcome, completion),
+            Self::AdmittedThenFailed(failed) => (&failed.outcome, &failed.completion),
+            Self::Failed(_) => return None,
+        };
+        match outcome {
+            AcceptOutcome::Deduplicated { existing_id, .. } if completion.is_none() => {
+                Some(existing_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record what the machine holds for the end of the input this delivery
+    /// is a duplicate of.
+    pub(crate) fn set_stored_end(&mut self, stored: crate::completion::CompletionOutcome) {
+        match self {
+            Self::Answered { stored_end, .. } => *stored_end = Some(stored),
+            Self::AdmittedThenFailed(failed) => failed.stored_end = Some(stored),
+            Self::Failed(_) => {}
+        }
+    }
+}
+
+/// The steps of the accept command after its admission write at which a
+/// test can make the command fail once.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestAcceptFaultAfterAdmission {
+    /// The answer of the admission write: the write lands in the driver
+    /// and the command reads an error in its place, as it does for a commit
+    /// whose acknowledgement was lost. The command then cannot say whether
+    /// the input was admitted.
+    WriteAnswer,
+    /// The read of the admitted seed's terminality, before any completion
+    /// is registered.
+    SeedTerminality,
+    /// The machine's stage of the accept, after the completion is
+    /// registered.
+    Stage,
+    /// The projection of the staged transition's runtime effect facts.
+    EffectFacts,
+    /// The commit of the staged transition.
+    Commit,
 }
 
 #[allow(clippy::expect_used)]
@@ -12369,6 +12535,11 @@ pub struct MeerkatMachineShared {
     /// as owned by the recorded cancel too.
     #[cfg(test)]
     test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool,
+    /// One-shot fault at one step of the accept command after its admission
+    /// write answered `Accepted` or `Deduplicated`. Proves the command
+    /// answers the admission and the completion beside the error.
+    #[cfg(test)]
+    test_fail_next_accept_after_admission: StdMutex<Option<TestAcceptFaultAfterAdmission>>,
     /// Fail the next record of a deferred close-time playback settlement
     /// after its machine transition, as a failed recovery-state persist does.
     #[cfg(all(feature = "live", any(test, feature = "test-support")))]
@@ -14406,6 +14577,8 @@ impl MeerkatMachine {
                 test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
+                #[cfg(test)]
+                test_fail_next_accept_after_admission: StdMutex::new(None),
                 #[cfg(all(feature = "live", any(test, feature = "test-support")))]
                 test_fail_next_live_close_settlement_deferral: std::sync::atomic::AtomicBool::new(
                     false,
@@ -14692,6 +14865,8 @@ impl MeerkatMachine {
                 test_fail_next_boundary_cancel_dispatch_abort: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
+                #[cfg(test)]
+                test_fail_next_accept_after_admission: StdMutex::new(None),
                 #[cfg(all(feature = "live", any(test, feature = "test-support")))]
                 test_fail_next_live_close_settlement_deferral: std::sync::atomic::AtomicBool::new(
                     false,
@@ -15607,6 +15782,10 @@ impl MeerkatMachine {
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "../meerkat_machine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod accept_command_end_tests;
 
 #[cfg(test)]
 mod durable_steer_tests;

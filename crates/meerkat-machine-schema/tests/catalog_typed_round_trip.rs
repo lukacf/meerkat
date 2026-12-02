@@ -94,6 +94,7 @@ fn canonical_machine_slug_snapshot() {
             "WorkExecutionLifecycleMachine".to_string(),
             "WorkGraphLifecycleMachine".to_string(),
             "WorkItemAdmissionMachine".to_string(),
+            "WorkWaitLifecycleMachine".to_string(),
         ],
         "canonical machine slug set — bump when intentionally adding/removing a kernel"
     );

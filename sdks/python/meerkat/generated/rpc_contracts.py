@@ -339,6 +339,8 @@ from .types import (
     WorkItem,
     WorkItemFilter,
     WorkItemsResult,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
 )
 
 
@@ -1950,3 +1952,11 @@ class RpcRequest(Protocol):
         params: MobMemberJobParams,
         /,
     ) -> Awaitable[JobsGetResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/waits"],
+        params: WorkWaitStatusRequest,
+        /,
+    ) -> Awaitable[WorkWaitStatusPage]: ...

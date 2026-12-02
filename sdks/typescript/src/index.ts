@@ -322,6 +322,12 @@ export type {
   WorkItemOwner,
   WorkItemRef,
   WorkItemView,
+  WorkWaitCondition,
+  WorkWaitState,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
+  WorkWaitStatusRow,
+  WorkWaitWakeState,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -341,6 +347,7 @@ export {
   parseWorkGraphSnapshot,
   parseWorkItem,
   parseWorkItemView,
+  parseWorkWaitStatusPage,
 } from "./types.js";
 
 export {

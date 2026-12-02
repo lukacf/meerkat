@@ -1555,6 +1555,12 @@ export type {
   WorkItemView,
   WorkOwnerKey,
   WorkOwnerKind,
+  WorkWaitCondition,
+  WorkWaitState,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
+  WorkWaitStatusRow,
+  WorkWaitWakeState,
 } from "./generated/types.js";
 
 export {
@@ -1570,6 +1576,7 @@ export {
   parseWorkGraphSnapshot,
   parseWorkItem,
   parseWorkItemView,
+  parseWorkWaitStatusPage,
 } from "./generated/types.js";
 
 export interface WorkGraphItemLookupOptions {

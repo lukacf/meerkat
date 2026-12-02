@@ -274,6 +274,100 @@ cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.
 
+## Wait With A Deadline
+
+Use `workgraph_wait` when your next step depends on an item somebody else
+is working on and you do not want to poll for it: a reviewer waiting for a
+fix, a planning agent waiting for a child task. The call answers at once and
+your turn goes on or ends. You are woken later, once, either because the
+item closed or because your deadline passed with the item still open.
+
+```json
+{
+  "id": "work_prepare_visit_reminder",
+  "namespace": "default",
+  "until": "closed",
+  "deadline_at": "2026-12-02T09:00:00Z"
+}
+```
+
+You do not name yourself: the waiter is the session, or the mob member,
+that makes the call. `deadline_at` must be in the future, and the item must
+still be open. The answer is a receipt with the wait and the id of the
+schedule that fires its deadline.
+
+What you receive when the wait ends:
+
+- **The item closed first.** You get one turn that starts with `Your wait
+  on work item work_prepare_visit_reminder ended: the item closed.`
+- **The deadline passed first.** You get one turn that starts with `Your
+  wait on work item work_prepare_visit_reminder ended: its deadline passed
+  and the item is still open.` If somebody holds a claim on the item at
+  that moment, that owner is woken too, once, and told that a wait on an
+  item it holds ended.
+
+With the prompt comes one line of typed facts, `Work wait wake: ` followed
+by a JSON object (the wait and item ids, the reason, the deadline and when
+the wait ended). A session reads that line as context of the woken turn
+only; it is not kept in the session's history. A mob member reads it as the
+last line of the prompt, and it stays in the member's history. Read the
+facts to decide what to do next; a wake is a notice that the wait ended,
+not a result of the work. Read the item with `workgraph_get` before acting.
+
+What you see in your schedule list: one schedule named `workgraph wait
+<wait id>`, a one-off due at the deadline. It is the wait's timer. You can
+pause or delete it, but that does not cancel the wait and there is no
+cancel: the host still times the wait out when it next looks, only later.
+Leave it alone.
+
+Three things to know:
+
+- `workgraph_wait` is offered only where a host fires wait deadlines. If it
+  is not in your tool list, no such host is running; schedule a check with
+  the schedule tools instead.
+- A wake can arrive twice if the host stopped right after delivering it.
+  Treat a second wake for the same `wait_id` as the first one repeated.
+- A wake waits for you. If you cannot be woken when the wait ends (your
+  mob is stopped, or you are a member being respawned), the host delivers
+  it when you can.
+
+The [WorkGraph reference](/reference/workgraph-reference#waits) has the
+wait's record, how a wake ends and the full list of limits.
+
+### Read How Your Waits Stand
+
+Use `workgraph_wait_status` to see what became of the waits you opened: which
+still wait, which ended, and whether the wake a wait owes you has reached you.
+
+```json
+{
+  "owed_only": true
+}
+```
+
+With no arguments it lists, newest first, your waits that still wait and your
+waits that owe a wake. `id` keeps the waits on one item, `owed_only` the waits
+that owe a wake, and `limit` bounds the list (50 by default, at most 200).
+A wait that ended and owes nothing is not in the list: read it with its
+`wait_id`.
+
+Each row holds the wait's id, its item, what it waits for, its deadline, when
+it was opened, its `state` (`waiting`, `satisfied` or `timed_out`), when it
+ended, and two wake
+words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
+owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
+`delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
+and no host has delivered that wake yet.
+
+You do not name yourself here either: the read answers the waits of the
+session, or the mob member, that makes the call, and a call that names a
+waiter is refused. Another agent's wait is not listed, and asked for by its
+id it is answered as a wait that does not exist.
+
+The read opens nothing and fires nothing. It is offered wherever your
+WorkGraph store keeps waits a host can serve, also while no host is running
+and `workgraph_wait` itself is not in your tool list.
+
 ## Goals And Attention
 
 A goal is a WorkGraph item plus a durable attention binding. The binding tells
@@ -307,7 +401,8 @@ superseding a binding also does not rewrite the item's terminal truth.
 Events may carry typed `item_ready`, `lease_expired`, and
 `namespace_terminal` facts. The first qualifying observation commits the fact
 with the mutation that proved it. WorkGraph is a ledger, not a timer: Schedule
-owns recurring readiness and lease-expiry sweeps.
+owns recurring readiness and lease-expiry sweeps, and a schedule host fires
+the deadline of a [wait](#wait-with-a-deadline).
 
 The store also records, beside each event, its `actor`: the caller whose call
 wrote it, as the host knows it. `workgraph_events` answers it with the event.
@@ -384,14 +479,18 @@ run; WorkGraph still owns evidence and the closure decision.
 
 Operators and UIs can inspect WorkGraph without broad graph mutation:
 
-- CLI: `rkat workgraph list`, `show`, `ready`, `snapshot`, `events`; plus
+- CLI: `rkat workgraph list`, `show`, `ready`, `snapshot`, `events`, `waits`; plus
   narrow `goal-*` and `attention-*` controls for session-bound goals
 - REST: `GET /workgraph/items`, `/workgraph/ready`, `/workgraph/snapshot`,
   `/workgraph/events`, plus public `POST /workgraph/goal/status` and
   `/workgraph/attention/list` observability routes
 - RPC: `workgraph/get`, `workgraph/list`, `workgraph/ready`,
   `workgraph/snapshot`, `workgraph/events`, plus public
-  `workgraph/goal/status` and `workgraph/attention/list` observability methods
+  `workgraph/goal/status`, `workgraph/attention/list` and `workgraph/waits`
+  observability methods
+
+How waits and their wakes stand is read with `rkat workgraph waits` and with
+the RPC method `workgraph/waits`; it has no REST route.
 
 Goal and attention mutation APIs are trusted in-process host/runtime authority.
 The CLI exposes only the local session-first subset it can complete safely;

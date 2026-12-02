@@ -128,6 +128,9 @@ fn canonical_machine_registry_contains_kernel_and_perimeter_entries() {
             // and volatile, and clock-free: the realm reports time as
             // inputs.
             "HostStoreWriterFenceMachine",
+            // Work wait owns ONE wait on a work item: its deadline, its one
+            // ending, and the wakes it owes. Record-scoped and clock-free.
+            "WorkWaitLifecycleMachine",
         ]
     );
 

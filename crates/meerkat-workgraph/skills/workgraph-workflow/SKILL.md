@@ -79,6 +79,25 @@ scratch space and not semantic memory.
   confirmation evidence before close.
 - Release a claim with `workgraph_release` when you are stopping before terminal
   completion and the work should be claimable by someone else.
+- To be told when an item closes, open a wait with `workgraph_wait` (`id`,
+  `until: "closed"`, `deadline_at`). It answers at once with a receipt and
+  never blocks the turn. You are the waiter; the tool takes none. When the
+  item closes first you are woken once; when the deadline passes first you are
+  woken once and, if an owner holds the item then, that owner is woken once
+  too. The tool is listed only while a schedule host serves the waits of your
+  WorkGraph store; where it is absent no wait can be opened.
+- `workgraph_wait_status` reads how your own waits and their wakes stand: for
+  each wait its item, what it waits for, its deadline, whether it is waiting,
+  satisfied or timed out, and for each of its two wakes (the waiter's, and
+  after a timeout the item owner's) whether it is not owed, owed, delivered,
+  undeliverable or owner-not-found. With no arguments it lists the waits that
+  still wait and the waits that owe a wake, newest first; a wait that ended
+  and owes nothing is read by its `wait_id`. Arguments: `wait_id`, `id` (the
+  item), `owed_only`, `limit`. You are offered it wherever your WorkGraph
+  store keeps waits a host can serve, with or without a timer. It reads only
+  the calling session's waits (a mob member's: its own), takes no waiter, and
+  another caller's wait reads exactly as a wait that does not exist. It opens
+  nothing and fires nothing.
 - `workgraph_list` and `workgraph_snapshot` omit terminal items (`completed`,
   `cancelled`, `failed`) unless `include_terminal` is true, even when
   `statuses` names a terminal status. `workgraph_ready` returns live eligible

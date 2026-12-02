@@ -18,6 +18,7 @@ pub use ::tokio;
 mod attention_ledger_opt_in;
 mod attention_start_pass;
 mod attention_weighing_view;
+mod current_session;
 mod error;
 mod execution_machine;
 mod feed;
@@ -38,6 +39,10 @@ mod targets;
 mod tool_surface;
 mod tools;
 mod types;
+mod wait;
+mod wait_host;
+mod wait_machine;
+mod wait_status;
 
 pub use attention_ledger_opt_in::{AttentionLedgerHost, AttentionLedgerOptIn};
 pub use attention_start_pass::{
@@ -51,6 +56,7 @@ pub use attention_weighing_view::{
     AttentionWeighingRecordValue, AttentionWeighingVerdictValue, AttentionWeighingView,
     AttentionWitnessView, GoalAttentionStatus,
 };
+pub use current_session::CurrentSessionWorkGraphToolDispatcher;
 pub use error::WorkGraphError;
 pub use execution_machine::{
     WorkExecutionBindCommit, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
@@ -80,7 +86,10 @@ pub use store::{
     WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};
+pub use store::{
+    SqliteWorkGraphStore, WORKGRAPH_DOMAIN, WORKGRAPH_WAITS_DOMAIN,
+    prepare_pre_0_8_10_workgraph_attention,
+};
 pub use surface::wire_workgraph_tools;
 pub use targets::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
@@ -94,8 +103,10 @@ pub use tool_surface::{
     workgraph_attention_turn_append,
 };
 pub use tools::{
-    WorkGraphToolCapability, WorkGraphToolContract, WorkGraphToolError, WorkGraphToolErrorCode,
-    WorkGraphToolSource, handle_unscoped_workgraph_tools_call, unscoped_workgraph_tools_list,
+    WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
+    WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolSource,
+    handle_unscoped_workgraph_tools_call, offered_unscoped_workgraph_tools_list,
+    offered_workgraph_tools_list, unscoped_workgraph_tools_list, workgraph_hosted_tool_names,
     workgraph_platform_capability_manifest, workgraph_tool_names, workgraph_tools_list,
 };
 pub use types::{
@@ -124,6 +135,24 @@ pub use types::{
     WorkGraphMachineState, WorkGraphSnapshot, WorkGraphSnapshotFilter, WorkItem,
     WorkItemAdmissionState, WorkItemFilter, WorkItemId, WorkItemRef, WorkNamespace, WorkOwner,
     WorkOwnerKey, WorkOwnerKind, WorkPriority, WorkStatus, mob_agent_owner_id_parts,
+};
+pub use wait::{
+    ObserveWaitDeadlineRequest, OpenWorkWaitRequest, RecordWaitWakeDeliveredRequest,
+    WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkWait, WorkWaitCondition, WorkWaitDeadlineObservation,
+    WorkWaitDeadlineOutcome, WorkWaitId, WorkWaitMachineState, WorkWaitPage, WorkWaitPageCursor,
+    WorkWaitStatus, WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDeliveryOutcome,
+    WorkWaitWakeReason, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeState,
+};
+pub use wait_host::{
+    WorkWaitHost, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitReceipt, WorkWaitSweep,
+    WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer, WorkWaitTimerArmed,
+    WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitWakeDelivery,
+    WorkWaitWakePage, WorkWaitWakeTargetKind,
+};
+pub use wait_machine::{WorkWaitConditionOutcome, WorkWaitDescriptor, WorkWaitMachine};
+pub use wait_status::{
+    WORK_WAIT_STATUS_DEFAULT_LIMIT, WORK_WAIT_STATUS_MAX_LIMIT, WorkWaitState, WorkWaitStatusPage,
+    WorkWaitStatusRequest, WorkWaitStatusRow,
 };
 
 pub const WORKGRAPH_CAPABILITY_DISABLED_DESCRIPTION: &str =
@@ -200,6 +229,12 @@ pub mod machine_schema_exports {
     pub fn work_attention_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
         meerkat_machine_schema::catalog::dsl::work_attention_lifecycle_schema_metadata().attach_to(
             crate::machines::work_attention_lifecycle::WorkAttentionLifecycleMachineState::schema(),
+        )
+    }
+
+    pub fn work_wait_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_wait_lifecycle_schema_metadata().attach_to(
+            crate::machines::work_wait_lifecycle::WorkWaitLifecycleMachineState::schema(),
         )
     }
 }

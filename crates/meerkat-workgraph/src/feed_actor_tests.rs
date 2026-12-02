@@ -1616,3 +1616,54 @@ fn the_event_is_built_and_matched_by_its_eight_released_members() {
     assert_eq!(payload, json!({ "edge": "a-b" }));
     assert!(facts.is_empty());
 }
+
+/// A store written against the last release keeps no waits and no place for
+/// a host's timer. The status read of the service lists nothing over it,
+/// and a read of one wait by its id is refused as something the store
+/// cannot do; it is not answered as a wait that does not exist. The tool
+/// `workgraph_wait_status` is not offered there, and a raw call that names
+/// it is answered `capability_unavailable`.
+#[tokio::test]
+async fn the_wait_status_read_over_a_store_that_keeps_no_waits() {
+    let store = Arc::new(ReleasedStyleStore::new());
+    let service = WorkGraphService::new(store.clone());
+
+    let listed = service
+        .wait_status(crate::WorkWaitStatusRequest::default())
+        .await
+        .expect("the list is answered");
+    assert!(listed.waits.is_empty() && !listed.truncated, "{listed:?}");
+
+    let by_id = crate::WorkWaitStatusRequest {
+        wait_id: Some(crate::WorkWaitId::new("wait-of-no-store").expect("wait id")),
+        ..Default::default()
+    };
+    let refusal = service
+        .wait_status(by_id)
+        .await
+        .expect_err("a read by id is refused");
+    assert!(
+        matches!(refusal, WorkGraphError::UnsupportedBackend(_)),
+        "{refusal:?}"
+    );
+
+    assert!(
+        !crate::offered_workgraph_tools_list(&service)
+            .iter()
+            .any(|tool| tool["name"] == "workgraph_wait_status"),
+        "the read is not offered over a store that keeps no waits"
+    );
+    let raw = crate::handle_unscoped_workgraph_tools_call(
+        &service,
+        "workgraph_wait_status",
+        &json!({ "waiter": { "kind": "session", "session_id": SESSION_A } }),
+    )
+    .await
+    .expect_err("a raw call is refused");
+    assert_eq!(
+        raw.code,
+        crate::WorkGraphToolErrorCode::CapabilityUnavailable,
+        "{}",
+        raw.message
+    );
+}

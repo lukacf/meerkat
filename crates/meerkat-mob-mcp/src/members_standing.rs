@@ -104,9 +104,14 @@
 //!   member.
 //!
 //! The runtime's read answers at once that a lock it does not wait for is
-//! held. Such an answer is asked again, [`MEMBER_READ_ASKS`] times in all
-//! and without waiting in between; a session that answered so every time
-//! is one that could not be read.
+//! held. Such an answer is asked again, [`MEMBER_READ_ASKS`] times in all.
+//! The read does not wait on a timer; it yields to the scheduler between
+//! its asks, so that a holder that is a task waiting for its turn runs
+//! and lets go before the next ask. A lock held for longer than that (a
+//! terminal transition persisting under the session's operations
+//! registry, for one) is found held at every ask, and such a session is
+//! one that could not be read: `unknown`, until a later read finds the
+//! lock free.
 //!
 //! A MOB THAT IS NOT LOADED answers the same word, from what its store
 //! holds: the stored roster's rows of the named members
@@ -299,12 +304,19 @@ fn own_work(read: &SessionQuiescenceRead) -> OwnWork {
 }
 
 /// A session's own work, asked [`MEMBER_READ_ASKS`] times at most while the
-/// answer is that a lock was held, with no wait in between. A session that
-/// answered so every time could not be read.
-fn asked_own_work(mut ask: impl FnMut() -> SessionQuiescenceRead) -> OwnWork {
-    for _ in 0..MEMBER_READ_ASKS {
+/// answer is that a lock was held. It waits on no timer: between two asks
+/// it yields to the scheduler once, and after the last ask not at all. A
+/// session that answered so every time could not be read.
+async fn asked_own_work(mut ask: impl FnMut() -> SessionQuiescenceRead) -> OwnWork {
+    for asked in 1..=MEMBER_READ_ASKS {
         match own_work(&ask()) {
-            OwnWork::LockHeld => {}
+            OwnWork::LockHeld => {
+                // A holder that is a task waiting for its turn runs here,
+                // before the next ask. No timer.
+                if asked < MEMBER_READ_ASKS {
+                    tokio::task::yield_now().await;
+                }
+            }
             answered => return answered,
         }
     }
@@ -581,7 +593,7 @@ impl MobMcpState {
             .await
             .ok()
             .map(|inbox| inbox.total_count != 0 || inbox.outstanding_claim.is_some());
-        let own = match asked_own_work(|| runtime.session_quiescence(session_id, &comms)) {
+        let own = match asked_own_work(|| runtime.session_quiescence(session_id, &comms)).await {
             OwnWork::NotRegistered => stored_own_work(runtime, session_id, store_reads_until).await,
             held => held,
         };
@@ -624,14 +636,15 @@ mod tests {
     /// a lock is held is asked [`MEMBER_READ_ASKS`] times in all and then
     /// could not be read: `unknown` with the one cause, never `busy` or
     /// `idle` by guess. An answer that comes within the count is taken.
-    #[test]
-    fn a_session_whose_read_finds_a_lock_held_is_asked_a_fixed_number_of_times() {
+    #[tokio::test]
+    async fn a_session_whose_read_finds_a_lock_held_is_asked_a_fixed_number_of_times() {
         assert_eq!(MEMBER_READ_ASKS, 3);
         let mut asks = 0;
         let never = asked_own_work(|| {
             asks += 1;
             lock_held()
-        });
+        })
+        .await;
         println!("ROW a lock held at every ask: {never:?} after {asks} asks");
         assert_eq!(asks, MEMBER_READ_ASKS);
         assert_eq!(never, OwnWork::Unread);
@@ -653,8 +666,38 @@ mod tests {
             } else {
                 SessionQuiescenceRead::NotRegistered
             }
-        });
+        })
+        .await;
         assert_eq!((asks, at_last), (MEMBER_READ_ASKS, OwnWork::NotRegistered));
+    }
+
+    /// A LOCK WHOSE HOLDER WAITS FOR THE SCHEDULER IS NOT `unknown`. The
+    /// holder of the lock is another task: it holds the lock across the
+    /// first ask and lets go the first time the scheduler runs it. The
+    /// read yields between its asks, so the holder runs, and the second
+    /// ask takes the session's real word. (With no yield every ask would
+    /// run before the holder does, and the member could not be read.)
+    #[tokio::test]
+    async fn a_lock_held_across_the_first_ask_is_let_go_at_the_yield() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let held = std::sync::Arc::new(AtomicBool::new(true));
+        let holder = tokio::spawn({
+            let held = std::sync::Arc::clone(&held);
+            async move { held.store(false, Ordering::SeqCst) }
+        });
+        let mut asks = 0;
+        let answered = asked_own_work(|| {
+            asks += 1;
+            if held.load(Ordering::SeqCst) {
+                lock_held()
+            } else {
+                SessionQuiescenceRead::NotRegistered
+            }
+        })
+        .await;
+        println!("ROW a lock held across the first ask: {answered:?} after {asks} asks");
+        assert_eq!((asks, answered), (2, OwnWork::NotRegistered));
+        holder.await.expect("the holder ran");
     }
 
     /// BUSY IS ONE UNDIVIDED FACT. A named member with only an entry

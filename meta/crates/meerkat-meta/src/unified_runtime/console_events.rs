@@ -47,6 +47,10 @@ pub(crate) struct ConsoleEventStore {
     /// Live tool-result images are written there and carried by reference,
     /// as history carries them.
     blob_store: Arc<OnceLock<Arc<dyn meerkat_core::BlobStore>>>,
+    /// The mob this store is of, when it is not the launch mob: the mob
+    /// whose own blob store its images go to, where the installed store
+    /// keeps a mob's blobs apart ([`Self::blob_store_of_this_mob`]).
+    mob: Option<MobId>,
     /// The stores of the host this store is one of ([`Self::of_mob`]). Every
     /// store of a host holds this one value, so whichever of them is asked
     /// for a mob's store answers the same one.
@@ -181,6 +185,7 @@ impl ConsoleEventStore {
             projection_lock: Arc::clone(&launch.projection_lock),
             event_tx: launch.event_tx.clone(),
             blob_store: Arc::new(OnceLock::new()),
+            mob: None,
             host: Arc::new(HostStores {
                 launch_mob: OnceLock::new(),
                 launch,
@@ -217,7 +222,8 @@ impl ConsoleEventStore {
     /// another mob lives until the runtime ends it with that mob's entry
     /// ([`Self::end_of_mob`]); nothing reads it but what is handed it here.
     pub(crate) fn of_mob(&self, mob: Option<&MobId>) -> Self {
-        let store = match mob.filter(|mob| self.host.launch_mob.get() != Some(*mob)) {
+        let mob = mob.filter(|mob| self.host.launch_mob.get() != Some(*mob));
+        let store = match mob {
             None => self.host.launch.clone(),
             Some(mob) => self
                 .host
@@ -232,9 +238,11 @@ impl ConsoleEventStore {
             state: store.state,
             projection_lock: store.projection_lock,
             event_tx: store.event_tx,
-            // Images are carried by reference into the host's one blob
-            // store, whichever mob's event carries them.
+            // Images are carried by reference into the store the host's
+            // installed blob store answers for the event's mob: that
+            // store itself, or the mob's own where it keeps one apart.
             blob_store: Arc::clone(&self.blob_store),
+            mob: mob.cloned(),
             host: Arc::clone(&self.host),
         }
     }
@@ -305,6 +313,26 @@ impl ConsoleEventStore {
     /// The first installation wins; without one, images stay inline.
     pub(crate) fn install_blob_store(&self, store: Arc<dyn meerkat_core::BlobStore>) {
         let _ = self.blob_store.set(store);
+    }
+
+    /// The store this store's live tool-result images are externalized
+    /// into: the installed store for the launch mob, and for another mob
+    /// the store the installed one answers for it
+    /// ([`meerkat_core::BlobStore::store_of_mob`]), which is the store that
+    /// mob's members' sessions keep the same images in. `None` with no
+    /// store installed, and for a mob the installed store refuses one:
+    /// its images stay inline, and nothing of them is written to the
+    /// launch's store.
+    fn blob_store_of_this_mob(&self) -> Option<Arc<dyn meerkat_core::BlobStore>> {
+        let installed = self.blob_store.get()?;
+        match &self.mob {
+            None => Some(Arc::clone(installed)),
+            Some(mob) => match installed.store_of_mob(mob.as_str()) {
+                Ok(Some(own)) => Some(own),
+                Ok(None) => Some(Arc::clone(installed)),
+                Err(_) => None,
+            },
+        }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ConsoleIdentityEventEnvelope> {
@@ -828,7 +856,7 @@ impl ConsoleEventStore {
         if matches!(
             event_type.as_str(),
             "tool_result_received" | "tool_execution_completed"
-        ) && let Some(store) = self.blob_store.get()
+        ) && let Some(store) = self.blob_store_of_this_mob()
         {
             externalize_tool_result_images(store.as_ref(), &mut projected_data).await;
         }
@@ -2039,8 +2067,9 @@ mod tests {
     }
 
     /// The store of another mob carries images as the host's store does: by
-    /// reference into the host's one blob store, whether the store was made
-    /// before the blob store was installed or after.
+    /// reference into the host's installed blob store, which here keeps
+    /// every mob's blobs itself, whether the store was made before the blob
+    /// store was installed or after.
     #[tokio::test]
     async fn member_keyed_console_events_another_mobs_images_go_to_the_hosts_blob_store() {
         let binary: Arc<dyn crate::blob_store::BinaryBlobStore> =
@@ -2066,6 +2095,56 @@ mod tests {
                 .expect("the image is in the host's blob store");
             assert_eq!(stored.media_type, "image/png");
         }
+    }
+
+    /// Where the host keeps a mob's blobs apart, the store of a mob the host
+    /// created carries its images by reference into that mob's own blob
+    /// store: the launch's store holds nothing of them, so a read of the
+    /// launch's store by the image's address finds no blob.
+    #[tokio::test]
+    async fn member_keyed_console_events_a_host_created_mobs_images_go_to_its_own_blob_store() {
+        let of_the_launch: Arc<dyn crate::blob_store::BinaryBlobStore> =
+            Arc::new(crate::blob_store::ObjectStoreBlobStore::memory());
+        let stores = crate::host_blob_stores::HostBlobStores::in_memory(Arc::new(
+            crate::blob_store::Base64BlobStoreAdapter::new(Arc::clone(&of_the_launch)),
+        ));
+        let owners = crate::private_owners::PrivateOwners::default();
+        owners.bind_launch_mob("launch");
+        owners.hosted_mobs().name("second");
+        stores.follow(owners);
+
+        let host = ConsoleEventStore::new();
+        host.bind_launch_mob(&MobId::from("launch"));
+        host.install_blob_store(stores.core());
+        let store = host.of_mob(Some(&MobId::from("second")));
+        store.register_runtime_identity("rt:pilot:1", "pilot").await;
+        store
+            .project_unified_event(&screenshot_result("tool_result_received", "evt-received"))
+            .await;
+        let frames = tool_result_frames(&store).await;
+        let image = &frame_of(&frames, "tool_result_received")["content"][1];
+        assert_eq!(image["source"], json!("blob"), "{frames:?}");
+        let blob_id =
+            meerkat_core::BlobId::new(image["blob_id"].as_str().expect("blob id").to_string());
+
+        assert!(
+            matches!(
+                of_the_launch.get_bytes(&blob_id).await,
+                Err(meerkat_core::BlobStoreError::NotFound(_))
+            ),
+            "the launch's store must hold nothing of the other mob's image"
+        );
+        let of_the_mob = stores
+            .binary_of_mob("second", Some(&of_the_launch))
+            .expect("the mob's own store");
+        assert_eq!(
+            of_the_mob
+                .get_bytes(&blob_id)
+                .await
+                .expect("the image is in the mob's own blob store")
+                .media_type,
+            "image/png"
+        );
     }
 
     #[tokio::test]

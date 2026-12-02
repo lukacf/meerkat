@@ -1,7 +1,8 @@
 name: Meta CI
 
 # Meta's CI in the monorepo, moved here from meta/.github/workflows/ci.yml for
-# the transition: it runs on every pull request, push and dispatch, exits
+# the transition: it runs on a release candidate's pull request and push (the
+# paths filter of its triggers) and on every dispatch, exits
 # early when no path in Meta's scope changed, and reports one aggregate job,
 # `Meta gate`. The root CI (ci.yml, scripts/ci-cargo-lanes.mjs) plans Meta's
 # Rust rows: rustfmt (the root's fmt check), Clippy on the pull request, and
@@ -88,16 +89,31 @@ name: Meta CI
 #   gate                     - "Meta gate", the aggregate and the budget
 
 on:
+  # Only a release candidate starts this workflow: the same paths filter as
+  # ci.yml's, on the push and on the pull request (the version stamp the
+  # release hook moves, and the one-line file a change edits to declare its
+  # head a candidate; see ci.yml's trigger comment). A pull request or a
+  # push that changes neither file starts no run and gets no `Meta gate`;
+  # a dispatch is not filtered. The classifier counts a change of
+  # ci/release-candidate as Meta's with every lane
+  # (meta/scripts/ci-changes.py), so a declared head's push runs
+  # meta-checks, which a Meta release requires of that commit.
   push:
     branches:
       - main
       - 'release/**'
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   pull_request:
     types:
       - opened
       - synchronize
       - reopened
       - ready_for_review
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   workflow_dispatch: {}
 
 # A newer push to a pull request cancels its older run. Every push and

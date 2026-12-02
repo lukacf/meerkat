@@ -2,14 +2,18 @@
 
 //! A host's own work store, as one written before item targets existed.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use meerkat_workgraph::{
-    AttentionListRequest, MemoryWorkGraphStore, WorkAttentionBinding, WorkEdge, WorkGraphError,
-    WorkGraphEvent, WorkGraphEventFilter, WorkGraphStore, WorkGraphStoreKind, WorkItem,
-    WorkItemFilter, WorkItemId, WorkNamespace,
+    AttentionListRequest, MemoryWorkGraphStore, WorkAttentionBinding, WorkAttentionBindingId,
+    WorkEdge, WorkGraphError, WorkGraphEvent, WorkGraphEventFilter, WorkGraphNamespaceRead,
+    WorkGraphStore, WorkGraphStoreKind, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef,
+    WorkItemTargets, WorkNamespace,
 };
 
 /// A store that implements what the trait requires and nothing more: the
@@ -116,5 +120,232 @@ impl WorkGraphStore for HostStore {
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
         self.inner.list_events(filter).await
+    }
+}
+
+/// A write that lands between an item read and the read of its targets.
+pub type WriteBetween = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A view of a store that forwards every read to it, and holds the read of
+/// targets alone ([`WorkGraphStore::read_item_targets`], the second read of
+/// a view made by two) until a write of the row's has landed.
+///
+/// A view that the store answers from one read never asks that second read,
+/// so nothing can land between its item and its targets.
+pub struct HeldSecondRead {
+    inner: Arc<dyn WorkGraphStore>,
+    between: tokio::sync::Mutex<Option<WriteBetween>>,
+    second_reads: AtomicUsize,
+}
+
+impl HeldSecondRead {
+    pub fn over(inner: Arc<dyn WorkGraphStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            between: tokio::sync::Mutex::new(None),
+            second_reads: AtomicUsize::new(0),
+        })
+    }
+
+    /// The write that lands when the next read of targets alone is asked.
+    pub async fn land_between(&self, write: WriteBetween) {
+        *self.between.lock().await = Some(write);
+    }
+
+    /// How many reads of targets alone were asked.
+    pub fn second_reads(&self) -> usize {
+        self.second_reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl WorkGraphStore for HeldSecondRead {
+    fn kind(&self) -> WorkGraphStoreKind {
+        self.inner.kind()
+    }
+
+    async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
+        self.inner.get_store_time_utc().await
+    }
+
+    async fn insert_item(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner.insert_item(item, event).await
+    }
+
+    async fn update_item_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner
+            .update_item_cas(item, expected_previous_revision, event)
+            .await
+    }
+
+    async fn update_item_and_attention_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner
+            .update_item_and_attention_cas(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+            )
+            .await
+    }
+
+    async fn get_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.inner.get_item(realm_id, namespace, id).await
+    }
+
+    async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
+        self.inner.list_items(filter).await
+    }
+
+    async fn read_namespace_graph(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), WorkGraphError> {
+        self.inner.read_namespace_graph(realm_id, namespace).await
+    }
+
+    async fn read_namespace_snapshot(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<WorkGraphNamespaceRead, WorkGraphError> {
+        self.inner
+            .read_namespace_snapshot(realm_id, namespace)
+            .await
+    }
+
+    async fn get_attention(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+    ) -> Result<Option<WorkAttentionBinding>, WorkGraphError> {
+        self.inner
+            .get_attention(realm_id, namespace, binding_id)
+            .await
+    }
+
+    async fn list_attention_matching_bounded(
+        &self,
+        filter: AttentionListRequest,
+        observed_at: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<WorkAttentionBinding>, WorkGraphError> {
+        self.inner
+            .list_attention_matching_bounded(filter, observed_at, limit)
+            .await
+    }
+
+    async fn insert_edge(
+        &self,
+        edge: WorkEdge,
+        event: WorkGraphEvent,
+    ) -> Result<WorkEdge, WorkGraphError> {
+        self.inner.insert_edge(edge, event).await
+    }
+
+    async fn list_edges(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        self.inner.list_edges(realm_id, namespace).await
+    }
+
+    async fn list_events(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        self.inner.list_events(filter).await
+    }
+
+    async fn latest_event_seq(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        self.inner.latest_event_seq(filter).await
+    }
+
+    fn keeps_item_targets(&self) -> bool {
+        self.inner.keeps_item_targets()
+    }
+
+    async fn read_item_targets(
+        &self,
+        items: &[WorkItemRef],
+    ) -> Result<Vec<WorkItemTargets>, WorkGraphError> {
+        self.second_reads.fetch_add(1, Ordering::SeqCst);
+        let between = self.between.lock().await.take();
+        if let Some(write) = between {
+            write.await;
+        }
+        self.inner.read_item_targets(items).await
+    }
+
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+        self.inner
+            .get_item_with_targets(realm_id, namespace, id)
+            .await
+    }
+
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        self.inner.list_items_with_targets(filter).await
+    }
+
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        self.inner
+            .read_namespace_graph_with_targets(realm_id, namespace)
+            .await
+    }
+
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        self.inner
+            .read_namespace_snapshot_with_targets(realm_id, namespace)
+            .await
     }
 }

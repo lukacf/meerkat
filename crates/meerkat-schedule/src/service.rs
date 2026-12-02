@@ -57,6 +57,15 @@ struct ExpectedScheduleTransition {
     /// delete has already dropped the earlier supersessions' ids here, so the
     /// commit may only add to this set.
     pre_feedback_ack_ids: BTreeSet<crate::OccurrenceId>,
+    /// How many of the leading effects were judged before the commit,
+    /// against the schedule their own transition left. Zero for a write of
+    /// one lifecycle transition (with or without its planning window): every
+    /// effect is then judged against the committed schedule. A write that
+    /// composes two lifecycle transitions (an update and a resume) commits
+    /// the schedule the second one leaves, which the first one's notice does
+    /// not describe: its effects are judged where it was applied, and the
+    /// committed schedule against the effects after them.
+    judged_at_composition: usize,
 }
 
 impl ExpectedScheduleTransition {
@@ -65,7 +74,52 @@ impl ExpectedScheduleTransition {
             effects: mutator.effects().to_vec(),
             revision_bumped: mutator.revision_bumped(),
             pre_feedback_ack_ids: mutator.schedule().superseded_ack_ids.clone(),
+            judged_at_composition: 0,
         }
+    }
+}
+
+/// Whether `effect` describes `schedule`, the schedule its transition left.
+fn effect_agrees_with(schedule: &Schedule, effect: &ScheduleLifecycleEffect) -> bool {
+    match effect {
+        ScheduleLifecycleEffect::EmitScheduleNotice {
+            new_state,
+            revision,
+        } => schedule.phase == *new_state && schedule.revision == *revision,
+        ScheduleLifecycleEffect::SupersedePendingOccurrences {
+            superseding_revision,
+            ..
+        } => schedule.revision == *superseding_revision,
+        ScheduleLifecycleEffect::PlanningWindowRecorded {
+            planning_cursor_utc,
+            next_occurrence_ordinal,
+        } => {
+            schedule.planning_cursor_utc == Some(*planning_cursor_utc)
+                && schedule.next_occurrence_ordinal == *next_occurrence_ordinal
+        }
+    }
+}
+
+/// Judge the effects of the first transition of a composed write against
+/// the schedule that transition left, which `mutator` still holds, and
+/// answer how many they are
+/// ([`ExpectedScheduleTransition::judged_at_composition`]). An effect that
+/// does not describe that schedule is refused here, before anything is
+/// committed: it is not judged again, and the committed schedule, which a
+/// later transition leaves, is no measure for it.
+fn effects_judged_at_composition(
+    mutator: &ScheduleLifecycleMutator,
+) -> Result<usize, ScheduleDomainError> {
+    if mutator
+        .effects()
+        .iter()
+        .all(|effect| effect_agrees_with(mutator.schedule(), effect))
+    {
+        Ok(mutator.effects().len())
+    } else {
+        Err(ScheduleDomainError::Internal(
+            "schedule transition effect contradicted the schedule its transition left".to_string(),
+        ))
     }
 }
 
@@ -157,25 +211,8 @@ impl ScheduleService {
                 revision_bumped
             )));
         }
-        for effect in &effects {
-            let consistent = match effect {
-                ScheduleLifecycleEffect::EmitScheduleNotice {
-                    new_state,
-                    revision,
-                } => schedule.phase == *new_state && schedule.revision == *revision,
-                ScheduleLifecycleEffect::SupersedePendingOccurrences {
-                    superseding_revision,
-                    ..
-                } => schedule.revision == *superseding_revision,
-                ScheduleLifecycleEffect::PlanningWindowRecorded {
-                    planning_cursor_utc,
-                    next_occurrence_ordinal,
-                } => {
-                    schedule.planning_cursor_utc == Some(*planning_cursor_utc)
-                        && schedule.next_occurrence_ordinal == *next_occurrence_ordinal
-                }
-            };
-            if !consistent {
+        for effect in effects.iter().skip(expected.judged_at_composition) {
+            if !effect_agrees_with(&schedule, effect) {
                 return Err(ScheduleDomainError::Internal(
                     "schedule transition commit effect contradicted its committed successor"
                         .to_string(),
@@ -603,6 +640,97 @@ impl ScheduleService {
                 .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
         }
         let expected = ExpectedScheduleTransition::from_mutator(&mutator);
+        let committed = self
+            .store
+            .commit_schedule_refill(
+                mutator.into_authorized_write(),
+                planned.occurrences,
+                planned.next_refill_at_utc,
+            )
+            .await?;
+        self.notify_mutation();
+        Self::observe_schedule_commit(committed, expected)
+    }
+
+    /// Update the schedule and resume it in one write. The update is applied
+    /// to the schedule as it is read, the resume to the schedule the update
+    /// leaves, the occurrences are planned for the schedule both leave, and
+    /// the store commits all of it once: the update and the resume are both
+    /// written or neither is, so a caller that reads a refusal reads a
+    /// schedule this call did not change.
+    ///
+    /// The request is judged as [`Self::update`] judges it, and the call
+    /// runs as that one does: a commit another writer overtook is applied
+    /// again from a new read of the schedule, a small bounded number of
+    /// times, with `expected_revision` judged again on each read. A schedule
+    /// the resume cannot be applied to answers as [`Self::resume`] does for
+    /// it, and nothing of the update is written then.
+    pub async fn update_and_resume(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        request
+            .validate_public_api()
+            .map_err(ScheduleDomainError::InvalidSchedule)?;
+        if let Some(target) = &request.target {
+            self.refuse_undeliverable_identity_target(target).await?;
+        }
+        let _planning_guard = self.planning_lock.lock().await;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "update and resume",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.update_and_resume_once(read.schedule, read.pending, request.clone()),
+        )
+        .await
+    }
+
+    async fn update_and_resume_once(
+        &self,
+        current: Schedule,
+        pending: Vec<Occurrence>,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        let store_now = self.store.get_store_time_utc().await?;
+        let mut mutator = Schedule::apply(
+            Some(current),
+            ScheduleLifecycleInput::Update {
+                request,
+                at_utc: store_now,
+            },
+        )
+        .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
+        // As in an update: the redefinition is commissioned by the mandate
+        // that made it.
+        mutator.record_commissioning_agent(self.commissioning_agent.clone());
+        // The update's effects describe the schedule the update leaves,
+        // still paused; the committed schedule is the one the resume leaves.
+        // They are judged here, where they hold.
+        let judged_at_composition = effects_judged_at_composition(&mutator)?;
+        // The resume is a transition of the schedule the update leaves, and
+        // is written with it.
+        let resumed = Schedule::apply(
+            Some(mutator.schedule().clone()),
+            ScheduleLifecycleInput::Resume { at_utc: store_now },
+        )
+        .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
+        mutator
+            .absorb_followup(resumed)
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+
+        let planned = self
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
+            .await?;
+        if let Some(planning_mutator) = planned.schedule_mutator {
+            mutator
+                .absorb_followup(planning_mutator)
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        }
+        let expected = ExpectedScheduleTransition {
+            judged_at_composition,
+            ..ExpectedScheduleTransition::from_mutator(&mutator)
+        };
         let committed = self
             .store
             .commit_schedule_refill(
@@ -3291,6 +3419,191 @@ mod tests {
             store.standalone_schedule_commits.load(Ordering::SeqCst),
             0,
             "update should not fall back to standalone schedule commits"
+        );
+        Ok(())
+    }
+
+    async fn a_paused_schedule(service: &ScheduleService) -> Result<Schedule, ScheduleDomainError> {
+        let created = service
+            .create(CreateScheduleRequest {
+                name: Some("paused".into()),
+                description: None,
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc: Utc::now() + Duration::minutes(1),
+                    every_seconds: 60,
+                    end_at_utc: None,
+                }),
+                target: materialize_on_demand_target("initial prompt"),
+                misfire_policy: MisfirePolicy::Skip,
+                overlap_policy: OverlapPolicy::SkipIfRunning,
+                missing_target_policy: crate::MissingTargetPolicy::MarkMisfired,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(4),
+            })
+            .await?;
+        service.pause(&created.schedule_id).await
+    }
+
+    /// An update and a resume through `update_and_resume` are one write: a
+    /// paused schedule whose target the update changes is answered active at
+    /// the next revision with that revision's occurrences planned, and the
+    /// store took one commit for it.
+    #[tokio::test]
+    async fn an_update_and_a_resume_are_written_in_one_commit() -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(AtomicMutationProbeStore::new());
+        let service = ScheduleService::new(store.clone() as Arc<dyn ScheduleStore>);
+        let paused = a_paused_schedule(&service).await?;
+        assert_eq!(paused.phase, crate::SchedulePhase::Paused);
+        let atomic_before = store.atomic_calls.load(Ordering::SeqCst);
+        let standalone_before = store.standalone_schedule_commits.load(Ordering::SeqCst);
+
+        let resumed = service
+            .update_and_resume(
+                &paused.schedule_id,
+                UpdateScheduleRequest {
+                    expected_revision: Some(paused.revision),
+                    target: Some(materialize_on_demand_target("changed prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await?;
+
+        assert_eq!(resumed.phase, crate::SchedulePhase::Active);
+        assert_eq!(resumed.revision, paused.revision.next());
+        assert_eq!(
+            resumed.target,
+            materialize_on_demand_target("changed prompt")
+        );
+        assert_eq!(
+            store.atomic_calls.load(Ordering::SeqCst) - atomic_before,
+            1,
+            "the update and the resume are one commit"
+        );
+        assert_eq!(
+            store.standalone_schedule_commits.load(Ordering::SeqCst),
+            standalone_before,
+            "and no commit beside it"
+        );
+        assert_eq!(service.get(&paused.schedule_id).await?, resumed);
+        let planned = service
+            .list_occurrences(&paused.schedule_id)
+            .await?
+            .into_iter()
+            .filter(|occurrence| {
+                occurrence.phase == OccurrencePhase::Pending
+                    && occurrence.schedule_revision == resumed.revision
+            })
+            .count();
+        assert!(
+            planned > 0,
+            "the resumed revision's occurrences are planned"
+        );
+        Ok(())
+    }
+
+    /// An update and a resume whose update is refused write nothing: the
+    /// schedule stays paused as it was, at the revision it had.
+    #[tokio::test]
+    async fn a_refused_update_and_resume_writes_nothing() -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(AtomicMutationProbeStore::new());
+        let service = ScheduleService::new(store.clone() as Arc<dyn ScheduleStore>);
+        let paused = a_paused_schedule(&service).await?;
+        let atomic_before = store.atomic_calls.load(Ordering::SeqCst);
+        let standalone_before = store.standalone_schedule_commits.load(Ordering::SeqCst);
+
+        let refused = service
+            .update_and_resume(
+                &paused.schedule_id,
+                UpdateScheduleRequest {
+                    expected_revision: Some(paused.revision.next()),
+                    target: Some(materialize_on_demand_target("changed prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(refused, Err(ScheduleDomainError::InvalidSchedule(_))),
+            "{refused:?}"
+        );
+        assert_eq!(store.atomic_calls.load(Ordering::SeqCst), atomic_before);
+        assert_eq!(
+            store.standalone_schedule_commits.load(Ordering::SeqCst),
+            standalone_before
+        );
+        assert_eq!(service.get(&paused.schedule_id).await?, paused);
+        Ok(())
+    }
+
+    /// The effects of a composed write's first transition are judged
+    /// against the schedule that transition left and by nothing else. A
+    /// notice that names the phase the composed write will commit, or a
+    /// revision the transition did not leave, describes neither and is
+    /// refused before the commit.
+    #[tokio::test]
+    async fn a_first_transitions_notice_must_describe_the_schedule_it_left()
+    -> Result<(), ScheduleDomainError> {
+        let service =
+            ScheduleService::new(Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>);
+        let paused = a_paused_schedule(&service).await?;
+        let revised = || {
+            Schedule::apply(
+                Some(paused.clone()),
+                ScheduleLifecycleInput::Update {
+                    request: UpdateScheduleRequest {
+                        target: Some(materialize_on_demand_target("changed prompt")),
+                        ..UpdateScheduleRequest::default()
+                    },
+                    at_utc: Utc::now(),
+                },
+            )
+            .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))
+        };
+
+        let as_generated = revised()?;
+        assert_eq!(as_generated.schedule().phase, crate::SchedulePhase::Paused);
+        assert_eq!(as_generated.schedule().revision, paused.revision.next());
+        let notices = as_generated
+            .effects()
+            .iter()
+            .filter(|effect| matches!(effect, ScheduleLifecycleEffect::EmitScheduleNotice { .. }))
+            .count();
+        assert_eq!(notices, 1, "a revise of a paused schedule emits one notice");
+        assert_eq!(
+            effects_judged_at_composition(&as_generated)?,
+            as_generated.effects().len(),
+            "the generated effects describe the schedule the revise left"
+        );
+
+        let mut of_the_committed_phase = revised()?;
+        for effect in &mut of_the_committed_phase.effects {
+            if let ScheduleLifecycleEffect::EmitScheduleNotice { new_state, .. } = effect {
+                *new_state = crate::SchedulePhase::Active;
+            }
+        }
+        assert!(
+            matches!(
+                effects_judged_at_composition(&of_the_committed_phase),
+                Err(ScheduleDomainError::Internal(_))
+            ),
+            "a notice of the phase the composed write commits does not describe the paused \
+             schedule the revise left"
+        );
+
+        let mut of_another_revision = revised()?;
+        for effect in &mut of_another_revision.effects {
+            if let ScheduleLifecycleEffect::EmitScheduleNotice { revision, .. } = effect {
+                *revision = paused.revision;
+            }
+        }
+        assert!(
+            matches!(
+                effects_judged_at_composition(&of_another_revision),
+                Err(ScheduleDomainError::Internal(_))
+            ),
+            "a notice of the revision before the revise does not describe the schedule the \
+             revise left"
         );
         Ok(())
     }

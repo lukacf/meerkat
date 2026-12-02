@@ -307,15 +307,22 @@ pub enum InboundIdClaim {
 ///
 /// The exact cancel of a queued input sends what the session owes before it
 /// resolves the input's waiter, and a retire sends what it made owed before
-/// it answers. Both send in work the runtime owns, and their sends are not
+/// it answers. They and every other end of a session (a stop, an
+/// unregister, a destroy, the sweep of a retired runtime) send in work the
+/// runtime owns, and their sends are not
 /// cut: a pass waits for its sends for its bound and starts no further send
 /// after that, so an answer it had not claimed stays owed, while a send it
 /// has started stays with its transport until the transport answers: a
 /// send to a peer on a socket ends at the send budget of its route (none
 /// where the acknowledgement timeout is configured as zero), and a
 /// response handed to a peer in the same process waits for room in that
-/// peer's queue without a bound of its own. The exact cancel and the retire
-/// answer their callers at the bound of their pass, and a caller that is
+/// peer's queue without a bound of its own, so one waiting task per claimed
+/// answer stays while such a peer neither drains its queue nor goes. The
+/// bound of a pass is counted from where the pass starts to wait for the
+/// session's gate. Every one of these ends
+/// answers its caller at the bound of its pass (where the runtime's
+/// cleanup runtime could not be started at all, the sends run in the
+/// caller, to their end), and a caller that is
 /// about to take the wire to the session's peers away waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
 /// retirement of a member whose runtime the retiring process itself holds
@@ -338,11 +345,14 @@ pub enum InboundIdClaim {
 /// just before a retirement.
 ///
 /// - The pass of a stop, of an unregister, of a destroy and of the sweep of
-///   a retired runtime is bounded and ends its sends at its bound. An answer
-///   whose send is in flight when that bound
-///   is reached is already claimed: it is not owed any more and its send is
-///   not repeated. The send is cut where it stands, and the runtime that
-///   owed the answer does not learn whether it reached the peer. An answer
+///   a retired runtime sends in work the runtime owns as well, and its
+///   sends are not cut. The end waits for them for up to the bound of a pass
+///   and goes on. An answer whose send is in flight then is already claimed:
+///   it is not owed any more, its send is not repeated, and the end does not
+///   learn whether it reached the peer. Such a send stays with its transport
+///   until the transport answers: a send to a peer in the same process whose
+///   queue is full waits for room in that queue or for the peer to go, and
+///   the end is not held by it. An answer
 ///   the pass had not reached stays owed and is sent at the next end of the
 ///   same registration, if one comes. The wait for a change to the session
 ///   that is under way when the pass starts counts in the bound: a pass

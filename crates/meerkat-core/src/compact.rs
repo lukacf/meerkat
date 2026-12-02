@@ -610,6 +610,16 @@ pub trait Compactor: Send + Sync {
     /// Check whether compaction should run given the current context.
     fn should_compact(&self, ctx: &CompactionContext) -> bool;
 
+    /// Whether a compaction is near: the context has grown close to where
+    /// [`Self::should_compact`] answers yes. The agent asks only at a check
+    /// that does not compact, and tells the model once per compaction cycle
+    /// (a notice of category [`COMPACTION_NEAR_NOTICE_CATEGORY`]) so that it
+    /// can write its handover while the turns it would write it from are
+    /// still in its context. The default never says so.
+    fn compaction_is_near(&self, _ctx: &CompactionContext) -> bool {
+        false
+    }
+
     /// Effective hard request-body cap for post-compaction fit checks.
     ///
     /// Custom compactors inherit the provider witness. Implementations with a
@@ -796,10 +806,675 @@ pub trait CompactionCurator: Send + Sync {
     ) -> Result<CuratedCompactionSummary, CompactionCuratorError>;
 }
 
+/// Name of the tool an agent writes its handover with.
+pub const COMPACTION_HANDOVER_TOOL_NAME: &str = "memory_handover";
+
+/// Most entries one field of a handover holds.
+pub const MAX_HANDOVER_FIELD_ENTRIES: usize = 32;
+/// Most bytes the entries of one field of a handover hold together.
+pub const MAX_HANDOVER_FIELD_BYTES: usize = 4 * 1024;
+
+/// What an agent hands over to its own next context: what it owes, what was
+/// decided, the ids it will need, and what it does next.
+///
+/// The agent is the only author. It writes the handover through its tool
+/// ([`COMPACTION_HANDOVER_TOOL_NAME`]); a compaction that folds those calls
+/// carries the handover on the summary row it inserts, as structured data
+/// beside the summary's text, and a later compaction carries it on from that
+/// row. No summarizer writes it and nothing reads it out of prose.
+///
+/// Reading is tolerant and carrying is exact. A handover is a JSON object;
+/// this version reads four of its members. A member it does not know is
+/// kept as it was read, and so is a member it knows whose value has a shape
+/// it does not read, and a member of an id it does not know. So a handover
+/// a newer version wrote is carried whole: nothing in it makes it
+/// unreadable, and what this version reads of it, it uses.
+///
+/// A later version may read more members: the type is non-exhaustive, so
+/// outside this crate a handover is built from [`Default`] and its members
+/// are set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactionHandover {
+    /// What the agent owes, to whom, and until when.
+    pub obligations: Vec<String>,
+    /// What was decided, and by whom.
+    pub decisions: Vec<String>,
+    /// The ids the agent will need: work items, schedules, records, files.
+    pub ids: Vec<HandoverId>,
+    /// What the agent does next, in order.
+    pub next_actions: Vec<String>,
+    /// Members this version does not read, kept as they were read: a member
+    /// it does not know, and a member it knows (under that member's own
+    /// name) whose value has a shape it does not read.
+    pub other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// The members of a handover this version reads.
+const HANDOVER_OBLIGATIONS: &str = "obligations";
+const HANDOVER_DECISIONS: &str = "decisions";
+const HANDOVER_IDS: &str = "ids";
+const HANDOVER_NEXT_ACTIONS: &str = "next_actions";
+
+impl CompactionHandover {
+    /// Whether the handover holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.obligations.is_empty()
+            && self.decisions.is_empty()
+            && self.ids.is_empty()
+            && self.next_actions.is_empty()
+            && self.other.is_empty()
+    }
+
+    /// Replace each member `members` names, as a call of the handover tool
+    /// does: a member that is named replaces that member whole, whatever it
+    /// held and in whatever shape; an empty list clears it; the members
+    /// that are not named stay as they are. A member named with `null` is
+    /// not named. A value this version does not read (a member it does not
+    /// know, or one it knows in another shape) is kept as it was given.
+    pub fn replace_members(
+        &mut self,
+        members: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) {
+        for (name, value) in members {
+            if value.is_null() {
+                continue;
+            }
+            if value.as_array().is_some_and(Vec::is_empty) {
+                self.clear_member(&name);
+                continue;
+            }
+            self.set_member(name, value);
+        }
+    }
+
+    /// Hold `value` as the member `name`, in the place of what that member
+    /// held: typed when this version reads it and it holds something, as it
+    /// was given otherwise. This is how a stored handover is read, so every
+    /// member of it is kept, whatever its value.
+    fn set_member(&mut self, name: String, value: serde_json::Value) {
+        fn read_into<T: serde::de::DeserializeOwned>(
+            field: &mut Vec<T>,
+            value: &serde_json::Value,
+        ) -> bool {
+            match Vec::<T>::deserialize(value) {
+                Ok(read) if !read.is_empty() => {
+                    *field = read;
+                    true
+                }
+                _ => false,
+            }
+        }
+        self.clear_member(&name);
+        let read = match name.as_str() {
+            HANDOVER_OBLIGATIONS => read_into(&mut self.obligations, &value),
+            HANDOVER_DECISIONS => read_into(&mut self.decisions, &value),
+            HANDOVER_IDS => read_into(&mut self.ids, &value),
+            HANDOVER_NEXT_ACTIONS => read_into(&mut self.next_actions, &value),
+            _ => false,
+        };
+        if !read {
+            self.other.insert(name, value);
+        }
+    }
+
+    /// Hold nothing as the member `name`.
+    fn clear_member(&mut self, name: &str) {
+        self.other.remove(name);
+        match name {
+            HANDOVER_OBLIGATIONS => self.obligations.clear(),
+            HANDOVER_DECISIONS => self.decisions.clear(),
+            HANDOVER_IDS => self.ids.clear(),
+            HANDOVER_NEXT_ACTIONS => self.next_actions.clear(),
+            _ => {}
+        }
+    }
+
+    /// The handover's members as they are stored: each member this version
+    /// reads that holds something, and each member it keeps as it was read.
+    fn members(&self) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Error> {
+        let mut members: serde_json::Map<String, serde_json::Value> =
+            self.other.clone().into_iter().collect();
+        if !self.obligations.is_empty() {
+            members.insert(
+                HANDOVER_OBLIGATIONS.to_string(),
+                serde_json::to_value(&self.obligations)?,
+            );
+        }
+        if !self.decisions.is_empty() {
+            members.insert(
+                HANDOVER_DECISIONS.to_string(),
+                serde_json::to_value(&self.decisions)?,
+            );
+        }
+        if !self.ids.is_empty() {
+            members.insert(HANDOVER_IDS.to_string(), serde_json::to_value(&self.ids)?);
+        }
+        if !self.next_actions.is_empty() {
+            members.insert(
+                HANDOVER_NEXT_ACTIONS.to_string(),
+                serde_json::to_value(&self.next_actions)?,
+            );
+        }
+        Ok(members)
+    }
+
+    /// The structured block a compaction's summary row carries this handover
+    /// in: `{"handover": {...}}`, beside the summary's text.
+    pub fn summary_block(&self) -> Result<crate::types::ContentBlock, serde_json::Error> {
+        crate::types::ContentBlock::structured(&CompactionHandoverBlock {
+            handover: self.clone(),
+        })
+    }
+
+    /// The handover `message` carries, when it is a compaction's summary row
+    /// that carries one. Read from the row's typed role and its structured
+    /// block; the summary's text is not consulted.
+    pub fn of_summary_row(message: &Message) -> Option<Self> {
+        Self::of_summary_row_with_its_block(message).map(|(handover, _)| handover)
+    }
+
+    /// The handover `message` carries and the block it was read from, when
+    /// `message` is a compaction's summary row that carries one.
+    pub(crate) fn of_summary_row_with_its_block(
+        message: &Message,
+    ) -> Option<(Self, &crate::types::ContentBlock)> {
+        let Message::User(user) = message else {
+            return None;
+        };
+        if !user.transcript_role.is_compaction_summary() {
+            return None;
+        }
+        user.content.iter().find_map(|block| {
+            let data = block.structured_data()?;
+            let read = serde_json::from_str::<CompactionHandoverBlock>(data.get()).ok()?;
+            Some((read.handover, block))
+        })
+    }
+
+    /// `block`, the block a handover was read from, with this handover in
+    /// the place of the one it held: every other member of the block stays
+    /// as it was read.
+    pub(crate) fn in_the_block_it_was_read_from(
+        &self,
+        block: &crate::types::ContentBlock,
+    ) -> Result<crate::types::ContentBlock, serde_json::Error> {
+        let Some(data) = block.structured_data() else {
+            return self.summary_block();
+        };
+        let mut members: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(data.get())?;
+        members.insert(
+            HANDOVER_BLOCK_MEMBER.to_string(),
+            serde_json::Value::Object(self.members()?),
+        );
+        crate::types::ContentBlock::structured(&members)
+    }
+}
+
+impl Serialize for CompactionHandover {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.members()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionHandover {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let members =
+            std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut handover = Self::default();
+        for (name, value) in members {
+            handover.set_member(name, value);
+        }
+        Ok(handover)
+    }
+}
+
+/// The member of a summary row's structured block that holds the handover.
+const HANDOVER_BLOCK_MEMBER: &str = "handover";
+
+/// The structured block a summary row carries a handover in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactionHandoverBlock {
+    handover: CompactionHandover,
+}
+
+/// One id an agent hands over, with what it names.
+///
+/// Read tolerantly, like the handover that holds it: a member this version
+/// does not know is kept as it was read. The handover tool refuses a call
+/// whose id names one, so what an agent writes here is a label and an id.
+/// Non-exhaustive: outside this crate an id is built with [`HandoverId::new`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoverId {
+    /// What the id names ("work item", "schedule").
+    pub label: String,
+    /// The id, exactly as the system that issued it wrote it.
+    pub id: String,
+    /// Members this version does not know, kept as they were read.
+    #[serde(flatten)]
+    pub other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl HandoverId {
+    /// An id and what it names.
+    pub fn new(label: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            id: id.into(),
+            other: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// One call of the handover tool: the fields the agent names. A field it
+/// names replaces that field of its handover (an empty list clears it); a
+/// field it does not name stays as it was. Non-exhaustive: outside this
+/// crate a call is read from JSON or built from [`Default`] with its fields
+/// set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CompactionHandoverEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligations: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<HandoverId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actions: Option<Vec<String>>,
+}
+
+/// Category of the runtime notice that tells an agent a compaction is near
+/// (a `Generic` system notice holding a
+/// [`crate::types::SystemNoticeBlock::RuntimeNotice`] of this category, whose
+/// payload is a [`CompactionNearNotice`]).
+pub const COMPACTION_NEAR_NOTICE_CATEGORY: &str = "compaction_near";
+
+/// What the notice of a near compaction records beside its sentence: the
+/// tool the agent writes its handover with, and the session boundary the
+/// notice was given at. One notice is given per compaction cycle: a notice
+/// counts for the current cycle when its boundary is past the boundary of
+/// the session's last compaction. Non-exhaustive: outside this crate it is
+/// built with [`CompactionNearNotice::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CompactionNearNotice {
+    /// Name of the handover tool.
+    pub handover_tool: String,
+    /// Session-scoped pre-LLM boundary index the notice was given at.
+    pub session_boundary_index: u64,
+}
+
+impl CompactionNearNotice {
+    /// A notice that names the handover tool and the boundary it is given at.
+    pub fn new(handover_tool: impl Into<String>, session_boundary_index: u64) -> Self {
+        Self {
+            handover_tool: handover_tool.into(),
+            session_boundary_index,
+        }
+    }
+
+    /// The system notice that tells the model: a `Generic` notice whose body
+    /// is the sentence the model reads, holding one runtime-notice block of
+    /// category [`COMPACTION_NEAR_NOTICE_CATEGORY`] whose payload is this
+    /// value. The payload is stored with the notice and is never sent to
+    /// the model.
+    pub fn into_notice(self) -> Result<Message, serde_json::Error> {
+        let payload = serde_json::to_value(&self)?;
+        let body = format!(
+            "Your context is close to being compacted: older turns will be replaced by a \
+             summary written for you. What your next context must not lose, write down now \
+             with `{}` (obligations, decisions, ids, next actions); it is carried over exactly \
+             as you write it.",
+            self.handover_tool
+        );
+        Ok(Message::SystemNotice(
+            crate::types::SystemNoticeMessage::with_block(
+                crate::types::SystemNoticeKind::Generic,
+                Some(body),
+                crate::types::SystemNoticeBlock::RuntimeNotice {
+                    category: COMPACTION_NEAR_NOTICE_CATEGORY.into(),
+                    detail: None,
+                    payload: Some(payload),
+                    content: Vec::new(),
+                },
+            ),
+        ))
+    }
+
+    /// The notice `message` is, when it is one.
+    pub fn of_notice(message: &Message) -> Option<Self> {
+        let Message::SystemNotice(notice) = message else {
+            return None;
+        };
+        notice.blocks.iter().find_map(|block| match block {
+            crate::types::SystemNoticeBlock::RuntimeNotice {
+                category,
+                payload: Some(payload),
+                ..
+            } if category == COMPACTION_NEAR_NOTICE_CATEGORY => {
+                serde_json::from_value(payload.clone()).ok()
+            }
+            _ => None,
+        })
+    }
+}
+
+/// What the handover tool answers an accepted call with, as structured data:
+/// the fields it recorded, as it validated them. The compaction that folds
+/// the call reads this answer of the tool, never the model's arguments.
+/// Non-exhaustive: outside this crate it is built with
+/// [`CompactionHandoverReceipt::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CompactionHandoverReceipt {
+    /// The fields the call named, as the tool took them.
+    pub recorded: CompactionHandoverEdit,
+}
+
+impl CompactionHandoverReceipt {
+    /// The receipt of a call that recorded `recorded`.
+    pub fn new(recorded: CompactionHandoverEdit) -> Self {
+        Self { recorded }
+    }
+
+    /// The members a receipt recorded, when `data` is the structured answer
+    /// of the handover tool. This is how a compaction reads a receipt: by
+    /// its one member `recorded`, an object, and tolerantly, so that a
+    /// receipt a newer version wrote (a field this version does not know, a
+    /// member more in an id) is folded with everything it names
+    /// ([`CompactionHandover::replace_members`]).
+    pub fn recorded_members(
+        data: &serde_json::value::RawValue,
+    ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        #[derive(Deserialize)]
+        struct Recorded {
+            recorded: std::collections::BTreeMap<String, serde_json::Value>,
+        }
+        serde_json::from_str::<Recorded>(data.get())
+            .ok()
+            .map(|receipt| receipt.recorded)
+    }
+}
+
+/// Why a handover call is refused. Non-exhaustive: a later version may
+/// refuse a call for a reason this list does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompactionHandoverEditError {
+    /// The call names no field.
+    #[error(
+        "a handover call names at least one of `obligations`, `decisions`, `ids`, `next_actions`"
+    )]
+    NoField,
+    /// A field holds more entries than a handover carries.
+    #[error("`{field}` holds {entries} entries; a handover carries at most {max} per field")]
+    TooManyEntries {
+        field: &'static str,
+        entries: usize,
+        max: usize,
+    },
+    /// A field's entries are larger together than a handover carries.
+    #[error("`{field}` holds {bytes} bytes; a handover carries at most {max} per field")]
+    TooLarge {
+        field: &'static str,
+        bytes: usize,
+        max: usize,
+    },
+    /// An entry is empty.
+    #[error("`{field}` holds an empty entry")]
+    EmptyEntry { field: &'static str },
+    /// An id names a member a handover's id does not have.
+    #[error("an entry of `ids` names `{member}`; an id is a `label` and an `id`")]
+    UnknownIdMember { member: String },
+}
+
+impl CompactionHandoverEdit {
+    /// The names of the fields the call names, in the handover's order.
+    pub fn named_fields(&self) -> Vec<&'static str> {
+        [
+            ("obligations", self.obligations.is_some()),
+            ("decisions", self.decisions.is_some()),
+            ("ids", self.ids.is_some()),
+            ("next_actions", self.next_actions.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(field, named)| named.then_some(field))
+        .collect()
+    }
+
+    /// Whether the call is one a handover takes: it names a field, and every
+    /// field it names is within what a handover carries. Each field is
+    /// replaced whole, so these bounds bound the whole handover.
+    pub fn validate(&self) -> Result<(), CompactionHandoverEditError> {
+        if self.named_fields().is_empty() {
+            return Err(CompactionHandoverEditError::NoField);
+        }
+        let texts = [
+            ("obligations", self.obligations.as_deref()),
+            ("decisions", self.decisions.as_deref()),
+            ("next_actions", self.next_actions.as_deref()),
+        ];
+        for (field, entries) in texts {
+            let Some(entries) = entries else { continue };
+            Self::within_bounds(
+                field,
+                entries.len(),
+                entries.iter().map(String::len).sum(),
+                entries.iter().any(|entry| entry.trim().is_empty()),
+            )?;
+        }
+        if let Some(ids) = self.ids.as_deref() {
+            if let Some(member) = ids.iter().find_map(|id| id.other.keys().next()) {
+                return Err(CompactionHandoverEditError::UnknownIdMember {
+                    member: member.clone(),
+                });
+            }
+            Self::within_bounds(
+                "ids",
+                ids.len(),
+                ids.iter().map(|id| id.label.len() + id.id.len()).sum(),
+                ids.iter()
+                    .any(|id| id.label.trim().is_empty() || id.id.trim().is_empty()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn within_bounds(
+        field: &'static str,
+        entries: usize,
+        bytes: usize,
+        holds_an_empty_entry: bool,
+    ) -> Result<(), CompactionHandoverEditError> {
+        if entries > MAX_HANDOVER_FIELD_ENTRIES {
+            return Err(CompactionHandoverEditError::TooManyEntries {
+                field,
+                entries,
+                max: MAX_HANDOVER_FIELD_ENTRIES,
+            });
+        }
+        if bytes > MAX_HANDOVER_FIELD_BYTES {
+            return Err(CompactionHandoverEditError::TooLarge {
+                field,
+                bytes,
+                max: MAX_HANDOVER_FIELD_BYTES,
+            });
+        }
+        if holds_an_empty_entry {
+            return Err(CompactionHandoverEditError::EmptyEntry { field });
+        }
+        Ok(())
+    }
+
+    /// Replace each field of `handover` the call names; keep the others. A
+    /// field the call names is replaced whole, also where `handover` kept it
+    /// as it was read ([`CompactionHandover::other`]).
+    pub fn apply_to(self, handover: &mut CompactionHandover) {
+        if let Some(obligations) = self.obligations {
+            handover.other.remove(HANDOVER_OBLIGATIONS);
+            handover.obligations = obligations;
+        }
+        if let Some(decisions) = self.decisions {
+            handover.other.remove(HANDOVER_DECISIONS);
+            handover.decisions = decisions;
+        }
+        if let Some(ids) = self.ids {
+            handover.other.remove(HANDOVER_IDS);
+            handover.ids = ids;
+        }
+        if let Some(next_actions) = self.next_actions {
+            handover.other.remove(HANDOVER_NEXT_ACTIONS);
+            handover.next_actions = next_actions;
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The types a released reader reads a system notice row with, copied
+    /// from the last release (`MessageWire`, `SystemNoticeMessage`,
+    /// `SystemNoticeKind` and the block reader `SystemNoticeBlockKnown` of
+    /// `types.rs`): the same tags, the same closed set of notice kinds, and
+    /// a runtime notice whose category is a string. The payload of the block
+    /// kinds the near-compaction notice never holds is not modelled.
+    #[allow(dead_code)]
+    mod released_notice_reader {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "role", rename_all = "snake_case")]
+        pub(super) enum Row {
+            SystemNotice(Notice),
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) struct Notice {
+            pub(super) kind: Kind,
+            #[serde(default)]
+            pub(super) body: Option<String>,
+            #[serde(default)]
+            pub(super) blocks: Vec<Block>,
+        }
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum Kind {
+            Generic,
+            Comms,
+            ExternalEvent,
+            McpPending,
+            Mcp,
+            BackgroundJob,
+            ToolScope,
+            ToolScopeWarning,
+            AuthReauthRequired,
+            ToolProcessRecovery,
+        }
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub(super) enum Block {
+            Comms(serde_json::Value),
+            ExternalEvent(serde_json::Value),
+            ToolConfig(serde_json::Value),
+            Mcp(serde_json::Value),
+            BackgroundJob(serde_json::Value),
+            Auth(serde_json::Value),
+            RuntimeNotice {
+                category: String,
+                #[serde(default)]
+                detail: Option<String>,
+                #[serde(default)]
+                payload: Option<serde_json::Value>,
+                #[serde(default)]
+                content: Vec<serde_json::Value>,
+            },
+            ToolProcessInterrupted(serde_json::Value),
+            ForkBoundary(serde_json::Value),
+            Unknown(serde_json::Value),
+        }
+    }
+
+    /// The notice of a near compaction is stored as a generic notice with
+    /// one runtime-notice block, which a released reader's types take: the
+    /// kind is one it knows and the category is a string to it. The model
+    /// is sent the sentence and nothing of what the block stores.
+    #[test]
+    fn a_released_reader_reads_the_near_compaction_notice_as_a_runtime_notice() {
+        let notice = CompactionNearNotice {
+            handover_tool: COMPACTION_HANDOVER_TOOL_NAME.to_string(),
+            session_boundary_index: 7,
+        };
+        let message = notice.clone().into_notice().unwrap();
+        assert_eq!(
+            CompactionNearNotice::of_notice(&message),
+            Some(notice),
+            "this build reads back the notice it wrote"
+        );
+
+        // What the model is sent: the sentence, which names the tool, and
+        // neither the payload nor the category.
+        let row = match &message {
+            Message::SystemNotice(row) => Some(row),
+            _ => None,
+        }
+        .unwrap();
+        let sent = row.model_projection_text();
+        assert!(sent.contains("`memory_handover`"), "{sent}");
+        for stored_only in [
+            "session_boundary_index",
+            "handover_tool",
+            COMPACTION_NEAR_NOTICE_CATEGORY,
+        ] {
+            assert!(
+                !sent.contains(stored_only),
+                "`{stored_only}` is stored, not sent: {sent}"
+            );
+        }
+        assert_eq!(row.model_projection_lead_text(), sent);
+
+        // The stored form, member for member.
+        let payload = serde_json::json!({
+            "handover_tool": "memory_handover",
+            "session_boundary_index": 7,
+        });
+        let stored = serde_json::to_value(&message).unwrap();
+        assert_eq!(stored["role"], "system_notice");
+        assert_eq!(stored["kind"], "generic");
+        assert_eq!(
+            stored["blocks"],
+            serde_json::json!([{
+                "type": "runtime_notice",
+                "category": "compaction_near",
+                "payload": payload,
+            }])
+        );
+
+        // The released reader's types take it, as a runtime notice.
+        let released_notice_reader::Row::SystemNotice(read) =
+            serde_json::from_value::<released_notice_reader::Row>(stored).unwrap();
+        assert_eq!(read.kind, released_notice_reader::Kind::Generic);
+        assert_eq!(read.body, row.body);
+        assert_eq!(
+            read.blocks,
+            vec![released_notice_reader::Block::RuntimeNotice {
+                category: "compaction_near".to_string(),
+                detail: None,
+                payload: Some(payload),
+                content: Vec::new(),
+            }],
+            "one runtime-notice block"
+        );
+    }
 
     #[test]
     fn curated_compaction_summary_rejects_empty_text() {

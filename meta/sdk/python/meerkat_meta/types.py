@@ -1334,6 +1334,14 @@ class MemoryIndexResult:
         )
 
 
+def _optional_record_id(data: dict[str, Any], context: str) -> str | None:
+    """The optional `record_id` of an agent memory answer."""
+    record_id = data.get("record_id")
+    if record_id is not None and not isinstance(record_id, str):
+        raise ValueError(f"{context}.record_id must be a string")
+    return record_id
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1343,6 +1351,9 @@ class AgentMemoryRecord:
     tags: list[str]
     created_at_ms: int | float
     updated_at_ms: int | float
+    # The record's id: it stays the same across updates, while `memory_id`
+    # names one version. Absent with a provider that keeps no record ids.
+    record_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1369,6 +1380,7 @@ class AgentMemoryRecord:
             tags=list(tags),
             created_at_ms=created_at_ms,
             updated_at_ms=updated_at_ms,
+            record_id=_optional_record_id(data, "agent_memory_record"),
         )
 
 
@@ -1392,6 +1404,9 @@ class AgentMemoryForgetResult:
     """Result of deleting an identity-scoped durable memory record."""
     memory_id: str
     deleted: bool
+    # The id of the record the withdrawn version belongs to, when one was
+    # withdrawn and the provider keeps record ids.
+    record_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryForgetResult:
@@ -1406,6 +1421,7 @@ class AgentMemoryForgetResult:
         return cls(
             memory_id=memory_id,
             deleted=deleted,
+            record_id=_optional_record_id(data, "agent_memory_forget_result"),
         )
 
 
@@ -1414,6 +1430,9 @@ class AgentMemoryUpdateResult:
     """Result of meta/agent_memory/update: the superseding record's id."""
     memory_id: str
     supersedes: str
+    # The record's id, which the update leaves as it was. Absent with a
+    # provider that keeps no record ids.
+    record_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1425,7 +1444,11 @@ class AgentMemoryUpdateResult:
         supersedes = _require_non_empty_string(
             data, "supersedes", "agent_memory_update_result"
         )
-        return cls(memory_id=memory_id, supersedes=supersedes)
+        return cls(
+            memory_id=memory_id,
+            supersedes=supersedes,
+            record_id=_optional_record_id(data, "agent_memory_update_result"),
+        )
 
 
 @dataclass(frozen=True)
@@ -1437,6 +1460,8 @@ class AgentMemoryRecordMeta:
     description: str
     age_days: int | float
     rank: int | None
+    # The record's id: `id` names the record's active version.
+    record_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordMeta:
@@ -1459,6 +1484,7 @@ class AgentMemoryRecordMeta:
             description=description,
             age_days=age_days,
             rank=rank,
+            record_id=_optional_record_id(data, "agent_memory_record_meta"),
         )
 
 

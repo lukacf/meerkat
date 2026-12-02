@@ -80,6 +80,33 @@ pub enum WorkGraphError {
         unexpected_objects: Vec<String>,
         changed_objects: Vec<String>,
     },
+    /// An item write that carries a mark for the attention weighing ledger
+    /// was valid and was NOT made: what the write owes the ledger could not
+    /// be told or recorded (a weighing record of the item, its binding or
+    /// the ledger's head does not read). Nothing was committed: no item, no
+    /// move, no mark. The operation may be asked again later through the
+    /// same entry; a write that drops the mark is no way around it.
+    /// `binding_id` names the binding whose record or body does not read,
+    /// and is `None` when the ledger's head is what does not read. `detail`
+    /// is text for a log and decides nothing.
+    #[error(
+        "the item write was not made: its part in the attention weighing ledger could not be recorded (binding {binding_id:?}): {detail}"
+    )]
+    AttentionMarkNotMade {
+        binding_id: Option<String>,
+        detail: String,
+    },
+    /// The commit call of an item write that carries a mark for the
+    /// attention weighing ledger failed, and whether the write was
+    /// committed is NOT known: the call can fail after the transaction
+    /// became durable as well as before. The write and its part in the
+    /// ledger went the same way. Read the item again before asking again:
+    /// a caller neither reports the write as not made nor makes it again
+    /// on this answer. `detail` is the storage engine's text, for a log.
+    #[error(
+        "the commit call of the item write failed and whether the write was committed is not known; read the item again: {detail}"
+    )]
+    CommitNotKnown { detail: String },
 }
 
 impl WorkGraphError {

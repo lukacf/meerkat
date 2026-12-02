@@ -6,6 +6,7 @@
 //! released request with the targets beside it and commit both in one store
 //! write, and the readers answer an item together with its targets.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -29,14 +30,68 @@ use crate::types::{
     WorkGraphSnapshotFilter, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef, WorkNamespace,
 };
 
+/// Whether an item read also answers the targets of its items, from the same
+/// store read ([`crate::WorkGraphStore::get_item_with_targets`] and the
+/// three reads beside it). The released verbs leave them unread; the views
+/// below ask for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ItemTargetsRead {
+    Unread,
+    WithItems,
+}
+
+/// The targets one store read answered beside its items, by item, so that
+/// they follow each item through the service's order and its cut.
+#[derive(Default)]
+pub(super) struct ReadTargets(BTreeMap<(String, WorkNamespace, WorkItemId), WorkItemTargets>);
+
+impl ReadTargets {
+    /// `targets` as a store read answered them: one per item of `items`, in
+    /// the items' order.
+    pub(super) fn beside(items: &[WorkItem], targets: Vec<WorkItemTargets>) -> Self {
+        Self(
+            items
+                .iter()
+                .zip(targets)
+                .filter(|(_, targets)| !targets.is_none())
+                .map(|(item, targets)| (Self::key(item), targets))
+                .collect(),
+        )
+    }
+
+    /// The targets of each item, in the order given. No read answered any:
+    /// no entry, which every reader of the list takes as no target.
+    pub(super) fn of(&self, items: &[WorkItem]) -> Vec<WorkItemTargets> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        items
+            .iter()
+            .map(|item| self.0.get(&Self::key(item)).cloned().unwrap_or_default())
+            .collect()
+    }
+
+    fn key(item: &WorkItem) -> (String, WorkNamespace, WorkItemId) {
+        (
+            item.realm_id.clone(),
+            item.namespace.clone(),
+            item.id.clone(),
+        )
+    }
+}
+
 impl WorkGraphService {
     /// The targets of each item, in the order given. One store read answers
     /// all of them. An item without a target, and every item of a store that
     /// keeps none, answers none.
     ///
-    /// The targets are read after the items were. An item that changed
-    /// between the two reads is answered with the targets it has at this
-    /// read.
+    /// The items are ones the caller already holds, from a write's answer or
+    /// an earlier read, and their targets are read now: an item whose target
+    /// was set or cleared since is answered with the target it has at this
+    /// read. The reads that answer an item and its targets from one store
+    /// read are [`Self::get_view`], [`Self::goal_status_view`],
+    /// [`Self::list_page_views`], [`Self::ready_page_views`] and
+    /// [`Self::snapshot_views`].
     pub async fn item_targets(
         &self,
         items: &[WorkItem],
@@ -57,7 +112,10 @@ impl WorkGraphService {
         Ok(targets)
     }
 
-    /// `item` with its targets.
+    /// `item`, which the caller already holds, with the targets it has now;
+    /// see [`Self::item_targets`]. This is how a write that names no target
+    /// answers its item: the item as the write left it, with its targets
+    /// read after the write.
     pub async fn item_view(&self, item: WorkItem) -> Result<WorkItemView, WorkGraphError> {
         let targets = self
             .item_targets(std::slice::from_ref(&item))
@@ -67,7 +125,8 @@ impl WorkGraphService {
         Ok(WorkItemView::new(item, targets))
     }
 
-    /// Each item with its targets, in the order given.
+    /// Each item, which the caller already holds, with the targets it has
+    /// now, in the order given; see [`Self::item_targets`].
     pub async fn item_views(
         &self,
         items: Vec<WorkItem>,
@@ -80,18 +139,21 @@ impl WorkGraphService {
             .collect())
     }
 
-    /// [`Self::get`] with the item's targets.
+    /// [`Self::get`] with the item's targets, from the same store read.
     pub async fn get_view(
         &self,
         realm_id: Option<String>,
         namespace: Option<WorkNamespace>,
         id: WorkItemId,
     ) -> Result<WorkItemView, WorkGraphError> {
-        let item = self.get(realm_id, namespace, id).await?;
-        self.item_view(item).await
+        let (item, targets) = self
+            .read_item(realm_id, namespace, id, ItemTargetsRead::WithItems)
+            .await?;
+        Ok(WorkItemView::new(item, targets))
     }
 
-    /// A goal verb's item, with its targets, and its attention binding.
+    /// A goal verb's item, which the caller already holds, with the targets
+    /// it has now, and its attention binding; see [`Self::item_targets`].
     pub async fn goal_view(
         &self,
         item: WorkItem,
@@ -100,42 +162,54 @@ impl WorkGraphService {
         Ok(WorkGoalView::new(self.item_view(item).await?, attention))
     }
 
-    /// [`Self::goal_status`] with the item's targets.
+    /// [`Self::goal_status`] with the item's targets, from the same store
+    /// read as the item.
     pub async fn goal_status_view(
         &self,
         request: GoalStatusRequest,
     ) -> Result<WorkGoalView, WorkGraphError> {
-        let status = self.goal_status(request).await?;
-        self.goal_view(status.item, status.attention).await
+        let (status, targets) = self
+            .read_goal_status(request, ItemTargetsRead::WithItems)
+            .await?;
+        Ok(WorkGoalView::new(
+            WorkItemView::new(status.item, targets),
+            status.attention,
+        ))
     }
 
-    /// [`Self::list_page`] with each item's targets.
+    /// [`Self::list_page`] with each item's targets, from the same store
+    /// read.
     pub async fn list_page_views(
         &self,
         filter: WorkItemFilter,
     ) -> Result<WorkGraphItemViewsResponse, WorkGraphError> {
-        let page = self.list_page(filter).await?;
-        let targets = self.item_targets(&page.items).await?;
+        let (page, targets) = self
+            .read_list_page(filter, ItemTargetsRead::WithItems)
+            .await?;
         Ok(WorkGraphItemViewsResponse::new(page, targets))
     }
 
-    /// [`Self::ready_page`] with each item's targets.
+    /// [`Self::ready_page`] with each item's targets, from the same
+    /// namespace observation.
     pub async fn ready_page_views(
         &self,
         filter: ReadyWorkFilter,
     ) -> Result<WorkGraphItemViewsResponse, WorkGraphError> {
-        let page = self.ready_page(filter).await?;
-        let targets = self.item_targets(&page.items).await?;
+        let (page, targets) = self
+            .read_ready_page(filter, ItemTargetsRead::WithItems)
+            .await?;
         Ok(WorkGraphItemViewsResponse::new(page, targets))
     }
 
-    /// [`Self::snapshot`] with each item's targets.
+    /// [`Self::snapshot`] with each item's targets, from the same namespace
+    /// observation.
     pub async fn snapshot_views(
         &self,
         filter: WorkGraphSnapshotFilter,
     ) -> Result<WorkGraphSnapshotView, WorkGraphError> {
-        let snapshot = self.snapshot(filter).await?;
-        let targets = self.item_targets(&snapshot.items).await?;
+        let (snapshot, targets) = self
+            .read_snapshot(filter, ItemTargetsRead::WithItems)
+            .await?;
         Ok(WorkGraphSnapshotView::new(snapshot, targets))
     }
 

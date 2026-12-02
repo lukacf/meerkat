@@ -511,6 +511,12 @@ the sender's blob store, and the size is the size of the blob's bytes as that
 store holds them. An entry that states either is refused as an unknown
 member.
 
+Only these two agent tools attach files: the host-side send surfaces
+(`comms/send` over JSON-RPC, REST and MCP, and the SDK clients that call it)
+and a mob host's own peer message (`MobHandle::send_peer_message`) have no
+`attachments` member, and a `comms/send` command that names one is refused
+when it is read.
+
 ### A reference
 
 An entry without `inline` travels as a typed reference in the message's
@@ -617,9 +623,13 @@ Each of these refuses the call before anything is sent:
   sender's blob store. The wording is the same for a blob the store does not
   hold, a store that cannot be read and a sender with no blob store, with
   `inline` or without, and it is asked before any size is looked at. A mob
-  member placed on another host is such a sender: its comms runtime is built
-  by the mob's host, not by the session's factory, and is given no blob
-  store, so every attachment it names is refused this way.
+  member placed on another host attaches from that host's blob store: the
+  host gives the comms runtime it builds for the member the blob store of
+  its own runtime. That is the blob store of the realm of the host the
+  member is placed on, the one store every session of that realm reads by
+  blob id: nothing scopes it to the member or to its mob. A host whose
+  runtime is ephemeral has no blob store to give, and every attachment a
+  member placed on it names is refused this way.
 - `invalid attachments`: the message is steered; it names more than 16
   attachments; an entry that is not an image sets `inline`; or a name or a
   stored media type is longer than 255 bytes.
@@ -1027,15 +1037,26 @@ learned nothing about its input.
   first: an input that a run had only staged when a retirement cancelled the
   run, and an input recalled just before a retirement.
 - The pass of a stop, of an unregister, of a destroy and of the sweep of a
-  retired runtime is bounded at 5 seconds and ends its sends there. An
-  answer whose send is in flight when that bound is reached is already
-  claimed: it is not owed any more and its send is not repeated. The send is
-  cut where it stands, and the runtime that owed the answer does not learn
-  whether it reached the peer. An answer a pass had not reached stays owed
-  and is sent at the next end of the same registration, if one comes. The
-  wait for a change to the session that is under way when a pass starts
-  counts in its bound: a pass that waits past it sends nothing and leaves
-  everything owed as it was.
+  retired runtime sends in work the runtime owns as well, and its sends are
+  not cut. The end waits for them for up to 5 seconds and goes on; the 5
+  seconds of a pass, a retire's and an exact cancel's too, are counted from
+  where the pass starts to wait for the session, not from the look-up of the
+  session before it. An answer
+  whose send is in flight then is already claimed: it is not owed any more,
+  its send is not repeated, and the end does not learn whether it reached
+  the peer. Such a send has no bound of the pass's own and stays with its
+  transport until the transport answers. Over a socket it ends at the
+  router's send budget (the configured acknowledgement timeout, 30 seconds
+  by default, and no bound where it is configured as zero). To a peer in the
+  same process whose queue is full it waits for room in that queue or for
+  the peer to go and has no bound of its own: one waiting task per claimed
+  answer stays while such a peer neither drains its queue nor goes, and the
+  end is not held by it. Where the runtime's own cleanup threads could not be started at all,
+  the sends run in the end itself, to their end. An answer a pass had not
+  reached stays owed and is sent at the next
+  end of the same registration, if one comes. The wait for a change to the
+  session that is under way when a pass starts counts in its bound: a pass
+  that waits past it sends nothing and leaves everything owed as it was.
 - An input whose run failed and that went back to its lane has not ended,
   and the peer's record stands. Its delivery has no waiter left to observe a
   later end: when it ends while its session lives on, its answer is owed and

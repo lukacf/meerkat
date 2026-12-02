@@ -5,7 +5,9 @@
 //! of a pass and then goes on. Before, it ended them at that bound: an
 //! answer whose send was in flight was claimed, cut, and never sent again.
 //! The rows here park the transport of a claimed answer for longer than the
-//! bound and read what its caller and the answer do.
+//! bound and read what its caller and the answer do: for the exact cancel
+//! of a queued input and a retire, and for the pass of a stop, of an
+//! unregister, of a destroy and of the sweep of a retired runtime.
 
 use super::*;
 
@@ -321,5 +323,302 @@ async fn a_send_in_flight_is_still_counted_after_its_registration_is_gone() {
         "(the cancel's answer, answers claimed when it answered, the session was unregistered: \
          {unregistered}, it is still registered, a waiter for its sends in flight still waits, \
          the wait ended once the transport answered, answers sent)"
+    );
+}
+
+/// The ends of a session other than a retire that send what they make owed:
+/// a stop that leaves the registration standing, an unregister, a destroy,
+/// and the sweep of a retired runtime.
+#[derive(Debug, Clone, Copy)]
+enum Teardown {
+    /// `MeerkatMachine::stop_runtime_executor_until_terminal_if_current`.
+    Stop,
+    /// `MeerkatMachine::unregister_session_registration_until_terminal_if_current`.
+    Unregister,
+    /// `RuntimeControlPlane::destroy`.
+    Destroy,
+    /// `MeerkatMachine::abandon_retired_pending_inputs`.
+    RetiredSweep,
+}
+
+/// A retired runtime whose loop is attached and whose machine holds a marked
+/// record, set up as the row of the retired sweep sets it up
+/// (`retired_sweep_end`): a run of the loop takes a peer message, a committed
+/// round applies it, the runtime is retired while the run is in flight (the
+/// retire sweeps nothing), and the run is then cancelled. The retired sweep
+/// makes the record's answer owed and sends it in its own pass.
+async fn retired_with_a_marked_message(
+    machine: &Arc<MeerkatMachine>,
+) -> (
+    SessionId,
+    Arc<dyn PeerInteractionHandle>,
+    Arc<ParkedTransport>,
+    PeerCorrelationId,
+    PeerId,
+) {
+    let session_id = SessionId::new();
+    let (started, mut starts) = crate::tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(crate::tokio::sync::Semaphore::new(0));
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(super::retired_sweep_end::CancelledWhenReleased {
+                started,
+                release: Arc::clone(&release),
+            }),
+        )
+        .await
+        .expect("register the session with its executor");
+    let handle = peer_handle(machine, &session_id).await;
+    let runtime = ParkedTransport::installed(machine, &session_id, &handle).await;
+    let authority = authority_of(machine, &session_id).await;
+    let interaction = PeerCorrelationId::new();
+    let sender = PeerId::new();
+    let (input_id, _waiter) = admit(
+        machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        interaction,
+        sender,
+    )
+    .await;
+    let (run_id, _taken) = tokio::time::timeout(BOUND, starts.recv())
+        .await
+        .expect("a run takes the input")
+        .expect("the executor reports its run");
+    {
+        let driver = driver_of(machine, &session_id).await;
+        let mut guard = tokio::time::timeout(BOUND, driver.lock())
+            .await
+            .expect("the driver is free while the run is in flight");
+        match &mut *guard {
+            crate::meerkat_machine::DriverEntry::Ephemeral(driver) => driver
+                .apply_input(&input_id, &run_id)
+                .expect("a committed round applies the input"),
+            _ => panic!("expected the ephemeral driver"),
+        }
+    }
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id)
+        .await
+        .expect("retire");
+    release.add_permits(1);
+    tokio::time::timeout(BOUND, async {
+        while !is_marked(&authority, interaction) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled run marks the record");
+    (session_id, handle, runtime, interaction, sender)
+}
+
+/// What an end did while its pass's send waited for the transport past the
+/// bound of a pass: (the end answered without a failure, it returned while
+/// the send was in flight, answers claimed by then, the send was still
+/// counted for the session after the end had returned, answers sent once the
+/// transport had answered, the answer still owed).
+type Ended = (
+    bool,
+    bool,
+    usize,
+    bool,
+    Vec<(PeerCorrelationId, PeerId, PeerInputEndOutcome)>,
+    bool,
+);
+
+/// One end of a session whose machine holds a marked message, with the
+/// transport of the answer it makes owed parked for longer than the bound
+/// of a pass. Returns what the end did, the end's own answer as text, and
+/// the message's id and sender.
+async fn teardown_with_the_transport_parked_past_the_bound(
+    end: Teardown,
+) -> (Ended, String, PeerCorrelationId, PeerId) {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle, runtime, interaction, sender) = match end {
+        Teardown::RetiredSweep => retired_with_a_marked_message(&machine).await,
+        Teardown::Stop | Teardown::Unregister | Teardown::Destroy => {
+            session_with_a_marked_message(&machine).await
+        }
+    };
+    let ending = async {
+        match end {
+            Teardown::Stop => {
+                let registration = machine
+                    .current_session_registration_witness(&session_id)
+                    .await
+                    .expect("the session is registered");
+                machine
+                    .stop_runtime_executor_until_terminal_if_current(&registration, "operator stop")
+                    .await
+                    .map(|stopped| format!("stopped {stopped}"))
+                    .unwrap_or_else(|error| format!("stop failed: {error}"))
+            }
+            Teardown::Unregister => {
+                let registration = machine
+                    .current_session_registration_witness(&session_id)
+                    .await
+                    .expect("the session is registered");
+                machine
+                    .unregister_session_registration_until_terminal_if_current(&registration)
+                    .await
+                    .map(|done| format!("unregistered {done}"))
+                    .unwrap_or_else(|error| format!("unregister failed: {error}"))
+            }
+            Teardown::Destroy => {
+                let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+                crate::traits::RuntimeControlPlane::destroy(machine.as_ref(), &runtime_id)
+                    .await
+                    .map(|report| format!("destroyed, {} abandoned", report.inputs_abandoned))
+                    .unwrap_or_else(|error| format!("destroy failed: {error}"))
+            }
+            Teardown::RetiredSweep => machine
+                .abandon_retired_pending_inputs(&session_id, "retired cleanup")
+                .await
+                .map(|swept| format!("swept, {swept} abandoned"))
+                .unwrap_or_else(|error| format!("sweep failed: {error}")),
+        }
+    };
+    tokio::pin!(ending);
+    let in_flight = tokio::time::timeout(PAST_THE_PASS_BOUND, &mut ending).await;
+    let claimed = runtime.claimed();
+    let (returned_in_flight, ended) = match in_flight {
+        Ok(ended) => (true, ended),
+        Err(_) => {
+            // The end waits for its send: let the transport answer so that
+            // the row reads what the end then says.
+            runtime.answer();
+            (
+                false,
+                tokio::time::timeout(BOUND, &mut ending)
+                    .await
+                    .expect("the end answers once the transport has answered"),
+            )
+        }
+    };
+    // A caller that takes the wire away next waits for the session's sends
+    // in flight: with the transport still parked that wait does not end.
+    let still_counted = tokio::time::timeout(
+        Duration::from_millis(300),
+        machine.wait_owed_peer_end_answer_sends(&session_id),
+    )
+    .await
+    .is_err();
+    if returned_in_flight {
+        runtime.answer();
+    }
+    tokio::time::timeout(BOUND, machine.wait_owed_peer_end_answer_sends(&session_id))
+        .await
+        .expect("the send in flight ends once its transport has answered");
+    (
+        (
+            !ended.contains("failed"),
+            returned_in_flight,
+            claimed,
+            still_counted,
+            runtime.sent(),
+            handle.end_answer_owed(interaction).is_some(),
+        ),
+        ended,
+        interaction,
+        sender,
+    )
+}
+
+/// What every one of the four ends leaves: it answers at the bound of its
+/// pass with the claimed answer's send still in flight and counted for the
+/// session, and once the transport answers, the answer is sent, once.
+fn answered_at_the_bound_and_sent_once(interaction: PeerCorrelationId, sender: PeerId) -> Ended {
+    (
+        true,
+        true,
+        1,
+        true,
+        vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
+        false,
+    )
+}
+
+const ENDED: &str = "(the end answered without a failure, it returned while the send was in \
+                     flight, answers claimed by then, the send was still counted for the session \
+                     after the end had returned, answers sent once the transport had answered, \
+                     the answer still owed)";
+
+/// A STOP WHOSE SEND OUTLASTS THE BOUND OF A PASS. A stop that leaves the
+/// registration standing makes a marked message's answer owed and its
+/// cleanup claims it; the transport answers only after more than the bound.
+///
+/// - The stop answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
+/// - The send is not cut at the bound: it is still counted for the session,
+///   and once the transport answers, the answer is sent, once.
+#[tokio::test]
+async fn a_stop_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass() {
+    let (ended, answer, interaction, sender) =
+        teardown_with_the_transport_parked_past_the_bound(Teardown::Stop).await;
+    assert_eq!(
+        ended,
+        answered_at_the_bound_and_sent_once(interaction, sender),
+        "{ENDED}; the stop's answer: {answer}"
+    );
+}
+
+/// AN UNREGISTER WHOSE SEND OUTLASTS THE BOUND OF A PASS. The unregister
+/// makes a marked message's answer owed and the pass it owns claims it; the
+/// transport answers only after more than the bound.
+///
+/// - The unregister answers while the send is in flight: the row gives it
+///   a little more than the bound of a pass, with the transport parked.
+/// - The send is not cut at the bound: it is still counted for the session
+///   with its registration gone, and once the transport answers, the answer
+///   is sent, once.
+#[tokio::test]
+async fn an_unregister_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass() {
+    let (ended, answer, interaction, sender) =
+        teardown_with_the_transport_parked_past_the_bound(Teardown::Unregister).await;
+    assert_eq!(
+        ended,
+        answered_at_the_bound_and_sent_once(interaction, sender),
+        "{ENDED}; the unregister's answer: {answer}"
+    );
+}
+
+/// A DESTROY WHOSE SEND OUTLASTS THE BOUND OF A PASS. The destroy makes a
+/// marked message's answer owed and the pass it owns claims it; the
+/// transport answers only after more than the bound.
+///
+/// - The destroy answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
+/// - The send is not cut at the bound: it is still counted for the session
+///   with its runtime destroyed, and once the transport answers, the answer
+///   is sent, once.
+#[tokio::test]
+async fn a_destroy_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass() {
+    let (ended, answer, interaction, sender) =
+        teardown_with_the_transport_parked_past_the_bound(Teardown::Destroy).await;
+    assert_eq!(
+        ended,
+        answered_at_the_bound_and_sent_once(interaction, sender),
+        "{ENDED}; the destroy's answer: {answer}"
+    );
+}
+
+/// A RETIRED SWEEP WHOSE SEND OUTLASTS THE BOUND OF A PASS. The sweep of a
+/// retired runtime makes a marked message's answer owed and the pass it
+/// owns claims it; the transport answers only after more than the bound.
+///
+/// - The sweep answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
+/// - The send is not cut at the bound: it is still counted for the session,
+///   and once the transport answers, the answer is sent, once.
+#[tokio::test]
+async fn a_retired_sweep_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass() {
+    let (ended, answer, interaction, sender) =
+        teardown_with_the_transport_parked_past_the_bound(Teardown::RetiredSweep).await;
+    assert_eq!(
+        ended,
+        answered_at_the_bound_and_sent_once(interaction, sender),
+        "{ENDED}; the sweep's answer: {answer}"
     );
 }

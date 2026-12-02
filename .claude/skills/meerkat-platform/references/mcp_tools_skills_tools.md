@@ -33,6 +33,7 @@ Rust-embedder-only APIs. MCP servers and the deferred tool catalog are in
 | Image generation | `generate_image` | Visible when the runtime wires it (default CLI, RPC, REST) |
 | Web search | Provider-native search, or the `web_search` fallback | Native is on where the model supports it, unless `--no-web-search` or a restricting tool policy turns it off; fallback only with `enable_web_search: true` |
 | Memory | `memory_search` | `--tools full`; `enable_memory` |
+| Memory | `memory_handover` | every session that can be compacted, unless its host names the native tools the build keeps and does not name this one |
 | Schedule | `meerkat_schedule_*` | `tools.schedule_enabled` (default true); `enable_schedule` |
 | WorkGraph | `workgraph_*` | `--tools full`; `enable_workgraph`; `tools.workgraph_enabled` |
 | Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` | The comms runtime (see the comms guide) |

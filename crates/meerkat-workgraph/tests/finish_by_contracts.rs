@@ -898,6 +898,183 @@ async fn malformed_finish_by_tool_updates_return_typed_errors_without_writes() {
     }
 }
 
+// ---- one read: an item and its targets
+
+/// The reads that answer an item with its targets.
+#[derive(Clone, Copy, Debug)]
+enum ViewRead {
+    Get,
+    GoalStatus,
+    List,
+    Ready,
+    Snapshot,
+}
+
+/// A read answers an item and its targets from one store read, so no write
+/// lands between the two. The held view lets a clear of the target land the
+/// moment a read of targets alone is asked, which is where a view made by
+/// two reads has its gap: the answer is the item as its write left it beside
+/// the target that write gave it, and no second read was asked.
+async fn a_read_answers_an_item_and_its_target_from_one_store_read(store: Arc<dyn WorkGraphStore>) {
+    use meerkat_workgraph::{GoalAttentionTarget, GoalStatusRequest, WorkGraphSnapshotFilter};
+    let writer = WorkGraphService::new(store.clone());
+    for read in [
+        ViewRead::Get,
+        ViewRead::GoalStatus,
+        ViewRead::List,
+        ViewRead::Ready,
+        ViewRead::Snapshot,
+    ] {
+        let (created, binding_id) = match read {
+            ViewRead::GoalStatus => {
+                let goal: GoalCreateWithTargets = serde_json::from_value(json!({
+                    "title": "One read",
+                    "target": GoalAttentionTarget::Owner {
+                        owner_key: WorkOwnerKey::agent("one-read-owner").expect("owner"),
+                    },
+                    "finish_by": FINISH
+                }))
+                .expect("goal arguments");
+                let goal = writer
+                    .create_goal_with_targets(goal.request, goal.targets)
+                    .await
+                    .expect("goal");
+                (goal.item, Some(goal.attention.binding_id))
+            }
+            _ => (create(&writer, json!({"finish_by": FINISH})).await, None),
+        };
+        assert_eq!(created.targets.finish_by, Some(at(FINISH)));
+
+        let held = finish_by_support::HeldSecondRead::over(store.clone());
+        let clear_store = store.clone();
+        let clear_item = created.item.clone();
+        held.land_between(Box::pin(async move {
+            let writer = WorkGraphService::new(clear_store);
+            update(&writer, &clear_item, json!({"finish_by": {"op": "clear"}}))
+                .await
+                .expect("the clear lands between the two reads");
+        }))
+        .await;
+        let reader = WorkGraphService::new(held.clone());
+        let id = created.item.id.clone();
+        let of_page = |items: Vec<WorkItemView>| {
+            items
+                .into_iter()
+                .find(|view| view.item.id == id)
+                .unwrap_or_else(|| panic!("{read:?}: the item is on the page"))
+        };
+        let view = match read {
+            ViewRead::Get => reader.get_view(None, None, id.clone()).await.expect("get"),
+            ViewRead::GoalStatus => {
+                reader
+                    .goal_status_view(GoalStatusRequest {
+                        binding_id: binding_id.expect("the goal's binding"),
+                        realm_id: None,
+                        namespace: None,
+                    })
+                    .await
+                    .expect("goal status")
+                    .item
+            }
+            ViewRead::List => of_page(
+                reader
+                    .list_page_views(WorkItemFilter::default())
+                    .await
+                    .expect("list")
+                    .items,
+            ),
+            ViewRead::Ready => of_page(
+                reader
+                    .ready_page_views(ReadyWorkFilter::default())
+                    .await
+                    .expect("ready")
+                    .items,
+            ),
+            ViewRead::Snapshot => of_page(
+                reader
+                    .snapshot_views(WorkGraphSnapshotFilter::default())
+                    .await
+                    .expect("snapshot")
+                    .items,
+            ),
+        };
+        assert_eq!(
+            view, created,
+            "{read:?}: the item as its write left it, beside the target that write gave it"
+        );
+        assert_eq!(
+            held.second_reads(),
+            0,
+            "{read:?}: one store read answered the item and its targets"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_a_read_answers_an_item_and_its_target_from_one_store_read() {
+    a_read_answers_an_item_and_its_target_from_one_store_read(
+        Arc::new(MemoryWorkGraphStore::new()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_a_read_answers_an_item_and_its_target_from_one_store_read() {
+    let (_directory, store) = sqlite_store();
+    a_read_answers_an_item_and_its_target_from_one_store_read(store).await;
+}
+
+/// Each item of a page is answered beside its own target, through the
+/// service's order and its cut: the newest two of three items, one of them
+/// without a target.
+async fn each_item_of_a_page_is_answered_beside_its_own_target(store: Arc<dyn WorkGraphStore>) {
+    use meerkat_workgraph::WorkGraphSnapshotFilter;
+    let service = WorkGraphService::new(store.clone());
+    let mut created = Vec::new();
+    for extra in [
+        json!({"title": "First", "finish_by": FINISH}),
+        json!({"title": "Second"}),
+        json!({"title": "Third", "finish_by": LATER}),
+    ] {
+        created.push(create(&service, extra).await);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let newest_two = vec![created[2].clone(), created[1].clone()];
+    let listed = service
+        .list_page_views(WorkItemFilter {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect("list");
+    assert_eq!(listed.items, newest_two);
+    let snapshot = service
+        .snapshot_views(WorkGraphSnapshotFilter {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect("snapshot");
+    assert_eq!(snapshot.items, newest_two);
+    let ready = service
+        .ready_page_views(ReadyWorkFilter::default())
+        .await
+        .expect("ready");
+    assert_eq!(ready.items, created);
+}
+
+#[tokio::test]
+async fn memory_each_item_of_a_page_is_answered_beside_its_own_target() {
+    each_item_of_a_page_is_answered_beside_its_own_target(Arc::new(MemoryWorkGraphStore::new()))
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_each_item_of_a_page_is_answered_beside_its_own_target() {
+    let (_directory, store) = sqlite_store();
+    each_item_of_a_page_is_answered_beside_its_own_target(store).await;
+}
+
 // ---- a host's own store, written before targets existed
 
 /// A store that keeps no targets answers a read with none and refuses a

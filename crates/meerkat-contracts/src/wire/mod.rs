@@ -185,6 +185,8 @@ pub use mcp_live::{
     McpAddParams, McpLiveOpResponse, McpLiveOpStatus, McpLiveOperation, McpReloadParams,
     McpRemoveParams,
 };
+// The member inbox read (`mob/member_inbox`): its request, its result, and
+// the parts, rows and words the result is made of.
 pub use mob::{
     MOB_RUN_ACCOUNTING_UNPRICED_REASON, MobAdoptMemberIdentityDeclarationParams,
     MobAdoptMemberIdentityDeclarationResult, MobAppendSystemContextParams,
@@ -261,6 +263,14 @@ pub use mob::{
     WireToolFilter, WireTrustedPeerIdentity, WireTrustedPeerSpec, WireUnreachablePeer,
     WireWorkExecutionLifecyclePhase, WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef,
     WireWorkOrigin,
+};
+pub use mob::{
+    MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,
+    WireMemberInboxCountPart, WireMemberInboxDeliveredOutcome, WireMemberInboxDeliveredPart,
+    WireMemberInboxDeliveredRow, WireMemberInboxInputOutcome, WireMemberInboxInputRow,
+    WireMemberInboxInputsPart, WireMemberInboxItemKind, WireMemberInboxQueuedPart,
+    WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
+    WireMemberInboxUnreadCause,
 };
 pub use models::{
     CatalogModelEntry, ModelsCatalogResponse, ProviderCatalog, WireModelBetaHeader,

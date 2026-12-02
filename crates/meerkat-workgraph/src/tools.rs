@@ -2191,9 +2191,9 @@ mod tests {
 
     // --- a read made after a write ---
 
-    /// A store over one of the bundled stores that counts the reads of
-    /// targets alone and, when told to, fails them. Every other call is the
-    /// bundled store's.
+    /// A store over one of the bundled stores that counts every read of
+    /// targets (alone, or in one read with their items) and, when told to,
+    /// fails them. Every other call is the bundled store's.
     struct TargetsReadProbe {
         inner: Arc<dyn crate::WorkGraphStore>,
         reads: std::sync::atomic::AtomicUsize,
@@ -2209,7 +2209,7 @@ mod tests {
             })
         }
 
-        /// The reads of targets alone since the last [`Self::forget`].
+        /// The reads of targets since the last [`Self::forget`].
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -2218,10 +2218,20 @@ mod tests {
             self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
         }
 
-        /// Fail every read of targets alone with a store error of `text`,
-        /// or answer them again with `None`.
+        /// Fail every read of targets with a store error of `text`, or
+        /// answer them again with `None`.
         fn fail_with(&self, text: Option<&str>) {
             *self.failure.lock().expect("failure") = text.map(str::to_string);
+        }
+
+        /// Counts one read of targets and answers the failure the probe was
+        /// told to give, if any.
+        fn count_a_read_of_targets(&self) -> Result<(), WorkGraphError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.failure.lock().expect("failure").clone() {
+                Some(text) => Err(WorkGraphError::Store(text)),
+                None => Ok(()),
+            }
         }
     }
 
@@ -2369,12 +2379,64 @@ mod tests {
             &self,
             items: &[crate::types::WorkItemRef],
         ) -> Result<Vec<crate::WorkItemTargets>, WorkGraphError> {
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let failure = self.failure.lock().expect("failure").clone();
-            match failure {
-                Some(text) => Err(WorkGraphError::Store(text)),
-                None => self.inner.read_item_targets(items).await,
-            }
+            self.count_a_read_of_targets()?;
+            self.inner.read_item_targets(items).await
+        }
+
+        // The four reads that answer items with their targets are the
+        // bundled store's own single reads. Each is a read of targets: it is
+        // counted, and failed when the probe is told to fail them, so no row
+        // goes green because a read of targets went past the probe.
+
+        async fn get_item_with_targets(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &crate::WorkItemId,
+        ) -> Result<Option<(crate::WorkItem, crate::WorkItemTargets)>, WorkGraphError> {
+            self.count_a_read_of_targets()?;
+            self.inner
+                .get_item_with_targets(realm_id, namespace, id)
+                .await
+        }
+
+        async fn list_items_with_targets(
+            &self,
+            filter: crate::WorkItemFilter,
+        ) -> Result<(Vec<crate::WorkItem>, Vec<crate::WorkItemTargets>), WorkGraphError> {
+            self.count_a_read_of_targets()?;
+            self.inner.list_items_with_targets(filter).await
+        }
+
+        async fn read_namespace_graph_with_targets(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<
+            (
+                chrono::DateTime<chrono::Utc>,
+                Vec<crate::WorkItem>,
+                Vec<crate::WorkItemTargets>,
+                Vec<crate::types::WorkEdge>,
+            ),
+            WorkGraphError,
+        > {
+            self.count_a_read_of_targets()?;
+            self.inner
+                .read_namespace_graph_with_targets(realm_id, namespace)
+                .await
+        }
+
+        async fn read_namespace_snapshot_with_targets(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<(crate::WorkGraphNamespaceRead, Vec<crate::WorkItemTargets>), WorkGraphError>
+        {
+            self.count_a_read_of_targets()?;
+            self.inner
+                .read_namespace_snapshot_with_targets(realm_id, namespace)
+                .await
         }
 
         async fn insert_item_with_targets(

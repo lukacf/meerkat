@@ -1589,7 +1589,11 @@ impl MobActor {
                             "external wire rollback failed to remove the installed trust row"
                         );
                     }
-                    // The unwire authority already reverted the machine edge.
+                    // The unwire authority already reverted the machine edge,
+                    // and a wake contact a host gave for it meanwhile ends
+                    // with it.
+                    let local = AgentIdentity::from(key.local.0.as_str());
+                    self.end_wake_contacts_of_ended_edges(&local).await;
                     return;
                 }
                 Ok(None) => tracing::warn!(

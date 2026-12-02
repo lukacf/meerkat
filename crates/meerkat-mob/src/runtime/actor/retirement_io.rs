@@ -1729,6 +1729,11 @@ impl MobActor {
         match stored {
             Ok(stored) => {
                 self.roster.write().await.apply_event(&stored);
+                // The edge ended with its member: a wake contact a host
+                // gave for its peer ends with it, while the member's
+                // runtime may still be there to clear.
+                let member = continuation.entry.agent_identity.clone();
+                self.end_wake_contacts_of_ended_edges(&member).await;
                 Box::pin(self.retirement_next_external_edge(continuation)).await;
             }
             Err(error) => {
@@ -6011,6 +6016,12 @@ impl MobActor {
         result: Result<(), MobError>,
     ) -> ActorCommandFuture<'_, ()> {
         boxed_arm_future(move || async move {
+            // Whatever the retirement answered, the wake contacts of this
+            // member's external edges the machine no longer holds end here:
+            // a retirement that failed after an edge was gone ends that
+            // edge's contact too, and one that put an edge back leaves it.
+            let member = continuation.entry.agent_identity.clone();
+            self.end_wake_contacts_of_ended_edges(&member).await;
             if let Some(rollback) = continuation.rollback.as_mut() {
                 if let Err(error) = result {
                     rollback.failure = Some(error);

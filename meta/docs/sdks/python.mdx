@@ -1174,6 +1174,33 @@ the route with the trust); a member that process does not have is refused in
 plain words and nothing is wired. A refused second side undoes the first,
 unless that side was wired before the call.
 
+**A released member and the wake contact.** For a member with a socket
+endpoint, `peer_info` also answers its mob's wake contact, as four text
+values that are present together or not at all: `wake_contact_name`,
+`wake_contact_peer_id`, `wake_contact_address` and `wake_contact_pubkey_b64`
+(the mob's own identity at a socket address, served while the gateway runs).
+The helper passes each side the other side's contact when the answer gives
+it whole (`wire_local(..., remote_wake_contact=...)`, the four values as
+`peer_info` gave them); a gateway that answers none gets none passed on, and
+the wire is the wire it was. With the contact, a peer message to a member
+that is not built (released to rest by its gateway, so nothing listens at its
+address) no longer fails as unreachable: the send asks the contact once, the
+receiving mob builds the member for a sender that member is wired to, and the
+message is handed to it once. The contact gets no trust: a message it signs
+gains no admission. It rides the same trust as the endpoint: whoever may call
+`wire_local` for a member names both.
+
+The sending gateway records the link with its contact in its own metadata
+store, so the contact is there again after that gateway restarts, with no
+second wire. `unwire_local` removes the record. After a restart of the
+receiving gateway its contact is at a new address, unless its mob definition
+fixes the mob's own listener (`[backend.external.supervisor_bridge]
+bind_address`, with `[backend.external] address_base`): with a fixed address
+a wake across gateways survives the restart; otherwise call `wire_cross_mob`
+again, which for a pair already wired with the same endpoints changes nothing
+but the contact. The cross-mob control channel (`cross_mob/wire` through a
+contact directory) does not carry the contact.
+
 Calling the helper again for a pair that is already wired with the same
 endpoints changes nothing. A wire is never replaced: when a side is already
 wired to that peer with another endpoint (another address, or another key

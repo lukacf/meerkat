@@ -1517,6 +1517,59 @@ fn mob_input_and_effect_enums_keep_the_published_order() {
     }
 }
 
+/// The peer wake ask's verdict is appended to MobMachine: its input,
+/// its effect and its one arm directly follow the last members 0.9.19
+/// published (the reciprocal trust removal's), in `Input`, `InputKind`,
+/// `Effect`, `EffectKind` and `TransitionId`. A member declared before them
+/// moves one of these pins.
+#[test]
+fn mob_peer_wake_admission_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&mob_machine());
+    for (name, published_last, appended) in [
+        (
+            "Input",
+            "AuthorizeExternalPeerReciprocalTrustRemoval",
+            "ResolvePeerWakeAdmission",
+        ),
+        (
+            "InputKind",
+            "AuthorizeExternalPeerReciprocalTrustRemoval",
+            "ResolvePeerWakeAdmission",
+        ),
+        (
+            "Effect",
+            "ExternalPeerReciprocalTrustRemovalRequested",
+            "PeerWakeAdmissionResolved",
+        ),
+        (
+            "EffectKind",
+            "ExternalPeerReciprocalTrustRemovalRequested",
+            "PeerWakeAdmissionResolved",
+        ),
+        (
+            "TransitionId",
+            "AuthorizeExternalPeerReciprocalTrustRemovalStopped",
+            "ResolvePeerWakeAdmissionRunning",
+        ),
+    ] {
+        let variants = enum_variant_names(&rendered, name);
+        let published = variants
+            .iter()
+            .position(|variant| variant == published_last);
+        assert!(
+            published.is_some(),
+            "`{name}::{published_last}` is rendered"
+        );
+        assert_eq!(
+            published
+                .and_then(|published| variants.get(published + 1))
+                .map(String::as_str),
+            Some(appended),
+            "`{name}::{appended}` directly follows `{published_last}`"
+        );
+    }
+}
+
 #[test]
 fn generated_meerkat_operation_status_is_closed_enum() {
     let rendered = render_machine_kernel_module(&meerkat_machine());

@@ -7095,7 +7095,20 @@ export class MobHandle {
     remoteCommsName: string,
     remotePeerId: string,
     remoteAddress: string,
-    options?: { remotePubkeyB64?: string },
+    options?: {
+      remotePubkeyB64?: string;
+      /**
+       * The wake contact the peer's gateway gave beside the member's
+       * endpoint (`peerInfo`'s `wake_contact_*` values), passed on as it
+       * was given.
+       */
+      remoteWakeContact?: {
+        name: string;
+        peerId: string;
+        address: string;
+        pubkeyB64: string;
+      };
+    },
   ): Promise<void> {
     const params: Record<string, unknown> = {
       local_member_id: localMemberId,
@@ -7105,6 +7118,13 @@ export class MobHandle {
     };
     if (options?.remotePubkeyB64) {
       params.remote_pubkey_b64 = options.remotePubkeyB64;
+    }
+    if (options?.remoteWakeContact) {
+      params.remote_wake_contact_name = options.remoteWakeContact.name;
+      params.remote_wake_contact_peer_id = options.remoteWakeContact.peerId;
+      params.remote_wake_contact_address = options.remoteWakeContact.address;
+      params.remote_wake_contact_pubkey_b64 =
+        options.remoteWakeContact.pubkeyB64;
     }
     await this._runtime._rpc("meta/cross_mob/wire_local", params);
   }
@@ -7179,15 +7199,49 @@ export class MobHandle {
     const bySocket = [localInfo, remoteInfo].every(
       (info) => Boolean(info.dialable_address) && Boolean(info.pubkey_b64),
     );
+    // The wake contact a gateway gives with a socket member's endpoint:
+    // four values, present together or not at all (an older gateway gives
+    // none, and none is passed on).
+    const wakeContactOf = (info: Record<string, string>) =>
+      info.wake_contact_name &&
+      info.wake_contact_peer_id &&
+      info.wake_contact_address &&
+      info.wake_contact_pubkey_b64
+        ? {
+            name: info.wake_contact_name,
+            peerId: info.wake_contact_peer_id,
+            address: info.wake_contact_address,
+            pubkeyB64: info.wake_contact_pubkey_b64,
+          }
+        : undefined;
     const describe = (
       info: Record<string, string>,
-    ): [string, string, string, { remotePubkeyB64?: string } | undefined] =>
+    ): [
+      string,
+      string,
+      string,
+      (
+        | {
+            remotePubkeyB64?: string;
+            remoteWakeContact?: {
+              name: string;
+              peerId: string;
+              address: string;
+              pubkeyB64: string;
+            };
+          }
+        | undefined
+      ),
+    ] =>
       bySocket
         ? [
             info.comms_name,
             info.peer_id,
             info.dialable_address,
-            { remotePubkeyB64: info.pubkey_b64 },
+            {
+              remotePubkeyB64: info.pubkey_b64,
+              remoteWakeContact: wakeContactOf(info),
+            },
           ]
         : [info.comms_name, info.peer_id, info.address, undefined];
     const remotePeer = describe(remoteInfo);

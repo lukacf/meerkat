@@ -5498,6 +5498,9 @@ runtime_internal_inputs!(
         // seats, rotates and classifies notices. None is a surface command.
         SeedMemberResidency,
         WakeMember,
+        // The verdict on a peer wake ask, resolved by the actor before the
+        // wake it may lead to. Not a surface command.
+        ResolvePeerWakeAdmission,
         PlanBootMaterialization,
         SealBootMaterializationPlan,
         ClassifyPeerNotice,

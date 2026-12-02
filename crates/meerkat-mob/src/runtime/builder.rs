@@ -12503,6 +12503,7 @@ impl MobBuilder {
                 dsl_authority: *dsl_authority,
                 dsl_topology_epoch,
                 dsl_authority_owner_token,
+                external_peer_wake_contacts: std::collections::BTreeMap::new(),
                 machine_state_watch_tx,
                 published_roster_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
                 phase_watch_tx: phase_watch_tx_actor,

@@ -532,6 +532,84 @@ async fn e2e_workgraph_unavailable_returns_minus_32041_shape() {
 }
 
 // ---------------------------------------------------------------------------
+// The methods that need an identity runtime, on a launch that composed none
+// ---------------------------------------------------------------------------
+
+/// The methods `meta/capabilities` lists only for a mob that has an identity
+/// context, as the RPC reference names them under "Methods that need an
+/// identity runtime".
+const IDENTITY_RUNTIME_METHODS: &[&str] = &[
+    "meta/send",
+    "meta/send_status",
+    "meta/interact",
+    "meta/dispatch",
+    "meta/recover_delivery",
+    "meta/registered_spec",
+    "meta/subscribe",
+    "meta/turn_result",
+    "meta/wait_for_turn",
+    "meta/wait_for_completion",
+    "meta/completion_cursor",
+    "meta/status_identity",
+    "meta/inspect_identity",
+    "meta/respawn",
+    "meta/retire",
+    "meta/reset",
+    "meta/delete_identity",
+    "meta/reconcile_identity",
+    "meta/identity/warm",
+    "meta/status_identity_bootstrap",
+    "meta/wait_identity_bootstrap",
+    "meta/set_instruction",
+    "meta/revoke_instruction",
+    "meta/instruction_status",
+    "meta/member_activate_instruction",
+    "meta/member_instruction_activations",
+    "meta/compact_member",
+    "meta/bound_member_transcript",
+    "meta/prune_member_system_rows",
+];
+
+/// A dispatch that is handed no identity context, as the launch mob of a
+/// gateway that composed none is served, answers each of these methods with
+/// `-32601`, the message `identity-first runtime not configured` and no
+/// `data`, and its `meta/capabilities` lists none of them. The requests carry
+/// empty params.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_identity_runtime_methods_without_one_return_minus_32601_shape() {
+    let (_dir, rt) = runtime_without_workgraph().await;
+
+    let capabilities = unified_rpc(&rt, "caps", "meta/capabilities", json!({})).await;
+    let listed: Vec<&str> = capabilities["result"]["methods"]
+        .as_array()
+        .expect("capabilities list their methods")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        listed.contains(&"meta/send_message"),
+        "the list is the method list: {capabilities:#?}"
+    );
+
+    for method in IDENTITY_RUNTIME_METHODS {
+        assert!(
+            !listed.contains(method),
+            "{method} is listed without an identity context: {listed:?}"
+        );
+        let resp = unified_rpc(&rt, "no-identity", method, json!({})).await;
+        assert_eq!(resp["error"]["code"], json!(-32601), "{method}: {resp:#?}");
+        assert_eq!(
+            resp["error"]["message"],
+            json!("identity-first runtime not configured"),
+            "{method}: {resp:#?}"
+        );
+        assert!(resp["error"]["data"].is_null(), "{method}: {resp:#?}");
+        assert!(resp["result"].is_null(), "{method}: {resp:#?}");
+    }
+    rt.mob_handle().stop().await.expect("stop");
+}
+
+// ---------------------------------------------------------------------------
 // meta/storage/doctor — read-only state-directory diagnosis (M1)
 // ---------------------------------------------------------------------------
 

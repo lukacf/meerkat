@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
 import type {
   ConversationWorkGraphAttentionRow,
@@ -45,6 +45,11 @@ export interface WorkGraphCardActions {
   onAttentionPause?: (input: { bindingId: string; revision?: number }) => void;
   onAttentionResume?: (input: { bindingId: string; revision?: number }) => void;
   onAttentionReassign?: (input: { bindingId: string; revision?: number }) => void;
+  // Not an operator action, and it renders no button: a row whose text was
+  // not read at its revision (`detailOwed`) asks through this for a read of
+  // its whole item when its detail opens. A console passes it for every
+  // viewer of the card, also one who may change nothing.
+  onReadItem?: (input: { itemId: string; revision?: number }) => void;
 }
 
 // UI state (item detail expansion, card collapse) must survive the card's
@@ -56,6 +61,14 @@ export interface WorkGraphCardActions {
 // tiny and self-pruning.
 const expandedWorkGraphItems = new Set<string>();
 const collapsedWorkGraphCards = new Set<string>();
+// The whole reads asked for while a row's detail is open, by item and
+// revision: a re-render or a remount of the open row asks nothing again. A
+// row forgets its own when its detail closes, so opening it again asks once
+// more if the read never came. The set is the handler's: two cards can hold
+// an item of the same id in two work graphs, each read through its own
+// handler, and one card's asking says nothing of the other's.
+type WorkGraphItemReader = NonNullable<WorkGraphCardActions["onReadItem"]>;
+let requestedWorkGraphItemReads = new WeakMap<WorkGraphItemReader, Set<string>>();
 
 function rememberFlag(registry: Set<string>, key: string, value: boolean): void {
   if (value) registry.add(key);
@@ -66,6 +79,7 @@ export const __workGraphCardUiState = {
   reset(): void {
     expandedWorkGraphItems.clear();
     collapsedWorkGraphCards.clear();
+    requestedWorkGraphItemReads = new WeakMap();
   },
 };
 
@@ -92,7 +106,8 @@ function itemRowHasDetail(row: ConversationWorkGraphItemRow): boolean {
     || (row.labels && row.labels.length > 0)
     || (row.alsoUnder && row.alsoUnder.length > 0)
     || row.createdAt
-    || row.updatedAt,
+    || row.updatedAt
+    || row.detailOwed,
   );
 }
 
@@ -104,14 +119,33 @@ function ItemRow({
   actions?: WorkGraphCardActions | null;
 }) {
   const [expanded, setExpandedState] = useState(() => expandedWorkGraphItems.has(row.itemId));
+  const onReadItem = actions?.onReadItem;
   const setExpanded = (update: (value: boolean) => boolean) => {
     setExpandedState((value) => {
       const next = update(value);
       rememberFlag(expandedWorkGraphItems, row.itemId, next);
+      const asked = onReadItem ? requestedWorkGraphItemReads.get(onReadItem) : undefined;
+      if (!next && asked) {
+        for (const key of [...asked]) {
+          if (key.startsWith(`${row.itemId}@`)) asked.delete(key);
+        }
+      }
       return next;
     });
   };
   const hasDetail = itemRowHasDetail(row);
+  const detailOwed = row.detailOwed === true;
+  // The open detail of a row whose text was not read at its revision asks
+  // for the whole item, once for that revision while it stays open.
+  useEffect(() => {
+    if (!expanded || !detailOwed || !onReadItem) return;
+    const asked = requestedWorkGraphItemReads.get(onReadItem) ?? new Set<string>();
+    requestedWorkGraphItemReads.set(onReadItem, asked);
+    const key = `${row.itemId}@${row.revision ?? ""}`;
+    if (asked.has(key)) return;
+    asked.add(key);
+    onReadItem({ itemId: row.itemId, revision: row.revision });
+  }, [expanded, detailOwed, onReadItem, row.itemId, row.revision]);
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
   const canClaim = Boolean(actions?.onClaim) && row.status === "open" && !row.ownerLabel;
   const canClose = Boolean(actions?.onClose) && !terminal && row.status !== "blocked";
@@ -186,6 +220,14 @@ function ItemRow({
       {hasDetail && expanded ? (
         <div className="cc-work-graph__item-detail" style={{ marginLeft: `${row.depth * 18 + 25}px` }}>
           {row.description ? <p className="cc-work-graph__item-description">{row.description}</p> : null}
+          {detailOwed ? (
+            <p
+              className="cc-work-graph__item-also-under"
+              data-testid={`workgraph-item:${row.itemId}:detail-owed`}
+            >
+              The description of this item, and any labels or evidence not shown here, were not read at this version.
+            </p>
+          ) : null}
           {row.alsoUnder && row.alsoUnder.length > 0 ? (
             <p
               className="cc-work-graph__item-also-under"

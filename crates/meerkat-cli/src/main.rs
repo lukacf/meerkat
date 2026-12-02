@@ -6738,6 +6738,13 @@ fn parse_config_set_json(content: &str) -> anyhow::Result<Config> {
     if value.get("config").is_some() {
         return Err(anyhow::anyhow!(WRAPPED_CONFIG_REFUSAL));
     }
+    // A config is a JSON object (an array would be read by position, an
+    // empty one as a config of defaults), and a top-level member the config
+    // does not hold is refused, not skipped.
+    let members = meerkat_contracts::wire::require_config_object(&value)
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))?;
+    meerkat_contracts::wire::check_config_member_names(members.keys().map(String::as_str))
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))?;
     serde_json::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))
 }
 
@@ -6747,6 +6754,10 @@ fn parse_config_set_toml(content: &str) -> anyhow::Result<Config> {
     if table.contains_key("config") {
         return Err(anyhow::anyhow!(WRAPPED_CONFIG_REFUSAL));
     }
+    // A top-level table or key the config does not hold is refused, not
+    // skipped.
+    meerkat_contracts::wire::check_config_member_names(table.keys().map(String::as_str))
+        .map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))?;
     toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))
 }
 
@@ -6872,6 +6883,12 @@ async fn handle_config_patch(
     } else {
         return Err(anyhow::anyhow!("Provide FILE or --json to patch config"));
     };
+    // A config document is a JSON object, and so is a patch of one: any
+    // other patch would replace the whole document, and a top-level member
+    // the config does not hold would be written as a key nothing reads (a
+    // `null` for one removes it).
+    meerkat_contracts::wire::check_config_patch(&patch_value)
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON patch: {e}"))?;
 
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
@@ -44515,12 +44532,116 @@ supports_reasoning = true
         assert_eq!(servers.len(), 1);
     }
 
+    /// A config document is a JSON object, and so is a patch of one.
+    /// `config patch` refuses a patch that is no JSON object (it would
+    /// replace the whole document) and a patch that names a top-level
+    /// member the typed config does not hold (it would be written as a key
+    /// nothing reads), as `--json` text and as a file; each refusal leaves
+    /// the document bytes and the generation as they were. Every case is
+    /// judged. A `null` for such a member is applied: it removes the stale
+    /// table from the document, the only way a caller can take one out.
+    #[tokio::test]
+    async fn test_config_patch_refuses_a_patch_that_is_no_object_or_names_an_unknown_member() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scope = test_scope(dir.path().to_path_buf(), "child");
+        write_policy_parent_and_child_realm_docs(dir.path(), "").await;
+        tokio::fs::write(
+            meerkat_store::realm_paths_in(dir.path(), "child").config_path,
+            "[realm.child]\nparent = \"parent\"\n\n[stale_section]\nkey = 1\n",
+        )
+        .await
+        .expect("write child realm doc with a stale table");
+        let (before, _) = realm_doc(dir.path(), "child").await;
+        let generation = config_generation(&scope).await;
+
+        let array_file = dir.path().join("array.json");
+        tokio::fs::write(&array_file, "[]")
+            .await
+            .expect("write array file");
+        let misspelled_file = dir.path().join("misspelled.json");
+        tokio::fs::write(
+            &misspelled_file,
+            r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#,
+        )
+        .await
+        .expect("write misspelled file");
+        let patch = |json: &str| handle_config_patch(None, Some(json.to_string()), None, &scope);
+        let cases = [
+            (
+                "--json array",
+                patch("[]").await,
+                "expected a config object",
+            ),
+            (
+                "--json array of a section",
+                patch(r#"[{"model": "by position"}]"#).await,
+                "expected a config object",
+            ),
+            (
+                "--json string",
+                patch(r#""replace""#).await,
+                "expected a config object",
+            ),
+            (
+                "FILE array",
+                handle_config_patch(Some(array_file), None, None, &scope).await,
+                "expected a config object",
+            ),
+            (
+                "--json section",
+                patch(r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#).await,
+                "agnt: unknown member",
+            ),
+            (
+                "--json key",
+                patch(r#"{"max_tokens": 2048, "max_tokns": 1}"#).await,
+                "max_tokns: unknown member",
+            ),
+            (
+                "--json wrapped",
+                patch(r#"{"patch": {"max_tokens": 2048}, "expected_generation": 1}"#).await,
+                "unknown member",
+            ),
+            (
+                "FILE section",
+                handle_config_patch(Some(misspelled_file), None, None, &scope).await,
+                "agnt: unknown member",
+            ),
+        ];
+        let mut not_refused = Vec::new();
+        for (source, result, names) in cases {
+            match result {
+                Err(error) if error.to_string().contains(names) => {}
+                other => not_refused.push(format!("{source}: wanted `{names}`, got {other:?}")),
+            }
+        }
+        let (after, _) = realm_doc(dir.path(), "child").await;
+        assert!(
+            not_refused.is_empty(),
+            "each is refused as no patch: {not_refused:#?}\nthe document now reads:\n{after}"
+        );
+        assert_eq!(after, before, "refused patches leave the document bytes");
+        assert_eq!(config_generation(&scope).await, generation);
+
+        patch(r#"{"stale_section": null}"#)
+            .await
+            .expect("a null for a stale member is applied");
+        let (after, _) = realm_doc(dir.path(), "child").await;
+        assert!(
+            !after.contains("stale_section"),
+            "the stale table is gone: {after}"
+        );
+        assert_eq!(config_generation(&scope).await, generation + 1);
+    }
+
     /// `config set` refuses a wrapped config in every input form: a
     /// `config get --with-generation` read envelope, a set request
     /// `{config, expected_generation}` and a bare `{config}` (each would
-    /// replace the realm's config with defaults), and a stale
-    /// `--expected-generation`; each refusal leaves the document bytes and the
-    /// generation as they were. A matching generation writes.
+    /// replace the realm's config with defaults), a JSON array in place of a
+    /// config (it would be read by position, an empty one as a config of
+    /// defaults), and a stale `--expected-generation`; each refusal leaves
+    /// the document bytes and the generation as they were. A matching
+    /// generation writes.
     #[tokio::test]
     async fn test_config_set_refuses_wrapped_configs_and_stale_generations_without_writing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -44608,6 +44729,116 @@ supports_reasoning = true
                 "{source}: {error}"
             );
         }
+        // A config is a JSON object. A JSON array in its place would be read
+        // by position, an empty one as a config of defaults.
+        let array_file = dir.path().join("array.json");
+        tokio::fs::write(&array_file, "[]")
+            .await
+            .expect("write array file");
+        let not_objects = [
+            (
+                "--json array",
+                handle_config_set(None, Some("[]".to_string()), None, None, &scope).await,
+            ),
+            (
+                "--json array of a section",
+                handle_config_set(
+                    None,
+                    Some(r#"[{"model": "by position"}]"#.to_string()),
+                    None,
+                    None,
+                    &scope,
+                )
+                .await,
+            ),
+            (
+                "FILE array",
+                handle_config_set(Some(array_file), None, None, None, &scope).await,
+            ),
+        ];
+        // Every case is judged, so one that is not refused does not hide the
+        // ones after it.
+        let mut not_refused = Vec::new();
+        for (source, result) in not_objects {
+            match result {
+                Err(error) if error.to_string().contains("expected a config object") => {}
+                other => not_refused.push(format!("{source}: {other:?}")),
+            }
+        }
+        // A top-level member that the typed config does not hold (a
+        // misspelled section or key) is refused in every input form.
+        // Skipped, the section the caller meant would be written as its
+        // default.
+        let misspelled_json = r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#;
+        let misspelled_toml = "[agnt]\nmodel = \"claude-sonnet-4-5\"\n";
+        let misspelled_json_file = dir.path().join("misspelled.json");
+        tokio::fs::write(&misspelled_json_file, misspelled_json)
+            .await
+            .expect("write misspelled JSON file");
+        let misspelled_toml_file = dir.path().join("misspelled.toml");
+        tokio::fs::write(&misspelled_toml_file, misspelled_toml)
+            .await
+            .expect("write misspelled TOML file");
+        let unknown_members = [
+            (
+                "--json section",
+                handle_config_set(None, Some(misspelled_json.to_string()), None, None, &scope)
+                    .await,
+                "agnt",
+            ),
+            (
+                "--json key",
+                handle_config_set(
+                    None,
+                    Some(r#"{"max_tokns": 2048}"#.to_string()),
+                    None,
+                    None,
+                    &scope,
+                )
+                .await,
+                "max_tokns",
+            ),
+            (
+                "FILE json",
+                handle_config_set(Some(misspelled_json_file), None, None, None, &scope).await,
+                "agnt",
+            ),
+            (
+                "--toml table",
+                handle_config_set(None, None, Some(misspelled_toml.to_string()), None, &scope)
+                    .await,
+                "agnt",
+            ),
+            (
+                "--toml key",
+                handle_config_set(
+                    None,
+                    None,
+                    Some("max_tokns = 2048\n".to_string()),
+                    None,
+                    &scope,
+                )
+                .await,
+                "max_tokns",
+            ),
+            (
+                "FILE toml",
+                handle_config_set(Some(misspelled_toml_file), None, None, None, &scope).await,
+                "agnt",
+            ),
+        ];
+        for (source, result, member) in unknown_members {
+            match result {
+                Err(error)
+                    if error.to_string().contains(member)
+                        && error.to_string().contains("unknown member") => {}
+                other => not_refused.push(format!("{source}: {other:?}")),
+            }
+        }
+        assert!(
+            not_refused.is_empty(),
+            "each is refused as no config: {not_refused:#?}"
+        );
         let stale = handle_config_set(
             None,
             None,

@@ -222,6 +222,21 @@ for file in scripts/ci-non-rust-readers.json scripts/ci-non-rust-readers.mjs scr
   cp "${REPO_ROOT}/${file}" "${SCRATCH}/${file}"
 done
 SCRATCH_GUARD="${SCRATCH}/scripts/ci-non-rust-readers-guard.mjs"
+# The scratch copy is a clone with a git directory of its own, so the cargo
+# wrapper would derive a new Cargo home for it, empty on every run, and the
+# scratch guard's `cargo metadata` could only answer by downloading every
+# locked crate. The scratch guard takes this checkout's Cargo home and lane
+# name instead (the home the guard's run on this checkout uses for the same
+# lock file) and runs offline: a crate missing there fails the control and
+# nothing asks the registry, whatever the caller exported. The scratch
+# copy's target directory and the wrapper's and the selector's caches for it
+# are set under the test directory and go with it, so on every host a run
+# leaves no home, lane or metadata file behind.
+checkout_cargo_env="$("${REPO_ROOT}/scripts/repo-cargo" --print-env)"
+CARGO_HOME="$(sed -n 's/^CARGO_HOME=//p' <<<"$checkout_cargo_env")"
+RUST_LANE_ID="$(sed -n 's/^lane_key=//p' <<<"$checkout_cargo_env")"
+[[ -n "$CARGO_HOME" && -n "$RUST_LANE_ID" ]] || fail "scripts/repo-cargo names no Cargo home and lane for this checkout"
+export CARGO_HOME RUST_LANE_ID CARGO_NET_OFFLINE=true XDG_CACHE_HOME="${TEST_ROOT}/cache" CARGO_TARGET_DIR="${TEST_ROOT}/target"
 # Each control starts from the committed crates/ tree.
 reset_scratch_crates() {
   git -C "$SCRATCH" checkout --quiet -- crates

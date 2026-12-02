@@ -3973,6 +3973,10 @@ async fn handle_meerkat_config(
             let config_value = input.config.ok_or_else(|| {
                 ToolCallError::invalid_params("config is required for action=set")
             })?;
+            // A config is a JSON object. The config type would read a JSON
+            // array by position, an empty one as a config of defaults.
+            meerkat_contracts::wire::require_config_object(&config_value)
+                .map_err(|e| ToolCallError::invalid_params(format!("Invalid config: {e}")))?;
             // A host's own listener settings are not this tool's to change;
             // the write commits at the generation it was judged at.
             input.expected_generation = refuse_listener_settings_change(
@@ -4007,6 +4011,12 @@ async fn handle_meerkat_config(
             let patch = input.patch.ok_or_else(|| {
                 ToolCallError::invalid_params("patch is required for action=patch")
             })?;
+            // A config document is a JSON object, and so is a patch of one:
+            // any other patch would replace the whole document, and a
+            // top-level member the config does not hold would be written as
+            // a key nothing reads (a `null` for one removes it).
+            meerkat_contracts::wire::check_config_patch(&patch)
+                .map_err(|e| ToolCallError::invalid_params(format!("Invalid config patch: {e}")))?;
             // As for a full replace: judged first, on the patch as sent.
             input.expected_generation = refuse_listener_settings_change(
                 state,
@@ -11330,6 +11340,189 @@ mod tests {
         let config = Config::default();
         let raw = serde_json::to_value(&config).expect("config serializes");
         reject_config_payload_defaulting(&raw, &config).expect("complete config is accepted");
+    }
+
+    /// A `meerkat_config` set states its config in the tool's own `config`
+    /// member. A config that is itself a wrapped set body (it holds a
+    /// `config` member, which the typed config does not) or that holds a
+    /// member of the wrong type is refused as invalid params, and the
+    /// committed envelope reads as it did before the call: it is never
+    /// written as a config of defaults.
+    #[tokio::test]
+    async fn test_config_set_refuses_a_wrapped_or_mistyped_config_and_writes_nothing() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let before = config_tool_get(&state).await;
+        for (config, text) in [
+            (
+                json!({"config": before["config"].clone()}),
+                "unknown field `config.config`",
+            ),
+            (
+                json!({
+                    "config": before["config"].clone(),
+                    "expected_generation": before["generation"].clone()
+                }),
+                "unknown field `config.config`",
+            ),
+            (
+                json!({"max_tokens": "many"}),
+                "Invalid config: invalid type",
+            ),
+        ] {
+            let refused = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_config",
+                &json!({"action": "set", "config": config}),
+            ))
+            .await
+            .expect_err("a config that is no typed config is refused");
+            assert_eq!(refused.code, -32602, "{config}: {}", refused.message);
+            assert!(
+                refused.message.contains(text),
+                "{config}: {}",
+                refused.message
+            );
+            assert_eq!(
+                config_tool_get(&state).await,
+                before,
+                "{config}: a refused write commits nothing"
+            );
+        }
+    }
+
+    /// A config is a JSON object. A `meerkat_config` set whose `config` is a
+    /// JSON array is refused as invalid params, and the committed envelope
+    /// reads as it did before the call: the array is never read by position,
+    /// which reads an empty one as a config of defaults.
+    #[tokio::test]
+    async fn test_config_set_refuses_a_config_that_is_a_json_array_and_writes_nothing() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let before = config_tool_get(&state).await;
+        for config in [
+            json!([]),
+            json!([{"model": "by position"}]),
+            json!([before["config"].clone()]),
+        ] {
+            let refused = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_config",
+                &json!({"action": "set", "config": config}),
+            ))
+            .await;
+            assert_eq!(
+                config_tool_get(&state).await,
+                before,
+                "{config}: nothing is written; answered {refused:?}"
+            );
+            let refused = refused.expect_err("a config that is no JSON object is refused");
+            assert_eq!(refused.code, -32602, "{config}: {}", refused.message);
+            assert!(
+                refused.message.contains("expected a config object"),
+                "{config}: {}",
+                refused.message
+            );
+        }
+    }
+
+    /// What a state's config holds: the realm document's bytes, where it
+    /// has one, and the envelope the `meerkat_config` tool reads.
+    async fn config_document_and_envelope(
+        state: &MeerkatMcpState,
+        document: Option<&PathBuf>,
+    ) -> (Option<String>, Value) {
+        (
+            document.map(|document| std::fs::read_to_string(document).expect("document")),
+            config_tool_get(state).await,
+        )
+    }
+
+    /// A config document is a JSON object, and so is a patch of one. A
+    /// `meerkat_config` patch that is no JSON object (it would replace the
+    /// whole document), or that names a top-level member the typed config
+    /// does not hold (it would be written as a key nothing reads), is
+    /// refused as invalid params and writes nothing, over a realm document
+    /// and over a state without one. Every case is judged. A `null` for
+    /// such a member is applied: it removes the stale table from the realm
+    /// document, the only way a caller can take one out.
+    #[tokio::test]
+    async fn test_config_patch_refuses_a_patch_that_is_no_object_or_names_an_unknown_member() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let text = "[realm.solo]\n\n[stale_section]\nkey = 1\n";
+        let (over_document, document) =
+            config_state_over_realm_documents(&temp, &[("solo", text)], "solo").await;
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let without_document = MeerkatMcpState::new_with_store(store).await;
+
+        let mut failures = Vec::new();
+        for (name, state, document) in [
+            ("over a realm document", &over_document, Some(&document)),
+            ("without a realm document", &without_document, None),
+        ] {
+            for (patch, names) in [
+                (json!([]), "expected a config object"),
+                (
+                    json!([{"model": "by position"}]),
+                    "expected a config object",
+                ),
+                (json!("replace"), "expected a config object"),
+                (json!({"agnt": {"model": "misspelled"}}), "agnt"),
+                (json!({"max_tokens": 4321, "max_tokns": 1}), "max_tokns"),
+            ] {
+                let before = config_document_and_envelope(state, document).await;
+                let answer = Box::pin(handle_tools_call(
+                    state,
+                    "meerkat_config",
+                    &json!({"action": "patch", "patch": patch}),
+                ))
+                .await;
+                let answered = match &answer {
+                    Ok(_) => "a result".to_string(),
+                    Err(error) => format!("error {} {}", error.code, error.message),
+                };
+                let after = config_document_and_envelope(state, document).await;
+                if after != before {
+                    failures.push(format!(
+                        "{name}: {patch}: written; answered {answered}; the document now reads \
+                         {:?}",
+                        after.0
+                    ));
+                } else if !matches!(
+                    &answer,
+                    Err(error) if error.code == -32602 && error.message.contains(names)
+                ) {
+                    failures.push(format!(
+                        "{name}: {patch}: wanted invalid params naming `{names}`, answered \
+                         {answered}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "each is refused and writes nothing: {failures:#?}"
+        );
+
+        Box::pin(handle_tools_call(
+            &over_document,
+            "meerkat_config",
+            &json!({"action": "patch", "patch": {"stale_section": null}}),
+        ))
+        .await
+        .expect("a null for a stale member is applied");
+        let bytes = std::fs::read_to_string(&document).expect("document");
+        assert!(
+            !bytes.contains("stale_section"),
+            "the stale table is gone: {bytes}"
+        );
+        Box::pin(handle_tools_call(
+            &without_document,
+            "meerkat_config",
+            &json!({"action": "patch", "patch": {"agnt": null}}),
+        ))
+        .await
+        .expect("a null for a member that is not there is accepted");
     }
 
     #[tokio::test]
@@ -19070,6 +19263,147 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             .expect("tool payload text");
         let payload: Value = serde_json::from_str(text).expect("json payload");
         assert_eq!(payload["items"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// The MCP server's WorkGraph and schedule tools answer a write as
+    /// released: a call that names no `answer` gets the whole item or the
+    /// whole schedule, as the read right after it answers. Asked with
+    /// `answer: "receipt"` a write answers the short receipt.
+    #[tokio::test]
+    async fn test_handle_tools_call_answers_a_write_whole_unless_it_asks_for_the_receipt() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let call = |name: &'static str, arguments: Value| {
+            let state = &state;
+            async move {
+                unwrap_payload(
+                    Box::pin(handle_tools_call(state, name, &arguments))
+                        .await
+                        .unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                )
+            }
+        };
+
+        // WorkGraph.
+        let created = call("workgraph_create", json!({ "title": "an MCP write" })).await;
+        assert!(
+            created.get("receipt").is_none(),
+            "a call that names no answer is answered the whole item: {created}"
+        );
+        let id = created["item"]["id"].clone();
+        let read = call("workgraph_get", json!({ "id": id })).await;
+        assert_eq!(
+            created.to_string(),
+            read.to_string(),
+            "the whole item, byte for byte the read's, as released"
+        );
+        let evidenced = call(
+            "workgraph_add_evidence",
+            json!({
+                "id": id,
+                "expected_revision": created["item"]["revision"],
+                "evidence": { "kind": "note", "id": "n1", "summary": "a note" },
+                "answer": "receipt",
+            }),
+        )
+        .await;
+        assert!(
+            evidenced.get("item").is_none(),
+            "asked for the receipt, the write answers no item: {evidenced}"
+        );
+        assert_eq!(evidenced["receipt"]["id"], id);
+        assert_eq!(evidenced["receipt"]["changed"]["kind"], "evidence_added");
+        assert_eq!(evidenced["receipt"]["changed"]["evidence_id"], "n1");
+        let read = call("workgraph_get", json!({ "id": id })).await;
+        assert_eq!(evidenced["receipt"]["revision"], read["item"]["revision"]);
+        // The lists: whole items unless the call asks for the rows.
+        let listed = call("workgraph_list", json!({})).await;
+        assert!(
+            listed.get("rows").is_none(),
+            "a list that names no answer answers the whole items: {listed}"
+        );
+        assert_eq!(listed["items"][0], read["item"]);
+        let rows = call("workgraph_ready", json!({ "answer": "summary" })).await;
+        assert!(
+            rows.get("items").is_none(),
+            "asked for the rows, the list answers no items: {rows}"
+        );
+        assert_eq!(rows["rows"][0]["id"], id);
+        assert_eq!(rows["rows"][0]["evidence_count"], 1);
+
+        // Schedule.
+        let created = call(
+            "meerkat_schedule_create",
+            json!({
+                "name": "an MCP schedule",
+                "trigger": {
+                    "type": "once",
+                    "due_at_utc": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+                },
+                "target": {
+                    "target_kind": "session",
+                    "type": "materialize_on_demand_session",
+                    "create": { "model": "claude-sonnet-4-5" },
+                    "action": { "type": "prompt", "prompt": "Run the report." }
+                }
+            }),
+        )
+        .await;
+        let schedule_id = created["schedule_id"].clone();
+        let read = call(
+            "meerkat_schedule_get",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        assert_eq!(
+            created.to_string(),
+            read.to_string(),
+            "the whole schedule, byte for byte the read's, as released"
+        );
+        assert_eq!(
+            created["target"]["action"]["prompt"], "Run the report.",
+            "with its target: {created}"
+        );
+        let paused = call(
+            "meerkat_schedule_pause",
+            json!({ "schedule_id": schedule_id, "answer": "receipt" }),
+        )
+        .await;
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, the write answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let read = call(
+            "meerkat_schedule_get",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], read[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
     }
 
     #[tokio::test]

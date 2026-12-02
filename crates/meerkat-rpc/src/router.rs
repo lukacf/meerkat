@@ -26700,6 +26700,673 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         assert_eq!(error_code(&set_resp), error::INVALID_PARAMS);
     }
 
+    /// A realm document that states a config other than the default one
+    /// (so a write of defaults over it shows), and a store over it.
+    async fn stated_config_document(
+        temp: &tempfile::TempDir,
+    ) -> (std::path::PathBuf, Arc<dyn ConfigStore>) {
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&document, "max_tokens = 100\n")
+            .await
+            .unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        (document, store)
+    }
+
+    /// `config/set` parameters with a top-level `config` member are the
+    /// wrapped form and nothing else. When that form does not type (the
+    /// config holds a member of the wrong type or is no config at all, or
+    /// `expected_generation` is no generation), the call is refused as
+    /// invalid params naming the member, and nothing is written: the
+    /// parameters are never read as a direct config, which would ignore the
+    /// `config` member and write every default over the stored config.
+    /// Through the config runtime and on the path without one.
+    #[tokio::test]
+    async fn config_set_refuses_wrapped_params_that_do_not_type_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|restated| {
+            vec![
+                (
+                    serde_json::json!({"config": {"max_tokens": "many"}}),
+                    "config.max_tokens",
+                ),
+                (
+                    serde_json::json!({"config": {"rest": {"port": "eighty"}}}),
+                    "config.rest",
+                ),
+                (serde_json::json!({"config": "not a config"}), "config"),
+                (serde_json::json!({"config": null}), "config"),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": "1"}),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": -1}),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({"config": restated, "expected_generation": 1.5}),
+                    "expected_generation",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// A config is a JSON object. `config/set` parameters, or the `config`
+    /// member of wrapped parameters, that are a JSON array are refused and
+    /// write nothing: they are never read by position, which reads an empty
+    /// array as a config of defaults.
+    #[tokio::test]
+    async fn config_set_refuses_params_or_a_config_member_that_is_an_array_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|_restated| {
+            vec![
+                (serde_json::json!([]), "sequence"),
+                (serde_json::json!([{"model": "by position"}]), "sequence"),
+                (serde_json::json!({"config": []}), "config"),
+                (
+                    serde_json::json!({"config": [], "expected_generation": 0}),
+                    "config",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// A top-level member that the typed config does not hold is refused
+    /// and writes nothing, in direct parameters and in the `config` member
+    /// of wrapped parameters: it is not skipped, which writes the default of
+    /// the section the caller meant. An `expected_generation` beside a
+    /// direct config is such a member.
+    #[tokio::test]
+    async fn config_set_refuses_a_top_level_member_the_config_does_not_hold_and_writes_nothing() {
+        assert_config_set_refused_and_nothing_written(|restated| {
+            let with_member = |member: &str, value: serde_json::Value| {
+                let mut config = restated.clone();
+                config[member] = value;
+                config
+            };
+            vec![
+                (
+                    with_member("agnt", serde_json::json!({"model": "misspelled"})),
+                    "agnt",
+                ),
+                (
+                    with_member("expected_generation", serde_json::json!(0)),
+                    "expected_generation",
+                ),
+                (
+                    serde_json::json!({
+                        "config": with_member("agnt", serde_json::json!({"model": "misspelled"}))
+                    }),
+                    "config.agnt",
+                ),
+                (
+                    serde_json::json!({
+                        "config": with_member("generation", serde_json::json!(0)),
+                        "expected_generation": 0
+                    }),
+                    "config.generation",
+                ),
+            ]
+        })
+        .await;
+    }
+
+    /// Each `config/set` of `cases` is refused as invalid params whose
+    /// message holds the case's text, and nothing is written: the realm
+    /// document's bytes, the stored config and its generation read as
+    /// before. Through the config runtime and on the path without one.
+    /// `cases` is handed a full config that types and differs from the
+    /// stored one.
+    async fn assert_config_set_refused_and_nothing_written(
+        cases: impl Fn(&serde_json::Value) -> Vec<(serde_json::Value, &'static str)>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (with_runtime, _rx) = test_router_with_config_store(Arc::clone(&store)).await;
+        let (without_runtime, _rx2) = test_router_without_config_runtime(Arc::clone(&store)).await;
+        let stored = result_value(
+            &with_runtime
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stored["config"]["max_tokens"], 100);
+        let mut restated = stored["config"].clone();
+        restated["max_tokens"] = serde_json::json!(200);
+
+        let cases = cases(&restated);
+        for (path, router) in [
+            ("through the config runtime", &with_runtime),
+            ("without a config runtime", &without_runtime),
+        ] {
+            for (params, member) in &cases {
+                let response = router
+                    .dispatch(make_request("config/set", params.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::fs::read_to_string(&document).await.unwrap(),
+                    "max_tokens = 100\n",
+                    "{path}: {params}: the document is not written; answered {:?} {:?}",
+                    response.error,
+                    response.result
+                );
+                let after = result_value(
+                    &with_runtime
+                        .dispatch(make_request_no_params("config/get"))
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(
+                    after, stored,
+                    "{path}: {params}: the stored config and its generation do not move"
+                );
+                assert_eq!(
+                    response.error.as_ref().map(|error| error.code),
+                    Some(error::INVALID_PARAMS),
+                    "{path}: {params}: answered {:?} {:?}",
+                    response.error,
+                    response.result
+                );
+                assert!(
+                    error_message(&response).contains(member),
+                    "{path}: {params}: the refusal names `{member}`: {}",
+                    error_message(&response)
+                );
+            }
+        }
+    }
+
+    /// The released behavior of `config/set` parameters that type: the
+    /// wrapped form is written at the generation it expects, and the direct
+    /// form (the config itself) is written as it is.
+    #[tokio::test]
+    async fn config_set_writes_wrapped_and_direct_params_that_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        let generation = stored["generation"].as_u64().unwrap();
+        let restated = |max_tokens: u32| {
+            let mut config = stored["config"].clone();
+            config["max_tokens"] = serde_json::json!(max_tokens);
+            config
+        };
+
+        let wrapped = router
+            .dispatch(make_request(
+                "config/set",
+                serde_json::json!({"config": restated(200), "expected_generation": generation}),
+            ))
+            .await
+            .unwrap();
+        let wrapped = result_value(&wrapped);
+        assert_eq!(wrapped["config"]["max_tokens"], 200);
+        assert_eq!(wrapped["generation"], generation + 1);
+
+        let direct = router
+            .dispatch(make_request("config/set", restated(300)))
+            .await
+            .unwrap();
+        let direct = result_value(&direct);
+        assert_eq!(direct["config"]["max_tokens"], 300);
+        assert_eq!(direct["generation"], generation + 2);
+    }
+
+    /// Two limits that stand. Wrapped parameters' other top-level members
+    /// are ignored, so a read envelope sent back is written with no
+    /// generation check: its `generation` member is not
+    /// `expected_generation`. And only the top level of a config is checked
+    /// for members it does not hold: a misspelled key inside a section is
+    /// skipped and the section's key is written as its default.
+    #[tokio::test]
+    async fn config_set_writes_a_read_envelope_sent_back_and_a_misspelled_key_inside_a_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        let generation = stored["generation"].as_u64().unwrap();
+
+        let mut sent_back = stored.clone();
+        sent_back["config"]["max_tokens"] = serde_json::json!(200);
+        sent_back["generation"] = serde_json::json!(generation + 40);
+        let written = router
+            .dispatch(make_request("config/set", sent_back))
+            .await
+            .unwrap();
+        let written = result_value(&written);
+        assert_eq!(written["config"]["max_tokens"], 200);
+        assert_eq!(written["generation"], generation + 1);
+
+        let mut misspelled = written["config"].clone();
+        misspelled["max_tokens"] = serde_json::json!(300);
+        misspelled["retry"] = serde_json::json!({"max_retrys": 9});
+        let written = router
+            .dispatch(make_request(
+                "config/set",
+                serde_json::json!({"config": misspelled}),
+            ))
+            .await
+            .unwrap();
+        let written = result_value(&written);
+        assert_eq!(written["config"]["max_tokens"], 300);
+        assert_eq!(
+            written["config"]["retry"]["max_retries"], 3,
+            "the section's key is written as its default"
+        );
+        assert_eq!(written["generation"], generation + 2);
+    }
+
+    /// What a router's config store holds: the document's bytes (the file
+    /// store) and the envelope `config/get` answers.
+    async fn stored_config(
+        router: &MethodRouter,
+        document: Option<&std::path::PathBuf>,
+    ) -> (Option<String>, serde_json::Value) {
+        let bytes = match document {
+            Some(document) => Some(tokio::fs::read_to_string(document).await.unwrap()),
+            None => None,
+        };
+        let stored = result_value(
+            &router
+                .dispatch(make_request_no_params("config/get"))
+                .await
+                .unwrap(),
+        );
+        (bytes, stored)
+    }
+
+    /// Each `config/patch` of `cases` is refused as invalid params whose
+    /// message holds the case's text, and nothing is written. Over a realm
+    /// document (the file store), through the config runtime and on the
+    /// path without one, and over a config held in memory. Every case is
+    /// judged, so one that is not refused does not hide the ones after it.
+    async fn assert_config_patch_refused_and_nothing_written(
+        cases: Vec<(serde_json::Value, &'static str)>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (file_runtime, _rx) = test_router_with_config_store(Arc::clone(&store)).await;
+        let (file_store, _rx2) = test_router_without_config_runtime(Arc::clone(&store)).await;
+        let mut held = anthropic_test_config();
+        held.max_tokens = Some(100);
+        let (memory_runtime, _rx3) = test_router_with_config_store(Arc::new(
+            MemoryConfigStore::new(held, meerkat_models::canonical()),
+        ))
+        .await;
+
+        let mut failures = Vec::new();
+        for (path, router, document) in [
+            (
+                "file store, through the config runtime",
+                &file_runtime,
+                Some(&document),
+            ),
+            (
+                "file store, without a config runtime",
+                &file_store,
+                Some(&document),
+            ),
+            (
+                "in-memory store, through the config runtime",
+                &memory_runtime,
+                None,
+            ),
+        ] {
+            for (params, names) in &cases {
+                let before = stored_config(router, document).await;
+                let response = router
+                    .dispatch(make_request("config/patch", params.clone()))
+                    .await
+                    .unwrap();
+                let answered = match &response.error {
+                    Some(error) => format!("error {} {}", error.code, error.message),
+                    None => "a result".to_string(),
+                };
+                let after = stored_config(router, document).await;
+                if after != before {
+                    failures.push(format!(
+                        "{path}: {params}: written; answered {answered}; the document now \
+                         reads {:?}, max_tokens {}",
+                        after.0, after.1["config"]["max_tokens"]
+                    ));
+                } else if response.error.as_ref().map(|error| error.code)
+                    != Some(error::INVALID_PARAMS)
+                    || !error_message(&response).contains(names)
+                {
+                    failures.push(format!(
+                        "{path}: {params}: wanted invalid params naming `{names}`, answered \
+                         {answered}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "each is refused and writes nothing: {failures:#?}"
+        );
+    }
+
+    /// A patch is a JSON object. `config/patch` with a patch that is not one
+    /// is refused and writes nothing, on both stores: it would replace the
+    /// whole config document, and an array would then be read as a config
+    /// by position, an empty one as a config of defaults.
+    #[tokio::test]
+    async fn config_patch_refuses_a_patch_that_is_no_json_object_and_writes_nothing() {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (serde_json::json!([]), "expected a config object"),
+            (serde_json::json!({"patch": []}), "patch: "),
+            (
+                serde_json::json!({"patch": [], "expected_generation": 0}),
+                "patch: ",
+            ),
+            (serde_json::json!({"patch": "replace"}), "patch: "),
+        ])
+        .await;
+    }
+
+    /// Parameters with a top-level `patch` member are the wrapped form and
+    /// nothing else. When `expected_generation` is no generation the call is
+    /// refused and writes nothing: the parameters are never taken whole as a
+    /// direct patch, which writes the members `patch` and
+    /// `expected_generation` into the document, checks no generation and
+    /// leaves the caller's patch unapplied.
+    #[tokio::test]
+    async fn config_patch_refuses_wrapped_params_whose_generation_does_not_type_and_writes_nothing()
+    {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (
+                serde_json::json!({"patch": {"max_tokens": 300}, "expected_generation": "0"}),
+                "expected_generation",
+            ),
+            (
+                serde_json::json!({"patch": {"max_tokens": 300}, "expected_generation": -1}),
+                "expected_generation",
+            ),
+        ])
+        .await;
+    }
+
+    /// A patch that names a top-level member the typed config does not hold
+    /// is refused and writes nothing, as a direct patch and as the `patch`
+    /// of wrapped parameters. Applied, it would be written into the
+    /// document as a key nothing reads, and the section the caller meant
+    /// would stay as it was.
+    #[tokio::test]
+    async fn config_patch_refuses_a_top_level_member_the_config_does_not_hold_and_writes_nothing() {
+        assert_config_patch_refused_and_nothing_written(vec![
+            (serde_json::json!({"agnt": {"model": "misspelled"}}), "agnt"),
+            (
+                serde_json::json!({"patch": {"agnt": {"model": "misspelled"}}}),
+                "patch.agnt",
+            ),
+        ])
+        .await;
+    }
+
+    /// What stays. A `null` for a member the typed config does not hold is
+    /// applied: it removes the stale table from the realm document, the
+    /// only way a caller can take one out, and is accepted where there is
+    /// nothing to remove. A patch that types is applied at the generation
+    /// it expects, and a direct patch as it is.
+    #[tokio::test]
+    async fn config_patch_applies_a_null_for_a_stale_member_and_a_patch_that_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&document, "max_tokens = 100\n\n[stale_section]\nkey = 1\n")
+            .await
+            .unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        let (file_runtime, _rx) = test_router_with_config_store(store).await;
+        let mut held = anthropic_test_config();
+        held.max_tokens = Some(100);
+        let (memory_runtime, _rx2) = test_router_with_config_store(Arc::new(
+            MemoryConfigStore::new(held, meerkat_models::canonical()),
+        ))
+        .await;
+
+        for (path, router, document) in [
+            ("file store", &file_runtime, Some(&document)),
+            ("in-memory store", &memory_runtime, None),
+        ] {
+            let removed = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({"patch": {"stale_section": null}}),
+                ))
+                .await
+                .unwrap();
+            let generation = result_value(&removed)["generation"].as_u64().unwrap();
+            if let Some(document) = document {
+                let bytes = tokio::fs::read_to_string(document).await.unwrap();
+                assert!(
+                    !bytes.contains("stale_section"),
+                    "{path}: the stale table is gone: {bytes}"
+                );
+            }
+
+            let wrapped = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({
+                        "patch": {"max_tokens": 200},
+                        "expected_generation": generation
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                result_value(&wrapped)["config"]["max_tokens"],
+                200,
+                "{path}"
+            );
+            let direct = router
+                .dispatch(make_request(
+                    "config/patch",
+                    serde_json::json!({"max_tokens": 300}),
+                ))
+                .await
+                .unwrap();
+            let direct = result_value(&direct);
+            assert_eq!(direct["config"]["max_tokens"], 300, "{path}");
+            assert_eq!(direct["generation"], generation + 2, "{path}");
+        }
+    }
+
+    /// A request whose params are the given JSON text as it is (a text can
+    /// name a member twice, a built value cannot).
+    fn make_raw_request(method: &str, params: &str) -> RpcRequest {
+        RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RpcId::Num(1)),
+            method: method.to_string(),
+            params: Some(serde_json::value::RawValue::from_string(params.to_string()).unwrap()),
+        }
+    }
+
+    /// `config/set` and `config/patch` params that name a member twice are
+    /// refused as invalid params and write nothing, in the direct form, in
+    /// the wrapper and inside the wrapped config or patch. JSON gives a
+    /// repeated member name no meaning: a reader that keeps the last one
+    /// lets a second `expected_generation` take the generation check away
+    /// and a second `config` replace the first. Every case is judged.
+    #[tokio::test]
+    async fn config_set_and_patch_refuse_params_that_name_a_member_twice_and_write_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (router, _rx) = test_router_with_config_store(store).await;
+        let stored = stored_config(&router, Some(&document)).await;
+        let mut first = stored.1["config"].clone();
+        first["max_tokens"] = serde_json::json!(200);
+        let mut second = first.clone();
+        second["max_tokens"] = serde_json::json!(300);
+
+        let cases = [
+            (
+                "config/set",
+                r#"{"max_tokens": 200, "max_tokens": 300}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/set",
+                format!(r#"{{"config": {first}, "config": {second}}}"#),
+                "config",
+            ),
+            (
+                "config/set",
+                format!(
+                    r#"{{"config": {first}, "expected_generation": 99, "expected_generation": null}}"#
+                ),
+                "expected_generation",
+            ),
+            (
+                "config/set",
+                r#"{"config": {"max_tokens": 200, "max_tokens": 300}}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/patch",
+                r#"{"max_tokens": 200, "max_tokens": 300}"#.to_string(),
+                "max_tokens",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200}, "patch": {"max_tokens": 300}}"#.to_string(),
+                "patch",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200}, "expected_generation": 99, "expected_generation": null}"#
+                    .to_string(),
+                "expected_generation",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"max_tokens": 200, "max_tokens": 300}}"#.to_string(),
+                "max_tokens",
+            ),
+            // A repeated key inside a section that is a free-form map.
+            (
+                "config/set",
+                r#"{"config": {"realm": {"team": {}, "team": {"parent": "base"}}}}"#.to_string(),
+                "team",
+            ),
+            (
+                "config/patch",
+                r#"{"patch": {"realm": {"team": {}, "team": {"parent": "base"}}}}"#.to_string(),
+                "team",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (method, params, member) in &cases {
+            let before = stored_config(&router, Some(&document)).await;
+            let response = router
+                .dispatch(make_raw_request(method, params))
+                .await
+                .unwrap();
+            let answered = match &response.error {
+                Some(error) => format!("error {} {}", error.code, error.message),
+                None => "a result".to_string(),
+            };
+            let after = stored_config(&router, Some(&document)).await;
+            let short: String = params.chars().take(90).collect();
+            if after != before {
+                failures.push(format!(
+                    "{method}: {short}: written (max_tokens {}, generation {}); answered {answered}",
+                    after.1["config"]["max_tokens"], after.1["generation"]
+                ));
+            } else if response.error.as_ref().map(|error| error.code) != Some(error::INVALID_PARAMS)
+                || !error_message(&response).contains(&format!("duplicate field `{member}`"))
+            {
+                failures.push(format!(
+                    "{method}: {short}: wanted invalid params, duplicate field `{member}`; \
+                     answered {answered}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "each names a member twice, is refused and writes nothing: {failures:#?}"
+        );
+    }
+
+    /// The stale members a wrapped patch with a mis-typed generation once
+    /// wrote into a realm document (a `patch` table and an
+    /// `expected_generation` key) are removed by the wrapped form. Direct
+    /// params `{"patch": null}` cannot do it: params with a top-level
+    /// `patch` member are the wrapped form, and its patch is no JSON object.
+    #[tokio::test]
+    async fn config_patch_removes_the_stale_patch_table_by_the_wrapped_form() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("realm").join("config.toml");
+        tokio::fs::create_dir_all(document.parent().unwrap())
+            .await
+            .unwrap();
+        let left_behind =
+            "max_tokens = 100\nexpected_generation = \"0\"\n\n[patch]\nmax_tokens = 300\n";
+        tokio::fs::write(&document, left_behind).await.unwrap();
+        let store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::FileConfigStore::new(
+            document.clone(),
+            meerkat_models::canonical(),
+        ));
+        let (router, _rx) = test_router_with_config_store(store).await;
+
+        let direct = router
+            .dispatch(make_request(
+                "config/patch",
+                serde_json::json!({"patch": null}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(error_code(&direct), error::INVALID_PARAMS);
+        assert!(
+            error_message(&direct).contains("patch: invalid type: null"),
+            "{}",
+            error_message(&direct)
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&document).await.unwrap(),
+            left_behind
+        );
+
+        let wrapped = router
+            .dispatch(make_request(
+                "config/patch",
+                serde_json::json!({"patch": {"patch": null, "expected_generation": null}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result_value(&wrapped)["config"]["max_tokens"], 100);
+        let bytes = tokio::fs::read_to_string(&document).await.unwrap();
+        assert!(
+            !bytes.contains("patch") && !bytes.contains("expected_generation"),
+            "the stale members are gone: {bytes}"
+        );
+    }
+
     /// The RPC router over `config_store` with no config runtime: config
     /// writes go straight to the store.
     async fn test_router_without_config_runtime(

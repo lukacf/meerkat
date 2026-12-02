@@ -389,7 +389,37 @@ need the unbounded verification set.
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
-(4 vCPU). A pull request runs what fits the owner's cap of 20 minutes from
+(4 vCPU).
+
+Only a release candidate runs its lanes, and starts Meta CI
+(`.github/workflows/meta-ci.yml`). A change is a candidate when it changes one
+of two files:
+
+- `artifacts/schemas/version.json`, the version stamp, which only the release
+  hook moves: the release pull request and its merge start both workflows.
+- `ci/release-candidate`, one line, which a change edits only to declare its
+  head a candidate: a head that lands after the release commit and is to be
+  tagged, or a release's parent that is to get a whole-workspace run. The
+  line names the release and a running number (`X.Y.Z candidate N`; `none`
+  until the first declaration).
+
+A push that changes neither file starts no run of either workflow: the push
+triggers of both carry one `paths` filter with the two files, and so does
+Meta CI's pull-request trigger. A pull request always starts `ci.yml`, so
+that the required `CI gate` check reports on every pull request by a job of
+its own (a workflow a filter leaves out reports nothing, it does not pass).
+For a pull request that changes neither file the change classification plans
+no lane (the planner's `--candidate-only`): only the jobs that run on every
+event run (the classification, the stagger wait, Format + governance, the two
+planner self-tests, the ratchets job, whose checks are all conditional, and
+the gate), and local validation carries the change. A candidate's pull request gets the
+pull-request plan. A manual dispatch is not filtered. A candidate's
+push on `main` plans every change since the last green, attested main commit
+(the whole workspace when there is none among its 100 newest ancestors), so
+the run at the commit a tag names covers what landed without a run before
+it.
+
+A pull request runs what fits the owner's cap of 20 minutes from
 the start of the pre-push hook to a green `CI gate`, and the gate also
 enforces 1080 s of lane execution and a 1200 s push-to-terminal ceiling on
 it, runner queue excluded; the push runs every lane.

@@ -6773,6 +6773,64 @@ async fn a_seat_during_a_pending_pass_raises_nothing() {
     );
 }
 
+/// A seat during the snapshot a new pass begins with raises nothing. The
+/// begin step rebuilds every entry from Core's entries (under a lazy mode an
+/// identity Core holds no member of starts dormant) and publishes that
+/// snapshot with no journal head: the pass has read no head yet, so a seat
+/// Core makes now is judged against none. The pass settles the identity
+/// itself when it installs its own snapshot.
+#[tokio::test]
+async fn a_seat_during_the_snapshot_a_pass_begins_with_raises_nothing() {
+    use crate::identity_first::orchestrator::RestoreFlowResult;
+
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let mode = super::IdentityBootstrapMode::LazyMaterialize;
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    runtime
+        .begin_identity_bootstrap(generation, mode.clone(), &[spec(&alice)])
+        .await;
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice),
+        (super::IdentityBootstrapState::Dormant, None),
+        "the begin step starts an identity Core holds no member of dormant"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.complete,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Dormant, None), false, false),
+        "a seat raised an entry of the snapshot the pass began with: {status:?}"
+    );
+
+    // The pass declared nothing for the identity (its record is its row):
+    // its install reads Core's entry, which now holds the member.
+    let result = RestoreFlowResult {
+        outcomes: Default::default(),
+        managed_edges: Vec::new(),
+        unlisted: std::collections::BTreeMap::new(),
+        roster_listings_superseded: std::collections::BTreeSet::new(),
+    };
+    runtime
+        .install_identity_bootstrap(generation, mode, &[spec(&alice)], &result)
+        .await;
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "the pass settles the identity Core seated meanwhile: {status:?}"
+    );
+}
+
 /// A pass that fails before its reads of Core stamps the entries that are
 /// not active with its failure. No seat raises an entry of that snapshot:
 /// the failed pass read no head, and it keeps none of the pass before it.

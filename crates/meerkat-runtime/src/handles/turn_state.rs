@@ -2572,15 +2572,16 @@ mod tests {
         assert!(reason(&handle).is_some());
     }
 
-    fn bind_run(dsl: &HandleDslAuthority, session_id: &meerkat_core::SessionId, run_id: &RunId) {
-        dsl.apply_input(
-            mm_dsl::MeerkatMachineInput::Prepare {
-                session_id: mm_dsl::SessionId::from_domain(session_id),
-                run_id: mm_dsl::RunId::from_domain(run_id),
-            },
-            "the run is bound",
-        )
-        .expect("the run is bound");
+    /// The input that binds a run. The rows apply it themselves: a direct
+    /// apply belongs in a unit test, not in a function beside the handles.
+    fn bind_run_input(
+        session_id: &meerkat_core::SessionId,
+        run_id: &RunId,
+    ) -> mm_dsl::MeerkatMachineInput {
+        mm_dsl::MeerkatMachineInput::Prepare {
+            session_id: mm_dsl::SessionId::from_domain(session_id),
+            run_id: mm_dsl::RunId::from_domain(run_id),
+        }
     }
 
     /// A turn that declares no action in a tool round and completes, in the
@@ -2615,19 +2616,15 @@ mod tests {
     }
 
     /// The run's failure as the runtime loop records it for a failed apply.
-    fn fail_the_run(dsl: &HandleDslAuthority, run_id: &RunId) {
-        dsl.apply_input(
-            mm_dsl::MeerkatMachineInput::RunFailed {
-                run_id: mm_dsl::RunId::from_domain(run_id),
-                runtime_apply_failure_cause: Some(mm_dsl::RuntimeApplyFailureCause::RuntimeTurn),
-                runtime_apply_failure_message: Some("the apply fails".to_string()),
-                machine_terminal_failure_observed: false,
-                terminal_failure_source: None,
-                error: "the apply fails".to_string(),
-            },
-            "the run fails",
-        )
-        .expect("the run's failure is recorded");
+    fn run_failed_input(run_id: &RunId) -> mm_dsl::MeerkatMachineInput {
+        mm_dsl::MeerkatMachineInput::RunFailed {
+            run_id: mm_dsl::RunId::from_domain(run_id),
+            runtime_apply_failure_cause: Some(mm_dsl::RuntimeApplyFailureCause::RuntimeTurn),
+            runtime_apply_failure_message: Some("the apply fails".to_string()),
+            machine_terminal_failure_observed: false,
+            terminal_failure_source: None,
+            error: "the apply fails".to_string(),
+        }
     }
 
     /// A failed run leaves no reason recorded, whatever terminal the machine
@@ -2637,9 +2634,14 @@ mod tests {
     fn the_no_action_reason_does_not_survive_its_own_runs_failure() {
         let (session_id, dsl, handle) = registered_turn_handle(true);
         let declared_run = RunId::new();
-        bind_run(&dsl, &session_id, &declared_run);
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
         declare_and_complete(&handle, &declared_run);
-        fail_the_run(&dsl, &declared_run);
+        dsl.apply_input(run_failed_input(&declared_run), "the run fails")
+            .expect("the run's failure is recorded");
         assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
         assert_eq!(
             handle.no_action_reason(),
@@ -2657,7 +2659,11 @@ mod tests {
     fn the_no_action_reason_does_not_survive_a_later_runs_failure() {
         let (session_id, dsl, handle) = registered_turn_handle(true);
         let declared_run = RunId::new();
-        bind_run(&dsl, &session_id, &declared_run);
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
         declare_and_complete(&handle, &declared_run);
         dsl.apply_input(
             mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
@@ -2672,8 +2678,10 @@ mod tests {
             "the closed run's reason still stands beside its completed terminal"
         );
         let later_run = RunId::new();
-        bind_run(&dsl, &session_id, &later_run);
-        fail_the_run(&dsl, &later_run);
+        dsl.apply_input(bind_run_input(&session_id, &later_run), "the run is bound")
+            .expect("the run is bound");
+        dsl.apply_input(run_failed_input(&later_run), "the run fails")
+            .expect("the run's failure is recorded");
         assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
         assert_eq!(
             handle.no_action_reason(),
@@ -2690,7 +2698,11 @@ mod tests {
     fn the_no_action_reason_does_not_survive_a_later_runs_binding() {
         let (session_id, dsl, handle) = registered_turn_handle(true);
         let declared_run = RunId::new();
-        bind_run(&dsl, &session_id, &declared_run);
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
         declare_and_complete(&handle, &declared_run);
         dsl.apply_input(
             mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
@@ -2700,7 +2712,8 @@ mod tests {
         )
         .expect("the declared run closes");
         let later_run = RunId::new();
-        bind_run(&dsl, &session_id, &later_run);
+        dsl.apply_input(bind_run_input(&session_id, &later_run), "the run is bound")
+            .expect("the run is bound");
         dsl.apply_input(
             mm_dsl::MeerkatMachineInput::RunCompleted {
                 run_id: mm_dsl::RunId::from_domain(&later_run),

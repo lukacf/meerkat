@@ -282,6 +282,8 @@ import type {
   SessionInstructionStatusParams,
   SessionInstructionStatusResult,
   SessionInstructionWriteResult,
+  SessionNoActionRecordParams,
+  SessionNoActionRecordResult,
   SessionPeerResponseTerminalParams,
   SessionStreamCloseParams,
   SessionStreamCloseResult,
@@ -460,6 +462,10 @@ export interface RpcMethodContracts {
   "session/instruction_status": {
     params: SessionInstructionStatusParams;
     result: (SessionInstructionStatusResult) & Record<string, unknown>;
+  };
+  "session/no_action_record": {
+    params: SessionNoActionRecordParams;
+    result: (SessionNoActionRecordResult) & Record<string, unknown>;
   };
   "session/transcript_revision": {
     params: ReadSessionTranscriptRevisionParams;

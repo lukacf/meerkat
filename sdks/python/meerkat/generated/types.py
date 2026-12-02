@@ -2732,6 +2732,31 @@ documents and never wakes or materializes a member."""
 
 
 @dataclass
+class WireNoActionRecord:
+    """The record a session keeps of a run that ended by declaring no action:
+which run, and the reason its agent declared. It is answered while that
+run is the last thing the session holds.
+
+A later server may add members; a reader ignores a member it does not
+know."""
+    reason: str
+    run_id: str
+
+
+@dataclass
+class SessionNoActionRecordParams:
+    """Request payload for `session/no_action_record`."""
+    session_id: str
+    run_id: Optional[str] = None
+
+
+@dataclass
+class SessionNoActionRecordResult:
+    """Response payload for `session/no_action_record`."""
+    record: Optional[WireNoActionRecord] = None
+
+
+@dataclass
 class WireCanonicalPart:
     """One canonical part of a rendering: consecutive byte ranges on character
 boundaries of at most the presenter's part size, each with its own
@@ -4284,6 +4309,7 @@ class MobStandingResult:
     mob_id: str
     standing: WireMobStanding
     causes: Optional[list[WireMobUnknownCause]] = None
+    composed: Optional[WireMobStandingComposed] = None
     counts: Optional[WireMobStandingCounts] = None
     reason: Optional[WireMobStandingReason] = None
 
@@ -4291,11 +4317,31 @@ class MobStandingResult:
 @dataclass
 class WireMobStandingCounts:
     """The four counts an idle close reads, as diagnostics of a `mob/standing`
-answer. All four at zero is not idle: see `standing`."""
+answer. All four at zero is not by itself idle: `standing` says."""
     foreground_owners: int
     parked_admission: int
     roster_transitions: int
     runs: int
+
+
+@dataclass
+class WireMobStandingComposed:
+    """The mark of a standing the host composed, and the mob's own answer
+beside it.
+
+A mob's actor reads its own members and nothing outside them: while a
+member of the mob owns a mob with seated members, the actor answers
+`unknown` with the one cause `owned_mob_members_unread`. A host that
+serves the mob can read it together with the mobs its members own or
+created and answer `idle` or `busy` over all of them. Such an answer
+carries this mark, and an answer that is the mob's own, as its actor
+observed it, never does. The mark holds what the mob's own observation
+said, so the answer keeps both: `unknown` with that cause, or `idle`
+once the sessions that seated those members were registered anew (the
+mob was unloaded and loaded again, or the host restarted). It stands
+only beside a composed `idle` or `busy`."""
+    own_standing: WireMobStanding
+    own_causes: Optional[list[WireMobUnknownCause]] = None
 
 
 @dataclass
@@ -5690,6 +5736,70 @@ class WorkItemRef:
             item_id=_expect_wire_str(_require_wire_field(data, 'item_id', 'WorkItemRef'), 'WorkItemRef.item_id'),
             namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkItemRef'), 'WorkItemRef.namespace'),
             realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkItemRef'), 'WorkItemRef.realm_id'),
+        )
+
+
+@dataclass
+class WorkItemView:
+    """A work item with its targets: what a surface answers with, and what a
+reader of a target asks for. On the wire it is one object: the released
+item members and, beside them, each target that is set."""
+    cancelled_child_join_policy: Literal['require_success', 'propagate', 'accept']
+    completion_policy: WorkCompletionPolicy
+    created_at: str
+    failed_child_join_policy: Literal['require_success', 'propagate', 'accept']
+    id: str
+    machine_state: dict[str, Any]
+    namespace: str
+    priority: Literal['low', 'medium', 'high']
+    realm_id: str
+    revision: int
+    status: Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed']
+    title: str
+    updated_at: str
+    claim: Optional[WorkItemClaim] = None
+    description: Optional[str] = None
+    due_at: Optional[str] = None
+    evidence_refs: Optional[list[WorkEvidenceRef]] = None
+    external_refs: Optional[list[WorkItemExternalRef]] = None
+    finish_by: Optional[str] = None
+    labels: Optional[list[str]] = None
+    not_before: Optional[str] = None
+    owner: Optional[WorkItemOwner] = None
+    snoozed_until: Optional[str] = None
+    terminal_at: Optional[str] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkItemView":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkItemView')
+        return cls(
+            cancelled_child_join_policy=_expect_wire_enum(_require_wire_field(data, 'cancelled_child_join_policy', 'WorkItemView'), ('require_success', 'propagate', 'accept',), 'WorkItemView.cancelled_child_join_policy'),
+            claim=(WorkItemClaim.from_wire(data['claim']) if data.get('claim') is not None else None),
+            completion_policy=parse_work_completion_policy(_require_wire_field(data, 'completion_policy', 'WorkItemView')),
+            created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkItemView'), 'WorkItemView.created_at'),
+            description=(_expect_wire_str(data['description'], 'WorkItemView.description') if data.get('description') is not None else None),
+            due_at=(_expect_wire_str(data['due_at'], 'WorkItemView.due_at') if data.get('due_at') is not None else None),
+            evidence_refs=([WorkEvidenceRef.from_wire(_item) for _item in _expect_wire_list(data['evidence_refs'], 'WorkItemView.evidence_refs')] if data.get('evidence_refs') is not None else None),
+            external_refs=([WorkItemExternalRef.from_wire(_item) for _item in _expect_wire_list(data['external_refs'], 'WorkItemView.external_refs')] if data.get('external_refs') is not None else None),
+            failed_child_join_policy=_expect_wire_enum(_require_wire_field(data, 'failed_child_join_policy', 'WorkItemView'), ('require_success', 'propagate', 'accept',), 'WorkItemView.failed_child_join_policy'),
+            finish_by=(_expect_wire_str(data['finish_by'], 'WorkItemView.finish_by') if data.get('finish_by') is not None else None),
+            id=_expect_wire_str(_require_wire_field(data, 'id', 'WorkItemView'), 'WorkItemView.id'),
+            labels=([_expect_wire_str(_item, 'WorkItemView.labels[]') for _item in _expect_wire_list(data['labels'], 'WorkItemView.labels')] if data.get('labels') is not None else None),
+            machine_state=_expect_wire_object(_require_wire_field(data, 'machine_state', 'WorkItemView'), 'WorkItemView.machine_state'),
+            namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkItemView'), 'WorkItemView.namespace'),
+            not_before=(_expect_wire_str(data['not_before'], 'WorkItemView.not_before') if data.get('not_before') is not None else None),
+            owner=(WorkItemOwner.from_wire(data['owner']) if data.get('owner') is not None else None),
+            priority=_expect_wire_enum(_require_wire_field(data, 'priority', 'WorkItemView'), ('low', 'medium', 'high',), 'WorkItemView.priority'),
+            realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkItemView'), 'WorkItemView.realm_id'),
+            revision=_expect_wire_int(_require_wire_field(data, 'revision', 'WorkItemView'), 'WorkItemView.revision'),
+            snoozed_until=(_expect_wire_str(data['snoozed_until'], 'WorkItemView.snoozed_until') if data.get('snoozed_until') is not None else None),
+            status=_expect_wire_enum(_require_wire_field(data, 'status', 'WorkItemView'), ('open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed',), 'WorkItemView.status'),
+            terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
+            title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
+            updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
         )
 
 
@@ -8449,25 +8559,27 @@ WireMobQuarantineClass = Literal['store_unavailable', 'store_unreadable', 'resum
 # `mob_quarantined` refusal instead.
 WireMobRestoreRetryOutcome = Literal['restored', 'held', 'settled', 'not_quarantined']
 
-# Where a mob stands, as `mob/standing` answers it. The first five words
+# Where a mob stands, as `mob/standing` answers it. The first six words
 # are a served mob's, from what its actor observed; the others say why
 # the mob is not served, and none of them means idle. Two of the first
-# five are also given without counts from the host's own record of a
-# mob that has no actor to ask: see `finished` and `stopped`. No word
-# says idle:
-# a quiet running mob reads `unknown`. The vocabulary may grow: a reader
-# keeps a word it does not know and treats it as unknown, never as idle.
-WireMobStanding = Literal['busy'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
+# six are also given without counts from the host's own record of a
+# mob that has no actor to ask: see `finished` and `stopped`. Only
+# `idle` says idle: a quiet running mob whose evidence was not all read
+# reads `unknown`. The vocabulary may grow: a reader keeps a word it
+# does not know and treats it as unknown, never as idle.
+WireMobStanding = Literal['busy'] | Literal['idle'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
 
 # How a mob finished (`completed`, `destroyed`) or why its admission
 # closed (every other word). The vocabulary may grow: a reader keeps a
 # word it does not know.
 WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['idle_close'] | Literal['last_owner_released'] | Literal['stand_down'] | Literal['shutdown'] | Literal['durability_fail_stop'] | Literal['actor_lost'] | Literal['dispatch_failed'] | str
 
-# One piece of evidence an observation of a quiet mob did not read, so
-# that it answers `unknown` instead of idle. The vocabulary may grow: a
-# reader keeps a cause it does not know.
-WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['peer_delivery_not_traced'] | Literal['handoffs_not_tracked'] | Literal['observation_timed_out'] | Literal['observation_failed'] | str
+# One piece of evidence an observation of a quiet mob could not read,
+# could not validate or found lost, so that it answers `unknown`
+# instead of idle. An `unknown` an observation gives names at least
+# one. The vocabulary may grow: a reader keeps a cause it does not
+# know.
+WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
 
 # Lifecycle status of a flow run on the wire. Mirrors
 # `meerkat_mob::MobRunStatus` so consumers branch on a closed type rather than

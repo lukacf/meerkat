@@ -782,6 +782,64 @@ mod live_pipeline {
             .expect("correctly pinned close succeeds");
     }
 
+    /// The shipped close records the replay it may detach in the session
+    /// machine while the channel is still bound, and ends it on every way
+    /// out. A close that detaches nothing has ended it cleanly when it
+    /// returns; a reopen reads "channel open" again.
+    #[tokio::test]
+    async fn a_close_that_detaches_nothing_has_ended_its_replay_when_it_returns() {
+        use meerkat_runtime::SessionLiveCloseReplay;
+
+        let fx = build_fixture().await;
+        let session_id = create_realtime_session(&fx).await;
+        let factory = ScriptedRealtimeSessionFactory::new();
+        let ingress = RecordingIngress::default();
+        assert_eq!(
+            fx.adapter.session_live_close_replay(&session_id).await,
+            Some(SessionLiveCloseReplay::NeverOpened)
+        );
+
+        for _ in 0..2 {
+            let opened = orchestrator(&fx, Some(&ingress))
+                .open_live_channel(
+                    &fx.host,
+                    transport_ctx(&fx),
+                    Some(&factory),
+                    &session_id,
+                    None,
+                    None,
+                )
+                .await
+                .expect("open succeeds");
+            let channel = LiveChannelId::new(&opened.channel_id);
+            assert_eq!(
+                fx.adapter.session_live_close_replay(&session_id).await,
+                Some(SessionLiveCloseReplay::ChannelOpen)
+            );
+
+            // A close that fails before it is recorded leaves the channel
+            // open and no replay running.
+            orchestrator(&fx, None)
+                .close_live_channel(&fx.host, &channel, Some(&SessionId::new()))
+                .await
+                .expect_err("pin mismatch must fail closed");
+            assert_eq!(
+                fx.adapter.session_live_close_replay(&session_id).await,
+                Some(SessionLiveCloseReplay::ChannelOpen)
+            );
+
+            orchestrator(&fx, None)
+                .close_live_channel(&fx.host, &channel, Some(&session_id))
+                .await
+                .expect("the close succeeds");
+            assert_eq!(
+                fx.adapter.session_live_close_replay(&session_id).await,
+                Some(SessionLiveCloseReplay::EndedCleanly),
+                "nothing was deferred: the close ended its replay before it returned"
+            );
+        }
+    }
+
     /// T-L10: each control verb maps to its adapter command / refresh path
     /// and yields the typed per-verb outcome.
     #[tokio::test]

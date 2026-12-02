@@ -193,6 +193,7 @@ export type {
   WireCompactionRequestOutcome,
   RecallInputResult,
   WireQueuedInputRecall,
+  WireNoActionRecord,
   WireRunStopReceipt,
   WireRunStopContributor,
   MobLifecycleAction,
@@ -310,6 +311,7 @@ export type {
   WorkItemFilter,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -328,6 +330,7 @@ export {
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./types.js";
 
 export {
@@ -418,6 +421,11 @@ export {
   type ReasoningEffortTurnOverride,
   type ReasoningRoute,
 } from "./reasoning-effort.js";
+export {
+  NO_ACTION_REASONS,
+  isKnownNoActionReason,
+  type KnownNoActionReason,
+} from "./no-action.js";
 export { BinaryIntegrityError } from "./binary-errors.js";
 export type { BinaryIntegrityFailure } from "./binary-errors.js";
 

@@ -625,7 +625,7 @@ machine-codegen: xtask-build
 # the lane: machine-verify (the bounded adaptive witness, then
 # `machine-verify --all` with those skips) or one audit shard
 # (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at,
-# audits-az, audits-ba..audits-bd);
+# audits-av, audits-az, audits-ba..audits-bd);
 # without it every part runs.
 # Nightly runs the machine-verify part, and ci.yml's tlc-audits job runs the
 # audit shards on every machine-authority change.

@@ -4711,3 +4711,747 @@ async fn the_council_tool_takes_no_convener_argument() {
     );
     fixture.teardown().await;
 }
+
+// ===========================================================================
+// A member's turn that declares no action
+// ===========================================================================
+
+/// The step or turn prompt the scripted member answers by declaring.
+const DECLARE_PROMPT: &str = "DECLARE-NA-3K look at this and decide";
+/// The turn prompt it answers in prose.
+const ANSWER_PROMPT: &str = "ANSWER-5T report what you did";
+const EARLIER_ANSWER: &str = "EARLIER-ANSWER-2M the report is filed";
+/// What it answers when it is asked again after a declaring call's result.
+const ANSWER_IN_FORM: &str = r#"{"decision":"none"}"#;
+
+/// A member that answers [`ANSWER_PROMPT`] in prose and [`DECLARE_PROMPT`]
+/// with one call of the builtin `no_action` tool and no text. Asked again
+/// after that call's result in the same turn (the declaration was refused),
+/// it answers [`ANSWER_IN_FORM`]; `asked_again` counts those requests. A
+/// declared turn ends without one.
+fn declaring_script(
+    log: RequestLog,
+    asked_again: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    move |request| {
+        log.record(request);
+        let last = last_user_text(request);
+        if last.contains(DECLARE_PROMPT) {
+            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+                asked_again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return ScriptedTurn::Text(ANSWER_IN_FORM.to_string());
+            }
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return ScriptedTurn::ToolCall {
+                id: format!("declare-{call}"),
+                name: "no_action".to_string(),
+                args: json!({ "reason": "nothing_to_do" }),
+            };
+        }
+        if last.contains(ANSWER_PROMPT) {
+            return ScriptedTurn::Text(EARLIER_ANSWER.to_string());
+        }
+        ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string())
+    }
+}
+
+/// A flow of one step that sends [`DECLARE_PROMPT`] to the `participant`
+/// role and keeps the step's output in `format`.
+fn declaring_flow(
+    format: meerkat_mob::definition::StepOutputFormat,
+) -> meerkat_mob::definition::FlowSpec {
+    let mut steps = meerkat_mob::definition::FlowSpec::default().steps;
+    steps.insert(
+        meerkat_mob::StepId::from("decide"),
+        meerkat_mob::definition::FlowStepSpec {
+            role: meerkat_mob::ProfileName::from("participant"),
+            message: DECLARE_PROMPT.into(),
+            depends_on: Vec::new(),
+            dispatch_mode: Default::default(),
+            collection_policy: Default::default(),
+            condition: None,
+            timeout_ms: None,
+            expected_schema_ref: None,
+            branch: None,
+            depends_on_mode: Default::default(),
+            allowed_tools: None,
+            blocked_tools: None,
+            output_format: Some(format),
+            failure_policy: Default::default(),
+        },
+    );
+    meerkat_mob::definition::FlowSpec::new(None, steps, None)
+}
+
+/// Seat `worker`, a real member whose profile has the builtin tools on, in
+/// a source mob that carries `flows`.
+async fn seed_declaring_member(
+    fixture: &CouncilFixture,
+    flows: Vec<(&'static str, meerkat_mob::definition::StepOutputFormat)>,
+) {
+    let mob_id = fixture.source_mob_id();
+    let mut definition = council_definition(mob_id.as_str());
+    for binding in definition.profiles.values_mut() {
+        if let meerkat_mob::ProfileBinding::Inline(profile) = binding {
+            profile.tools.builtins = true;
+        }
+    }
+    for (flow, format) in flows {
+        definition
+            .flows
+            .insert(meerkat_mob::FlowId::from(flow), declaring_flow(format));
+    }
+    fixture.seed_source_mob_from(definition, &["worker"]).await;
+}
+
+/// Run flow `flow` of the source mob to its terminal status.
+async fn run_flow_to_terminal(fixture: &CouncilFixture, flow: &str) -> meerkat_mob::MobRun {
+    let handle = source_handle(fixture).await;
+    let run_id = handle
+        .run_flow(meerkat_mob::FlowId::from(flow), json!({}))
+        .await
+        .expect("the flow starts");
+    let deadline = std::time::Instant::now() + Duration::from_mins(2);
+    loop {
+        let run = handle
+            .flow_status(run_id.clone())
+            .await
+            .expect("flow status reads")
+            .expect("the run exists");
+        if matches!(
+            run.status,
+            meerkat_mob::MobRunStatus::Completed
+                | meerkat_mob::MobRunStatus::Failed
+                | meerkat_mob::MobRunStatus::Canceled
+        ) {
+            return run;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flow run never ended; last status {:?}, steps {:?}",
+            run.status,
+            run.step_ledger
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The record the persistent session service answers for `member`'s session:
+/// the reason word of the run on record, if a run ended by declaring.
+async fn recorded_reason(fixture: &CouncilFixture, member: &str) -> Option<String> {
+    let session = member_session(fixture, member).await;
+    meerkat_core::service::SessionService::read_no_action_record(fixture.service.as_ref(), &session)
+        .await
+        .expect("the persistent service reads the session's record")
+        .map(|record| record.declaration.reason.as_str().to_string())
+}
+
+/// A flow step that keeps its output as text, run by a real member on the
+/// persistent session service: the member's turn declares no action, the
+/// tracked step's one completion is published and read, and the step
+/// completes with the declaring reply's text, which is empty. The model is
+/// asked once, and the session's record, read through the service, names
+/// the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_flow_step_whose_member_declares_no_action_completes() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(
+        &fixture,
+        vec![(
+            "decide-text",
+            meerkat_mob::definition::StepOutputFormat::Text,
+        )],
+    )
+    .await;
+
+    let run = run_flow_to_terminal(&fixture, "decide-text").await;
+    assert_eq!(
+        run.status,
+        meerkat_mob::MobRunStatus::Completed,
+        "failures: {:?}",
+        run.failure_ledger
+    );
+    assert!(
+        run.step_ledger.iter().any(|entry| {
+            entry.step_id.as_str() == "decide"
+                && entry.status == meerkat_mob::StepRunStatus::Completed
+                && entry.output == Some(json!({ "worker": "" }))
+        }),
+        "the step completes with the declaring reply's empty text: {:?}",
+        run.step_ledger
+    );
+    assert_eq!(
+        log.matching(|request| request.last_user.contains(DECLARE_PROMPT))
+            .len(),
+        1,
+        "the model is asked once"
+    );
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its last run"
+    );
+    fixture.teardown().await;
+}
+
+/// A flow step whose output is JSON owes the flow an answer in that form,
+/// so its turn cannot end by declaring no action: the engine says so to the
+/// turn, the declaring call is answered with the typed refusal a run with
+/// an output schema gets, the turn goes on, and the step completes with the
+/// answer the member then gives in the form. Nothing is on record as a
+/// declared end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_flow_step_refuses_a_declaration_and_gets_its_answer() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(
+        &fixture,
+        vec![(
+            "decide-json",
+            meerkat_mob::definition::StepOutputFormat::Json,
+        )],
+    )
+    .await;
+
+    let run = run_flow_to_terminal(&fixture, "decide-json").await;
+    assert_eq!(
+        run.status,
+        meerkat_mob::MobRunStatus::Completed,
+        "failures: {:?}",
+        run.failure_ledger
+    );
+    assert!(
+        run.step_ledger.iter().any(|entry| {
+            entry.step_id.as_str() == "decide"
+                && entry.status == meerkat_mob::StepRunStatus::Completed
+                && entry.output == Some(json!({ "worker": { "decision": "none" } }))
+        }),
+        "the step completes with the answer in its form: {:?}",
+        run.step_ledger
+    );
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused declaration is answered and the model is asked again, once"
+    );
+
+    // The declaring call's own answer in the member's transcript is the
+    // typed refusal, not "the turn ends".
+    let session = member_session(&fixture, "worker").await;
+    let refusals: Vec<Value> = persisted_messages(fixture.service.as_ref(), &session)
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter(|result| result.is_error)
+        .filter_map(|result| serde_json::from_str::<Value>(&result.text_content()).ok())
+        .filter(|body| body["declared"] == "no_action")
+        .collect();
+    assert_eq!(refusals.len(), 1, "one refused declaration: {refusals:?}");
+    assert_eq!(refusals[0]["recorded"], false);
+    assert_eq!(refusals[0]["refusal"], "output_form_required");
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await,
+        None,
+        "the run did not end as declared"
+    );
+    fixture.teardown().await;
+}
+
+/// `mob_check_member` beside a turn that declared no action without text:
+/// its `output_preview` is the most recent assistant text in the member's
+/// session, so the earlier turn's answer is still there, and the tool's own
+/// description says so and names the read that tells how the last run
+/// ended, instead of calling the preview the member's latest output.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_tool_says_what_its_preview_is_beside_a_turn_that_declared_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let mob_id = fixture.source_mob_id().to_string();
+
+    assert_eq!(
+        drive_turn(&fixture, "worker", ANSWER_PROMPT).await,
+        EARLIER_ANSWER
+    );
+    assert_eq!(
+        drive_turn(&fixture, "worker", DECLARE_PROMPT).await,
+        "",
+        "the declared turn said nothing"
+    );
+    assert_eq!(asked_again.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do")
+    );
+
+    let operator = bind_surface(
+        &fixture.state,
+        member_session(&fixture, "worker").await,
+        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
+    );
+    let checked = call(
+        &operator.surface,
+        "mob_check_member",
+        json!({ "mob_id": mob_id, "member_id": "worker" }),
+    )
+    .await
+    .expect("the operator checks the member");
+    assert_eq!(
+        checked["output_preview"], EARLIER_ANSWER,
+        "the preview is the earlier turn's answer, not the declared turn's: {checked}"
+    );
+
+    let tools = operator.surface.tools();
+    let description = tools
+        .iter()
+        .find(|tool| tool.name.as_str() == "mob_check_member")
+        .map(|tool| tool.description.clone())
+        .expect("the surface lists mob_check_member");
+    for said in [
+        "most recent assistant text",
+        "declared no action without text",
+        "session/no_action_record",
+    ] {
+        assert!(description.contains(said), "{said}: {description}");
+    }
+    assert!(
+        !description.contains("latest output"),
+        "the description does not call the preview the member's latest output: {description}"
+    );
+    fixture.teardown().await;
+}
+
+/// The run id of `member`'s next run, read from its event stream.
+async fn next_run_started(
+    events: &mut (
+             impl futures::Stream<Item = meerkat_core::EventEnvelope<meerkat_core::AgentEvent>> + Unpin
+         ),
+) -> meerkat_core::lifecycle::RunId {
+    tokio::time::timeout(Duration::from_mins(1), async {
+        while let Some(envelope) = futures::StreamExt::next(events).await {
+            if let meerkat_core::AgentEvent::RunStarted { identity, .. } = envelope.payload
+                && let Some(run_id) = identity.run_id
+            {
+                return run_id;
+            }
+        }
+        panic!("the member's event stream ended before a run started");
+    })
+    .await
+    .expect("a run starts")
+}
+
+/// The record a session service answers for `member`'s session.
+async fn stored_record(
+    service: &PersistentService,
+    session: &SessionId,
+) -> Option<meerkat_core::NoActionRecord> {
+    meerkat_core::service::SessionService::read_no_action_record(service, session)
+        .await
+        .expect("the service reads the session's record")
+}
+
+/// The stated limit, on the hosted path, and where it ends. A later run
+/// that stored nothing is not in the stored document. With the later run
+/// stopped at its first model call, before any commit:
+/// - the service that HOSTS the later run knows it runs and answers no
+///   record;
+/// - a second service over the same stores (a restarted process reads no
+///   more than this, and so does another process) still answers the
+///   declared run's record, under THAT run's id. A reader that holds the
+///   later run's id is answered nothing for it, never the earlier run's
+///   reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_stored_nothing_is_answered_under_the_earlier_runs_id_only() {
+    const STALL_PROMPT: &str = "STALL-6R think for a long time";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let stalled = Arc::clone(&gate);
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(STALL_PROMPT) {
+            return ScriptedTurn::Gated(Arc::clone(&stalled), "late answer".to_string());
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+    let mut events = source_handle(&fixture)
+        .await
+        .subscribe_agent_events(&AgentIdentity::from("worker"))
+        .await
+        .expect("the member's event stream");
+
+    // The declared run, and its stored record.
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    let declared_run = next_run_started(&mut events).await;
+    let earlier = stored_record(fixture.reopen_session_service().as_ref(), &session)
+        .await
+        .expect("the declared run's record is stored");
+    assert_eq!(earlier.run_id, declared_run);
+    assert_eq!(earlier.declaration.reason.as_str(), "nothing_to_do");
+
+    // A later run starts and stops at its first model call: nothing of it
+    // is committed. Whoever started it does not wait for it.
+    let in_flight = source_handle(&fixture)
+        .await
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(STALL_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            BoundedResultSpec::new("stalled", 4096).expect("bounded result spec"),
+        )
+        .await
+        .expect("the later turn is admitted");
+    let later_run = next_run_started(&mut events).await;
+    gate.wait_entered(1).await;
+    assert_ne!(later_run, declared_run);
+    assert!(
+        !fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "nothing of the later run is stored"
+    );
+
+    // The service that hosts the later run knows that it runs.
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record while the later run runs"
+    );
+
+    // What the stores hold now is what a process cut here would leave.
+    let after = stored_record(fixture.reopen_session_service().as_ref(), &session).await;
+    assert_eq!(
+        after.as_ref().map(|record| &record.run_id),
+        Some(&declared_run),
+        "the stored read answers the earlier run, by its own run id"
+    );
+    assert_eq!(
+        after.clone().and_then(|record| record.for_run(&later_run)),
+        None,
+        "a reader that holds the later run's id is answered nothing for it"
+    );
+    assert_eq!(
+        after.and_then(|record| record.for_run(&declared_run)),
+        Some(earlier),
+        "a reader that holds the declared run's id is answered its record"
+    );
+
+    gate.open();
+    drop(in_flight);
+    fixture.teardown().await;
+}
+
+/// The limit is no wider than "stored nothing". A later run that fails
+/// terminally at its first model call, before any round commit, commits the
+/// session with its failure: the stored document then holds the later
+/// run's prompt and no record, so the stored read answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_fails_terminally_before_any_commit_stores_the_removal() {
+    const FAIL_PROMPT: &str = "FAIL-9D the provider refuses this";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(FAIL_PROMPT) {
+            return ScriptedTurn::Fail("the provider refuses the request".to_string());
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    assert!(
+        stored_record(fixture.reopen_session_service().as_ref(), &session)
+            .await
+            .is_some(),
+        "the declared run's record is stored"
+    );
+
+    // The later run fails at its first model call.
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("failing", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(FAIL_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("the failing turn is admitted");
+    let ended = tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the failing turn ends");
+    assert!(ended.is_err(), "the later run failed");
+
+    let reopened = fixture.reopen_session_service();
+    assert_eq!(
+        stored_record(reopened.as_ref(), &session).await,
+        None,
+        "the stored read answers nothing after the failed run"
+    );
+    let persisted = <PersistentService as meerkat_mob::MobSessionService>::load_persisted_session(
+        reopened.as_ref(),
+        &session,
+    )
+    .await
+    .expect("load persisted session")
+    .expect("session exists");
+    assert!(
+        !persisted
+            .metadata()
+            .contains_key("session_no_action_record_v1"),
+        "the failed run's commit stored the removal"
+    );
+    assert!(
+        persisted.messages().iter().any(|message| matches!(
+            message,
+            Message::User(user) if user.text_content().contains(FAIL_PROMPT)
+        )),
+        "and the failed run's prompt"
+    );
+    fixture.teardown().await;
+}
+
+/// A later run that has committed a round ends the answer before its own
+/// end, for every service. The read is of the committed snapshot, which a
+/// later run does not change until its boundary commit; what says that
+/// something came after the record is the store's own tail record: the
+/// run's round commits standing ahead of that snapshot. With the later run
+/// held at its SECOND model call, after one tool round, the hosting service
+/// and a second service over the same stores (a restarted process reads no
+/// more than this) both answer no record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_committed_a_round_ends_the_answer_for_every_service() {
+    const WORK_PROMPT: &str = "WORK-8V look at the clock, then think";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let stalled = Arc::clone(&gate);
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(WORK_PROMPT) {
+            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+                return ScriptedTurn::Gated(Arc::clone(&stalled), "late answer".to_string());
+            }
+            return ScriptedTurn::ToolCall {
+                id: "clock-1".to_string(),
+                name: "datetime".to_string(),
+                args: json!({}),
+            };
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+    let mut events = source_handle(&fixture)
+        .await
+        .subscribe_agent_events(&AgentIdentity::from("worker"))
+        .await
+        .expect("the member's event stream");
+
+    // The declared run, and its record as the hosting service answers it.
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    let declared_run = next_run_started(&mut events).await;
+    let earlier = stored_record(fixture.service.as_ref(), &session)
+        .await
+        .expect("the hosting service answers the declared run's record");
+    assert_eq!(earlier.run_id, declared_run);
+
+    // A later run runs one tool round and stops at its second model call:
+    // the round is committed, the run's boundary is not.
+    let in_flight = source_handle(&fixture)
+        .await
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(WORK_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            BoundedResultSpec::new("working", 4096).expect("bounded result spec"),
+        )
+        .await
+        .expect("the later turn is admitted");
+    let later_run = next_run_started(&mut events).await;
+    gate.wait_entered(1).await;
+    assert_ne!(later_run, declared_run);
+    assert!(
+        fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "the later run's round commit stands ahead of the committed snapshot"
+    );
+
+    // A second service hosts nothing: what it knows is what the stores hold.
+    assert_eq!(
+        stored_record(fixture.reopen_session_service().as_ref(), &session).await,
+        None,
+        "a second service over the same stores answers no record: the round's commit is stored"
+    );
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record once the later run committed a round"
+    );
+
+    gate.open();
+    drop(in_flight);
+    fixture.teardown().await;
+}
+
+/// The answer of `mob/standing` for the fixture's source mob, as the wire
+/// carries it: the surface's bounded ask of the mob's actor.
+async fn wire_standing(fixture: &CouncilFixture) -> Value {
+    let answered = fixture
+        .state
+        .mob_standing(&fixture.source_mob_id())
+        .await
+        .expect("the surface answers the mob's standing");
+    serde_json::to_value(&answered).expect("the standing as the wire carries it")
+}
+
+/// [`wire_standing`], asked until it says `idle`: what a create, a spawn or
+/// an ended turn left behind drains on the actor's own loop, and reads
+/// `busy` until then. An `unknown` on the way is a correct answer only with
+/// its cause: one without a cause fails the row.
+async fn idle_wire_standing(fixture: &CouncilFixture, when: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = wire_standing(fixture).await;
+            if answered["standing"] == json!("idle") {
+                break answered;
+            }
+            if answered["standing"] == json!("unknown") {
+                assert!(
+                    answered["causes"]
+                        .as_array()
+                        .is_some_and(|causes| !causes.is_empty()),
+                    "{when}: an unknown standing names its cause: {answered}"
+                );
+                eprintln!("ROW {when}: unknown on the way to idle: {answered}");
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(idle) = waited else {
+        panic!("{when}: the mob never stood idle on the wire; last answer: {last}");
+    };
+    idle
+}
+
+/// A POPULATED MOB STANDS IDLE THROUGH THE SURFACE, AND BUSY WHILE A MEMBER
+/// WORKS. Two members are seated through the surface on the production
+/// persistent session service with a runtime adapter. Asked through the
+/// surface's bounded ask (`MobMcpState::mob_standing`, the answer of
+/// `mob/standing`):
+///
+/// - at rest, before any turn and after a turn has ended, the mob stands
+///   `idle`: nothing in flight, every member read, no cause, and the idle
+///   close's four counts at zero;
+/// - while one member runs a turn the script holds open, the mob stands
+///   `busy`, and its count of runs is not zero.
+///
+/// The row prints each answer as the wire carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member_works() {
+    const HELD_TASK: &str = "hold this turn for the standing row";
+    const HELD_REPLY: &str = "STANDING-ROW-REPLY";
+    let zero_counts = json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    });
+    let log = RequestLog::default();
+    let gate = TurnGate::new();
+    let _open_on_unwind = OpenOnDrop(gate.clone());
+    let fixture = CouncilFixture::new_runtime_backed(routed_script(
+        log.clone(),
+        vec![(HELD_TASK, ChildReply::Gated(gate.clone(), HELD_REPLY))],
+    ));
+    fixture.seed_source_mob(&["first", "second"]).await;
+
+    let at_rest = idle_wire_standing(&fixture, "at rest before any turn").await;
+    eprintln!("ROW a populated mob through the surface, at rest before any turn: {at_rest}");
+    assert!(at_rest.get("causes").is_none(), "{at_rest}");
+    assert!(at_rest.get("reason").is_none(), "{at_rest}");
+    assert_eq!(at_rest["counts"], zero_counts, "{at_rest}");
+
+    // One member's turn, held open by the script.
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("first"),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TASK.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    gate.wait_entered(1).await;
+    let held = wire_standing(&fixture).await;
+    eprintln!("ROW a populated mob through the surface, a member's turn held: {held}");
+    assert_eq!(
+        held["standing"],
+        json!("busy"),
+        "a mob whose member runs a turn stands busy on the wire: {held}"
+    );
+    assert!(held.get("causes").is_none(), "{held}");
+    assert_ne!(
+        held["counts"]["runs"],
+        json!(0),
+        "the idle close's count of runs reads the member's accepted input: {held}"
+    );
+
+    gate.open();
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    let after = idle_wire_standing(&fixture, "after the turn ended").await;
+    eprintln!("ROW a populated mob through the surface, after the turn ended: {after}");
+    assert!(after.get("causes").is_none(), "{after}");
+    assert_eq!(after["counts"], zero_counts, "{after}");
+    fixture.teardown().await;
+}

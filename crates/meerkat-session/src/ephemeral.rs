@@ -4868,6 +4868,44 @@ struct RemovedActorExit {
     actor: LiveSessionActorWitness,
     finished: tokio::task::AbortHandle,
     exit: futures::future::Shared<futures::future::BoxFuture<'static, ()>>,
+    /// The service's count of retained exits when this one was retained:
+    /// its place in the order of retention.
+    retained_seq: u64,
+}
+
+/// One read of the removed session actors a session service still retains,
+/// taken in one hold of the retained exits' lock.
+///
+/// A session actor that was removed from the service's table may still be
+/// running until its task ends. `pending` names the session of every such
+/// actor whose task has not finished, in the order the actors were retained
+/// (oldest first); a session appears once per such actor. `retained_total`
+/// is how many removed actors this service has ever retained: it only grows,
+/// so two reads with the same `retained_total` saw no removal between them.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct RemovedActorExitsRead {
+    /// How many removed actors this service has ever retained. Only grows.
+    pub retained_total: u64,
+    /// The session of every retained actor whose task has not finished,
+    /// oldest retention first.
+    pub pending: Vec<SessionId>,
+}
+
+impl RemovedActorExitsRead {
+    /// How many removed actors of `session_id` have not finished.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_for(&self, session_id: &SessionId) -> usize {
+        self.pending
+            .iter()
+            .filter(|pending| *pending == session_id)
+            .count()
+    }
 }
 
 /// In-memory session service with no persistence.
@@ -4881,6 +4919,10 @@ pub struct EphemeralSessionService<B: SessionAgentBuilder> {
     /// awaits these exact joins; an absent registry entry never proves exit.
     #[cfg(not(target_arch = "wasm32"))]
     removed_actor_exits: std::sync::Mutex<HashMap<SessionId, Vec<RemovedActorExit>>>,
+    /// How many removed actors were ever retained in `removed_actor_exits`.
+    /// Only grows; written and read inside that lock's hold.
+    #[cfg(not(target_arch = "wasm32"))]
+    removed_actor_exits_retained: std::sync::atomic::AtomicU64,
     archived_views: RwLock<IndexMap<SessionId, SessionView>>,
     /// Stable outer boundary for overlapping turns and live identity/tool
     /// mutations of one logical session. Weak entries keep the same mutex
@@ -5405,6 +5447,8 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             sessions: SessionTable::default(),
             #[cfg(not(target_arch = "wasm32"))]
             removed_actor_exits: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            removed_actor_exits_retained: std::sync::atomic::AtomicU64::new(0),
             archived_views: RwLock::new(IndexMap::new()),
             turn_finalization_gates: Mutex::new(HashMap::new()),
             session_event_lines: std::sync::Mutex::new(HashMap::new()),
@@ -5746,6 +5790,29 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             })
             .await
             .unwrap_or(false)
+    }
+
+    /// The run a live actor of `id` is running right now: the run id its
+    /// turn handle has published. `None` when no live actor of the session
+    /// is held here, when it is between runs, and when a newly admitted
+    /// turn has not published its run yet.
+    ///
+    /// Read from the registry's handle only: no command is sent to the
+    /// session's task, so the read never waits behind a running model call.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_active_run_id(&self, id: &SessionId) -> Option<meerkat_core::RunId> {
+        self.sessions
+            .with_handle(id, |handle| {
+                if handle.command_tx.is_closed() || !handle.actor_witness.is_live() {
+                    return None;
+                }
+                handle
+                    .turn_state_handle
+                    .as_ref()
+                    .and_then(|turn| turn.snapshot().active_run_id)
+            })
+            .await
+            .flatten()
     }
 
     /// Read the native Agent's complete display projection only while its
@@ -6956,11 +7023,50 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             removed.retain(|entry| !entry.finished.is_finished());
             !removed.is_empty()
         });
+        // Counted inside the hold, so a read never sees an entry its total
+        // does not include.
+        let retained_seq = self
+            .removed_actor_exits_retained
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
         exits.entry(id.clone()).or_default().push(RemovedActorExit {
             actor,
             finished,
             exit,
+            retained_seq,
         });
+    }
+
+    /// One read of the removed actors this service still retains: the
+    /// session of each whose task has not finished, and how many were ever
+    /// retained. It takes the retained exits' lock for the read only, waits
+    /// for nothing and changes nothing (a finished entry is not pruned here).
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn removed_actor_exits_read(&self) -> RemovedActorExitsRead {
+        let exits = self
+            .removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending: Vec<(u64, SessionId)> = exits
+            .iter()
+            .flat_map(|(id, removed)| {
+                removed
+                    .iter()
+                    .filter(|entry| !entry.finished.is_finished())
+                    .map(move |entry| (entry.retained_seq, id.clone()))
+            })
+            .collect();
+        pending.sort_by_key(|(retained_seq, _)| *retained_seq);
+        RemovedActorExitsRead {
+            retained_total: self
+                .removed_actor_exits_retained
+                .load(std::sync::atomic::Ordering::SeqCst),
+            pending: pending.into_iter().map(|(_, id)| id).collect(),
+        }
     }
 
     /// Wait until every actor removed for `id` has exited, so its hosting
@@ -9820,6 +9926,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 "tool application execution task failed: {error}"
             )))
         })?
+    }
+
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record, read from the session its actor holds:
+        // the session's task answers, so this read waits for a running turn
+        // to end, as the service's other reads of the session body do.
+        Ok(self.export_session(id).await?.no_action_record())
     }
 
     async fn read_tool_application_observations(
@@ -16939,6 +17055,101 @@ mod archive_shutdown_drain_tests {
             .discard_live_session(&never_live)
             .await
             .expect("discarding a never-materialized session is idempotent");
+    }
+
+    /// The retained exits read: a removed actor that is still running is
+    /// pending under its session, in the order of retention, and counted in
+    /// the total; once its task has finished it is no longer pending, before
+    /// anything prunes its entry, and the total has not moved back.
+    #[tokio::test]
+    async fn removed_actor_exits_read_names_a_pending_exit_until_the_actor_has_finished() {
+        let hooks = DrainProbeHooks::new();
+        let service = Arc::new(EphemeralSessionService::new(
+            DrainProbeBuilder {
+                hooks: hooks.clone(),
+            },
+            2,
+        ));
+        assert_eq!(
+            service.removed_actor_exits_read(),
+            RemovedActorExitsRead::default(),
+            "nothing was ever removed"
+        );
+
+        let created = service
+            .create_session(create_request())
+            .await
+            .expect("create session");
+        let session_id = created.session_id;
+        let command_tx = command_tx_for(service.as_ref(), &session_id).await;
+        let witness = service
+            .live_session_actor_witness(&session_id)
+            .await
+            .expect("live actor witness");
+        // Hold the actor inside a control command, so that it is still
+        // running after its removal.
+        let (control_reply_tx, control_reply_rx) = oneshot::channel();
+        command_tx
+            .send(SessionCommand::AbortUncommittedCompactionProjections {
+                reply_tx: control_reply_tx,
+            })
+            .await
+            .expect("send actor-blocking control command");
+        tokio::time::timeout(WAITER_TIMEOUT, hooks.entered_control.notified())
+            .await
+            .expect("actor should enter the blocking control command");
+        assert_eq!(
+            service.removed_actor_exits_read(),
+            RemovedActorExitsRead::default(),
+            "a live session is not a removed one"
+        );
+
+        service
+            .discard_live_session_actor(&witness)
+            .await
+            .expect("discard should succeed");
+        let held = service.removed_actor_exits_read();
+        assert_eq!(held.retained_total, 1);
+        assert_eq!(held.pending, vec![session_id.clone()]);
+        assert_eq!(held.pending_for(&session_id), 1);
+        assert_eq!(held.pending_for(&SessionId::new()), 0);
+
+        hooks.release_control.add_permits(1);
+        let _ = tokio::time::timeout(WAITER_TIMEOUT, control_reply_rx)
+            .await
+            .expect("in-flight control command must resolve");
+        // No waiter and no later removal prunes the entry here: a finished
+        // entry is simply not pending.
+        tokio::time::timeout(WAITER_TIMEOUT, async {
+            while !service.removed_actor_exits_read().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the removed actor finishes once it is released");
+        let after = service.removed_actor_exits_read();
+        assert_eq!(after.retained_total, 1, "the total only grows");
+        assert!(after.pending.is_empty());
+
+        // A second removal moves the total, whatever became of the first.
+        let second = service
+            .create_session(create_request())
+            .await
+            .expect("create a second session");
+        service
+            .discard_live_session(&second.session_id)
+            .await
+            .expect("discard the second session");
+        assert_eq!(service.removed_actor_exits_read().retained_total, 2);
+        tokio::time::timeout(
+            WAITER_TIMEOUT,
+            service.await_removed_actor_exit(&second.session_id),
+        )
+        .await
+        .expect("the second removed actor exits");
+        let settled = service.removed_actor_exits_read();
+        assert_eq!(settled.retained_total, 2);
+        assert!(settled.pending.is_empty());
     }
 
     /// D1: archive teardown is only complete once the machine-owned drain

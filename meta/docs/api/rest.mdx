@@ -84,9 +84,9 @@ The announcement methods that carry a `mob_id` of their own
 `sources/*` methods) name the mob they act on with it. That id is judged
 with the caller in the same way: a mob other than the launch mob that the
 caller may not address is answered the refusal above. So is the `mob_id`
-of the four methods over the mobs of a host that act on one mob
-(`meta/mobs/get`, `meta/mobs/lifecycle`, `meta/mobs/redefine` and
-`meta/mobs/destroy`).
+of the five methods over the mobs of a host that act on one mob
+(`meta/mobs/get`, `meta/mobs/standing`, `meta/mobs/lifecycle`,
+`meta/mobs/redefine` and `meta/mobs/destroy`).
 
 Of the twelve routes of the last two rows, the two send routes
 (`POST /console/send`, `POST /console/send/recover`) serve the mob a

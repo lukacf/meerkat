@@ -102,6 +102,7 @@ from .generated.types import (
     WireCompactionRequestOutcome as WireCompactionRequestOutcome,
     RecallInputResult as RecallInputResult,
     WireQueuedInputRecall as WireQueuedInputRecall,
+    WireNoActionRecord as WireNoActionRecord,
     ToolDispatchSettlementFailure as ToolDispatchSettlementFailure,
     WireRunStopContributor as WireRunStopContributor,
     WireRunStopReceipt as WireRunStopReceipt,
@@ -725,6 +726,9 @@ from .generated.types import WorkGraphEventKind as WorkGraphEventKind  # noqa: E
 # hand `WorkEvidenceRef`/`WorkItem`) are deleted.
 from .generated.types import WorkItem as WorkItem  # noqa: E402
 from .generated.types import WorkItemOwner as WorkItemOwner  # noqa: E402
+# An item with its targets (`finish_by`): a new type beside `WorkItem`, which
+# is as it was released. The client's readers answer `WorkItem`.
+from .generated.types import WorkItemView as WorkItemView  # noqa: E402
 from .generated.types import WorkItemClaim as WorkItemClaim  # noqa: E402
 from .generated.types import WorkItemExternalRef as WorkItemExternalRef  # noqa: E402
 from .generated.types import WorkEvidenceRef as WorkEvidenceRef  # noqa: E402

@@ -235,6 +235,7 @@ import type {
   ListSessionTranscriptRevisionsParams as RpcListSessionTranscriptRevisionsParams,
   SessionInputStateParams as RpcSessionInputStateParams,
   SessionInputStateResult as RpcSessionInputStateResult,
+  SessionNoActionRecordParams as RpcSessionNoActionRecordParams,
   ListSessionsParams as RpcListSessionsParams,
   ListSessionsResult as RpcListSessionsResult,
   ListToolGrantsParams as RpcListToolGrantsParams,
@@ -467,6 +468,7 @@ import {
 import { EventStream, AsyncQueue } from "./streaming.js";
 import { parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
+import { parseNoActionRecord } from "./no-action.js";
 import type { RealtimeMessageOrigin } from "./events.js";
 import { EventSubscription, type SubscriptionEvent, type SubscriptionItem } from "./subscription.js";
 import type {
@@ -570,6 +572,7 @@ import type {
   ToolCallRequester,
   Usage,
   ReadyWorkFilter,
+  WireNoActionRecord,
   WorkGraphEventFilter,
   WorkGraphIdParams,
   WorkGraphItemLookupOptions,
@@ -1949,6 +1952,44 @@ export class MeerkatClient {
     return (result.state as Record<string, unknown> | undefined) ?? null;
   }
 
+  /**
+   * Read the session's record of a run that ended by declaring no action.
+   *
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null`. With `runId` given, the record is answered
+   * only if it is that run's; another run's record is never answered in its
+   * place. Without it, the answer is the one record the session's stored
+   * document holds, and its `run_id` says which run that is: compare it
+   * with the run you mean. A later run that has stored nothing and that
+   * the answering server does not host is not known to the read, so the
+   * record can name an earlier run than the session's newest.
+   *
+   * `null` means that nothing is on record for the question asked: the run
+   * did not declare, or the session holds no record for that run. The
+   * answer does not tell the two apart. A session whose first turn has not
+   * run answers `null`; an unknown session is refused as any other read of
+   * it.
+   *
+   * `reason` is the word the server sent, unchanged. The words this SDK
+   * knows are `NO_ACTION_REASONS` (`isKnownNoActionReason` narrows to
+   * them); a word outside them is a reason a later server added, not an
+   * error. The record shows the session's stored document; it does not say
+   * who wrote it.
+   */
+  async noActionRecord(
+    sessionId: string,
+    options?: { runId?: string },
+  ): Promise<WireNoActionRecord | null> {
+    const params: RpcSessionNoActionRecordParams = { session_id: sessionId };
+    // A run id that is `undefined` or `null` names no run.
+    const runId = options?.runId;
+    if (runId !== undefined && runId !== null) {
+      params.run_id = runId;
+    }
+    const result = await this.request("session/no_action_record", params);
+    return parseNoActionRecord(result.record, "Invalid session/no_action_record response");
+  }
+
   async readSessionHistory(
     sessionId: string,
     options?: { offset?: number; limit?: number },
@@ -3183,20 +3224,39 @@ export class MeerkatClient {
 
   /**
    * Where a mob stands. Wraps the `mob/standing` RPC: answers
-   * `{mob_id, standing, reason?, causes?, counts?}`. For a served mob
-   * `standing` is `"busy"`, `"finished"` (`reason` `"completed"` or
-   * `"destroyed"`), `"closed"` (`reason` says why admission closed; closed
-   * is not finished), `"stopped"` or `"unknown"`. No word says idle: a quiet
-   * running mob answers `"unknown"`, and `causes` names the evidence the
-   * read did not have. `counts` are the idle close's four counts, as
-   * diagnostics: all four at zero is not idle. A mob that is not served
-   * answers why (`"dormant"`, `"loading"`, `"unloading"`, `"held"`,
+   * `{mob_id, standing, reason?, causes?, counts?, composed?}`. For a served mob
+   * `standing` is `"busy"`, `"idle"`, `"finished"` (`reason` `"completed"`
+   * or `"destroyed"`), `"closed"` (`reason` says why admission closed;
+   * closed is not finished), `"stopped"` or `"unknown"`. `"idle"` is said
+   * only on evidence: nothing is in flight and every piece of evidence the
+   * observation reads was read, found nothing and held still. A quiet
+   * running mob whose evidence was not all read answers `"unknown"`, and
+   * `causes` names each piece that could not be read, could not be
+   * validated or was lost. `counts` are the idle close's four counts, as
+   * diagnostics: all four at zero is not by itself idle. A mob that is not
+   * served answers why (`"dormant"`, `"loading"`, `"unloading"`, `"held"`,
    * `"quarantined"`, `"changed"`, `"set_incomplete"`, `"absent"`) without
    * counts; the read loads nothing. A mob whose actor does not answer within
    * the server's bound answers `"unknown"` with the cause
-   * `"observation_timed_out"`. The three vocabularies may grow: a word this
-   * SDK does not know is returned as sent; treat it as unknown, never as
-   * idle. Needs the console owner, as `mob/list` does.
+   * `"observation_timed_out"`. While a member of the mob owns a mob with
+   * members of its own, the mob by itself answers `"unknown"` with the cause
+   * `"owned_mob_members_unread"`; the host reads the mob together with the
+   * mobs its members own or created and, when it could read them all,
+   * answers `"idle"` when they are all quiet and nothing moved while they
+   * were read, or `"busy"` when one of them is working. Such an
+   * answer carries `composed`, with what the mob said by itself
+   * (`own_standing`, `own_causes`), and its `counts` are still the mob's
+   * own. An answer without `composed` is the mob's own, with one
+   * exception: `"unknown"` with `"owned_mob_members_unread"` is also the
+   * host's word when the mob by itself reads idle and a mob one of its
+   * members created could not be read with it (it is not loaded, for
+   * one). Read the causes of
+   * an answer from its own `causes`: a composed answer has none, and
+   * `composed.own_causes` are what the mob said by itself, not a reason why
+   * the answer is unknown. The three vocabularies may grow: a word this SDK
+   * does not know is returned as sent; treat it as unknown, never as idle,
+   * with or without `composed`. Needs the console owner, as `mob/list`
+   * does.
    */
   async mobStanding(mobId: string): Promise<MobStandingResult> {
     const result = await this.request("mob/standing", { mob_id: mobId });

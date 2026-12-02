@@ -6733,6 +6733,14 @@ pub struct MobHandle {
     /// actor asks: this handle asks it to compose the seat of a store-owned
     /// identity before it sends that identity's fresh spawn.
     pub(super) member_build_preparer: Option<Arc<dyn super::MemberBuildPreparer>>,
+    /// The mob actor's shared work guard (see `work_guard`), carried by
+    /// every handle of the mob: the handle's own tasks that carry an
+    /// obligation of the mob between two commands take a guard from it.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// The mob actor's marks for the idle scan (see `idle_marks`), carried
+    /// by every handle of the mob: a handle's own tasks that hand an item
+    /// to a member's inbox, or start a flow run's turn, record it there.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)
@@ -6870,7 +6878,9 @@ impl MobHandle {
     /// on its serialized admission path, the facts an idle close
     /// ([`Self::close_if_idle`]) is decided on: what is in flight, the
     /// foreground owner leases, and why admission is closed when it is.
-    /// Nothing is closed, no owner is taken and nothing is waited for: a
+    /// Nothing is closed and no owner is taken. One read may wait, under a
+    /// fixed bound: the scan asks a store about a member whose session the
+    /// runtime does not hold, for two seconds at most in one observation. A
     /// mob that reads idle may be busy, or closed, when the caller next
     /// acts, and a command the actor admits after the observation is
     /// admitted as before.
@@ -6890,8 +6900,12 @@ impl MobHandle {
     /// machine records as held or owed, and what the observation did not
     /// read, and [`MobIdleObservation::standing`](super::MobIdleObservation::standing)
     /// puts them together as one typed answer: busy, finished, closed,
-    /// stopped, or unknown with each piece of evidence it did not read.
-    /// That answer is never "idle" in this release: `is_idle()` keeps its
+    /// stopped, idle, or unknown with each piece of evidence it did not
+    /// read. It says idle only from an observation whose scan ran (a
+    /// running mob with admission open, no foreground lease, the counts
+    /// idle and the machine holding nothing) and found every member read,
+    /// nothing unfinished and nothing moved between its two passes; an
+    /// observation whose scan did not run says so. `is_idle()` keeps its
     /// meaning (what an idle close would have closed), which is true of a
     /// Stopped mob and of a Completed one, and does not know what was not
     /// read.
@@ -6902,6 +6916,8 @@ impl MobHandle {
     pub async fn observe_idle(
         &self,
     ) -> Result<super::admission_close::MobIdleObservation, MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_idle_observation_test_gate(&self.definition.id).await;
         self.send_actor_command(|reply_tx| MobCommand::ObserveIdle { reply_tx })
             .await?
     }
@@ -10327,6 +10343,39 @@ impl MobHandle {
             .runtime_metadata
             .put_callback_claim_verifier_if_absent(&self.definition.id, verifier)
             .await?)
+    }
+
+    /// The site labels of this mob's open work guards, sorted. Test support
+    /// only: it lets a row say which guarded work an observation counted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn open_work_guard_labels_for_test(&self) -> Vec<&'static str> {
+        self.work_guards.open_labels()
+    }
+
+    /// The mark of this mob's guarded work, for a reader that takes it
+    /// twice and compares: the number of work guards the mob ever handed
+    /// out, when none of them is open now, and `None` while one is open.
+    /// Two equal marks say that no guard was open at either reading and
+    /// none was taken between them, so no guarded work of this mob was in
+    /// flight at any time from the first reading to the second. It is the
+    /// comparison the mob's own idle scan makes between its two passes,
+    /// where a moved total reads as evidence that moved. Nothing is
+    /// decided on it here.
+    #[doc(hidden)]
+    pub fn guarded_work_quiet_mark(&self) -> Option<u64> {
+        let reading = self.work_guards.reading();
+        (reading.open == 0).then_some(reading.total)
+    }
+
+    /// Take a work guard of this mob and settle it at once: guarded work
+    /// that began and ended and leaves nothing open. Test support only: it
+    /// lets a row of another crate move the mob's guarded work between two
+    /// readings. No product path calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_and_settle_work_guard_for_test(&self, label: &'static str) {
+        self.work_guards.take(label).settle();
     }
 
     /// Mob ID.
@@ -19588,6 +19637,36 @@ impl MobHandle {
         (entered_rx, release_tx)
     }
 
+    /// Hold the next [`Self::observe_idle`] of the mob `mob_id`, through any
+    /// handle in this process, before the mob's actor is asked. The first
+    /// receiver resolves when an observation reaches the gate; sending on
+    /// (or dropping) the returned sender lets it go on. Nothing else of the
+    /// mob is held: its actor serves every other command meanwhile. It lets
+    /// a row make one mob late for a read that asks several mobs. Exposed
+    /// only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_idle_observation_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's observation.
+        let replaced = IDLE_OBSERVATION_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Hold the next member turn admission of `identity` at `stage`. The
     /// first receiver resolves when an admission reaches the gate; sending on
     /// (or dropping) the returned sender lets it go on. Test builds only.
@@ -21486,7 +21565,11 @@ impl MobHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         let supervisor = self.clone();
         let child = fork.agent_identity.clone();
-        let supervisor_task = tokio::spawn(async move {
+        // Between the child's run and the command that ends a failed or
+        // overdue child only this task carries it: it holds a work guard
+        // from here to its end.
+        let work_guard = self.work_guards.take("detached_fork_child_supervisor");
+        let supervisor_task = tokio::spawn(work_guard.settled_after(async move {
             let wait = turn.wait_bounded(result_spec);
             let outcome = match max_run {
                 None => match wait.await {
@@ -21516,7 +21599,7 @@ impl MobHandle {
             // The forker may have stopped listening; the child's fate above
             // does not depend on it.
             let _ = outcome_tx.send(outcome);
-        });
+        }));
         // The supervisor now owns the run; the handle goes to the caller,
         // armed until the caller takes it.
         let run = ForkChildRun {
@@ -26259,6 +26342,25 @@ type MemberStatusReadTestGate = (
 static MEMBER_STATUS_READ_TEST_GATE: std::sync::Mutex<
     std::collections::BTreeMap<AgentIdentity, MemberStatusReadTestGate>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Armed gates of [`MobHandle::arm_idle_observation_test_gate`], one per
+/// mob.
+#[cfg(any(test, feature = "test-support"))]
+static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_idle_observation_test_gate(mob_id: &MobId) {
+    let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
 
 /// Where a test holds one member turn admission (see
 /// [`MobHandle::arm_member_turn_admission_test_gate`]).

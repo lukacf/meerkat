@@ -177,9 +177,11 @@ from .types import (
     HOSTED_MOBS,
     HostedMob,
     MOB_ADDRESSING,
+    MOB_STANDING,
     MobDestroyResult,
     MobLifecycleResult,
     MobRedefineResult,
+    MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
     GatingAuditEntry,
@@ -345,6 +347,48 @@ def _durable_member_alias(member: str) -> str:
         ):
             return identity
     return member
+
+
+def _verify_finish_by(requested: Any, returned_item: Any, *, update: bool = False) -> None:
+    """Confirm, by presence and type alone, that the gateway applied a finish-by request.
+
+    A gateway that knows the field returns the target it stored; an older
+    one returns none. The target's text is the gateway's: it is not read
+    here, and no instant is compared.
+    """
+    if update and requested is None:
+        return  # null is Keep, not Clear.
+    item = returned_item if isinstance(returned_item, dict) else {}
+    returned = item.get("finish_by")
+    item_id, revision = item.get("id"), item.get("revision")
+    # Keep only an intact, exact identity pair; never turn malformed response
+    # data into an id/revision that a caller might use for recovery.
+    context = (
+        {"returned_item_id": item_id, "returned_item_revision": revision}
+        if isinstance(item_id, str) and item_id.strip()
+        and type(revision) is int and 0 <= revision <= 2**64 - 1
+        else {}
+    )
+    expected = requested
+    if update:
+        if isinstance(requested, dict) and requested == {"op": "clear"}:
+            expected = None
+        elif isinstance(requested, dict) and set(requested) == {"op", "value"} and requested.get("op") == "set":
+            expected = requested["value"]
+        else:
+            raise ContractMismatchError(
+                "WorkGraph finish_by response cannot confirm the requested operation; "
+                "the operation may already have committed", **context
+            )
+    if expected is None:
+        matches = returned is None
+    else:
+        matches = isinstance(expected, str) and isinstance(returned, str)
+    if not matches:
+        raise ContractMismatchError(
+            "WorkGraph finish_by was not confirmed by the gateway response; "
+            "the operation may already have committed", **context
+        )
 
 
 def _role_targets_request(role_targets: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:
@@ -767,8 +811,9 @@ class MobsHandle:
     """The mobs of the host this runtime talks to (``meta/mobs/*``).
 
     ``create`` adds a mob to the host, ``list`` and ``get`` read what the
-    host has, ``lifecycle`` stops or resumes one, ``redefine`` replaces its
-    definition and ``destroy`` removes it. Each call asks the gateway:
+    host has, ``standing`` says whether one is idle, ``lifecycle`` stops or
+    resumes one, ``redefine`` replaces its definition and ``destroy`` removes
+    it. Each call asks the gateway:
     nothing is kept between calls, so an entry is what the gateway said when
     it was asked. To work with one of the mobs, name it:
     ``runtime.mob(entry.mob_id)``.
@@ -827,6 +872,52 @@ class MobsHandle:
             raise TypeError("mob_id must be a string")
         raw = await self._call("meta/mobs/get", {"mob_id": mob_id})
         return HostedMob.from_dict(raw.get("mob") if isinstance(raw, dict) else None)
+
+    async def standing(self, mob_id: str) -> MobStanding:
+        """Where one mob of the host stands (``meta/mobs/standing``): idle,
+        busy, or not known to be either, as Meerkat itself answers it for
+        the mob.
+
+        ``result.is_idle`` is true only for the word ``idle``: nothing is in
+        flight in the mob and every piece of evidence of that was read.
+        ``busy`` is a mob with work in flight or owed. ``unknown`` is a mob
+        with nothing counted in flight whose evidence was not all read:
+        ``result.causes`` names each piece that was missing, and it is never
+        empty for an ``unknown``. A mob that is not loaded is answered from
+        the host's records (``dormant``, ``stopped``, ``quarantined``,
+        ``held``) without counts, and nothing is loaded for the call.
+
+        A loaded mob's actor is asked on its own loop, and the gateway
+        bounds the wait for the answer. A mob whose members own no mob with
+        members is asked once: the call costs that mob one command. A mob
+        whose members do is read together with the loaded mobs they own,
+        each asked once or twice, under the same bound, and the answer may
+        then carry ``composed``. The call speaks to
+        the stdio gateway as its host, which reads Meerkat's verdict. A
+        Console answers a caller who is no administrator of its access
+        configuration ``members_not_visible`` for a loaded mob, without
+        asking the mob.
+
+        The gateway must advertise the ``mob_standing`` feature capability
+        beside ``hosted_mobs``; without it the call raises
+        :class:`CapabilityUnavailableError` and sends nothing. A mob the
+        host does not have raises :class:`RpcError` (data ``kind``
+        ``foreign_mob_target``).
+        """
+        if not isinstance(mob_id, str):
+            raise TypeError("mob_id must be a string")
+        method = "meta/mobs/standing"
+        await self._runtime._require_feature(
+            HOSTED_MOBS,
+            method=method,
+            without="this gateway does not serve the mobs of a host (meta/mobs/*)",
+        )
+        await self._runtime._require_feature(
+            MOB_STANDING,
+            method=method,
+            without="this gateway does not answer a mob's standing (meta/mobs/standing)",
+        )
+        return MobStanding.from_dict(await self._runtime._rpc(method, {"mob_id": mob_id}))
 
     async def lifecycle(self, mob_id: str, action: str) -> MobLifecycleResult:
         """Stop or resume a mob of the host (``meta/mobs/lifecycle``).
@@ -5644,16 +5735,34 @@ class MobHandle:
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_create(self, title: str, **kwargs: Any) -> WorkGraphItem:
-        """Create a new WorkGraph item."""
+        """Create a new WorkGraph item.
+
+        On a finish-by ``ContractMismatchError``, use ``returned_item_id``
+        with ``workgraph_get`` to inspect the possibly committed item instead
+        of repeating create. The error preserves a valid returned revision too.
+        """
         params: dict[str, Any] = {"title": title, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/create", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_update(
         self, id: str, expected_revision: int, **kwargs: Any
     ) -> WorkGraphItem:
-        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``)."""
+        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``).
+
+        ``finish_by`` omitted or None keeps it. Use
+        ``{"op": "set", "value": "<RFC3339>"}`` to set the nonoperative
+        target, or ``{"op": "clear"}`` to clear it. The helper checks only
+        that the returned item carries a target after a set and none after a
+        clear (it reads no timestamp), and raises ``ContractMismatchError`` if
+        the gateway did not apply it. The mutation may already have committed;
+        it is not retried.
+        Read the error's ``returned_item_id`` with ``workgraph_get`` when present.
+        Terminal items are refused by the gateway before this check.
+        """
         params: dict[str, Any] = {
             "id": id,
             "expected_revision": expected_revision,
@@ -5661,6 +5770,8 @@ class MobHandle:
         }
         raw = await self._runtime._rpc("meta/workgraph/update", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data, update=True)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_claim(
@@ -5785,9 +5896,15 @@ class MobHandle:
         ``{"kind": "identity", "identity": ...}`` (lowered server-side to an
         owner key against the runtime's mob id), or
         ``{"kind": "owner", "owner_key": {"kind": ..., "id": ...}}``.
+        On a finish-by ``ContractMismatchError``, read ``returned_item_id``
+        with ``workgraph_get`` when present instead of repeating goal creation;
+        the item and its attention binding may already have committed.
         """
         params: dict[str, Any] = {"title": title, "target": target, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/goal/create", params)
+        if "finish_by" in params:
+            item_data = raw.get("item") if isinstance(raw, dict) else None
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_goal_confirm(

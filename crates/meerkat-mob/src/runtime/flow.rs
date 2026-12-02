@@ -2310,8 +2310,22 @@ impl FlowRunEffectKind {
 }
 
 fn step_tool_overlay(step: &FlowStepSpec) -> Option<TurnToolOverlay> {
-    if step.allowed_tools.is_none() && step.blocked_tools.is_none() {
+    // A step whose output is JSON (its own format, or a schema to validate
+    // against) owes the flow an answer in that form: the engine says so to
+    // the turn, which then cannot end by declaring no action. It is a fact
+    // of the step, typed by the engine; a member placed on another host
+    // does not receive dispatch context, and its step judges the output on
+    // this side as before.
+    let output_form_required = matches!(step.effective_output_format(), StepOutputFormat::Json);
+    if step.allowed_tools.is_none() && step.blocked_tools.is_none() && !output_form_required {
         return None;
+    }
+    let mut dispatch_context = std::collections::BTreeMap::new();
+    if output_form_required {
+        dispatch_context.insert(
+            meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY.to_string(),
+            Value::Bool(true),
+        );
     }
     Some(TurnToolOverlay {
         tool_choice_plan: Vec::new(),
@@ -2327,7 +2341,7 @@ fn step_tool_overlay(step: &FlowStepSpec) -> Option<TurnToolOverlay> {
                 .map(meerkat_core::ToolName::from)
                 .collect()
         }),
-        dispatch_context: Default::default(),
+        dispatch_context,
     })
 }
 

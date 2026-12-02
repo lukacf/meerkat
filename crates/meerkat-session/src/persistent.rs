@@ -20166,6 +20166,40 @@ impl crate::ephemeral::SessionEventTailSource for EventStoreStreamTail {
 
 #[async_trait]
 impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionService<B> {
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The record is read from the committed snapshot the history read
+        // observes, and a run does not change that snapshot until its
+        // boundary commit. A record is answered only while its run is the
+        // last thing the session holds, so two reads that wait on no turn
+        // are taken BEFORE the snapshot: an answer then holds as of that
+        // moment whatever commits meanwhile.
+        //
+        // The run this service hosts for the session right now: a later run
+        // has started, whether or not it has stored anything yet.
+        let hosted_run = self.inner.live_active_run_id(id).await;
+        // A run's round commits standing ahead of the committed snapshot:
+        // something was stored after any record that snapshot holds. The
+        // tail record is in the store, so every service over it sees it.
+        let stored_after = self.provisional_tail_stands(id).await?;
+        let session = self
+            .load_authoritative_session_base_for_observation(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        let Some(record) = session.no_action_record() else {
+            return Ok(None);
+        };
+        if stored_after {
+            return Ok(None);
+        }
+        if hosted_run.is_some_and(|run| run != record.run_id) {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &SessionId,
@@ -22227,6 +22261,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         self.inner.await_removed_actor_exit(id).await;
         #[cfg(target_arch = "wasm32")]
         let _ = id;
+    }
+
+    /// One read of the removed actors the wrapped service still retains
+    /// ([`EphemeralSessionService::removed_actor_exits_read`]).
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn removed_actor_exits_read(&self) -> crate::RemovedActorExitsRead {
+        self.inner.removed_actor_exits_read()
     }
 
     /// Wait until the exact removed actor incarnation named by `witness` has

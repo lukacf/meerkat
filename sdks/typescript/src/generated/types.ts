@@ -2192,6 +2192,20 @@ export interface MobInstructionStatusResult {
   next_offset?: number | null;
 }
 
+export interface WireNoActionRecord {
+  reason: string;
+  run_id: string;
+}
+
+export interface SessionNoActionRecordParams {
+  run_id?: string | null;
+  session_id: string;
+}
+
+export interface SessionNoActionRecordResult {
+  record?: WireNoActionRecord | null;
+}
+
 export interface WireCanonicalPart {
   count: number;
   index: number;
@@ -3324,6 +3338,7 @@ export interface MobRestoreRetryResult {
 
 export interface MobStandingResult {
   causes?: WireMobUnknownCause[];
+  composed?: WireMobStandingComposed | null;
   counts?: WireMobStandingCounts | null;
   mob_id: string;
   reason?: WireMobStandingReason | null;
@@ -3335,6 +3350,11 @@ export interface WireMobStandingCounts {
   parked_admission: number;
   roster_transitions: number;
   runs: number;
+}
+
+export interface WireMobStandingComposed {
+  own_causes?: WireMobUnknownCause[];
+  own_standing: WireMobStanding;
 }
 
 export interface MobClaimCallbackRouteParams {
@@ -4199,6 +4219,33 @@ export interface WorkItemRef {
   realm_id: string;
 }
 
+export interface WorkItemView {
+  cancelled_child_join_policy: "require_success" | "propagate" | "accept";
+  claim?: WorkItemClaim | null;
+  completion_policy: WorkCompletionPolicy;
+  created_at: string;
+  description?: string | null;
+  due_at?: string | null;
+  evidence_refs?: WorkEvidenceRef[];
+  external_refs?: WorkItemExternalRef[];
+  failed_child_join_policy: "require_success" | "propagate" | "accept";
+  finish_by?: string | null;
+  id: string;
+  labels?: string[];
+  machine_state: Record<string, unknown>;
+  namespace: string;
+  not_before?: string | null;
+  owner?: WorkItemOwner | null;
+  priority: "low" | "medium" | "high";
+  realm_id: string;
+  revision: number;
+  snoozed_until?: string | null;
+  status: "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
+  terminal_at?: string | null;
+  title: string;
+  updated_at: string;
+}
+
 export interface WorkEdge {
   created_at: string;
   from_id: string;
@@ -5034,11 +5081,11 @@ export type WireMobQuarantineClass = "store_unavailable" | "store_unreadable" | 
 
 export type WireMobRestoreRetryOutcome = "restored" | "held" | "settled" | "not_quarantined";
 
-export type WireMobStanding = "busy" | "finished" | "closed" | "stopped" | "unknown" | "unloading" | "held" | "quarantined" | "dormant" | "loading" | "changed" | "set_incomplete" | "absent" | string;
+export type WireMobStanding = "busy" | "idle" | "finished" | "closed" | "stopped" | "unknown" | "unloading" | "held" | "quarantined" | "dormant" | "loading" | "changed" | "set_incomplete" | "absent" | string;
 
 export type WireMobStandingReason = "completed" | "destroyed" | "idle_close" | "last_owner_released" | "stand_down" | "shutdown" | "durability_fail_stop" | "actor_lost" | "dispatch_failed" | string;
 
-export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "peer_delivery_not_traced" | "handoffs_not_tracked" | "observation_timed_out" | "observation_failed" | string;
+export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "member_inbox_unread" | "peer_delivery_unconfirmed" | "unstable" | "member_work_unvalidated" | "detached_work_lost" | "aborted_task_left_work" | "session_exit_unread" | "live_channel_unread" | "remote_turn_intents_unread" | "previous_attachment_cleanup" | "inputs_owed_to_no_registration" | "scan_not_run" | "owned_mob_members_unread" | "member_operation_missing" | "observation_timed_out" | "observation_failed" | "members_not_visible" | string;
 
 export type WireMobRunStatus = "pending" | "running" | "completed" | "failed" | "canceled";
 
@@ -8743,6 +8790,37 @@ export function parseWorkItem(value: unknown): WorkItem {
     ...(data["terminal_at"] === undefined || data["terminal_at"] === null ? {} : { terminal_at: expectWireString(data["terminal_at"], "WorkItem.terminal_at") }),
     title: expectWireString(requireWireField(data, "title", "WorkItem"), "WorkItem.title"),
     updated_at: expectWireString(requireWireField(data, "updated_at", "WorkItem"), "WorkItem.updated_at"),
+  };
+}
+
+/** Fail-closed wire parser for WorkItemView (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkItemView(value: unknown): WorkItemView {
+  const data = expectWireObject(value, "WorkItemView");
+  return {
+    cancelled_child_join_policy: expectWireEnum(requireWireField(data, "cancelled_child_join_policy", "WorkItemView"), ["require_success", "propagate", "accept"], "WorkItemView.cancelled_child_join_policy") as "require_success" | "propagate" | "accept",
+    ...(data["claim"] === undefined || data["claim"] === null ? {} : { claim: parseWorkItemClaim(data["claim"]) }),
+    completion_policy: parseWorkCompletionPolicy(requireWireField(data, "completion_policy", "WorkItemView")),
+    created_at: expectWireString(requireWireField(data, "created_at", "WorkItemView"), "WorkItemView.created_at"),
+    ...(data["description"] === undefined || data["description"] === null ? {} : { description: expectWireString(data["description"], "WorkItemView.description") }),
+    ...(data["due_at"] === undefined || data["due_at"] === null ? {} : { due_at: expectWireString(data["due_at"], "WorkItemView.due_at") }),
+    ...(data["evidence_refs"] === undefined || data["evidence_refs"] === null ? {} : { evidence_refs: expectWireArray(data["evidence_refs"], "WorkItemView.evidence_refs").map((entry) => parseWorkEvidenceRef(entry)) }),
+    ...(data["external_refs"] === undefined || data["external_refs"] === null ? {} : { external_refs: expectWireArray(data["external_refs"], "WorkItemView.external_refs").map((entry) => parseWorkItemExternalRef(entry)) }),
+    failed_child_join_policy: expectWireEnum(requireWireField(data, "failed_child_join_policy", "WorkItemView"), ["require_success", "propagate", "accept"], "WorkItemView.failed_child_join_policy") as "require_success" | "propagate" | "accept",
+    ...(data["finish_by"] === undefined || data["finish_by"] === null ? {} : { finish_by: expectWireString(data["finish_by"], "WorkItemView.finish_by") }),
+    id: expectWireString(requireWireField(data, "id", "WorkItemView"), "WorkItemView.id"),
+    ...(data["labels"] === undefined || data["labels"] === null ? {} : { labels: expectWireArray(data["labels"], "WorkItemView.labels").map((entry) => expectWireString(entry, "WorkItemView.labels[]")) }),
+    machine_state: expectWireObject(requireWireField(data, "machine_state", "WorkItemView"), "WorkItemView.machine_state"),
+    namespace: expectWireString(requireWireField(data, "namespace", "WorkItemView"), "WorkItemView.namespace"),
+    ...(data["not_before"] === undefined || data["not_before"] === null ? {} : { not_before: expectWireString(data["not_before"], "WorkItemView.not_before") }),
+    ...(data["owner"] === undefined || data["owner"] === null ? {} : { owner: parseWorkItemOwner(data["owner"]) }),
+    priority: expectWireEnum(requireWireField(data, "priority", "WorkItemView"), ["low", "medium", "high"], "WorkItemView.priority") as "low" | "medium" | "high",
+    realm_id: expectWireString(requireWireField(data, "realm_id", "WorkItemView"), "WorkItemView.realm_id"),
+    revision: expectWireInteger(requireWireField(data, "revision", "WorkItemView"), "WorkItemView.revision"),
+    ...(data["snoozed_until"] === undefined || data["snoozed_until"] === null ? {} : { snoozed_until: expectWireString(data["snoozed_until"], "WorkItemView.snoozed_until") }),
+    status: expectWireEnum(requireWireField(data, "status", "WorkItemView"), ["open", "in_progress", "blocked", "completed", "cancelled", "failed"], "WorkItemView.status") as "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed",
+    ...(data["terminal_at"] === undefined || data["terminal_at"] === null ? {} : { terminal_at: expectWireString(data["terminal_at"], "WorkItemView.terminal_at") }),
+    title: expectWireString(requireWireField(data, "title", "WorkItemView"), "WorkItemView.title"),
+    updated_at: expectWireString(requireWireField(data, "updated_at", "WorkItemView"), "WorkItemView.updated_at"),
   };
 }
 

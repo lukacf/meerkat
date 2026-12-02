@@ -2617,21 +2617,38 @@ impl MobMachineState {
                 .values()
                 .filter(|marker| **marker == MobMemberState::Retiring)
                 .count(),
+            retire_sessions_pending: self.runtime_retire_pending_sessions.len(),
             flow_runs_open: self
                 .run_status
                 .values()
                 .filter(|status| matches!(status, FlowRunStatus::Pending | FlowRunStatus::Running))
                 .count(),
             boot_work_owed: self.member_boot_obligation_owed.len(),
+            host_preparations_held: self.member_host_preparation_causes.len(),
+            instructions_owed: self.member_instruction_owed.len(),
             placed_obligations: self
                 .pending_placed_completion_outcomes
                 .len()
                 .saturating_add(self.pending_remote_turn_outcomes.len()),
+            placed_completions_settling: self
+                .cancel_requested_placed_completion_outcomes
+                .len()
+                .saturating_add(self.resolved_placed_completion_outcomes.len()),
+            placed_kickoffs_open: self
+                .pending_placed_kickoff_outcomes
+                .len()
+                .saturating_add(self.resolved_placed_kickoff_outcomes.len()),
+            remote_turns_settling: self
+                .committed_remote_turn_outcomes
+                .len()
+                .saturating_add(self.resolved_remote_turn_outcomes.len()),
             wiring_obligations: self
                 .pending_route_installs
                 .len()
+                .saturating_add(self.pending_external_route_installs.len())
                 .saturating_add(self.pending_recipient_trust.len())
                 .saturating_add(self.owed_edge_repairs.len()),
+            external_edge_repairs_owed: self.owed_external_edge_repairs.len(),
             declared_apply_open: self.declared_apply_open,
             constructions_held: self
                 .identity_entry_constructions_held
@@ -2643,6 +2660,8 @@ impl MobMachineState {
                 .values()
                 .filter(|phase| **phase == HostBindPhase::Requested)
                 .count(),
+            kickoff_callbacks_pending: self.member_kickoff_callback_pending.len(),
+            session_ingress_detaches_pending: self.pending_session_ingress_detach_runtime_ids.len(),
         }
     }
 

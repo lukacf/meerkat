@@ -97,7 +97,7 @@ pub async fn handle_goal_status(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.goal_status(request).await {
+    match service.goal_status_view(request).await {
         Ok(result) => RpcResponse::success(id, result),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -157,18 +157,22 @@ pub async fn handle_list(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.list_page(filter).await {
+    match service.list_page_views(filter).await {
         Ok(page) => work_items_response(id, &page),
         Err(error) => map_workgraph_error(id, error),
     }
 }
 
 /// Serialize a typed work-item page into the contracts `WorkItemsResult`
-/// wire payload, failing closed on serialization (K17).
-fn work_items_response(id: Option<RpcId>, page: &meerkat::WorkGraphItemsResponse) -> RpcResponse {
+/// wire payload, failing closed on serialization (K17). Each item is
+/// answered with its targets beside its released members.
+fn work_items_response(
+    id: Option<RpcId>,
+    page: &meerkat::WorkGraphItemViewsResponse,
+) -> RpcResponse {
     #[derive(serde::Serialize)]
     struct WorkItemsResultRef<'a> {
-        items: &'a [meerkat::WorkItem],
+        items: &'a [meerkat::WorkItemView],
         #[serde(skip_serializing_if = "Option::is_none")]
         total_items: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,7 +224,7 @@ pub async fn handle_ready(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.ready_page(filter).await {
+    match service.ready_page_views(filter).await {
         Ok(page) => work_items_response(id, &page),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -252,7 +256,7 @@ pub async fn handle_snapshot(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.snapshot(filter).await {
+    match service.snapshot_views(filter).await {
         Ok(snapshot) => RpcResponse::success(id, snapshot),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -359,7 +363,7 @@ mod tests {
                 .expect("create");
         }
         let page = service
-            .list_page(meerkat::WorkItemFilter {
+            .list_page_views(meerkat::WorkItemFilter {
                 limit: Some(1),
                 ..Default::default()
             })
@@ -382,14 +386,17 @@ mod tests {
             "{result}"
         );
 
-        let bare = meerkat::WorkGraphItemsResponse {
-            items: page.items,
-            total_items: None,
-            truncated: None,
-            next_cursor: None,
-            anchor_event_seq: None,
-            changed_since_anchor: None,
-        };
+        let bare = meerkat::WorkGraphItemViewsResponse::new(
+            meerkat::WorkGraphItemsResponse {
+                items: page.items.into_iter().map(|view| view.item).collect(),
+                total_items: None,
+                truncated: None,
+                next_cursor: None,
+                anchor_event_seq: None,
+                changed_since_anchor: None,
+            },
+            Vec::new(),
+        );
         let result = result_json(&work_items_response(Some(RpcId::Num(2)), &bare));
         let keys = result.as_object().expect("result object");
         assert!(keys.contains_key("items"), "{result}");

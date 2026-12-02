@@ -51,6 +51,13 @@ pub(super) struct FaultInjectingRuntimeStore {
     inner: Arc<dyn RuntimeStore>,
     /// Sessions whose exact input-state reads fail (store unavailable).
     fail_input_reads: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
+    /// The scan of the runtimes that hold recovery work fails (store
+    /// unavailable): the read a cold session's durable work is asked with.
+    fail_recovery_work_reads: std::sync::atomic::AtomicBool,
+    /// Whether the read of a runtime's delivery authority is forwarded to
+    /// the wrapped store. Off, as before the switch existed, the trait's
+    /// default answers that the store does not support the read.
+    forward_delivery_authority_reads: std::sync::atomic::AtomicBool,
     fail_commit: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     parked_admissions: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     release_admissions: Notify,
@@ -103,6 +110,8 @@ impl FaultInjectingRuntimeStore {
         Arc::new(Self {
             inner,
             fail_input_reads: std::sync::Mutex::new(HashSet::new()),
+            fail_recovery_work_reads: std::sync::atomic::AtomicBool::new(false),
+            forward_delivery_authority_reads: std::sync::atomic::AtomicBool::new(false),
             fail_commit: std::sync::Mutex::new(HashSet::new()),
             parked_admissions: std::sync::Mutex::new(HashSet::new()),
             release_admissions: Notify::new(),
@@ -200,7 +209,7 @@ impl FaultInjectingRuntimeStore {
     /// Make every committed-boundary commit for `session_id` fail with
     /// `WriteFailed`, which the persistent driver converts into
     /// `mark_durability_reload_required` (the production path).
-    fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
+    pub(super) fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
         let runtime_id = LogicalRuntimeId::for_session(session_id);
         let mut flagged = self.fail_commit.lock().expect("fail_commit mutex");
         if enabled {
@@ -333,6 +342,21 @@ impl FaultInjectingRuntimeStore {
             .unwrap_or(0)
     }
 
+    /// Forward the read of a runtime's delivery authority to the wrapped
+    /// store, while `enabled`: with both reads of a cold session's durable
+    /// work answered, the store can say that the session holds none.
+    pub(super) fn forward_delivery_authority_reads(&self, enabled: bool) {
+        self.forward_delivery_authority_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Fail every scan of the runtimes that hold recovery work as a store
+    /// outage, while `enabled`.
+    pub(super) fn fail_recovery_work_reads(&self, enabled: bool) {
+        self.fail_recovery_work_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Fail every exact input-state read for `session_id` as a store outage.
     pub(super) fn fail_input_reads(&self, session_id: &SessionId) {
         self.fail_input_reads
@@ -398,7 +422,30 @@ impl RuntimeStore for FaultInjectingRuntimeStore {
     async fn list_runtimes_with_recovery_work(
         &self,
     ) -> Result<Vec<LogicalRuntimeId>, meerkat_runtime::store::RuntimeStoreError> {
+        if self.fail_recovery_work_reads.load(Ordering::Relaxed) {
+            return Err(meerkat_runtime::store::RuntimeStoreError::ReadFailed(
+                "injected recovery work read failure".to_string(),
+            ));
+        }
         self.inner.list_runtimes_with_recovery_work().await
+    }
+
+    async fn load_runtime_delivery_authority(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<
+        Option<meerkat_runtime::store::RuntimeDeliveryAuthorityRecord>,
+        meerkat_runtime::store::RuntimeStoreError,
+    > {
+        if self
+            .forward_delivery_authority_reads
+            .load(Ordering::Relaxed)
+        {
+            return self.inner.load_runtime_delivery_authority(runtime_id).await;
+        }
+        Err(meerkat_runtime::store::RuntimeStoreError::Unsupported(
+            "load_runtime_delivery_authority".into(),
+        ))
     }
 
     fn session_persistence_profile(

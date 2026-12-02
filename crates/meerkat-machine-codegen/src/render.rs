@@ -876,6 +876,33 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ForgoLiveContextBootstrapIdle",
     "ForgoLiveContextBootstrapAttached",
     "ForgoLiveContextBootstrapRunning",
+    // The record of an agent's declaration that it takes no action: the
+    // one arm of `DeclareNoAction`, an input declared after the
+    // appended-input section, emitted here after every variant 0.9.19
+    // published.
+    "DeclareNoActionRecorded",
+    // The arm of `ResumeDeclaredNoAction`: a resumed run that had declared
+    // goes to its boundary without a model request.
+    "ResumeDeclaredNoActionToBoundary",
+    // The replay a live channel's close detaches: its begin and the two
+    // arms of its end. Both inputs are declared after the appended-input
+    // section, so rendering refuses an arm of theirs that is not listed
+    // here.
+    "BeginLiveCloseReplayIdle",
+    "BeginLiveCloseReplayAttached",
+    "BeginLiveCloseReplayRunning",
+    "BeginLiveCloseReplayRetired",
+    "BeginLiveCloseReplayStopped",
+    "EndLiveCloseReplayChannelGoneIdle",
+    "EndLiveCloseReplayChannelGoneAttached",
+    "EndLiveCloseReplayChannelGoneRunning",
+    "EndLiveCloseReplayChannelGoneRetired",
+    "EndLiveCloseReplayChannelGoneStopped",
+    "EndLiveCloseReplayChannelStillBoundIdle",
+    "EndLiveCloseReplayChannelStillBoundAttached",
+    "EndLiveCloseReplayChannelStillBoundRunning",
+    "EndLiveCloseReplayChannelStillBoundRetired",
+    "EndLiveCloseReplayChannelStillBoundStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

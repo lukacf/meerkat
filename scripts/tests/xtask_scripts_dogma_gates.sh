@@ -312,6 +312,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # firing run, so the fake prints one trace state.
 # live_context_causal_tail_batch_audit.sh requires its four goals violated,
 # and with --mutants each seeded defect's property violated.
+# live_close_replay_audit.sh requires its seven goals and its six firing
+# properties violated, each with a non-empty trace, and with --mutants each
+# of its six seeded defects' invariant or action property violated.
 # run_start_hold_audit.sh requires each of its nine reachability witnesses
 # (seven in its main run, two in its reasons run) to be reported violated.
 # retained_run_settle_audit.sh requires its eleven witnesses violated, and
@@ -341,6 +344,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # tool_grant_gate_audit.sh requires each of its ten reachability witnesses
 # violated, and with --mutants each of its nine seeded defects' property or
 # invariant.
+# no_action_declaration_audit.sh requires each of its twenty-one reachability
+# witnesses violated, and with --mutants each of its eighteen seeded defects'
+# property or invariant.
 # generation_highwater_audit.sh requires each of its six reachability
 # witnesses violated, the success line for its reset run and its reset
 # witness violated, and with --mutants each seeded defect's property or
@@ -1433,10 +1439,53 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEndedOwnerAcceptsNothing is violated."' \
   'echo "Error: Action property AuditCustodyEndLatches is violated."' \
   'echo "Error: Action property AuditCustodyEndKeepsTheFacts is violated."' \
+  'echo "Error: Invariant NotGoalRunningAfterTheClose is violated."' \
+  'echo "Error: Invariant NotGoalEndedClean is violated."' \
+  'echo "Error: Invariant NotGoalEndedRowsUnrecorded is violated."' \
+  'echo "Error: Invariant NotGoalEndedInterrupted is violated."' \
+  'echo "Error: Invariant NotGoalNoneBegun is violated."' \
+  'echo "Error: Invariant NotGoalEarlierOutcomeStaysWithItsChannel is violated."' \
+  'echo "Error: Invariant NotGoalEarlierReplayRunsBesideALaterChannel is violated."' \
+  'echo "Error: Action property NeverBeginAttached is violated."' \
+  'echo "Error: Action property NeverBeginRunning is violated."' \
+  'echo "Error: Action property NeverEndGoneAttached is violated."' \
+  'echo "Error: Action property NeverEndGoneRunning is violated."' \
+  'echo "Error: Action property NeverEndStillBoundAttached is violated."' \
+  'echo "Error: Action property NeverEndStillBoundRunning is violated."' \
+  'echo "Error: Invariant live_close_replay_running_channel_is_bound_or_revoked is violated."' \
+  'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
+  'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
+  'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
   'echo "Error: Invariant custody_unrestored_members_are_seated is violated."' \
   'echo "Error: Action property AuditBuildPreparationRetryRefusesWakes is violated."' \
   'echo "Error: Action property AuditBuildPreparationRetryEndsOnlyItsCause is violated."' \
   'echo "Error: Invariant build_preparation_retry_belongs_to_a_member is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclared is violated."' \
+  'echo "Error: Action property NotAuditWitnessResumed is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCommitted is violated."' \
+  'echo "Error: Action property NotAuditWitnessCancelWins is violated."' \
+  'echo "Error: Action property NotAuditWitnessReplaced is violated."' \
+  'echo "Error: Action property NotAuditWitnessNextRunStarted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredBehindBarrier is violated."' \
+  'echo "Error: Action property NotAuditWitnessBarrierDeclaredCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLoopOrderCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLoopOrderBarrierCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessFailedInTheDeclaringRound is violated."' \
+  'echo "Error: Action property NotAuditWitnessFailedAfterCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessRunCompletedKeeps is violated."' \
+  'echo "Error: Action property NotAuditWitnessBindingClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessLaterRunCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLaterRunFailed is violated."' \
+  'echo "Error: Action property NotAuditWitnessDrainClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessDrainedRunCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingBindingClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingDrainClears is violated."' \
+  'echo "Error: Invariant no_action_reason_stands_only_at_a_round_end is violated."' \
+  'echo "Error: Invariant AuditReasonNamesItsDeclaringRun is violated."' \
+  'echo "Error: Action property AuditResumeGoesToTheBoundary is violated."' \
+  'echo "Error: Action property AuditReasonEndsOnlyWithTheTurn is violated."' \
+  'echo "Error: Invariant AuditCompletedReasonNamesItsRun is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
@@ -1497,7 +1546,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

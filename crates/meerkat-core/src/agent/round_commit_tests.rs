@@ -25,6 +25,8 @@ use meerkat_core::{
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
+mod no_action_rows;
+
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(
         meerkat_core::Provider::Other,
@@ -213,7 +215,52 @@ impl AgentToolDispatcher for RecordingTools {
         &self,
         call: ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
+        match call.name {
+            // The declaring tool, answering as the builtin does: its own
+            // answer says the turn ends, and the declaration rides typed on
+            // the dispatch's outcome.
+            meerkat_core::NO_ACTION_TOOL_NAME => {
+                let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
+                let reason = meerkat_core::KnownNoActionReason::from_word(
+                    args["reason"].as_str().expect("a reason"),
+                )
+                .expect("a reason this build knows");
+                Ok(
+                    meerkat_core::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.to_string(),
+                        serde_json::json!({
+                            "declared": "no_action",
+                            "reason": reason.as_str(),
+                            "turn": "ends"
+                        })
+                        .to_string(),
+                        false,
+                    ))
+                    .with_no_action_declaration(reason),
+                )
+            }
+            // A call that waits for an external callback: it suspends the
+            // turn.
+            no_action_rows::ASK => Err(meerkat_core::ToolError::callback_pending(
+                call.name,
+                serde_json::json!({ "question": "approve?" }),
+            )),
+            // A tool that appends an assistant message after the round's
+            // results.
+            no_action_rows::NOTE => Ok(meerkat_core::ToolDispatchOutcome::new(
+                ToolResult::new(call.id.to_string(), "noted".to_string(), false),
+                Vec::new(),
+                vec![meerkat_core::SessionEffect::AppendAssistantBlocks {
+                    blocks: vec![AssistantBlock::Text {
+                        text: no_action_rows::NOTE_TEXT.to_string(),
+                        meta: None,
+                    }],
+                }],
+            )),
+            _ => {
+                Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
+            }
+        }
     }
 
     async fn dispatch_with_context(

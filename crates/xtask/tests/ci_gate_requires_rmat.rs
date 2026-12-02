@@ -991,6 +991,7 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-aa",
             "audits-ab",
             "audits-at",
+            "audits-av",
             "audits-az",
             "audits-ba",
             "audits-bb",

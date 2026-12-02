@@ -476,17 +476,26 @@ struct PeerInputInteraction {
     is_request: bool,
 }
 
-struct DslAuthority(SharedIngressDslAuthority);
+/// The driver's handle on the session's shared authority, together with the
+/// session entry's quiescence counter. The two travel as one value so a
+/// recycled driver, which keeps this value, keeps the same counter.
+struct DslAuthority {
+    shared: SharedIngressDslAuthority,
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
+}
 
 impl Clone for DslAuthority {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            shared: Arc::clone(&self.shared),
+            quiescence: self.quiescence.clone(),
+        }
     }
 }
 
 impl DslAuthority {
     fn lock(&self) -> std::sync::MutexGuard<'_, mm_dsl::MeerkatMachineAuthority> {
-        self.0
+        self.shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -538,6 +547,8 @@ impl EphemeralRuntimeDriver {
             runtime_id,
             Arc::new(StdRwLock::new(RuntimeControlProjection::default())),
             new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
         )
     }
 
@@ -545,13 +556,22 @@ impl EphemeralRuntimeDriver {
         runtime_id: LogicalRuntimeId,
         control: Arc<StdRwLock<RuntimeControlProjection>>,
     ) -> Self {
-        Self::new_with_control_and_dsl(runtime_id, control, new_ingress_dsl_authority())
+        Self::new_with_control_and_dsl(
+            runtime_id,
+            control,
+            new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
+        )
     }
 
+    /// `quiescence` is the counter created with `dsl`: the session entry's
+    /// own for a session's driver.
     pub(crate) fn new_with_control_and_dsl(
         runtime_id: LogicalRuntimeId,
         control: Arc<StdRwLock<RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     ) -> Self {
         Self {
             work_authorization_host: Arc::new(std::sync::OnceLock::new()),
@@ -567,7 +587,10 @@ impl EphemeralRuntimeDriver {
             admissions: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             input_transitions: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             post_admission_signal: PostAdmissionSignal::None,
-            dsl: DslAuthority(dsl),
+            dsl: DslAuthority {
+                shared: dsl,
+                quiescence,
+            },
             run_start_window: crate::run_progress::SharedRunStartWindowCell::default(),
             handling_mode: HashMap::new(),
             runtime_semantics: HashMap::new(),
@@ -1801,9 +1824,11 @@ impl EphemeralRuntimeDriver {
     pub(crate) fn clone_with_isolated_dsl_authority(&self) -> Self {
         let mut clone = self.clone();
         let dsl_state = self.with_dsl_state(Clone::clone);
-        clone.dsl = DslAuthority(Arc::new(Mutex::new(recover_ingress_dsl_authority(
-            dsl_state,
-        ))));
+        clone.dsl = DslAuthority {
+            shared: Arc::new(Mutex::new(recover_ingress_dsl_authority(dsl_state))),
+            // An isolated authority is another authority: it counts for itself.
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
+        };
         clone.control = Arc::new(StdRwLock::new(self.read_control_projection().clone()));
         clone
     }
@@ -1815,7 +1840,11 @@ impl EphemeralRuntimeDriver {
         }
         {
             let mut authority = self.dsl.lock();
-            authority.restore_snapshot(snapshot.dsl_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &self.dsl.quiescence,
+                snapshot.dsl_snapshot,
+            );
         }
         self.ledger = snapshot.ledger;
         self.events = snapshot.events;
@@ -1834,7 +1863,12 @@ impl EphemeralRuntimeDriver {
     }
 
     pub(crate) fn shared_dsl_authority(&self) -> SharedIngressDslAuthority {
-        Arc::clone(&self.dsl.0)
+        Arc::clone(&self.dsl.shared)
+    }
+
+    /// The quiescence counter that belongs to [`Self::shared_dsl_authority`].
+    pub(crate) fn quiescence_counter(&self) -> crate::session_quiescence::SessionQuiescenceCounter {
+        self.dsl.quiescence.clone()
     }
 
     #[cfg(test)]
@@ -2197,6 +2231,8 @@ impl EphemeralRuntimeDriver {
         }
         crate::meerkat_machine::dsl_authority::recover_supervisor_authority_snapshot(
             &mut recovered,
+            // A test's own authority value counts for itself.
+            &crate::session_quiescence::SessionQuiescenceCounter::new(),
             supervisor_authority,
         )
         .map_err(|err| {
@@ -2233,7 +2269,12 @@ impl EphemeralRuntimeDriver {
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, RuntimeDriverError> {
         let transition = {
             let mut authority = self.dsl.lock();
-            mm_dsl::MeerkatMachineMutator::apply(&mut *authority, input).map_err(|err| {
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &self.dsl.quiescence,
+                input,
+            )
+            .map_err(|err| {
                 RuntimeDriverError::Internal(format!("DSL rejected {context}: {err:?}"))
             })?
         };
@@ -2246,7 +2287,7 @@ impl EphemeralRuntimeDriver {
         input: mm_dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, RuntimeDriverError> {
-        let mut preview = match self.dsl.0.lock() {
+        let mut preview = match self.dsl.shared.lock() {
             Ok(authority) => Ok(authority.fork()),
             Err(poisoned) => {
                 // A panic may have left a partial state. Retain cold validation
@@ -2553,7 +2594,11 @@ impl EphemeralRuntimeDriver {
                     let bound = authority.state().scoped_context_generation;
                     applied = Some((
                         bound,
-                        mm_dsl::MeerkatMachineMutator::apply(&mut *authority, input),
+                        crate::session_quiescence::doors::counted_apply(
+                            &mut authority,
+                            &self.dsl.quiescence,
+                            input,
+                        ),
                     ));
                 }
             };
@@ -2661,7 +2706,7 @@ impl EphemeralRuntimeDriver {
     /// [`InputLifecycleState`]. The DSL never writes the pre-admission
     /// `Accepted` variant — admission always lands in `Queued` — so the
     /// projection is a total function over `InputPhase`.
-    fn input_phase_to_lifecycle(phase: mm_dsl::InputPhase) -> InputLifecycleState {
+    pub(crate) fn input_phase_to_lifecycle(phase: mm_dsl::InputPhase) -> InputLifecycleState {
         match phase {
             mm_dsl::InputPhase::Queued => InputLifecycleState::Queued,
             mm_dsl::InputPhase::Staged => InputLifecycleState::Staged,
@@ -2776,38 +2821,41 @@ impl EphemeralRuntimeDriver {
     /// DSL's typed terminal metadata maps.
     pub fn input_terminal_outcome(&self, input_id: &InputId) -> Option<InputTerminalOutcome> {
         let key = Self::dsl_key(input_id);
-        let kind = self.with_dsl_state(|state| state.input_terminal_kind.get(&key).copied())?;
+        self.with_dsl_state(|state| Self::input_terminal_outcome_in_state(state, &key))
+    }
+
+    /// [`Self::input_terminal_outcome`] over one authority state the caller
+    /// already holds: the typed terminal outcome of the input `key` names.
+    pub(crate) fn input_terminal_outcome_in_state(
+        state: &mm_dsl::MeerkatMachineState,
+        key: &str,
+    ) -> Option<InputTerminalOutcome> {
+        let kind = state.input_terminal_kind.get(key).copied()?;
         match kind {
             mm_dsl::InputTerminalKind::Consumed => Some(InputTerminalOutcome::Consumed),
             mm_dsl::InputTerminalKind::Superseded => {
-                let raw =
-                    self.with_dsl_state(|state| state.input_superseded_by.get(&key).cloned())?;
+                let raw = state.input_superseded_by.get(key).cloned()?;
                 let id = raw.parse::<uuid::Uuid>().ok().map(InputId::from_uuid)?;
                 Some(InputTerminalOutcome::Superseded { superseded_by: id })
             }
             mm_dsl::InputTerminalKind::Coalesced => {
-                let raw =
-                    self.with_dsl_state(|state| state.input_aggregate_id.get(&key).cloned())?;
+                let raw = state.input_aggregate_id.get(key).cloned()?;
                 let id = raw.parse::<uuid::Uuid>().ok().map(InputId::from_uuid)?;
                 Some(InputTerminalOutcome::Coalesced { aggregate_id: id })
             }
             mm_dsl::InputTerminalKind::Abandoned => {
-                let reason = match self
-                    .with_dsl_state(|state| state.input_abandon_reason.get(&key).copied())?
-                {
+                let reason = match state.input_abandon_reason.get(key).copied()? {
                     mm_dsl::InputAbandonReason::Retired => InputAbandonReason::Retired,
                     mm_dsl::InputAbandonReason::Reset => InputAbandonReason::Reset,
                     mm_dsl::InputAbandonReason::Stopped => InputAbandonReason::Stopped,
                     mm_dsl::InputAbandonReason::Destroyed => InputAbandonReason::Destroyed,
                     mm_dsl::InputAbandonReason::Cancelled => InputAbandonReason::Cancelled,
                     mm_dsl::InputAbandonReason::MaxAttemptsExhausted => {
-                        let attempts = self.with_dsl_state(|state| {
-                            state
-                                .input_abandon_attempt_count
-                                .get(&key)
-                                .copied()
-                                .unwrap_or(0)
-                        }) as u32;
+                        let attempts = state
+                            .input_abandon_attempt_count
+                            .get(key)
+                            .copied()
+                            .unwrap_or(0) as u32;
                         InputAbandonReason::MaxAttemptsExhausted { attempts }
                     }
                     mm_dsl::InputAbandonReason::NeverExecuted => InputAbandonReason::NeverExecuted,
@@ -3888,16 +3936,19 @@ impl EphemeralRuntimeDriver {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let transition = authority
-                .apply_signal(mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
+            let transition = crate::session_quiescence::doors::counted_apply_signal(
+                &mut authority,
+                &self.dsl.quiescence,
+                mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
-                })
-                .map_err(|err| {
-                    RuntimeDriverError::Internal(crate::meerkat_machine::dsl_authority::map_error(
-                        err,
-                        "ContractDrainQueuedRun",
-                    ))
-                })?;
+                },
+            )
+            .map_err(|err| {
+                RuntimeDriverError::Internal(crate::meerkat_machine::dsl_authority::map_error(
+                    err,
+                    "ContractDrainQueuedRun",
+                ))
+            })?;
             Self::refuse_held_run_start(transition.effects())?;
         } else {
             let effects = self.dsl_apply_effects(
@@ -4289,7 +4340,11 @@ impl EphemeralRuntimeDriver {
         };
         let transition = {
             let mut authority = self.dsl.lock();
-            match mm_dsl::MeerkatMachineMutator::apply(&mut *authority, archive) {
+            match crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &self.dsl.quiescence,
+                archive,
+            ) {
                 Ok(transition) => transition,
                 Err(mm_dsl::MeerkatMachineTransitionError::GuardRejected { .. })
                     if {
@@ -11645,5 +11700,67 @@ mod tests {
             driver.with_dsl_state(|state| state.resumable_run_id.clone()),
             None
         );
+    }
+
+    /// The quiescence counter at S3 (meerkat_machine/driver.rs
+    /// `machine_begin_resumed_run`): the Prepare that starts a marked
+    /// resumable run under its own id bumps once. The ResumeRun that follows
+    /// is applied inside the same hold of the authority's lock.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_at_s3_a_resumed_runs_prepare() {
+        use crate::meerkat_machine::driver::{
+            DriverEntry, ResumedRunStart, machine_begin_resumed_run, machine_suspend_run_for_stop,
+        };
+
+        let (mut driver, _durable_id, _ephemeral_id, staged_id) =
+            stop_classification_fixture("quiescence-s3-resumed-prepare").await;
+        let run_id = driver
+            .current_run_id()
+            .expect("the fixture's run is current");
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::StartConversationRun {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                    primitive_kind: mm_dsl::TurnPrimitiveKind::ConversationTurn,
+                    admitted_content_shape: mm_dsl::ContentShape::Conversation,
+                    vision_enabled: false,
+                    image_tool_results_enabled: false,
+                    max_extraction_retries: 0,
+                },
+                "StartConversationRun",
+            )
+            .expect("the run's turn starts");
+        let mut entry = DriverEntry::Ephemeral(driver);
+        assert!(
+            machine_suspend_run_for_stop(
+                &mut entry,
+                &run_id,
+                true,
+                mm_dsl::RunSuspensionCause::FenceGap
+            )
+            .expect("the machine answers"),
+            "a fence gap suspends the run and marks it resumable"
+        );
+
+        let counter = entry.quiescence_counter();
+        let before = counter.load();
+        let started =
+            machine_begin_resumed_run(&mut entry, &run_id).expect("the marked run resumes");
+        assert_eq!(
+            started,
+            ResumedRunStart::Started {
+                input_ids: vec![staged_id]
+            },
+            "the run is current again with its bound input"
+        );
+        assert_eq!(
+            counter.load(),
+            before + 1,
+            "S3: the resumed run's Prepare bumps once"
+        );
+        let DriverEntry::Ephemeral(driver) = entry else {
+            panic!("the entry stays ephemeral");
+        };
+        assert_eq!(driver.current_run_id(), Some(run_id));
     }
 }

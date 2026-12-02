@@ -1,10 +1,11 @@
 """``mob_standing``: where a mob stands, in the words of the wire.
 
-``mob/standing`` answers ``busy``, ``finished``, ``closed``, ``stopped`` or
-``unknown`` for a served mob, or the word for why a mob is not served. No
-word says idle: a quiet running mob answers ``unknown`` with the evidence the
-read did not have. The vocabularies may grow, so the wrapper keeps a word it
-does not know as it was sent.
+``mob/standing`` answers ``busy``, ``idle``, ``finished``, ``closed``,
+``stopped`` or ``unknown`` for a served mob, or the word for why a mob is not
+served. ``idle`` is said only on evidence: a quiet running mob whose evidence
+was not all read answers ``unknown`` with the causes that stand. The
+vocabularies may grow, so the wrapper keeps a word it does not know as it was
+sent.
 """
 
 from __future__ import annotations
@@ -15,11 +16,24 @@ import pytest
 
 from meerkat import MeerkatClient
 
-# A quiet running mob, as a server sends it.
+# A quiet running mob whose evidence was all read, as a server sends it.
 _QUIET: dict[str, Any] = {
     "mob_id": "quiet",
+    "standing": "idle",
+    "counts": {
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    },
+}
+
+# A quiet running mob with a member placed on another host, whose work the
+# observation does not read: unknown, with the cause that stands.
+_UNREAD: dict[str, Any] = {
+    "mob_id": "placed",
     "standing": "unknown",
-    "causes": ["peer_delivery_not_traced", "handoffs_not_tracked"],
+    "causes": ["members_placed"],
     "counts": {
         "roster_transitions": 0,
         "runs": 0,
@@ -48,9 +62,21 @@ async def test_mob_standing_sends_the_mob_id_and_answers_the_standing() -> None:
     answered = await client.mob_standing("quiet")
 
     assert answered == _QUIET
-    assert answered["standing"] == "unknown"
-    assert answered["causes"] == ["peer_delivery_not_traced", "handoffs_not_tracked"]
+    assert answered["standing"] == "idle"
+    assert "causes" not in answered
     assert sent == [("mob/standing", {"mob_id": "quiet"})]
+
+
+@pytest.mark.asyncio
+async def test_mob_standing_answers_unknown_with_the_cause_that_stands() -> None:
+    client, _sent = _answering_client(_UNREAD)
+
+    answered = await client.mob_standing("placed")
+
+    assert answered == _UNREAD
+    assert answered["standing"] == "unknown"
+    assert answered["causes"] == ["members_placed"]
+    assert answered["counts"] == _QUIET["counts"]
 
 
 @pytest.mark.asyncio
@@ -98,7 +124,9 @@ def test_the_generated_types_admit_a_word_this_sdk_does_not_know() -> None:
 
     for alias, known in (
         (generated.WireMobStanding, "unknown"),
+        (generated.WireMobStanding, "idle"),
         (generated.WireMobStandingReason, "completed"),
+        (generated.WireMobUnknownCause, "members_placed"),
         (generated.WireMobUnknownCause, "observation_timed_out"),
     ):
         alternatives = typing.get_args(alias)
@@ -110,3 +138,84 @@ def test_the_generated_types_admit_a_word_this_sdk_does_not_know() -> None:
             for word in typing.get_args(alternative)
         ]
         assert known in listed, alias
+
+
+# A quiet planner whose helper mobs on the same host are quiet. The mob's own
+# observation reads unknown with `owned_mob_members_unread`; the host read the
+# mobs its members own with it, answers idle, and says that it composed the
+# answer: `composed` holds the mob's own answer. The counts are the mob's own.
+_COMPOSED: dict[str, Any] = {
+    "mob_id": "planner",
+    "standing": "idle",
+    "counts": {
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    },
+    "composed": {
+        "own_standing": "unknown",
+        "own_causes": ["owned_mob_members_unread"],
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_mob_standing_keeps_the_mark_of_a_composed_answer() -> None:
+    client, _sent = _answering_client(_COMPOSED)
+
+    answered = await client.mob_standing("planner")
+
+    assert answered == _COMPOSED
+    assert answered["standing"] == "idle"
+    assert answered["composed"]["own_standing"] == "unknown"
+    assert answered["composed"]["own_causes"] == ["owned_mob_members_unread"]
+    assert answered["counts"] == _QUIET["counts"]
+
+    # The mob's own answer carries no mark, and the wrapper adds none.
+    client, _sent = _answering_client(_QUIET)
+    own = await client.mob_standing("quiet")
+    assert "composed" not in own
+
+
+@pytest.mark.asyncio
+async def test_a_word_this_sdk_does_not_know_is_not_idle_beside_a_mark() -> None:
+    # The mark does not weaken the rule of the vocabularies: a standing word
+    # this SDK does not know stays that word beside a mark, the words inside
+    # the mark are kept as sent, and a member of the mark this SDK does not
+    # know is not dropped. Nothing reads any of it as idle.
+    later = {
+        "mob_id": "planner",
+        "standing": "a_word_from_a_later_server",
+        "composed": {
+            "own_standing": "an_own_word_from_a_later_server",
+            "own_causes": ["a_cause_from_a_later_server"],
+            "a_member_from_a_later_server": True,
+        },
+    }
+    client, _sent = _answering_client(later)
+
+    answered = await client.mob_standing("planner")
+
+    assert answered == later
+    assert answered["standing"] not in ("idle", "finished")
+    assert answered["composed"]["own_standing"] == "an_own_word_from_a_later_server"
+
+
+def test_the_generated_answer_lists_the_mark_as_an_optional_member() -> None:
+    # The generated types carry the mark: an optional member of the answer,
+    # whose own answer is the one member it must have.
+    import dataclasses
+
+    from meerkat.generated import types as generated
+
+    answer = {field.name: field for field in dataclasses.fields(generated.MobStandingResult)}
+    assert "composed" in answer
+    assert answer["composed"].default is None
+    assert answer["mob_id"].default is dataclasses.MISSING
+    assert answer["standing"].default is dataclasses.MISSING
+
+    mark = {field.name: field for field in dataclasses.fields(generated.WireMobStandingComposed)}
+    assert set(mark) == {"own_standing", "own_causes"}
+    assert mark["own_standing"].default is dataclasses.MISSING
+    assert mark["own_causes"].default is None

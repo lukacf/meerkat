@@ -1165,6 +1165,12 @@ mod orchestrator {
     /// receipt are never synchronized away from under its finalization. No
     /// timer paces the retries; the whole settlement is bounded once by
     /// [`super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND`].
+    ///
+    /// `replay` is the custody of the replay this close detached (taken
+    /// before the close was recorded): the settlement ends it when it has
+    /// applied its rows, or hands it to the task that replays the rows it
+    /// still holds, which ends it when the last of them has landed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn settle_live_close_playback_deferred<B: SessionAgentBuilder + 'static>(
         service: Arc<PersistentSessionService<B>>,
         runtime: Arc<MeerkatMachine>,
@@ -1175,6 +1181,7 @@ mod orchestrator {
         mut output_hold: Option<
             meerkat_runtime::meerkat_machine::LiveAssistantOutputRetirementHold,
         >,
+        mut replay: meerkat_runtime::meerkat_machine::LiveCloseReplayCustody,
     ) -> DeferredCloseSettlementOutcome {
         let mut retention = host
             .retain_channel_close_projection(&session_id, &channel_id)
@@ -1258,7 +1265,7 @@ mod orchestrator {
                     transcript_first.pop_front();
                 }
                 Ok(Err(error)) => {
-                    report_unrecorded_live_row(
+                    if report_unrecorded_live_row(
                         &service,
                         &session_id,
                         &channel_id,
@@ -1266,7 +1273,9 @@ mod orchestrator {
                         Some(*index),
                         &error,
                         transcript_first.iter().skip(1).map(|(_, row)| row),
-                    );
+                    ) {
+                        replay.mark_row_unrecorded();
+                    }
                     transcript_first.pop_front();
                 }
             }
@@ -1292,6 +1301,7 @@ mod orchestrator {
                 rows,
                 session_id,
                 channel_id,
+                replay,
             );
             return DeferredCloseSettlementOutcome::GaveUp(reason);
         }
@@ -1346,6 +1356,7 @@ mod orchestrator {
                             deferred_projections,
                             session_id.clone(),
                             channel_id.clone(),
+                            replay,
                         );
                         return DeferredCloseSettlementOutcome::GaveUp(reason);
                     }
@@ -1362,6 +1373,9 @@ mod orchestrator {
             }
         }
         let mut rows = deferred_projections;
+        // Ended here once the rows are applied, unless the rows left over
+        // take it with them to the replay.
+        let mut replay = Some(replay);
         while let Some((index, observation)) = rows.front() {
             match meerkat_live::traced_live_close_step(
                 Some(&channel_id),
@@ -1403,11 +1417,12 @@ mod orchestrator {
                         std::mem::take(&mut rows),
                         session_id.clone(),
                         channel_id.clone(),
+                        replay.take(),
                     );
                     break;
                 }
                 Err(error) => {
-                    report_unrecorded_live_row(
+                    if report_unrecorded_live_row(
                         &service,
                         &session_id,
                         &channel_id,
@@ -1415,7 +1430,10 @@ mod orchestrator {
                         Some(*index),
                         &error,
                         rows.iter().skip(1).map(|(_, row)| row),
-                    );
+                    ) && let Some(replay) = replay.as_mut()
+                    {
+                        replay.mark_row_unrecorded();
+                    }
                     rows.pop_front();
                 }
             }
@@ -1427,6 +1445,11 @@ mod orchestrator {
             .await
         {
             tracing::warn!(%error, %channel_id, "deferred live close settlement could not be resolved in the machine");
+        }
+        // Every row this settlement held was applied or reported: the
+        // replay this close detached has ended.
+        if let Some(replay) = replay {
+            replay.finish().await;
         }
         DeferredCloseSettlementOutcome::Settled
     }
@@ -1470,6 +1493,14 @@ mod orchestrator {
     /// in memory only and are lost if the process exits first. A row the
     /// session refuses for any other reason is reported and the rest
     /// continue. The GaveUp outcome and the recorded deferral are unchanged.
+    ///
+    /// This task is the replay a close detaches, and `replay` is its custody
+    /// in the session machine. Every caller hands one over (`Some`), or has
+    /// handed its own to an earlier call for the same close (`None` is never
+    /// passed with rows). The task ends the custody when the last row has
+    /// landed or was reported: cleanly, or as rows unrecorded when the
+    /// session refused one. A task that is cancelled or panics drops the
+    /// custody, which reports the replay as interrupted.
     fn replay_deferred_rows_after_give_up<B: SessionAgentBuilder + 'static>(
         service: Arc<PersistentSessionService<B>>,
         host: LiveAdapterHost,
@@ -1480,8 +1511,16 @@ mod orchestrator {
         )>,
         session_id: SessionId,
         channel_id: LiveChannelId,
+        replay: impl Into<Option<meerkat_runtime::meerkat_machine::LiveCloseReplayCustody>>,
     ) {
+        let mut replay = replay.into();
         if rows.is_empty() {
+            // Nothing to replay: what kept the rows applicable ends now, as
+            // before, and the replay ends with nothing detached.
+            drop(custody);
+            if let Some(replay) = replay {
+                tokio::spawn(replay.finish());
+            }
             return;
         }
         tokio::spawn(async move {
@@ -1516,7 +1555,7 @@ mod orchestrator {
                         advanced.await;
                     }
                     Err(error) => {
-                        report_unrecorded_live_row(
+                        if report_unrecorded_live_row(
                             &service,
                             &session_id,
                             &channel_id,
@@ -1524,12 +1563,19 @@ mod orchestrator {
                             Some(*index),
                             &error,
                             rows.iter().skip(1).map(|(_, row)| row),
-                        );
+                        ) && let Some(replay) = replay.as_mut()
+                        {
+                            replay.mark_row_unrecorded();
+                        }
                         rows.pop_front();
                     }
                 }
             }
             drop(custody);
+            // The one end of the replay this close detached.
+            if let Some(replay) = replay {
+                replay.finish().await;
+            }
         });
     }
 
@@ -1549,6 +1595,10 @@ mod orchestrator {
     /// that way: its start finds the turn's output still bound to the first
     /// segment, while its release commits under the target the start
     /// admitted.
+    ///
+    /// Answers whether the row was reported as not recorded (`false` for an
+    /// output start left to its later rows).
+    #[must_use]
     fn report_unrecorded_live_row<'a, B, L>(
         service: &Arc<PersistentSessionService<B>>,
         session_id: &SessionId,
@@ -1557,7 +1607,8 @@ mod orchestrator {
         row_index: Option<usize>,
         error: &meerkat_live::LiveAdapterHostError,
         later_rows: L,
-    ) where
+    ) -> bool
+    where
         B: SessionAgentBuilder + 'static,
         L: IntoIterator<Item = &'a meerkat_core::live_adapter::LiveAdapterObservation>,
     {
@@ -1574,7 +1625,7 @@ mod orchestrator {
                 refusal,
                 "a refused live output start is left to the later rows that settle its provider item's speech"
             );
-            return;
+            return false;
         }
         record_unrecorded_live_row(
             service,
@@ -1584,6 +1635,7 @@ mod orchestrator {
             row_index,
             refusal,
         );
+        true
     }
 
     /// The provider item id of a deferred output start.
@@ -5665,6 +5717,12 @@ mod orchestrator {
             // one owned task. Cancelling an RPC observer cannot drop the
             // accepted handoff.
             let commit = tokio::spawn(async move {
+                // The replay this close may detach is recorded in the session
+                // machine while the channel is still bound, before the close
+                // is: no instant shows the channel closed with rows to come
+                // and no record of them. Every way out of this task ends it.
+                let mut replay = Some(runtime.begin_live_close_replay(&session_id, &channel).await);
+                let mut close_recorded = false;
                 let result = async {
                     // The provider transport has drained final output through
                     // canonical projection, so close-specific Unmeasured
@@ -5704,6 +5762,7 @@ mod orchestrator {
                     .map_err(|error| LiveChannelVerbError::ResultAuthority {
                         message: format!("live close authority rejected result: {error}"),
                     })?;
+                    close_recorded = true;
                     let Some(close_commit_authority) = authority.channel_close_commit_authority()
                     else {
                         return Err(LiveChannelVerbError::CommitOmitted);
@@ -5742,6 +5801,12 @@ mod orchestrator {
                         .await
                         {
                             Ok(()) => {
+                                let Some(replay) = replay.take() else {
+                                    return Err(LiveChannelVerbError::HostCommit {
+                                        message: "the close's replay custody was already ended"
+                                            .to_string(),
+                                    });
+                                };
                                 let settlement = settle_live_close_playback_deferred(
                                     Arc::clone(&service),
                                     Arc::clone(&runtime),
@@ -5750,6 +5815,7 @@ mod orchestrator {
                                     session_id.clone(),
                                     channel.clone(),
                                     output_hold,
+                                    replay,
                                 );
                                 tokio::spawn(async move {
                                     let outcome = settlement.await;
@@ -5778,6 +5844,7 @@ mod orchestrator {
                                     deferred_projections.into_iter().enumerate().collect(),
                                     session_id.clone(),
                                     channel.clone(),
+                                    replay.take(),
                                 );
                             }
                         }
@@ -5787,6 +5854,17 @@ mod orchestrator {
                     Ok(live_close_result_from_machine_authority(&authority))
                 }
                 .await;
+                // Still held here: the close detached nothing (it settled
+                // inline, or it failed before it was recorded and the channel
+                // stays open), or its realization failed after the close was
+                // recorded and what it would have replayed stays behind.
+                if let Some(replay) = replay.take() {
+                    if result.is_ok() || !close_recorded {
+                        replay.finish().await;
+                    } else {
+                        replay.finish_interrupted().await;
+                    }
+                }
                 if let Err(error) = &result {
                     tracing::warn!(%error, %channel, "live close realization remains incomplete");
                 }

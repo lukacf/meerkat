@@ -648,6 +648,7 @@ pub use wire::{
     WireMobRunUsageAttribution,
     WireMobRuntimeMode,
     WireMobStanding,
+    WireMobStandingComposed,
     WireMobStandingCounts,
     WireMobStandingReason,
     WireMobToolConfig,
@@ -757,3 +758,5 @@ pub use wire::{
     WireMemberInstructionSlot, WireMemberInstructionStatus, WireMobInstructionDisposition,
     WireSessionInstructionDisposition, WireSessionInstructionSlot,
 };
+// The no-action record read: its request, its result and the record.
+pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};

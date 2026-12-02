@@ -15,6 +15,7 @@ mod agent_tools;
 mod child_mcp_servers;
 mod child_tool_bundles;
 mod child_tool_policy;
+mod composed_standing;
 pub mod council_relink;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod detached_completion_sink;
@@ -660,13 +661,21 @@ pub const MOB_STANDING_ANSWER_BOUND: std::time::Duration = std::time::Duration::
 /// A mob's standing in the wire's words, rendered from the typed
 /// observation alone: the one rendering every surface of this crate uses,
 /// so that a tool result and a wire answer say the same. The words are the
-/// wire's ([`wire_mob_standing`]); the sentence is for a reader. No word
-/// says "idle": a quiet running mob reads `unknown` with the evidence that
-/// was not read.
+/// wire's ([`wire_mob_standing`]); the sentence is for a reader. `idle` is
+/// said only where the observation itself says idle: a quiet running mob
+/// whose evidence was not all read reads `unknown` with each cause. Two
+/// answers are not the mob's own observation, both given by the surface
+/// that hosts the mob after it read the mobs below it
+/// ([`MobMcpState::mob_standing`]): a composed `idle` or `busy`, which
+/// carries `composed`; and `unknown` with the cause
+/// `owned_mob_members_unread` in place of an own `idle`, when a mob one of
+/// its members created was found and could not be read with it, in the
+/// words the mob's own observation uses while a session of it holds a
+/// member of that mob.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MobStandingView {
-    /// For a served mob: `busy`, `finished`, `closed`, `stopped` or
+    /// For a served mob: `busy`, `idle`, `finished`, `closed`, `stopped` or
     /// `unknown`. For a mob that is not served: `unloading`, `held`,
     /// `quarantined`, `dormant`, `loading`, `changed`, `set_incomplete` or
     /// `absent`; or, where the set's own record says so, `stopped` (not
@@ -684,6 +693,12 @@ pub struct MobStandingView {
     /// actor answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<meerkat_contracts::WireMobStandingCounts>,
+    /// Present exactly when the surface composed `standing` (`idle` or
+    /// `busy`) over the mobs below the mob, with what the mob's own
+    /// observation said (`unknown` with the one cause, or `idle`); absent
+    /// beside every other answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composed: Option<meerkat_contracts::WireMobStandingComposed>,
     /// The same answer as one sentence.
     pub sentence: String,
 }
@@ -694,6 +709,8 @@ struct MobStandingWords {
     reason: Option<meerkat_contracts::WireMobStandingReason>,
     causes: Vec<meerkat_contracts::WireMobUnknownCause>,
     counts: Option<meerkat_contracts::WireMobStandingCounts>,
+    /// The mark of a composed answer: see [`Self::composed`].
+    composed: Option<meerkat_contracts::WireMobStandingComposed>,
 }
 
 impl MobStandingWords {
@@ -703,6 +720,7 @@ impl MobStandingWords {
             reason: None,
             causes: Vec::new(),
             counts: None,
+            composed: None,
         }
     }
 
@@ -714,6 +732,7 @@ impl MobStandingWords {
             reason: None,
             causes: vec![cause],
             counts: None,
+            composed: None,
         }
     }
 
@@ -756,13 +775,17 @@ impl MobStandingWords {
         }
     }
 
-    /// The words of a served mob, from what its actor observed. A standing
-    /// this crate has no word for reads `unknown`, never anything quieter.
+    /// The words of a served mob, from what its actor observed: idle only
+    /// where the observation itself says idle. A standing this crate has no
+    /// word for reads `unknown`, never anything quieter, and names as its
+    /// cause the standing's own word (`standing_<word>`), so that no
+    /// `unknown` an observation answers goes out without a cause.
     fn of_observation(observation: &meerkat_mob::MobIdleObservation) -> Self {
         use meerkat_contracts::{WireMobStanding as Word, WireMobStandingReason as Reason};
         use meerkat_mob::{MobAdmissionCloseReason, MobFinished, MobStanding};
         let (standing, reason, causes) = match observation.standing() {
             MobStanding::Busy => (Word::Busy, None, Vec::new()),
+            MobStanding::Idle => (Word::Idle, None, Vec::new()),
             MobStanding::Finished(finished) => (
                 Word::Finished,
                 match finished {
@@ -791,9 +814,15 @@ impl MobStandingWords {
             MobStanding::Unknown(unread) => (
                 Word::Unknown,
                 None,
-                unread.causes().filter_map(wire_mob_unknown_cause).collect(),
+                unread.causes().map(wire_mob_unknown_cause).collect(),
             ),
-            _ => (Word::Unknown, None, Vec::new()),
+            other => (
+                Word::Unknown,
+                None,
+                vec![meerkat_contracts::WireMobUnknownCause::Unrecognized(
+                    format!("standing_{}", other.as_str()),
+                )],
+            ),
         };
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Self {
@@ -806,18 +835,108 @@ impl MobStandingWords {
                 parked_admission: count(observation.busy.parked_admission),
                 foreground_owners: count(observation.busy.foreground_owners),
             }),
+            composed: None,
+        }
+    }
+
+    /// The words of a served mob once the surface that hosts it read it
+    /// together with the mobs below it ([`MobMcpState::mob_standing`]):
+    /// `idle` or `busy` over them, with no cause. The counts stay the
+    /// mob's own, as its actor counted them, and the answer carries the
+    /// mark of a composed answer with the mob's own words in it (its
+    /// standing and its causes: `unknown` with the one cause while a
+    /// session of the mob holds a member of a mob below, `idle` when it
+    /// holds none), so the two answers are told apart and the mob's own is
+    /// not lost. No other answer carries the mark.
+    fn composed(
+        observation: &meerkat_mob::MobIdleObservation,
+        composed: composed_standing::ComposedStanding,
+    ) -> Self {
+        use meerkat_contracts::WireMobStanding as Word;
+        let own = Self::of_observation(observation);
+        Self {
+            standing: match composed {
+                composed_standing::ComposedStanding::Idle => Word::Idle,
+                composed_standing::ComposedStanding::Busy => Word::Busy,
+            },
+            reason: None,
+            causes: Vec::new(),
+            counts: own.counts,
+            composed: Some(meerkat_contracts::WireMobStandingComposed {
+                own_standing: own.standing,
+                own_causes: own.causes,
+            }),
+        }
+    }
+
+    /// The words of a served mob whose own observation reads `idle` while a
+    /// mob that one of its members created was found and the surface could
+    /// not read it together with the mob (it is not loaded, the caller may
+    /// not view it, it stands otherwise than idle or busy, or something
+    /// moved while they were read): `unknown` with the one cause
+    /// `owned_mob_members_unread`, the mob's own counts and no mark. They
+    /// are the words the mob's own observation gives while the session
+    /// that seated a member below still holds it, so the answer is the
+    /// same before and after that session is registered anew.
+    fn created_mobs_unread(observation: &meerkat_mob::MobIdleObservation) -> Self {
+        Self {
+            standing: meerkat_contracts::WireMobStanding::Unknown,
+            causes: vec![meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread],
+            ..Self::of_observation(observation)
         }
     }
 
     /// The same answer as one sentence.
     fn sentence(&self) -> String {
+        self.sentence_over("")
+    }
+
+    /// [`Self::sentence`], with `scope` after the mobs a composed `idle`
+    /// says it covers: empty for the host's own read, and for an agent's
+    /// tool the words that keep its answer to the mobs its caller may
+    /// read.
+    fn sentence_over(&self, scope: &str) -> String {
         use meerkat_contracts::{WireMobStanding as Word, WireMobUnknownCause as Cause};
         let reason = self.reason.as_ref().map_or(
             "reason not named",
             meerkat_contracts::WireMobStandingReason::as_str,
         );
+        // Under a composed answer: whether the mob's own observation read
+        // `idle` (it holds no member of a mob below) or `unknown`.
+        let own_idle = self
+            .composed
+            .as_ref()
+            .is_some_and(|composed| composed.own_standing == Word::Idle);
         match &self.standing {
+            Word::Busy if own_idle => {
+                "Work is in flight in a mob that a member of this mob created or owns on this \
+                 host. Nothing is in flight in this mob itself: by its own observation it reads \
+                 idle."
+                    .to_string()
+            }
+            Word::Idle if own_idle => format!(
+                "Nothing is in flight in this mob or in the mobs its members created or own on \
+                 this host{scope}: the host read them together, everything it looked at was read \
+                 and held still, and they are idle now. It may be busy again when you next act."
+            ),
+            Word::Busy if self.composed.is_some() => {
+                "Work is in flight in a mob that a member of this mob owns on this host. \
+                 Nothing was counted in flight in this mob itself: by its own observation it \
+                 reads unknown, because it does not read the mobs its members own."
+                    .to_string()
+            }
+            Word::Idle if self.composed.is_some() => format!(
+                "Nothing is in flight in this mob or in the mobs its members own on this \
+                 host{scope}: the host read them together, everything it looked at was read and \
+                 held still, and they are idle now. By its own observation alone this mob reads \
+                 unknown, because it does not read the mobs its members own. It may be busy \
+                 again when you next act."
+            ),
             Word::Busy => "Work is in flight or owed in this mob.".to_string(),
+            Word::Idle => "Nothing is in flight in this mob, and everything this read looks at \
+                           was read and held still: the mob is idle now. It may be busy again \
+                           when you next act."
+                .to_string(),
             Word::Finished => {
                 format!("The mob has finished ({reason}): it takes no more work.")
             }
@@ -844,7 +963,7 @@ impl MobStandingWords {
                 let causes: Vec<&str> = self.causes.iter().map(|cause| cause.as_str()).collect();
                 format!(
                     "Nothing was counted in flight, but this read cannot say that the mob is \
-                     idle: it did not read {}.",
+                     idle: treat it as unknown. What it could not read or validate: {}.",
                     causes.join(", ")
                 )
             }
@@ -873,12 +992,27 @@ impl MobStandingWords {
     }
 
     fn into_view(self) -> MobStandingView {
+        let sentence = self.sentence();
+        self.into_view_saying(sentence)
+    }
+
+    /// [`Self::into_view`] for an agent's mob tool. Its composed `idle`
+    /// covers the mobs below that the tool's caller may view and that are
+    /// loaded, and the sentence says so in the same words whether a mob
+    /// was left out of the read or not.
+    fn into_view_for_agent(self) -> MobStandingView {
+        let sentence = self.sentence_over(" that you may view and that are loaded");
+        self.into_view_saying(sentence)
+    }
+
+    fn into_view_saying(self, sentence: String) -> MobStandingView {
         MobStandingView {
-            sentence: self.sentence(),
+            sentence,
             standing: self.standing,
             reason: self.reason,
             causes: self.causes,
             counts: self.counts,
+            composed: self.composed,
         }
     }
 
@@ -889,24 +1023,39 @@ impl MobStandingWords {
             reason: self.reason,
             causes: self.causes,
             counts: self.counts,
+            composed: self.composed,
         }
     }
 }
 
-/// One cause of an unknown standing, on the wire. A cause this crate has no
-/// word for is left out: the standing still reads `unknown`.
+/// One cause of an unknown standing, on the wire. Every cause an observation
+/// gives goes out: a cause this crate has no variant for is sent under the
+/// word the observation's own type gives it, so no `unknown` an observation
+/// answers goes out without its cause.
 fn wire_mob_unknown_cause(
     cause: meerkat_mob::MobUnknownCause,
-) -> Option<meerkat_contracts::WireMobUnknownCause> {
+) -> meerkat_contracts::WireMobUnknownCause {
     use meerkat_contracts::WireMobUnknownCause as Wire;
     use meerkat_mob::MobUnknownCause as Cause;
     match cause {
-        Cause::NoRuntimeAdapter => Some(Wire::NoRuntimeAdapter),
-        Cause::MembersPlaced => Some(Wire::MembersPlaced),
-        Cause::SessionsNotReadable => Some(Wire::SessionsNotReadable),
-        Cause::PeerDeliveryNotTraced => Some(Wire::PeerDeliveryNotTraced),
-        Cause::HandoffsNotTracked => Some(Wire::HandoffsNotTracked),
-        _ => None,
+        Cause::NoRuntimeAdapter => Wire::NoRuntimeAdapter,
+        Cause::MembersPlaced => Wire::MembersPlaced,
+        Cause::SessionsNotReadable => Wire::SessionsNotReadable,
+        Cause::MemberInboxUnread => Wire::MemberInboxUnread,
+        Cause::PeerDeliveryUnconfirmed => Wire::PeerDeliveryUnconfirmed,
+        Cause::Unstable => Wire::Unstable,
+        Cause::MemberWorkUnvalidated => Wire::MemberWorkUnvalidated,
+        Cause::DetachedWorkLost => Wire::DetachedWorkLost,
+        Cause::AbortedTaskLeftWork => Wire::AbortedTaskLeftWork,
+        Cause::SessionExitUnread => Wire::SessionExitUnread,
+        Cause::LiveChannelUnread => Wire::LiveChannelUnread,
+        Cause::RemoteTurnIntentsUnread => Wire::RemoteTurnIntentsUnread,
+        Cause::PreviousAttachmentCleanup => Wire::PreviousAttachmentCleanup,
+        Cause::InputsOwedToNoRegistration => Wire::InputsOwedToNoRegistration,
+        Cause::ScanNotRun => Wire::ScanNotRun,
+        Cause::OwnedMobMembersUnread => Wire::OwnedMobMembersUnread,
+        Cause::MemberOperationMissing => Wire::MemberOperationMissing,
+        other => Wire::Unrecognized(other.as_str().to_string()),
     }
 }
 
@@ -1343,6 +1492,19 @@ struct DormantSweep {
     torn_down: Vec<MobId>,
     /// Each store it loaded, with the reason.
     loaded: Vec<(MobId, DormantSweepLoad)>,
+}
+
+/// Which stores one pass of the sweep over the dormant mobs asks
+/// ([`MobMcpState::sweep_stores`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepList {
+    /// Every store that is dormant when the pass begins: the pass a
+    /// scavenge runs inline.
+    EveryDormantStoreNow,
+    /// The stores the set knew and had not loaded when it became ready: the
+    /// sweep after a launch.
+    StoresFromBefore,
 }
 
 /// How many times the sweep over the dormant mobs asks one store what a
@@ -3305,6 +3467,14 @@ pub struct MobMcpState {
     /// set was started: the sweep over the dormant mobs and the idle unload.
     #[cfg(not(target_arch = "wasm32"))]
     lazy_upkeep_started: std::sync::atomic::AtomicBool,
+    /// The stores from before of a [`MobRestorePolicy::OnDemand`] set: the
+    /// stores the set knew and had not loaded when it became ready, taken
+    /// once, at the end of the pass over them and after the loads that
+    /// pass owed. They are what the sweep after a launch asks
+    /// ([`Self::sweep_stores_from_before`]): a mob this process creates
+    /// later is no store from before, whenever that sweep first runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    stores_from_before: std::sync::OnceLock<Vec<(MobId, PathBuf)>>,
     /// Shared realm-scoped profile store for cross-mob profile CRUD, together
     /// with its provenance (single source of truth for the persistent-root
     /// auto-upgrade decision).
@@ -3597,6 +3767,8 @@ impl MobMcpState {
             restore_lock: Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             lazy_upkeep_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            stores_from_before: std::sync::OnceLock::new(),
             realm_profile_store_selection: RealmProfileStoreSelection::DefaultInMemory(Arc::new(
                 meerkat_mob::InMemoryRealmProfileStore::new(),
             )),
@@ -6626,9 +6798,35 @@ impl MobMcpState {
     /// empty store and quarantines an unreadable one. Every other mob stays
     /// dormant. The orphaned helper mobs among the loaded ones are then
     /// scavenged, as the eager restore does. The mobs it tore down.
+    ///
+    /// This form asks every store that is dormant when it is called: it is
+    /// the pass a scavenge runs inline
+    /// ([`Self::scavenge_orphaned_bridge_session_scoped_mobs`]), which
+    /// looks for the child mobs whose owner is archived now. The sweep
+    /// after a launch asks the stores from before only
+    /// ([`Self::sweep_mobs_from_before`]).
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_mobs(&self) -> Vec<MobId> {
         let sweep = self.sweep_dormant_stores(DORMANT_STORE_REASK_UNIT).await;
+        Self::log_sweep_loads(&sweep);
+        sweep.torn_down
+    }
+
+    /// The sweep after a launch: [`Self::sweep_dormant_mobs`] over the
+    /// stores from before only ([`Self::sweep_stores_from_before`]). The
+    /// mobs it tore down.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_mobs_from_before(&self) -> Vec<MobId> {
+        let sweep = self
+            .sweep_stores_from_before(DORMANT_STORE_REASK_UNIT)
+            .await;
+        Self::log_sweep_loads(&sweep);
+        sweep.torn_down
+    }
+
+    /// Log each store a pass of the sweep loaded, with its cause.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn log_sweep_loads(sweep: &DormantSweep) {
         for (mob_id, cause) in &sweep.loaded {
             match cause {
                 DormantSweepLoad::Owes => tracing::debug!(
@@ -6644,7 +6842,6 @@ impl MobMcpState {
                 ),
             }
         }
-        sweep.torn_down
     }
 
     /// [`Self::sweep_dormant_mobs`], with the unit of the waits between two
@@ -6667,12 +6864,52 @@ impl MobMcpState {
     /// store that cannot be read is quarantined at once.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_stores(&self, reask_unit: Duration) -> DormantSweep {
+        self.sweep_stores(SweepList::EveryDormantStoreNow, reask_unit)
+            .await
+    }
+
+    /// [`Self::sweep_dormant_stores`] over the stores from before only: the
+    /// stores this set knew and had not loaded when it became ready
+    /// (`stores_from_before`, taken once at the end of its pass over them).
+    /// It is the sweep after a launch. The duties it does are owed for what
+    /// happened to a store while no process served it, so a mob this
+    /// process created since is not asked, whatever its store would answer
+    /// and however late the sweep's task first runs: a set that loads its
+    /// mobs on demand does not load one it created a moment ago for it.
+    ///
+    /// A store on the list that is not dormant at its ask is skipped, as in
+    /// every pass. A store from before that this process destroyed and
+    /// created again under the same id lies at the same file: it is asked
+    /// as the store from before would be.
+    ///
+    /// The list can be missing when the sweep runs: the call that ran the
+    /// set's pass was dropped after the pass had finished and before the
+    /// list was taken, while it loaded the mobs whose members hold work.
+    /// The set then reads as finished and no later call takes the list.
+    /// Such a set is swept as before: over every store that is dormant
+    /// when the sweep first runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_stores_from_before(&self, reask_unit: Duration) -> DormantSweep {
+        self.sweep_stores(SweepList::StoresFromBefore, reask_unit)
+            .await
+    }
+
+    /// One pass of the sweep over the stores `list` names, with the unit of
+    /// the waits between two asks of one store
+    /// ([`Self::sweep_dormant_stores`], [`Self::sweep_stores_from_before`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_stores(&self, list: SweepList, reask_unit: Duration) -> DormantSweep {
         let mut sweep = DormantSweep::default();
         let Ok(admission) = self.admit("dormant mob sweep") else {
             return sweep;
         };
         let mut admission = Some(admission);
-        let dormant = self.hosted.stores_a_pass_may_load().await;
+        let dormant = match (list, self.stores_from_before.get()) {
+            (SweepList::StoresFromBefore, Some(from_before)) => from_before.clone(),
+            (SweepList::StoresFromBefore, None) | (SweepList::EveryDormantStoreNow, _) => {
+                self.hosted.stores_a_pass_may_load().await
+            }
+        };
         #[cfg(test)]
         {
             let hold = self
@@ -6801,10 +7038,11 @@ impl MobMcpState {
     }
 
     /// Start, once, the work that follows a ready on-demand set: the sweep
-    /// over the dormant mobs, then the idle unload, which runs for the life
-    /// of the state every [`IDLE_UNLOAD_QUIET_PERIOD`]. Both are this
-    /// state's own tasks; a state shared without the self-reference that
-    /// owns tasks starts neither.
+    /// over the stores from before ([`Self::sweep_mobs_from_before`]), then
+    /// the idle unload, which runs for the life of the state every
+    /// [`IDLE_UNLOAD_QUIET_PERIOD`]. Both are this state's own tasks; a
+    /// state shared without the self-reference that owns tasks starts
+    /// neither.
     #[cfg(not(target_arch = "wasm32"))]
     fn schedule_lazy_upkeep(&self) {
         use std::sync::atomic::Ordering;
@@ -6826,7 +7064,7 @@ impl MobMcpState {
             "dormant mob sweep",
             meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
                 if let Some(state) = sweep_owner.upgrade() {
-                    let torn_down = state.sweep_dormant_mobs().await;
+                    let torn_down = state.sweep_mobs_from_before().await;
                     if !torn_down.is_empty() {
                         tracing::info!(
                             mobs = torn_down.len(),
@@ -10162,6 +10400,16 @@ impl MobMcpState {
     ) -> Result<Option<meerkat_mob::MobProvenance>, MobError> {
         self.require_console_owner(ControlScope::List)?;
         self.ensure_restored().await?;
+        self.creation_of_unserved_mob(mob_id).await
+    }
+
+    /// [`Self::unloaded_mob_creation`] over the set as it is, after the
+    /// caller's own owner check: no census is started for it. `Err` is a
+    /// set that stood down.
+    async fn creation_of_unserved_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<Option<meerkat_mob::MobProvenance>, MobError> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = mob_id;
@@ -10503,6 +10751,13 @@ impl MobMcpState {
                         self.load_mobs_with_start_obligations()
                     })
                     .await;
+                    // The set is ready. The stores it knows and has not
+                    // loaded now are the stores from before, and only they
+                    // are the launch's sweep's to ask: the list is taken
+                    // here, once, not when that sweep's task first runs.
+                    let _ = self
+                        .stores_from_before
+                        .set(self.hosted.stores_a_pass_may_load().await);
                 }
             }
         }
@@ -14352,38 +14607,53 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<HostedMobIdleAsked, MobError> {
-        // What the set's records say without an actor's answer. `None` for
-        // a mob that is served: its actor is asked. Besides the set the id
-        // is in, two things a record already holds are read: a record's
-        // stop for a mob that is not loaded, and the kept record of a
-        // destroy this state ran, when no live record names the id
-        // ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened
-        // or loaded for either, and both are read only by a caller that
-        // passed the owner check below.
-        fn of_the_record(
-            hosted: &hosted_set::HostedStores,
-            mob_id: &MobId,
-            complete: bool,
-        ) -> Option<HostedMobIdle> {
-            match hosted.hosted(mob_id) {
-                hosted_set::Hosted::Managed(_) => None,
-                hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
-                hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
-                hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
-                hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
-                    Some(HostedMobIdle::DormantStopped)
-                }
-                hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
-                hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
-                hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
-                hosted_set::Hosted::Absent
-                    if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
-                {
-                    Some(HostedMobIdle::Destroyed)
-                }
-                hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
+        Ok(self.mob_idle_observation_served(mob_id).await?.0)
+    }
+
+    /// What the set's records say of the mob `mob_id` without an actor's
+    /// answer. `None` for a mob that is served: its actor is asked. Besides
+    /// the set the id is in, two things a record already holds are read: a
+    /// record's stop for a mob that is not loaded, and the kept record of a
+    /// destroy this state ran, when no live record names the id
+    /// ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened or
+    /// loaded for either, and both are read only by a caller that passed
+    /// the owner check.
+    fn unserved_mob_idle(
+        hosted: &hosted_set::HostedStores,
+        mob_id: &MobId,
+        complete: bool,
+    ) -> Option<HostedMobIdle> {
+        match hosted.hosted(mob_id) {
+            hosted_set::Hosted::Managed(_) => None,
+            hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
+            hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
+            hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
+            hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
+                Some(HostedMobIdle::DormantStopped)
             }
+            hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
+            hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
+            hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
+            hosted_set::Hosted::Absent
+                if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
+            {
+                Some(HostedMobIdle::Destroyed)
+            }
+            hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
         }
+    }
+
+    /// [`Self::mob_idle_observation_asked`], with a watch of the actor that
+    /// answered when the answer is that actor's observation
+    /// ([`HostedMobIdle::Observed`]), and `None` beside every other answer.
+    /// The watch holds no handle of the mob. A caller that reads the mob
+    /// again compares the actors with it
+    /// ([`hosted_set::HostedStores::serves_actor`]).
+    async fn mob_idle_observation_served(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<(HostedMobIdleAsked, Option<meerkat_mob::MobActorTaskWatch>), MobError> {
+        let of_the_record = Self::unserved_mob_idle;
         self.require_console_owner(ControlScope::List)?;
         let _admission = self.admit("mob idle observation")?;
         // One read of the set. Nothing is applied to a record, and the
@@ -14391,7 +14661,7 @@ impl MobMcpState {
         let handle = {
             let hosted = self.hosted.read().await;
             if let Some(answer) = of_the_record(&hosted, mob_id, self.hosted.all_mobs_known()) {
-                return Ok(HostedMobIdleAsked::Answered(answer));
+                return Ok((HostedMobIdleAsked::Answered(answer), None));
             }
             match hosted.hosted(mob_id) {
                 hosted_set::Hosted::Managed(store) => match store.handle() {
@@ -14404,9 +14674,11 @@ impl MobMcpState {
                     }
                     // Managed with no handle to hand out: its unload was
                     // admitted in this step.
-                    None => return Ok(HostedMobIdleAsked::Answered(HostedMobIdle::Unloading)),
+                    None => {
+                        return Ok((HostedMobIdleAsked::Answered(HostedMobIdle::Unloading), None));
+                    }
                 },
-                _ => return Ok(HostedMobIdleAsked::Answered(HostedMobIdle::Changed)),
+                _ => return Ok((HostedMobIdleAsked::Answered(HostedMobIdle::Changed), None)),
             }
         };
         let actor = handle.actor_task_watch();
@@ -14430,15 +14702,19 @@ impl MobMcpState {
         let hosted = self.hosted.read().await;
         if hosted.serves_actor(mob_id, &actor) {
             return Ok(match observed {
-                Ok(observation) => {
-                    HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation))
-                }
-                Err(refused) => HostedMobIdleAsked::ActorRefused(refused),
+                Ok(observation) => (
+                    HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)),
+                    Some(actor),
+                ),
+                Err(refused) => (HostedMobIdleAsked::ActorRefused(refused), None),
             });
         }
-        Ok(HostedMobIdleAsked::Answered(
-            of_the_record(&hosted, mob_id, self.hosted.all_mobs_known())
-                .unwrap_or(HostedMobIdle::Changed),
+        Ok((
+            HostedMobIdleAsked::Answered(
+                of_the_record(&hosted, mob_id, self.hosted.all_mobs_known())
+                    .unwrap_or(HostedMobIdle::Changed),
+            ),
+            None,
         ))
     }
 
@@ -14456,23 +14732,59 @@ impl MobMcpState {
     /// answers for a handle: nothing of the actor's error is given. Only
     /// the read's own refusals stay errors: the owner check, and a set
     /// that stood down, which refuses every read.
+    ///
+    /// One answer is composed here and nowhere below. A mob is read
+    /// together with the mobs below it (the mobs its members own, and the
+    /// mobs this state knows that its members created, by each mob's
+    /// creation record), which this state hosts and can ask, when its own
+    /// observation is `unknown` with the one cause
+    /// `owned_mob_members_unread` (a session of it holds a seated member
+    /// of another mob, which the mob's actor cannot read), or `idle` with
+    /// a mob found below it (that operation lasts only as long as the
+    /// session's registration: after an unload and load of the mob, or a
+    /// restart, its actor reads `idle` whatever the mob its member created
+    /// is doing). An answer is composed only when every one of those mobs
+    /// was read, each stands idle, busy or `unknown` with that one cause,
+    /// and their members account for exactly the operations the mob did
+    /// not match: then it answers `busy` when one of them is busy, and
+    /// `idle` when none is and nothing moved while they were read, with
+    /// the mark and the mob's own words in it. Otherwise it answers
+    /// `unknown` with the cause and no mark, whatever the other mobs are
+    /// doing: a mob below that is not loaded (nothing is loaded to answer),
+    /// or stands stopped, closed, finished or unknown by another cause, or
+    /// an operation no mob below accounts for, composes nothing, `busy`
+    /// included. Those are the mob's own words where its actor named the
+    /// cause, and the same words given here where its actor read `idle`
+    /// and a mob was found below it; a mob with no mob below it answers
+    /// its own bare `idle`. The counts stay the mob's own.
+    /// [`Self::mob_idle_observation`] and a
+    /// handle's [`MobStandingView::ask`] give the mob's own answer,
+    /// uncomposed. All the reads of one answer share the one bound. The
+    /// agent tool that carries a mob's standing (`mob_list_members` with
+    /// `include_standing`) gives this answer too, by the same rule through
+    /// the same path, over the mobs below that its caller may view itself:
+    /// a mob below that the caller may not view is left out of its read
+    /// as if it were absent, so the tool's answer does not move with such
+    /// a mob, not even with whether one exists.
     pub async fn mob_standing(
         &self,
         mob_id: &MobId,
     ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
-        match tokio::time::timeout(
-            MOB_STANDING_ANSWER_BOUND,
-            self.mob_idle_observation_asked(mob_id),
-        )
-        .await
-        {
-            Ok(Ok(HostedMobIdleAsked::Answered(observed))) => {
-                Ok(wire_mob_standing(mob_id, &observed))
-            }
-            Ok(Ok(HostedMobIdleAsked::ActorRefused(_))) => Ok(MobStandingWords::unanswered(
-                meerkat_contracts::WireMobUnknownCause::ObservationFailed,
-            )
-            .into_wire(mob_id)),
+        self.standing_within_the_bound(mob_id, self.mob_standing_over_owned_mobs(mob_id))
+            .await
+    }
+
+    /// One read of a standing, held to the one bound of a standing's answer
+    /// ([`MOB_STANDING_ANSWER_BOUND`]): the words `read` answers, on the
+    /// wire; its refusal, as the error it is; and past the bound `unknown`
+    /// with the cause `observation_timed_out` and no counts.
+    async fn standing_within_the_bound(
+        &self,
+        mob_id: &MobId,
+        read: impl std::future::Future<Output = Result<MobStandingWords, MobError>>,
+    ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
+        match tokio::time::timeout(MOB_STANDING_ANSWER_BOUND, read).await {
+            Ok(Ok(words)) => Ok(words.into_wire(mob_id)),
             Ok(Err(refused)) => Err(refused),
             Err(_) => {
                 // The owner check is the read's first statement and never
@@ -17625,6 +17937,15 @@ impl MobSessionService for LocalSessionService {
     // Its sessions' comms runtimes are in-memory: no durable key pair.
     fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
         meerkat_core::SessionCommsIdentityRoot::NotKept
+    }
+
+    // This service creates no task for a session: a session is an entry of
+    // its tables, and removing it removes the entry in place. So no removed
+    // session actor can still be running, and the empty read is its true
+    // answer. (The trait default would say "cannot say", and a mob over
+    // this service could then never be observed idle.)
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        Some(meerkat_mob::RemovedActorExitsRead::default())
     }
 
     async fn predecessor_tool_restrictions(
@@ -47372,6 +47693,243 @@ mod tests {
             );
         }
 
+        /// A mob this process created itself, after its on-demand set was
+        /// ready, and then unloaded for idleness is no store from before:
+        /// the duties the sweep after a launch does in the eager restore's
+        /// place are owed to the stores the process found at its start.
+        /// That sweep does not ask such a mob's store, so it does not load
+        /// the mob, whatever its store would answer and however late the
+        /// sweep's task first runs.
+        ///
+        /// The order is seeded: the mob is created and unloaded before the
+        /// launch's sweep runs its pass (the row runs that pass itself, as
+        /// the state's task does), and the store would answer every ask
+        /// with its typed unavailable answer (the test seam), which is what
+        /// makes a pass load a store. The launch's pass takes none of those
+        /// answers and opens no store. The pass a scavenge runs asks every
+        /// store that is dormant at its call: it takes them all and loads
+        /// the mob once, as it did.
+        ///
+        /// The unit of the waits between two asks is one millisecond: the
+        /// row reads what was asked and loaded, never how long it took.
+        #[tokio::test]
+        async fn a_mob_created_and_unloaded_before_the_launch_sweep_runs_is_not_asked_by_it() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let at_start = inventory(&lazy).await;
+            assert!(
+                at_start.dormant.is_empty() && managed_ids(&at_start).is_empty(),
+                "the process found no store at its start: dormant {:?}, managed {:?}",
+                at_start.dormant,
+                managed_ids(&at_start)
+            );
+
+            let mob_id = lazy
+                .mob_create_definition(explicit_definition("created-after-the-start"))
+                .await
+                .expect("create a mob in the running process");
+            assert_eq!(
+                lazy.unload_idle_mobs_loaded_for(Duration::ZERO).await,
+                vec![mob_id.clone()],
+                "the idle mob is unloaded"
+            );
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "and is dormant when the launch's sweep runs its pass"
+            );
+            let opens = lazy.store_opens_for_test();
+
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy
+                .sweep_stores_from_before(Duration::from_millis(1))
+                .await;
+
+            let after = inventory(&lazy).await;
+            assert!(
+                sweep.loaded.is_empty(),
+                "the launch's sweep loaded a mob this process created after its start: {:?}; \
+                 the inventory then: managed {:?}, held {:?}, quarantined {:?}, dormant {:?}",
+                sweep.loaded,
+                managed_ids(&after),
+                after.held.len(),
+                after.quarantined.len(),
+                after.dormant
+            );
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                DORMANT_STORE_ASKS,
+                "the launch's sweep asked the store nothing: no unavailable answer was taken"
+            );
+            assert_eq!(lazy.store_opens_for_test(), opens, "and it opened no store");
+            assert_eq!(
+                after.dormant,
+                vec![mob_id.clone()],
+                "the mob is still not loaded"
+            );
+            assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+
+            // The pass a scavenge runs asks every store that is dormant at
+            // its call, this one too.
+            let scavenge = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+            assert_eq!(
+                scavenge.loaded,
+                vec![(
+                    mob_id.clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::EventLog,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the scavenge's pass asks every dormant store at its call and loads the one that \
+                 stays unavailable once"
+            );
+            assert_eq!(managed_ids(&inventory(&lazy).await), vec![mob_id]);
+        }
+
+        /// The sweep after a launch still does its duty by a store from
+        /// before: one whose judgement stays not known for every ask is
+        /// loaded once, after the last ask, with its cause. The list of the
+        /// stores from before is the one the set took when it became ready,
+        /// here at the row's first listing.
+        ///
+        /// The typed answer comes from the test seam, and the unit of the
+        /// waits is one millisecond: the row reads what was loaded, never
+        /// how long it took.
+        #[tokio::test]
+        async fn the_launch_sweep_loads_a_store_from_before_that_stays_unavailable() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs =
+                mobs_of_an_earlier_process(&svc, root.path(), &["launch-sweep-from-before"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy
+                .sweep_stores_from_before(Duration::from_millis(1))
+                .await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(
+                    mobs[0].clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::EventLog,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the launch's sweep asks a store from before and loads it once when it stays \
+                 unavailable"
+            );
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "every unavailable answer was taken by an ask"
+            );
+            assert_eq!(
+                managed_ids(&inventory(&lazy).await),
+                mobs,
+                "a store that can be read after all is served by its load"
+            );
+        }
+
+        /// The sweep after a launch runs on the state's own task, and that
+        /// task asks the stores from before only, however late it first
+        /// runs. Here the task is spawned at the launch and does not run
+        /// until a mob was created and unloaded: the launch runs on a
+        /// runtime of its own that is then left alone, so its tasks stand
+        /// still, and the mob is created and unloaded on another. When the
+        /// launch's runtime runs again, the sweep's task makes its pass: it
+        /// asks the new mob's store nothing (no unavailable answer of the
+        /// test seam is taken) and the mob stays not loaded.
+        ///
+        /// The row requires its own seed: the task had not made its pass
+        /// when the mob was unloaded. The launch's clock is paused, so a
+        /// wait between two asks of a pass costs no time.
+        #[test]
+        fn the_states_own_sweep_task_asks_only_the_stores_from_before_however_late_it_runs() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let launch = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("the launch's runtime");
+            let later = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a second runtime");
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+
+            // The launch: the set becomes ready and the state spawns its
+            // sweep's task, on this runtime.
+            let (lazy, hold) = launch.block_on(async {
+                let lazy = MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("runtime custody")
+                    .with_persistent_storage_root(Some(root.path().to_path_buf()))
+                    .with_mob_restore_policy(MobRestorePolicy::OnDemand)
+                    .into_shared();
+                let hold = park_next_sweep(&lazy);
+                let at_start = inventory(&lazy).await;
+                assert!(
+                    at_start.dormant.is_empty() && managed_ids(&at_start).is_empty(),
+                    "the process found no store at its start: dormant {:?}, managed {:?}",
+                    at_start.dormant,
+                    managed_ids(&at_start)
+                );
+                (lazy, hold)
+            });
+            assert!(
+                !hold.reached.load(SeqCst),
+                "the seed: the sweep's task has not made its pass at the end of the launch"
+            );
+
+            // The launch's runtime is left alone: its tasks stand still while
+            // the mob is created and unloaded here.
+            let mob_id = later.block_on(async {
+                let mob_id = lazy
+                    .mob_create_definition(explicit_definition("created-after-the-launch"))
+                    .await
+                    .expect("create a mob in the running process");
+                assert_eq!(
+                    lazy.unload_idle_mobs_loaded_for(Duration::ZERO).await,
+                    vec![mob_id.clone()],
+                    "the idle mob is unloaded"
+                );
+                assert_eq!(inventory(&lazy).await.dormant, vec![mob_id.clone()]);
+                mob_id
+            });
+            assert!(
+                !hold.reached.load(SeqCst),
+                "the seed: the sweep's task had not made its pass when the mob was unloaded"
+            );
+            lazy.dormant_duty_faults.store(DORMANT_STORE_ASKS, SeqCst);
+
+            launch.block_on(async {
+                // The sweep's task runs now, for the first time.
+                reached(&hold).await;
+                hold.release.notify_one();
+                // Longer than every wait a pass makes between its asks: the
+                // paused clock passes it once the pass's own waits are over.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                assert_eq!(
+                    lazy.dormant_duty_faults.load(SeqCst),
+                    DORMANT_STORE_ASKS,
+                    "the state's own sweep task asked the store of a mob this process created \
+                     after its launch"
+                );
+                let after = inventory(&lazy).await;
+                assert_eq!(after.dormant, vec![mob_id], "the mob is still not loaded");
+                assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+            });
+        }
+
         /// The same against the bundled SQLite store itself, with no test
         /// seam: another holder has the store's maintenance fence (a lock
         /// on the fence's own lock file through another descriptor, as
@@ -50715,6 +51273,51 @@ mod tests {
                 idle_observed(&later, &earlier[0]).await,
                 HostedMobIdle::DormantStopped,
                 "the read that opened the store read the stop"
+            );
+        }
+
+        /// A MOB OVER A SESSION SERVICE THAT DOES NOT ANSWER THE READ OF ITS
+        /// REMOVED ACTORS NEVER STANDS IDLE. `MockSessionSvc` does not define
+        /// `removed_actor_exits_read`, as a wrapper that does not forward it
+        /// would not: the trait's default answers "cannot say". A quiet mob
+        /// over it stands `unknown` on the wire and names
+        /// `session_exit_unread`, and never says `idle`. The same quiet mob
+        /// over a service that answers the read stands idle (the rows of the
+        /// in-memory state, the persistent service and the RPC host).
+        #[tokio::test]
+        async fn a_mob_over_a_service_that_does_not_answer_the_exits_read_never_stands_idle() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            inventory(&lazy).await;
+            let quiet = lazy
+                .mob_create_definition(explicit_definition("exits-unread"))
+                .await
+                .expect("create the mob");
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let answered = serde_json::to_value(
+                        lazy.mob_standing(&quiet)
+                            .await
+                            .expect("the standing of the quiet mob"),
+                    )
+                    .expect("the answer as json");
+                    assert_ne!(answered["standing"], "idle", "{answered}");
+                    if answered["standing"] != "busy" {
+                        break answered;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the quiet mob's standing settles");
+            println!("a quiet mob over a service that does not answer the exits read: {settled}");
+            assert_eq!(settled["standing"], "unknown", "{settled}");
+            assert!(
+                settled["causes"].as_array().is_some_and(
+                    |causes| causes.contains(&serde_json::json!("session_exit_unread"))
+                ),
+                "{settled}"
             );
         }
 

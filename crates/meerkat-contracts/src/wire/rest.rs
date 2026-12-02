@@ -253,7 +253,9 @@ pub struct RestPeerResponseTerminalRequest {
 
 /// `PUT /config` — replace the config (bare config or wrapped with an
 /// optimistic-concurrency generation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// The doc comment above is the type's description in the schema artifacts.
+// How a body is read by its form is on `ConfigSetBody`.
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum RestSetConfigRequest {
@@ -275,9 +277,39 @@ pub enum RestSetConfigRequest {
     ),
 }
 
+/// Reads the body by its form: a body with a top-level `config` member is
+/// the wrapped form and nothing else, and an object that names a member
+/// twice is refused.
+///
+/// The body is read from a JSON deserializer: one that hands out a raw JSON
+/// value, as `serde_json` does over a text and over a value, and as a
+/// wrapper that passes the request on to it does. A deserializer of any
+/// other format is answered a type error.
+impl<'de> Deserialize<'de> for RestSetConfigRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use crate::wire::config::ConfigSetBody;
+
+        Ok(match ConfigSetBody::read(deserializer)? {
+            ConfigSetBody::Wrapped {
+                config,
+                expected_generation,
+            } => Self::Wrapped {
+                config,
+                expected_generation,
+            },
+            ConfigSetBody::Direct(config) => Self::Direct(config),
+        })
+    }
+}
+
 /// `PATCH /config` — RFC-7386 merge-patch (bare patch or wrapped with an
 /// optimistic-concurrency generation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// The doc comment above is the type's description in the schema artifacts.
+// How a body is read by its form is on `read_config_patch_body`.
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum RestPatchConfigRequest {
@@ -287,6 +319,38 @@ pub enum RestPatchConfigRequest {
         expected_generation: Option<u64>,
     },
     Direct(Value),
+}
+
+/// Reads the body by its form: a body with a top-level `patch` member is
+/// the wrapped form and nothing else, and an object that names a member
+/// twice is refused.
+///
+/// The body is read from a JSON deserializer: one that hands out a raw JSON
+/// value, as `serde_json` does over a text and over a value, and as a
+/// wrapper that passes the request on to it does. A deserializer of any
+/// other format is answered a type error.
+impl<'de> Deserialize<'de> for RestPatchConfigRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use crate::wire::config::{ConfigPatchBody, read_json_refusing_repeats};
+        use serde::de::Error as _;
+
+        let body = read_json_refusing_repeats(deserializer)?;
+        Ok(
+            match ConfigPatchBody::read(body).map_err(D::Error::custom)? {
+                ConfigPatchBody::Wrapped {
+                    patch,
+                    expected_generation,
+                } => Self::Wrapped {
+                    patch,
+                    expected_generation,
+                },
+                ConfigPatchBody::Direct(patch) => Self::Direct(patch),
+            },
+        )
+    }
 }
 
 /// `POST /auth/profiles` — store binding-scoped credentials.

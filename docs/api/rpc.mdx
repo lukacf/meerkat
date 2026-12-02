@@ -4466,6 +4466,19 @@ Merge-patch the config (RFC 7396). Returns the same
 `max_tokens_per_turn`, leaving `agent.model` unchanged, so its result omits
 `live_propagation`.
 
+A patch is a JSON object, sent as the params or as their `patch` member, and
+params with a top-level `patch` member are read as the wrapped form only. A
+patch that is not a JSON object (it would replace the whole document), an
+`expected_generation` that is not a generation, a patch that names a top-level
+member the config does not hold, and params that name a member twice in one
+object are refused with `-32602`, and nothing is written; the message names
+the member, or is the type error of a patch that is no JSON object. A `null`
+for a member the config does not hold is still applied: it removes a stale key
+from the document. A stale key named `patch` is removed by the wrapped form
+(`{"patch": {"patch": null}}`): direct params `{"patch": null}` have a
+top-level `patch` member, so they are read as the wrapped form and refused.
+Only the top level of a patch is checked for such members.
+
 <CodeGroup>
 ```json Request
 {
@@ -4496,7 +4509,7 @@ Merge-patch the config (RFC 7396). Returns the same
 </CodeGroup>
 
 <Note>
-`config/set` also accepts a direct config object as params for compatibility. In that mode, no CAS check is applied.
+`config/set` also accepts a direct config object as params for compatibility. In that mode, no CAS check is applied. A config is a JSON object, as the params and as the `config` member of the wrapped form, and params with a top-level `config` member are read as the wrapped form only. Params that do not type (a member of the wrong type, an `expected_generation` that is not a generation, a JSON array) or whose config holds a top-level member that the config does not hold are refused with `-32602`, and nothing is written; the message names the member, or is the type error of params that are no JSON object. Params that name a member twice in one object are refused the same way (`duplicate field ...`). Only the top level is checked for such members: a misspelled key inside a section is skipped and written as its default. The wrapped form's other top-level members are ignored, so a `config/get` result sent back is written with no CAS check: the check is asked for by `expected_generation`, not by the `generation` member a read answers. One limit stands: a section given as a JSON array inside an otherwise valid config (`{"retry": []}`) is still read by position by the config type, an empty one as the section's defaults.
 </Note>
 
 ### Refused config writes

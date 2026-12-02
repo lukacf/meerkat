@@ -9750,6 +9750,8 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod config_patch_body_tests;
+    mod config_set_body_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
     use futures::stream;

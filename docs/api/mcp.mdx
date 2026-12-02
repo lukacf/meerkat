@@ -1667,6 +1667,25 @@ close outcome (`swapped`, `skipped`, `swap_failed`, `refreshed`, `closed`,
 channels. Use the JSON-RPC `config/set` / `config/patch` methods when you need
 the typed live-propagation report.
 
+The `config` of a `set` is a JSON object. Any other value, a JSON array
+included, is refused with `-32602` (`Invalid config: invalid type: ...,
+expected a config object`), and nothing is written; a `null` is answered
+`config is required for action=set`. A `set` refuses a member the typed config
+does not hold by its own rule (`unknown field ...`), at any depth. The `patch`
+of a `patch` is a JSON object too: a patch that is not one (it would replace
+the whole document) and a patch that names a top-level member the config does
+not hold are refused with `-32602` (`Invalid config patch: ...`), and nothing
+is written; a `null` patch is answered `patch is required for action=patch`.
+A `null` for a member the config does not hold is still applied: it removes a
+stale key from the document.
+
+Two limits stand. A section given as a JSON array inside an otherwise valid
+config (`{"retry": []}`) is still read by position by the config type, an
+empty one as the section's defaults. And the tool is handed its arguments as a
+value in which the last of a repeated member is already kept, so a `config` or
+a `patch` that names a member twice is not refused here: the last one is
+written.
+
 A `set` or `patch` that would administer a section the host administers in the
 document itself is refused with `-32602` (invalid params), and nothing is
 written. The error's `data.type` is `governance_administration_required`

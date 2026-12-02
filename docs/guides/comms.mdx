@@ -511,6 +511,12 @@ the sender's blob store, and the size is the size of the blob's bytes as that
 store holds them. An entry that states either is refused as an unknown
 member.
 
+Only these two agent tools attach files: the host-side send surfaces
+(`comms/send` over JSON-RPC, REST and MCP, and the SDK clients that call it)
+and a mob host's own peer message (`MobHandle::send_peer_message`) have no
+`attachments` member, and a `comms/send` command that names one is refused
+when it is read.
+
 ### A reference
 
 An entry without `inline` travels as a typed reference in the message's

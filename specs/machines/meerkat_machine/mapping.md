@@ -10,6 +10,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 ### Code Anchors
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
+- `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -402,19 +403,19 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `HydrateSessionLlmStateIdle`
   - anchors: (unclaimed)
@@ -4425,34 +4426,34 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedOwedIdle`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedOwedAttached`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedOwedRunning`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedOwedRetired`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedOwedStopped`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedToldIdle`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedToldAttached`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedToldRunning`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedToldRetired`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `ClassifyCompletionNoticeOwedToldStopped`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `DeclareOperationStarterJobIdle`
   - anchors: (unclaimed)
@@ -10316,7 +10317,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CompletionNoticeOwedClassified`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 
 ### Invariants

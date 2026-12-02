@@ -5306,6 +5306,96 @@ mod job_end_wakes_starter_rows {
         );
     }
 
+    /// The same for a job with a durable record: a shell job the host started
+    /// for the session ends while the session is idle. No run starts, the
+    /// idle registration retires, and the first request of the session's
+    /// next prompt tells that job's end, once, by the session's stored
+    /// operations; a later prompt tells no job.
+    #[tokio::test]
+    async fn a_hosts_job_that_ends_on_an_idle_session_is_told_at_the_next_prompt() {
+        let host = Host::open("U2").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let job_id = manager
+            .spawn_job_for_call("printf u2-token", None, 30, "u2-host-call")
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        println!(
+            "OBS {row} the host's job {job_id}: the durable terminal {terminal:?}; runs started {runs}; model requests since {unasked}; the session still has its registration: {still_registered}"
+        );
+        drop(manager);
+
+        let next = if still_registered {
+            agent
+        } else {
+            host.rebuild(&agent.session_id).await
+        };
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let told_as_news: Vec<(usize, Vec<JobBlock>)> = (requests_idle..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!("OBS {row} the next prompt: requests whose new part told a job {told_as_news:?}");
+
+        let requests_told = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_told).await;
+        let again = if host.adapter.contains_session(&next.session_id).await {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let told_again: Vec<(usize, Vec<JobBlock>)> = (requests_told..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!(
+            "OBS {row} the prompt after that: model requests in the quiet window {quiet}; requests whose new part told a job {told_again:?}"
+        );
+
+        assert!(
+            matches!(terminal, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+            "the host's job did not end"
+        );
+        assert_eq!(runs, 0, "the host's job started a run");
+        assert_eq!(unasked, 0, "the host's job asked the model");
+        assert_eq!(
+            told_as_news.len(),
+            1,
+            "the host's job's end was not news in exactly one request of the next prompt"
+        );
+        assert_eq!(
+            told_as_news[0].0, requests_idle,
+            "the end was not told in the next prompt's first request"
+        );
+        assert_eq!(
+            told_as_news[0].1.len(),
+            1,
+            "the end was told more than once"
+        );
+        assert_eq!(told_as_news[0].1[0].status, JobEndStatus::Completed);
+        assert!(
+            !told_as_news[0].1[0].persisted,
+            "the end was given as a record to act on"
+        );
+        assert_eq!(quiet, 0, "the told end asked the model");
+        assert!(
+            told_again.is_empty(),
+            "the end was told again at a later prompt"
+        );
+    }
+
     #[tokio::test]
     async fn a_job_that_ends_while_its_agents_turn_runs_starts_no_second_run() {
         let host = Host::open("R6").await;

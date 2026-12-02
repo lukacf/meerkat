@@ -694,6 +694,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- A profile's deny of an identity tool is a deny of a known name on every
+  member build, whether or not the identity tools are mounted for that
+  build, so an agent whose profile denies one is woken and a member whose
+  profile denies one is restored. A member is offered the eight identity
+  tools (`identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`,
+  `identity_get`, `identity_directory`) only while the host's identity
+  surface is mounted on its session, so a member build can come without
+  them. On such a build a `tools.deny` entry that named one named a tool
+  in none of the profile's tool vocabularies, and the build was refused:
+  `profile '<name>' denies tool 'identity_archive', which is in none of its tool vocabularies`.
+  A host on 0.9.19 with such a profile sees one of two things (both run
+  at that tag). An agent whose profile denies one from the start is not
+  woken: its wake, a send to it and a respawn of it answer that nothing
+  was spawned and that the wake can be retried (the Console's
+  `meta/respawn` with the kind `identity_wake_retryable`), each time with
+  that message. A member whose profile came to deny one after the member
+  was built (by a declared mob definition update) and that held a turn
+  its host's stop kept is listed `broken` with that message after the
+  next start. The Console's same-session respawn (`meta/respawn`) on the
+  running gateway brings that member back in the session it had; its kept
+  turn then runs when the stop is less than fifteen minutes old, and is
+  settled as expired without running when the stop is older. The hook
+  every member build passes now declares the eight names to the build as
+  names of the host's tools, beside `ask_user`. A deny of one is inert on
+  a build that carries no tool of that name, and hides and refuses the
+  tool where it is mounted, as before. Such an agent is woken, and such a
+  member is restored by the next start as a member of any other profile
+  is: its kept turn runs when that start comes inside the fifteen minutes
+  the stop keeps a turn for, and is settled as expired past them. No
+  member's offered or callable tools change, and a deny of a name that no
+  vocabulary declares is still refused. Shown by rows of the library with
+  a scripted model: five build a member's request through that hook with
+  no identity tool on the build, and three restart a mob of two agents
+  that each hold a kept turn, as two launches in one process over the
+  same stores (a profile that comes to deny `identity_archive` by a
+  declared update, one that denies it from the start, and the Console's
+  same-session respawn of the restored member). Two more rows, ignored
+  because they wait fifteen and a half minutes of real time, hold the
+  expired case. Not shown by a row: a restart across the end of a
+  process, and a respawn of a member with a turn in flight.
 
 ### Security
 

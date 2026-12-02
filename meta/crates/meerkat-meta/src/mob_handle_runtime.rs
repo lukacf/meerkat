@@ -14295,9 +14295,15 @@ impl MobRuntime {
         deadline: std::time::Instant,
     ) -> crate::child_mob_storage::ChildMobStandDownOutcome {
         let outcome = self.stand_down_child_mob_root(deadline).await;
-        // A clean stand-down with its delivery owner retired leaves nothing of
-        // this runtime using the state directory. Retiring again only reads
-        // the owner the stand-down already stopped.
+        // A clean stand-down with its delivery owner retired has ended this
+        // runtime's own use of the state directory. The mob-tool state's
+        // stand-down waits, inside the deadline, for the blocking work of
+        // the mob crate's stores that a task it aborted was awaiting, and
+        // for the file work it runs under its persistent root. Not counted
+        // there: blocking work behind the session service, the runtime
+        // machine and the continuation owner that such a task had called
+        // into. Retiring again only reads the owner the stand-down already
+        // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();
         }

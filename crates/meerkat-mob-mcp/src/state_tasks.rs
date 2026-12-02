@@ -8,6 +8,15 @@
 //! they write to (a durable child-mob root). Each task has a
 //! [`StateTaskKind`] that decides what a stand-down does with it.
 //!
+//! A periodic or convergent task is aborted, not joined, and aborting a
+//! task does not stop blocking store work it was awaiting. Each such task
+//! therefore runs under the state's one store work owner
+//! (`meerkat_mob::store::StoreWorkOwner`): the mob crate's stores, and the
+//! file work this crate runs through their runner, count their blocking
+//! work there from the moment it is handed to the blocking pool until it
+//! has returned. A stand-down waits for that count to reach zero, inside
+//! its deadline, before it reads the state settled.
+//!
 //! Custody stays here, never in a stand-down caller's frame: a task leaves
 //! the set only when its future is dropped (it finished, was aborted, or
 //! panicked), and a hold only when it is dropped. A stand-down waits for the
@@ -41,6 +50,11 @@ impl<T> StateTaskOutput for T where T: 'static {}
 #[cfg(target_arch = "wasm32")]
 use crate::tokio;
 
+/// The name, in a stand-down report, of blocking store work that a
+/// periodic or convergent task was awaiting when the stand-down aborted it.
+#[cfg(not(target_arch = "wasm32"))]
+const STORE_WORK_OF_AN_ABORTED_TASK: &str = "store work of an aborted task";
+
 /// How a stand-down treats one state-owned task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateTaskKind {
@@ -73,6 +87,9 @@ pub(crate) struct StateTasks {
 #[cfg(not(target_arch = "wasm32"))]
 struct Shared {
     inner: std::sync::Mutex<Inner>,
+    /// Counts the blocking store work the periodic and convergent tasks
+    /// started, past their abort.
+    store_work: meerkat_mob::store::StoreWorkOwner,
     /// Tasks plus holds still live, republished on every change.
     live: tokio::sync::watch::Sender<usize>,
     /// Admissions ([`StateTasks::admit`]) still live.
@@ -175,6 +192,7 @@ impl StateTasks {
             #[cfg(not(target_arch = "wasm32"))]
             shared: std::sync::Arc::new(Shared {
                 inner: std::sync::Mutex::new(Inner::default()),
+                store_work: meerkat_mob::store::StoreWorkOwner::new(),
                 live: tokio::sync::watch::Sender::new(0),
                 admitted: tokio::sync::watch::Sender::new(0),
             }),
@@ -296,8 +314,15 @@ impl StateTasks {
                 id,
                 finished: false,
             };
+            // A task a stand-down aborts runs under the state's store work
+            // owner, so blocking store work it leaves behind is counted.
+            // Owned work is joined, never aborted: it needs no owner.
+            let store_work = (kind != StateTaskKind::Owned).then(|| self.shared.store_work.clone());
             let handle = tokio::spawn(async move {
-                let output = work.await;
+                let output = match store_work {
+                    Some(owner) => meerkat_mob::store::with_store_work_owner(owner, work).await,
+                    None => work.await,
+                };
                 settle.finished = true;
                 let _ = tx.send(output);
                 drop(settle);
@@ -361,7 +386,8 @@ impl StateTasks {
     }
 
     /// Close (see [`Self::close`]) and wait until every task and hold has
-    /// settled or `deadline` passes. Returns what did not settle: empty
+    /// settled, and the blocking store work the aborted tasks left behind
+    /// has returned, or `deadline` passes. Returns what did not settle: empty
     /// means everything this state owns has finished, and the state is then
     /// sealed (it admits nothing more). Work still running at the deadline
     /// keeps running and stays in the state's custody; a later call waits
@@ -377,31 +403,49 @@ impl StateTasks {
                 let settled = tokio::time::timeout_at(deadline, live.wait_for(|count| *count == 0))
                     .await
                     .is_ok();
-                let mut inner = self.shared.inner();
-                if inner.tasks.is_empty() && inner.holds.is_empty() {
-                    if inner.failures.is_empty() {
-                        inner.sealed = true;
+                {
+                    let mut inner = self.shared.inner();
+                    if inner.tasks.is_empty() && inner.holds.is_empty() {
+                        // No task is left that could start store work under
+                        // the owner: a count of zero stays zero.
+                        if self.shared.store_work.in_flight() == 0 {
+                            if inner.failures.is_empty() {
+                                inner.sealed = true;
+                            }
+                            return inner.failures.clone();
+                        }
+                    } else if !settled {
+                        let mut unsettled = inner.failures.clone();
+                        unsettled.extend(
+                            inner
+                                .tasks
+                                .values()
+                                .map(|tracked| format!("{}: still running", tracked.name)),
+                        );
+                        unsettled.extend(
+                            inner
+                                .holds
+                                .values()
+                                .map(|(name, _)| format!("{name}: still admitted")),
+                        );
+                        return unsettled;
+                    } else {
+                        // Owned work or a hold arrived after the count read
+                        // zero: wait for it too.
+                        continue;
                     }
-                    return inner.failures.clone();
                 }
-                if !settled {
-                    let mut unsettled = inner.failures.clone();
-                    unsettled.extend(
-                        inner
-                            .tasks
-                            .values()
-                            .map(|tracked| format!("{}: still running", tracked.name)),
-                    );
-                    unsettled.extend(
-                        inner
-                            .holds
-                            .values()
-                            .map(|(name, _)| format!("{name}: still admitted")),
-                    );
+                // Every task and hold settled, and store work an aborted
+                // task was awaiting is still out: wait for it, then look
+                // again (owned work may have arrived meanwhile).
+                if tokio::time::timeout_at(deadline, self.shared.store_work.settled())
+                    .await
+                    .is_err()
+                {
+                    let mut unsettled = self.shared.inner().failures.clone();
+                    unsettled.push(format!("{STORE_WORK_OF_AN_ABORTED_TASK}: still running"));
                     return unsettled;
                 }
-                // Owned work or a hold arrived after the count read zero:
-                // wait for it too.
             }
         }
         #[cfg(target_arch = "wasm32")]

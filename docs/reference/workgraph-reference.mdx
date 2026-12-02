@@ -359,6 +359,44 @@ Delegated authority is one of `add_evidence`, `close_own_review_item`,
 carries bounded item/parent context and its exact binding and item revisions.
 Reassignment and policy escalation require that current projection.
 
+On a host that opted in to attention turn starts, a member's own write of an
+item it pursues owes that member no turn. The store takes a binding as the
+writer's own by its target: a lowered owner that is the writer's key, or a
+session the host says is the writer's (the session the call was made in, or
+one the host's session resolver answers with the writer's key). An embedder
+that binds a member by a session the host cannot tie to that member gets one
+attention turn for each of that member's own writes: bind the member by its
+key, or install the resolver (`WorkGraphService::with_attention_realm_resolver`).
+
+Holders of live (active or paused) bindings of one item that have a ledger
+record owe each other a turn for every named write. The store keeps, for
+each record, the depth of its standing start in a chain of such turns and
+the depth its owed turn would start at. The latest marked write of the
+item decides the second: one more than the writing turn's depth for a
+holder's write made while its own start stands, 1 for a holder's write
+made outside any turn, 0 for a write by a named writer that holds no live
+binding of the item and for a write that names nobody. A start past the
+limit is not made: the turn stays owed and the caller is told the depth
+and the limit. The limit is four links in this version; it is a limit of
+the implementation and may change. A start that is withdrawn, or whose run
+staged nothing, gives its depth back to the turn that is owed again; a
+reconciliation leaves nothing owed by a chain. A member bound by a session
+the host cannot tie to it writes as a named writer that holds no binding,
+so no chain is counted through it. A write made while a binding is paused
+never raises the depth its record owes: a paused binding takes part in no
+chain, its turn after a resume starts at most at the depth it owed before the
+pause, and each pass of a chain through it needs that resume, an act from
+outside the chain.
+
+On a host that opted in to attention turn starts, an item write that
+carries a mark for the ledger can answer two errors of its own.
+`AttentionMarkNotMade` (tool code
+`attention_mark_not_made`): the write was valid and was not made; nothing
+was committed and the call may be made again. `CommitNotKnown` (tool code
+`commit_not_known`): the commit call failed and whether the write was
+committed is not known. It is not safe to retry: read the item first, and
+make the write again only if the item shows it was not made.
+
 ## Flow Execution Bindings
 
 `WorkExecutionBinding` durably associates one item with one exact Mob Flow

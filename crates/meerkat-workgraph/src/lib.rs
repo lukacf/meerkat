@@ -58,7 +58,9 @@ pub use rest_contract::{
 };
 pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphService};
 pub use store::{
-    DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
+    AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
+    AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
+    AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
     WorkGraphAttributedStore, WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore,
     WorkGraphStoreKind, WorkItemAdmissionInsert,
 };

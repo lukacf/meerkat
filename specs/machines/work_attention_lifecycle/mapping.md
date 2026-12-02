@@ -9,9 +9,11 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 
 ### Code Anchors
 - `work_attention_lifecycle` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/machine.rs` — WorkAttentionMachine domain-facing lifecycle transition seam over Pause, Resume, Stop, and Supersede; effects AttentionPaused, AttentionResumed, AttentionStopped, AttentionSuperseded; invariants live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor; Paused may have no deadline; revision, timed pause eligibility, stopped state, and supersession target ownership
+- `work_attention_weighing` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/store/attention_weighing.rs` — crate-private seam that hands the machine a binding's weighing record, the item's revision, the store's claim observation and the ledger's evidence, and mirrors the first record written with the binding, the verdict, the unweighed mark, the claim binding, the committed turn start and the turn completion; the memory store and the ledger of the durable store, with no caller yet
 
 ### Scenarios
 - `work_attention_pause_resume_stop` — PauseActive, PausePaused, ResumePaused, SupersedeActive, SupersedePaused, StopActive, StopPaused, AttentionPaused, AttentionResumed, AttentionSuperseded, AttentionStopped, live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor, timed pause eligibility, CAS revision, and terminal work item attention stop stay under WorkAttentionLifecycleMachine authority
+- `work_attention_turn_start_decision` — whether an owed attention turn may start stays under WorkAttentionLifecycleMachine authority: a first record only from no record and only with its binding, exactly one weighing verdict per observation, nothing weighed on a record that is missing, untrusted or unresolved, a start only while the record's claim stands, once per offered count and only from Active, and a completion only of its own start at the revision that turn was started at
 
 ### Transitions
 - `PauseActive`
@@ -62,6 +64,360 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyAuthorityStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyWeighingOptedOut`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingContinuityNotCarried`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingNoRecord`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingUntrusted`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingUnresolved`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingClaimLost`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingClaimChanged`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingNeverWeighed`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingStartedBehind`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingStartedCurrent`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingBehind`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingCurrent`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityCarriedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityCarriedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityCarriedSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityCarriedStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityNotCarriedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityNotCarriedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityNotCarriedSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityNotCarriedStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptOptedOut`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptContinuityNotCarried`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptUntrusted`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotTheStandingStart`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptClaimLost`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptAnotherTarget`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptDoNotResubmit`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptHandOverAgain`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingAtCreation`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingOwed`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedOverOwedWork`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolved`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkUnweighedClaimed`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkUnweighedUnclaimed`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteBaselinedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteBaselinedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteWeighedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteWeighedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `BindClaimActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnStartFirst`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStaged`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileStarted`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingOwedAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnStartAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingClosedWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingOwedWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnStartWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartRestoringTheMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarker`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStagedRestoringTheMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStagedUnderTheMarker`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedIncompleteOverItsOwnMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteStartedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteStartedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileStartedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteAfterIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileTheMarkerStandsPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Effects
 - `AttentionPaused`
@@ -82,6 +438,33 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AttentionAuthorityClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `AttentionWeighingClassified`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionWeighingRecorded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionClaimBound`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionWeighingReconciled`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionAttemptClassified`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionContinuityObserved`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionAnothersWriteMarked`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionIncompleteEndAcknowledged`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionIncompleteEndAcknowledgmentDeferred`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Invariants
 - `live_has_no_terminal_time`
@@ -93,6 +476,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `superseded_records_successor`
   - anchors: (unclaimed)
   - scenarios: `work_attention_pause_resume_stop`
+- `unrecorded_carries_no_revision`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `unrecorded_is_unbound`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `no_start_counted_means_no_start_claim`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `incomplete_end_names_a_counted_start`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ended_incomplete_carries_its_marker`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `anothers_write_is_marked_only_past_a_start`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `only_a_start_under_the_marker_remembers_what_it_was_made_over`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `a_start_under_the_marker_remembers_what_it_was_made_over`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `own_writes_are_recorded_only_past_a_standing_start`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `anothers_mark_past_a_start_is_past_the_turns_own_writes`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 
 <!-- GENERATED_COVERAGE_END -->

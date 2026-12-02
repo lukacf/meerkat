@@ -1,5 +1,5 @@
-//! Ends that answer nothing, and answers whose send is cut or that stay
-//! owed: the explicit gaps.
+//! Ends that answer nothing, and answers whose send outlasts their pass or
+//! that stay owed: the explicit gaps.
 //!
 //! An answer for an accepted peer input that ended is the machine's fact
 //! while it is owed, and it is held in memory only. It stops being owed when
@@ -7,18 +7,20 @@
 //! at the input's own end by its completion bridge, or at the next retire,
 //! destroy, stop, retired sweep or unregister of the same registration, if
 //! one comes. Nothing else sends it and nothing persists it. On the paths
-//! below no answer is ever owed, or the send of a claimed answer is cut, or
+//! below no answer is ever owed, or the end goes on while the send of a
+//! claimed answer is still in flight, or
 //! an answer stays owed and unsent; each is stated here as it is:
 //!
 //! - a degraded registration is discarded and reloaded from its store with
 //!   no stop, retire or unregister: nothing is sent, and its successor holds
 //!   no record of the peers its accepted inputs came from
 //!   ([`a_degraded_registration_is_discarded_and_its_senders_read_nothing`]);
-//! - the pass that sends what is owed at an end is bounded, and each answer
+//! - the pass that sends what is owed at an end keeps its end for a bound,
+//!   and each answer
 //!   is claimed before its frame is handed to the transport: an answer whose
-//!   send is in flight when the bound fires is already claimed and is not
-//!   owed any more. Its send is cut where it stands and is not repeated;
-//!   whether a cut send reached the peer, the runtime that owed the answer
+//!   send is in flight when the bound passes is already claimed and is not
+//!   owed any more. Its send is not cut and is not repeated; whether it
+//!   reached the peer, the end that ran the pass
 //!   does not learn. An answer the pass had not reached stays owed, in
 //!   memory, and is sent at the next end of the same registration, if one
 //!   comes
@@ -107,7 +109,7 @@
 //!   the same supersession key displaces nothing). The machine's arm for a
 //!   message that ended names both phases beside the consumed one, whose
 //!   row is in the comms drain's rows;
-//! - whether a send that the pass's bound cuts reached the peer.
+//! - whether a send still in flight at its pass's bound reached the peer.
 
 use super::*;
 

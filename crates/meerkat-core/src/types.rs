@@ -3282,9 +3282,22 @@ impl SystemNoticeBlock {
                         lines
                     }
                     CommsNoticeKind::Message | CommsNoticeKind::Other(_) => {
-                        vec![crate::interaction::format_peer_message_projection(
-                            peer_label, &body,
-                        )]
+                        // A peer message without content blocks is admitted
+                        // as this same projection: its content already
+                        // begins with this peer's header line. Only content
+                        // that does not begin with it gets the header, so
+                        // the model reads the line once. A header line the
+                        // sender wrote for another peer is not this line,
+                        // and the host's own header still stands before it.
+                        let header =
+                            crate::interaction::format_peer_message_projection(peer_label, "");
+                        if body.starts_with(header.as_str()) {
+                            vec![body]
+                        } else {
+                            vec![crate::interaction::format_peer_message_projection(
+                                peer_label, &body,
+                            )]
+                        }
                     }
                 };
                 let appends_extras = !matches!(

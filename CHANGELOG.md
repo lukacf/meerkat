@@ -388,73 +388,83 @@ them.
   no writer has no such limit.
 - `meerkat-mob`: `MobStorage::read_stored_owner_bridge_binding(path)` reads whose a stored mob is from its store file, with no running mob: the owner bridge-session binding the mob was created with (the owner session, whether the mob is destroyed when that session is archived, whether it is the session's implicit delegation mob), recovered from the journal as a cold resume recovers it. It answers `None` for a store that holds no mob, otherwise a `StoredMobOwner { mob_id, owner }` whose `owner` is `None` for a mob no session owns. It opens the file read-only and never creates, migrates, leases or fences a store. A read that cannot answer is a `MobStoredOwnerReadError` (`StoreMissing`, `ForeignSchema`, `Read`, `History` for a journal whose history a resume refuses), never a mob without an owner. It reads the whole journal.
 - `meerkat-mob-mcp`: `MobMcpState::mobs_owned_by_bridge_session(session)` answers the mobs a bridge session owns among every mob the state knows, whatever the mob's load state, and loads none: a `BridgeSessionOwnedMobs` with `owned` (each an `OwnedMob { mob_id, owner, quarantined }`: the mob, its owner record, and the class of its quarantine when its store is quarantined and its owner record read all the same) and `not_known` (each mob whose owner record could not be read, as an `OwnerNotKnown { mob_id, cause }`; `OwnerNotKnownCause` is `Quarantined { class }`, `ForeignSchema` or `ReadFailed`). A caller knows that a session owns no mob only when both lists are empty. A mob whose actor runs is read from its machine state; a mob held before activation from its hold (it reads as destroyed with its owner and as not the delegation mob, which the hold does not record); a mob that is not loaded, one whose load is in flight and one whose store is quarantined from the journal of its store file. Limits: each such store's whole journal is read on every call and nothing is kept; a mob whose create is in flight is not seen; a store filed under another id than its mob's is not counted.
-- `meerkat-workgraph`: the service's two verbs that write an item's
-  targets name their writer. When the host bound the service value to a
-  caller (`WorkGraphService::for_caller`, `for_session_caller`),
-  `update_with_targets` that sets or clears a target and
-  `create_goal_with_targets` that creates a goal with a target go through
-  the store's methods that carry who writes
-  (`update_item_with_targets_cas_written_by`,
-  `insert_goal_with_targets_created_by`; the entry on the `WorkGraphStore`
-  methods that take what an item write carries says what a store does
-  with it). The writer is the bound caller: a person's principal names
-  the host's operator by that principal, every other key names a member,
-  and a session the host's session resolver answers with a member's key
-  is that member's own. On a host that opted in to the attention weighing
-  ledger such a target write is told, in the same write, to the record of
-  another's binding that pursues the item, so a turn is owed for it, and
-  a goal with a target that a caller creates for another to pursue owes
+- `meerkat-workgraph`: the verbs of the service that change an item or
+  make an attention binding name their writer. When the host bound the
+  service value to a caller (`WorkGraphService::for_caller`,
+  `for_session_caller`), each goes through the store's method that
+  carries who writes or who made the binding: `update`, `release`,
+  `break_glass_release`, `observe_lease_expiry`, `escalate_policy`,
+  `block` and `add_evidence` through `update_item_cas_written_by`;
+  `update_with_targets` that sets or clears a target through
+  `update_item_with_targets_cas_written_by`; `claim` through
+  `claim_item_atomically_written_by`; `observe_readiness` through
+  `observe_readiness_atomically_written_by`; `close` through
+  `update_item_and_attention_cas_written_by`; `create_goal`,
+  `create_goal_with_targets`, `bind_goal_attention`, `reassign_attention`
+  and `break_glass_reassign_attention` through the methods that end in
+  `_created_by` (the entry on the `WorkGraphStore` methods that take
+  what an item write carries says what a store does with it). The writer
+  is the bound caller: a person's principal names the host's operator by
+  that principal, every other key names a member. The session a call is
+  dispatched in (`for_session_caller`) is the caller's own, and for a
+  value with no session of a call a session the host's session resolver
+  answers with the caller's key is. On a host that opted in to the
+  attention weighing ledger such a write is told, in the same write, to
+  the record of another's binding that pursues the item, so a turn is
+  owed for it, and moves the caller's own record with the write, which
+  owes nothing; a binding that a caller makes for another to pursue owes
   its first turn at once where the host can tell the two apart (the
-  limits say where it cannot), while one the caller creates for itself is
-  baselined. New on such a host: `update_with_targets` can answer
+  limits say where it cannot), while one the caller makes for itself is
+  baselined. New on such a host: the verbs that change an item can answer
   `WorkGraphError::AttentionMarkNotMade` (the write was not made and may
   be asked again) and `WorkGraphError::CommitNotKnown` (read the item
-  again). One door reaches them on main: the agent tool
-  `workgraph_update` when it names a target, because the WorkGraph tool
-  dispatcher binds the session a write comes from; there they are tool
-  errors with the codes `attention_mark_not_made` and `commit_not_known`.
-  Every other door of Core and Meta on main (the CLI, JSON-RPC,
-  REST, the MCP server, Meta's RPC methods) calls the service through a
-  value bound to no caller, writes as before and cannot answer them, and
-  no door calls `create_goal_with_targets` through a bound value: that
-  half is reached from Rust. A host that did not opt in gets the replies
-  it got: through a store handle that holds no continuity witness,
-  every store method that takes what an item write carries answers a
-  failed commit call with the store's error, and every store method
-  that states who made a binding states nobody, in both stores and
-  also over a file that holds a ledger from an earlier start. Two
-  costs are new on every host, opted in
-  or not, where the host installed a session resolver. A bound caller's
-  `update_with_targets` that sets or clears a target first reads the
-  attention bindings of the item's namespace and asks the resolver about
-  each binding of the item that names a session and is neither stopped
-  nor superseded. Neither the read nor a question ever refuses the write:
-  a session the resolver cannot answer for is left out, and so is every
-  session when the read fails. On a host that opted in, a binding that
-  names a session so left out is another's for the write and one more
-  turn is owed, never one excused; while a resolver fails, a member's own
-  target write can so owe its own session-bound record a turn. And a
-  bound caller's `create_goal_with_targets` for a session, where the
-  caller's key is of another kind, asks the resolver about that session
-  once more than before. Limits. Only these two verbs carry their writer
-  to the store: every other verb of the service that writes an item or
-  creates an attention binding, and `update_with_targets` when it keeps
-  every target, calls the store's method without the suffix, so a
-  member's plain `update` of an item another member pursues marks
-  nothing. A service value bound to no caller names nobody: a host's own
-  target write, and one through a door with no bound caller, is made as
-  before and marks nothing. The service keeps no session of the call: a
-  binding that names a member's session is that member's own for a target
-  write only where the host's session resolver says so, and otherwise the
-  write is another's for it and one more turn is owed. A goal's creator
-  is resolved the other way on the same doubt: where the host cannot tell
-  whether the goal's target is the caller (a session the resolver does
-  not know, or with no resolver installed, against a key of another kind;
-  a member's key against a mob's or a label's) no creator is stated and
-  the creation owes nothing, so there a goal that a member hands to
-  another member's session begins baselined. A person is never a member:
-  a goal that a person creates for a member's key, or a member for a
-  person's principal, is another's and owes its first turn.
+  again). They reach an agent through the WorkGraph tools that change an
+  item (claim, release, update, policy escalation, block, close, add
+  evidence), because the WorkGraph tool dispatcher binds the session a
+  write comes from; there they are tool errors with the codes
+  `attention_mark_not_made` and `commit_not_known`. Every other door of
+  Core and Meta on main (the CLI, JSON-RPC, REST, the MCP server, Meta's
+  RPC methods) calls the service through a value bound to no caller,
+  writes as before and cannot answer them; of the verbs that make a
+  binding only `reassign_attention` is reached through a bound value on
+  main, the others through one only from Rust. A host that did not opt
+  in gets the replies it got: through a store handle that holds no
+  continuity witness, every store method that takes what an item write
+  carries answers a failed commit call with the store's error, and
+  every store method that states who made a binding states nobody, in
+  both stores and also over a file that holds a ledger from an earlier
+  start. A write of an item through a value made for one call costs
+  nothing more than before: nothing is read and nobody is asked. Two
+  costs stay on every host with a session resolver installed, opted in
+  or not. A write of an item through a value bound by `for_caller` with
+  no session of a call first reads the attention bindings of the item's
+  namespace and asks the resolver about each binding of the item that
+  names a session and is neither stopped nor superseded. And a binding
+  that a bound caller makes for a session, where the caller's key is of
+  another kind, asks the resolver about that session once more than
+  before. Neither the read nor a question ever refuses the write: a
+  session the resolver cannot answer for is left out, and so is every
+  session when the read fails. Limits. A
+  service value bound to no caller names nobody at every verb: a host's
+  own write, and one through a door with no bound caller, is made as
+  before and marks nothing, also on a host that opted in; the mark of a
+  write that names nobody is not made by the service. The verbs that
+  create an item carry no writer, a re-created goal
+  states no creator, and the reconciliation of a parent's join carries
+  no writer. A binding that names another session of the same member
+  than the one a call was dispatched in is another's for that call's
+  write, and so is a session left out because the host could not answer
+  for it: one more turn is owed, never one excused, so a member's own
+  write can owe its own session-bound record a turn. A binding's creator
+  is resolved the other way on the same doubt: where the host cannot
+  tell whether the binding's target is the caller (a session the
+  resolver does not know, or with no resolver installed, against a key
+  of another kind; a member's key against a mob's or a label's) no
+  creator is stated and the creation owes nothing, so there a goal that
+  a member hands to another member's session begins baselined. A person
+  is never a member: a binding that a person makes for a member's key,
+  or a member for a person's principal, is another's and owes its first
+  turn.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 
@@ -540,7 +550,7 @@ them.
   - WorkGraph (`workgraph_create`, `workgraph_claim`, `workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`, `workgraph_block`, `workgraph_close`, `workgraph_add_evidence`): the receipt is `{"receipt": {...}}` with `id`; `revision`, the item's after the write and the next write's `expected_revision`; `status`; `owner` (`kind`, `id`, `display_name`), absent when nobody holds the item; `updated_at`, the time of the write; `changed`, tagged by `kind` (`created` with `title`, `priority`, `due_at`, and `finish_by` when the create gave the item a finish-by target; `claimed` with `lease_expires_at`; `released`; `updated` with `fields`, the arguments the update set, and `title`, `priority` and `due_at` when it set them, and with `finish_by` named in `fields` when it set or cleared the finish-by target and carried as the new target when it set one; `policy_escalated`; `blocked`; `closed`; `evidence_added` with `evidence_id`, `evidence_kind` and `evidence_count`); and `seq`, the sequence of the event the write appended, after which `workgraph_events` reads what happened since. `changed` says what the service did, not which tool was called: a `workgraph_claim` of a parent whose failed or cancelled child its policy propagates claims nothing and closes the parent, and its receipt says `closed`. `seq` is absent when the store could not be asked which event a committed write appended; the write is not failed for it, since a failed call would have its caller repeat a write that happened.
   - Schedule (`meerkat_schedule_create`, `meerkat_schedule_update`, `meerkat_schedule_pause`, `meerkat_schedule_resume`, `meerkat_schedule_delete`): the receipt is flat. `schedule_id`, `phase`, `revision` and `next_occurrence_ordinal` are answered under the names, and with the values, the whole schedule gives them after the write, so a reader of only those reads either answer; `changed` is added (`kind`: `created`, `updated` with the `fields` it set, `paused`, `resumed`, `deleted`). A create, and an update that sets the target, also answer `target`: the kind and ids of the target as the schedule holds it after the write (the `target` of its row in `meerkat_schedule_list`, without the action), because a host can store a target in another form than the call wrote, as when a session that a mob member holds is stored as that member's target. A host that keeps a schedule off an agent's own `meerkat_schedule_get` answers the receipt of that agent's write without `target`.
 
-  A receipt never carries a description, labels, an evidence list, a trigger, a target's action, a policy or a configuration. Every string in a WorkGraph receipt is cut to its first 120 characters, so its size has a ceiling whatever the item holds: a few hundred bytes for an ordinary write, under a kibibyte for text of one byte a character. The whole item or schedule is one `workgraph_get` or `meerkat_schedule_get` away, and `answer: "full"` answers it in the write's own answer: `{"item": ...}` or the schedule, byte for byte what the read answers right after the write. A WorkGraph write that is asked whole reads the item's targets after it committed, and it is never answered as a failure because that read failed: the call succeeds and answers the item without a target and, beside it, `targets_not_read: {"cause": "read_failed_after_write"}` (read the item with `workgraph_get`; do not repeat the write). A create and an update that sets or clears the target answer the target from their own write. On a host that opted in to the attention weighing ledger, an agent's `workgraph_update` that names a target can also end as a tool error and answer no receipt: `attention_mark_not_made` (the write was not made and may be asked again) or `commit_not_known` (whether the write was committed is not known: read the item with `workgraph_get` before asking again). Rust API of `meerkat-workgraph`: `WorkGraphService::written_item_answer` answers that object for a committed item, for a surface that answers a write with the whole item. An `answer` that is neither word is refused as invalid arguments and nothing is written. The tools' descriptions and input schemas name the argument for every caller. No request type of the domain, stored object, typed host method or generated schema file changes.
+  A receipt never carries a description, labels, an evidence list, a trigger, a target's action, a policy or a configuration. Every string in a WorkGraph receipt is cut to its first 120 characters, so its size has a ceiling whatever the item holds: a few hundred bytes for an ordinary write, under a kibibyte for text of one byte a character. The whole item or schedule is one `workgraph_get` or `meerkat_schedule_get` away, and `answer: "full"` answers it in the write's own answer: `{"item": ...}` or the schedule, byte for byte what the read answers right after the write. A WorkGraph write that is asked whole reads the item's targets after it committed, and it is never answered as a failure because that read failed: the call succeeds and answers the item without a target and, beside it, `targets_not_read: {"cause": "read_failed_after_write"}` (read the item with `workgraph_get`; do not repeat the write). A create and an update that sets or clears the target answer the target from their own write. On a host that opted in to the attention weighing ledger, an agent's call of a WorkGraph tool that changes an item (claim, release, update, policy escalation, block, close, add evidence) can also end as a tool error and answer no receipt: `attention_mark_not_made` (the write was not made and may be asked again) or `commit_not_known` (whether the write was committed is not known: read the item with `workgraph_get` before asking again). Rust API of `meerkat-workgraph`: `WorkGraphService::written_item_answer` answers that object for a committed item, for a surface that answers a write with the whole item. An `answer` that is neither word is refused as invalid arguments and nothing is written. The tools' descriptions and input schemas name the argument for every caller. No request type of the domain, stored object, typed host method or generated schema file changes.
 - **To an agent, `workgraph_list` and `workgraph_ready` answer short rows.** Until now a list answered every item whole, so a page of items with long descriptions and many references cost its whole text to find one item to take. Both tools now take the optional argument `answer`: `summary` answers one row for each item as `rows`, `full` the whole items as `items`. A call that names none gets the answer of its surface, as a write does: the rows on an agent's own tool call, the whole items on a host's direct call through the MCP server, which so answers what it always answered. A row carries the item's `id`, `title` (its first 120 characters), `status`, `priority`, `owner`, `revision`, `due_at`, `finish_by` when the item has a finish-by target, `labels` (the first eight, with `labels_total` when more exist), `evidence_count`, `created_at` and `updated_at`, and never the description, the references, the policies or the machine state. The page's own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the same in both answers. `workgraph_snapshot` is unchanged and takes no `answer`. Any other `answer` is refused.
 - `meerkat-runtime`: the runtime store itself now refuses to delete an input row it keeps. The one delete of a stored input row is a cold start's removal of unfinished ephemeral work (its idempotency key goes with it). Until now the store applied any recovery delete whose predecessor matched, so a durable or a terminal row was kept only because nothing asked for its deletion. Now both store backends (SQLite and in-memory; the host store uses the latter) read the row first: a terminal row, or a row whose durability is not ephemeral (durable, derived or not recorded), is not deleted, the write fails with the new `RuntimeStoreError::RecoveryInputDeleteRefused { runtime_id, input_id, refusal }` (`store::RecoveryInputDeleteRefusal::TerminalRow` or `NotEphemeral`) and nothing of its mutation set is written. The rule's two tests are the cold start's own (the same unfinished-phase predicate, the same stored durability), so a cold start is never refused for a row it would have deleted before: nothing changes for a session today, no code produces another delete, and unfinished ephemeral rows are deleted as before. If a store does refuse one, the start fails once with `RuntimeDriverError::RecoveryCorruption`, naming the row and the reason, and is not tried again as a backoff. A custom `RuntimeStore` applies the same rule with the new `store::refuse_recovery_delete_of_a_kept_input_row` (see Breaking).
 - `mob_check_member`: `note` is always present and opens with the sentence of the member's `standing`. Before, it was present only for a running turn or a missing preview. The descriptions of `mob_check_member` and `mob_list_members` name the words the fields carry.

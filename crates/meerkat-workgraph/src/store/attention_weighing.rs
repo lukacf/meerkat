@@ -26057,8 +26057,9 @@ pub(super) mod tests {
     /// started, leaves its mark on the started record at the revision it
     /// made, beside the caller's name: a member by its key, a person the
     /// host bound a value to as the host's operator by that principal. An
-    /// update that keeps the targets, and a target write through a value
-    /// bound to nobody, name nobody and leave the record as they found it.
+    /// update that keeps the targets names its writer too and marks the
+    /// started record in the same way. A target write through a value
+    /// bound to nobody names nobody and leaves the record as it found it.
     #[tokio::test]
     async fn attention_target_set_through_the_service_by_another_member_marks_the_pursuers_record()
     {
@@ -26125,11 +26126,10 @@ pub(super) mod tests {
                     kept.name()
                 );
 
-                // The same caller's update that KEEPS the targets goes
-                // through the released update, which names nobody on this
-                // tree: the pursuer's record is as that write found it.
-                // This line turns over when every verb of the service
-                // names its writer.
+                // The same caller's update that KEEPS the targets is the
+                // released update, which names its writer as every verb of
+                // the service does: the started record is marked at the
+                // revision that write made, beside the same name.
                 let (kept_as_they_were, targets) = callers
                     .update_with_targets(
                         rename_request(&again),
@@ -26143,10 +26143,19 @@ pub(super) mod tests {
                     targets,
                     crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows())
                 );
+                let marked_again = kept.row(&pursued).await;
                 assert_eq!(
-                    kept.row(&pursued).await,
-                    marked,
-                    "{}: {named:?}: an update that keeps the targets names nobody yet",
+                    (
+                        marked_again.weighing.record,
+                        marked_again.weighing.marked_item_revision,
+                        marked_again.marked_by.clone(),
+                    ),
+                    (
+                        Record::Started,
+                        kept_as_they_were.revision,
+                        Some(named.clone())
+                    ),
+                    "{}: {named:?}: an update that keeps the targets names its writer too",
                     kept.name()
                 );
             }
@@ -26488,6 +26497,643 @@ pub(super) mod tests {
                     kept.name()
                 );
             }
+        }
+    }
+
+    // EVERY VERB OF THE SERVICE THAT WRITES AN ITEM OR MAKES A BINDING NAMES
+    // ITS WRITER. Through a value the host bound to a caller, each verb
+    // goes through the store's form that carries who writes. A value bound
+    // to nobody names nobody and writes as it did.
+
+    /// The service's verbs that move an item.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ServiceWrite {
+        Update,
+        Block,
+        AddEvidence,
+        Claim,
+        Release,
+        BreakGlassRelease,
+        ObserveLeaseExpiry,
+        ObserveReadiness,
+        Close,
+    }
+
+    /// Every verb but the close, whose own write stops the item's bindings.
+    const SERVICE_WRITES_THAT_LEAVE_THE_BINDINGS: [ServiceWrite; 8] = [
+        ServiceWrite::Update,
+        ServiceWrite::Block,
+        ServiceWrite::AddEvidence,
+        ServiceWrite::Claim,
+        ServiceWrite::Release,
+        ServiceWrite::BreakGlassRelease,
+        ServiceWrite::ObserveLeaseExpiry,
+        ServiceWrite::ObserveReadiness,
+    ];
+
+    impl ServiceWrite {
+        /// Whether the verb releases a claim, so that its scene holds one
+        /// before the write.
+        fn releases_a_claim(self) -> bool {
+            matches!(
+                self,
+                Self::Release | Self::BreakGlassRelease | Self::ObserveLeaseExpiry
+            )
+        }
+    }
+
+    /// The claim request the rows make for `item`, with a lease that the
+    /// rows' lease observation finds expired.
+    fn claim_request(item: &WorkItem, owner: &WorkOwnerKey) -> ClaimWorkItemRequest {
+        ClaimWorkItemRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            owner: WorkOwner::new(owner.clone()),
+            lease_seconds: Some(3600),
+            lease_expires_at: None,
+        }
+    }
+
+    /// One write of `item` through `service` at `verb`: the service's own
+    /// answer. `gate` is the time the item waits for, which the readiness
+    /// observation is made at.
+    async fn write_through_the_service(
+        service: &WorkGraphService,
+        verb: ServiceWrite,
+        item: &WorkItem,
+        gate: DateTime<Utc>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        match verb {
+            ServiceWrite::Update => service.update(rename_request(item)).await,
+            ServiceWrite::Block => {
+                service
+                    .block(None, None, item.id.clone(), item.revision)
+                    .await
+            }
+            ServiceWrite::AddEvidence => {
+                service
+                    .add_evidence(crate::AddEvidenceRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        evidence: crate::WorkEvidenceRef::new("note", "a-note-of-the-rows"),
+                    })
+                    .await
+            }
+            ServiceWrite::Claim => {
+                service
+                    .claim(claim_request(
+                        item,
+                        &WorkOwnerKey::agent("a-member-that-claims").expect("owner key"),
+                    ))
+                    .await
+            }
+            ServiceWrite::Release => {
+                service
+                    .release(ReleaseWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                    })
+                    .await
+            }
+            ServiceWrite::BreakGlassRelease => {
+                service
+                    .break_glass_release(crate::BreakGlassReleaseWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        principal: "operator".to_string(),
+                    })
+                    .await
+            }
+            ServiceWrite::ObserveLeaseExpiry => {
+                service
+                    .observe_lease_expiry(crate::ObserveLeaseExpiryRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        observed_at: Utc::now() + Duration::hours(2),
+                    })
+                    .await
+            }
+            ServiceWrite::ObserveReadiness => {
+                service
+                    .observe_readiness(ObserveReadinessRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        observed_at: gate,
+                    })
+                    .await
+            }
+            ServiceWrite::Close => {
+                service
+                    .close(crate::CloseWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        status: crate::WorkStatus::Completed,
+                    })
+                    .await
+            }
+        }
+    }
+
+    /// The scene of one service write: a goal a session pursues, gated for
+    /// the readiness observation and claimed by a third member for the verbs
+    /// that release a claim. The item as the write finds it.
+    async fn scene_of_a_service_write(
+        kept: &Kept,
+        verb: ServiceWrite,
+        gate: DateTime<Utc>,
+    ) -> (WorkItem, WorkAttentionBinding) {
+        let gated = (verb == ServiceWrite::ObserveReadiness).then_some(gate);
+        let (item, pursued) = kept.goal("written through the service", gated).await;
+        if !verb.releases_a_claim() {
+            return (item, pursued);
+        }
+        // The claim is made through the store's plain form, which names
+        // nobody and marks nothing, whatever the service does.
+        let claimed = kept
+            .store()
+            .claim_item_atomically(
+                &item.realm_id,
+                &item.namespace,
+                claim_request(
+                    &item,
+                    &WorkOwnerKey::agent("a-member-that-holds-the-claim").expect("owner key"),
+                ),
+                Utc::now(),
+            )
+            .await
+            .expect("the claim")
+            .expect("the claim is admitted");
+        (claimed, pursued)
+    }
+
+    /// A WRITE THROUGH THE SERVICE BY ANOTHER MEMBER IS TOLD TO THE PURSUER'S
+    /// RECORD, AT EVERY VERB THAT MOVES AN ITEM. A member the host bound a
+    /// service value to updates, blocks, adds evidence to, claims, releases
+    /// (as itself and as a break-glass release), and observes the lease
+    /// expiry and the readiness of an item a session pursues: each write is
+    /// made, and in that same write the pursuer's baselined record is told
+    /// of it, so that a turn is owed. The same write through a value bound
+    /// to nobody names nobody: the record is as the write found it.
+    #[tokio::test]
+    async fn attention_item_write_through_the_service_by_another_member_is_told_to_the_pursuers_record()
+     {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        for kept in Kept::both().await {
+            let member = bound_member("a-member-that-writes-the-item");
+            let members = kept
+                .service()
+                .for_caller(member.clone())
+                .await
+                .expect("the member's service value");
+            let gate = Utc::now() + Duration::hours(1);
+            for verb in SERVICE_WRITES_THAT_LEAVE_THE_BINDINGS {
+                let (item, pursued) = scene_of_a_service_write(&kept, verb, gate).await;
+                assert_eq!(
+                    kept.row(&pursued).await.weighing.record,
+                    Record::Baselined,
+                    "{}: {verb:?}: before the write",
+                    kept.name()
+                );
+                let written = write_through_the_service(&members, verb, &item, gate).await;
+                assert!(
+                    written.is_ok(),
+                    "{}: {verb:?}: the write: {written:?}",
+                    kept.name()
+                );
+                let written = written.expect("the write");
+                assert!(
+                    written.revision > item.revision,
+                    "{}: {verb:?}: the write moves the item",
+                    kept.name()
+                );
+                assert_eq!(
+                    kept.row(&pursued).await.weighing.record,
+                    Record::NeverWeighed,
+                    "{}: {verb:?}: the pursuer's record is told of the write, in the write",
+                    kept.name()
+                );
+
+                // A value bound to nobody names nobody.
+                let (item, pursued) = scene_of_a_service_write(&kept, verb, gate).await;
+                let before = kept.row(&pursued).await;
+                let written = write_through_the_service(kept.service(), verb, &item, gate)
+                    .await
+                    .expect("the write of a value bound to nobody");
+                assert!(written.revision > item.revision);
+                assert_eq!(
+                    kept.row(&pursued).await,
+                    before,
+                    "{}: {verb:?}: a write through a value bound to nobody names no writer",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// A WRITE OF THE PURSUER ITSELF, MADE IN ITS OWN SESSION, MOVES ITS OWN
+    /// RECORD. A member writes under its own key and a binding names its
+    /// session. The session a call is dispatched in is the writer's own
+    /// (`WorkGraphService::for_session_caller`): through that value each
+    /// verb that moves the item moves the member's own record with the
+    /// write and owes it nothing, with no question to the host about any
+    /// other session.
+    #[tokio::test]
+    async fn attention_item_write_through_the_service_in_the_pursuers_own_session_moves_its_record()
+    {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        struct MemberOfEverySession(WorkOwnerKey);
+        #[async_trait::async_trait]
+        impl crate::service::AttentionTargetRealmResolver for MemberOfEverySession {
+            async fn member_owner_key_for_session(
+                &self,
+                _session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        fn session_id_of(binding: &WorkAttentionBinding) -> meerkat_core::SessionId {
+            let session_id = match &binding.target {
+                crate::types::WorkAttentionTarget::Session { session_id } => {
+                    Some(session_id.clone())
+                }
+                crate::types::WorkAttentionTarget::LoweredOwner { .. } => None,
+            };
+            session_id.expect("the rows' bindings name a session")
+        }
+
+        for kept in Kept::both().await {
+            let member = bound_member("a-member-that-pursues-in-a-session");
+            let hosts = kept
+                .service()
+                .clone()
+                .with_attention_realm_resolver(Arc::new(MemberOfEverySession(member.clone())));
+            let gate = Utc::now() + Duration::hours(1);
+            for verb in SERVICE_WRITES_THAT_LEAVE_THE_BINDINGS {
+                let gated = (verb == ServiceWrite::ObserveReadiness).then_some(gate);
+                let (item, pursued) = kept.goal("written by its own pursuer", gated).await;
+                let in_its_session = hosts
+                    .for_session_caller(&session_id_of(&pursued))
+                    .await
+                    .expect("the value of the member's own call");
+                assert_eq!(in_its_session.caller(), Some(&member));
+                // The claim a release hands back is the member's own write
+                // as well, so its record stands at the claimed revision.
+                let item = if verb.releases_a_claim() {
+                    write_through_the_service(&in_its_session, ServiceWrite::Claim, &item, gate)
+                        .await
+                        .expect("the member's own claim")
+                } else {
+                    item
+                };
+                let written = write_through_the_service(&in_its_session, verb, &item, gate)
+                    .await
+                    .expect("the member's own write");
+                let row = kept.row(&pursued).await;
+                assert_eq!(
+                    (row.weighing.record, row.weighing.weighed_item_revision),
+                    (Record::Baselined, written.revision),
+                    "{}: {verb:?}: the member's own record moves with its write",
+                    kept.name()
+                );
+                // The rows' claim is made under a third key, and a start is
+                // not decided for a binding whose item another key holds:
+                // the claim's own record is judged by the line above.
+                if verb != ServiceWrite::Claim {
+                    assert_eq!(
+                        decided(&kept, &pursued, &written).await,
+                        AttentionTurnStartDecision::UpToDate,
+                        "{}: {verb:?}: and owes nothing for it",
+                        kept.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// THE SESSION OF THE CALL IS THE WRITER'S OWN WITH NOBODY ASKED, AND NO
+    /// OTHER SESSION IS. Two sessions of one member pursue one item, and
+    /// the host's resolver answers that member for both. The member writes
+    /// in one of them, through the value made for that call, while the
+    /// resolver can no longer answer: the write is made, the record of the
+    /// call's session moves with it and owes nothing, so the host was not
+    /// asked; and the record of the member's other session is another's
+    /// for that write and owes a turn.
+    #[tokio::test]
+    async fn attention_item_write_through_the_service_takes_only_the_calls_session_as_the_writers_own()
+     {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Resolver {
+            member: WorkOwnerKey,
+            fails: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl crate::service::AttentionTargetRealmResolver for Resolver {
+            async fn member_owner_key_for_session(
+                &self,
+                _session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+                if self.fails.load(Ordering::SeqCst) {
+                    return Err(WorkGraphError::Store("the host cannot answer".to_string()));
+                }
+                Ok(Some(self.member.clone()))
+            }
+        }
+        fn session_id_of(binding: &WorkAttentionBinding) -> meerkat_core::SessionId {
+            let session_id = match &binding.target {
+                crate::types::WorkAttentionTarget::Session { session_id } => {
+                    Some(session_id.clone())
+                }
+                crate::types::WorkAttentionTarget::LoweredOwner { .. } => None,
+            };
+            session_id.expect("the rows' bindings name a session")
+        }
+
+        for kept in Kept::both().await {
+            let member = bound_member("a-member-with-two-sessions");
+            let resolver = Arc::new(Resolver {
+                member: member.clone(),
+                fails: AtomicBool::new(false),
+            });
+            let hosts = kept
+                .service()
+                .clone()
+                .with_attention_realm_resolver(resolver.clone());
+            let (item, in_the_call) = kept
+                .goal("pursued in two sessions of one member", None)
+                .await;
+            let in_another = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let in_its_session = hosts
+                .for_session_caller(&session_id_of(&in_the_call))
+                .await
+                .expect("the value of the member's own call");
+            assert_eq!(in_its_session.caller(), Some(&member));
+
+            // From here the host cannot answer: a write that asked it about
+            // a session would not take that session as the member's.
+            resolver.fails.store(true, Ordering::SeqCst);
+            let written =
+                write_through_the_service(&in_its_session, ServiceWrite::Update, &item, Utc::now())
+                    .await
+                    .expect("the member's own write");
+            let own = kept.row(&in_the_call).await;
+            assert_eq!(
+                (own.weighing.record, own.weighing.weighed_item_revision),
+                (Record::Baselined, written.revision),
+                "{}: the session of the call is the writer's own, with nobody asked",
+                kept.name()
+            );
+            assert_eq!(
+                kept.row(&in_another).await.weighing.record,
+                Record::NeverWeighed,
+                "{}: another session of the same member is another's for the call's write",
+                kept.name()
+            );
+        }
+    }
+
+    /// A BINDING THAT NAMES ANOTHER SESSION OF THE SAME MEMBER IS TOLD OF THE
+    /// WRITE. Two sessions of one member pursue one item, and the host's
+    /// resolver answers that member for both, before and after the call is
+    /// bound. The member writes in one of them, through the value made for
+    /// that call: what the resolver knows of the other session is not
+    /// asked for, so the record of that other session is another's for the
+    /// write and owes a turn, while the record of the call's session moves
+    /// with it. One more turn is told, never one missed.
+    #[tokio::test]
+    async fn attention_item_write_through_the_service_tells_the_members_other_session() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        struct MemberOfEverySession(WorkOwnerKey);
+        #[async_trait::async_trait]
+        impl crate::service::AttentionTargetRealmResolver for MemberOfEverySession {
+            async fn member_owner_key_for_session(
+                &self,
+                _session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        fn session_id_of(binding: &WorkAttentionBinding) -> meerkat_core::SessionId {
+            let session_id = match &binding.target {
+                crate::types::WorkAttentionTarget::Session { session_id } => {
+                    Some(session_id.clone())
+                }
+                crate::types::WorkAttentionTarget::LoweredOwner { .. } => None,
+            };
+            session_id.expect("the rows' bindings name a session")
+        }
+
+        for kept in Kept::both().await {
+            let member = bound_member("a-member-with-another-session");
+            let hosts = kept
+                .service()
+                .clone()
+                .with_attention_realm_resolver(Arc::new(MemberOfEverySession(member.clone())));
+            let (item, in_the_call) = kept
+                .goal("pursued in the call's session and in another", None)
+                .await;
+            let in_another = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let in_its_session = hosts
+                .for_session_caller(&session_id_of(&in_the_call))
+                .await
+                .expect("the value of the member's own call");
+            let written =
+                write_through_the_service(&in_its_session, ServiceWrite::Update, &item, Utc::now())
+                    .await
+                    .expect("the member's own write");
+            assert_eq!(
+                kept.row(&in_another).await.weighing.record,
+                Record::NeverWeighed,
+                "{}: the member's other session is told of the call's write",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &in_another, &written).await,
+                AttentionTurnStartDecision::Started { starts: 1 },
+                "{}: so one turn is owed for it",
+                kept.name()
+            );
+            let own = kept.row(&in_the_call).await;
+            assert_eq!(
+                (own.weighing.record, own.weighing.weighed_item_revision),
+                (Record::Baselined, written.revision),
+                "{}: the record of the call's session moves with the write",
+                kept.name()
+            );
+        }
+    }
+
+    /// A BINDING MADE THROUGH THE SERVICE STATES WHO MADE IT. A member the
+    /// host bound a service value to creates a goal for another member,
+    /// binds another member to an existing item and reassigns a binding to
+    /// another member: each new binding that pursues owes its first turn at
+    /// once. A goal the member makes for itself is baselined. A value bound
+    /// to nobody states no creator, and the binding begins as before.
+    #[tokio::test]
+    async fn attention_binding_made_through_the_service_states_who_made_it() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        for kept in Kept::both().await {
+            let creator = bound_member("a-member-that-makes-the-bindings");
+            let creators = kept
+                .service()
+                .for_caller(creator.clone())
+                .await
+                .expect("the member's service value");
+            let owner = |name: &str| GoalAttentionTarget::Owner {
+                owner_key: bound_member(name),
+            };
+            let record_of = |binding: WorkAttentionBinding| {
+                let kept = &kept;
+                async move {
+                    row_if_any(kept, &binding)
+                        .await
+                        .map(|row| row.weighing.record)
+                }
+            };
+
+            // A goal with no target, for another member and for itself.
+            let handed = creators
+                .create_goal(goal_request(
+                    "a goal handed to another member",
+                    WorkAttentionMode::Pursue,
+                    owner("a-member-a-goal-is-handed-to"),
+                ))
+                .await
+                .expect("the goal");
+            assert_eq!(
+                record_of(handed.attention).await,
+                Some(Record::NeverWeighed),
+                "{}: a goal made for another owes its first turn",
+                kept.name()
+            );
+            let own = creators
+                .create_goal(goal_request(
+                    "a goal of the member's own",
+                    WorkAttentionMode::Pursue,
+                    GoalAttentionTarget::Owner {
+                        owner_key: creator.clone(),
+                    },
+                ))
+                .await
+                .expect("the goal");
+            assert_eq!(
+                record_of(own.attention).await,
+                Some(Record::Baselined),
+                "{}: a goal made for itself is baselined",
+                kept.name()
+            );
+
+            // A binding of an existing item, for another member.
+            let (item, _) = kept.goal("an item another member is bound to", None).await;
+            let bound = creators
+                .bind_goal_attention(GoalBindExistingRequest {
+                    item_id: item.id.clone(),
+                    expected_item_revision: item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    target: owner("a-member-that-is-bound-by-another"),
+                    mode: WorkAttentionMode::Pursue,
+                    delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                    projection_policy: AttentionProjectionPolicy::default(),
+                })
+                .await
+                .expect("the binding")
+                .attention;
+            assert_eq!(
+                record_of(bound.clone()).await,
+                Some(Record::NeverWeighed),
+                "{}: a binding made by another owes its first turn",
+                kept.name()
+            );
+
+            // The break-glass reassignment of that binding to a third member.
+            let reassigned = creators
+                .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
+                    binding_id: bound.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: bound.machine_state.revision,
+                    target: owner("a-member-a-binding-is-reassigned-to"),
+                    principal: "operator".to_string(),
+                    reason: "the row replaces the binding".to_string(),
+                })
+                .await
+                .expect("the reassignment")
+                .attention;
+            assert_eq!(
+                record_of(reassigned).await,
+                Some(Record::NeverWeighed),
+                "{}: a replacement made by another owes its first turn",
+                kept.name()
+            );
+
+            // A value bound to nobody states no creator.
+            let unstated = kept
+                .service()
+                .create_goal(goal_request(
+                    "a goal made by nobody named",
+                    WorkAttentionMode::Pursue,
+                    owner("a-member-a-host-hands-a-goal-to"),
+                ))
+                .await
+                .expect("the goal");
+            assert_eq!(
+                record_of(unstated.attention).await,
+                Some(Record::Baselined),
+                "{}: a goal of a value bound to nobody begins as before",
+                kept.name()
+            );
+        }
+    }
+
+    /// A HOST THAT DID NOT OPT IN IS ANSWERED AS BEFORE AT EVERY VERB WHEN
+    /// THE COMMIT CALL FAILS. Through a store object that holds no
+    /// continuity witness, a member the host bound a service value to makes
+    /// each write that moves an item while the engine refuses the commit
+    /// call: the answer is the store's error, as each verb answered it
+    /// before it named its writer, and the item reads as it stood.
+    #[tokio::test]
+    async fn attention_item_writes_of_a_host_that_did_not_opt_in_answer_a_failed_commit_call_as_before()
+     {
+        let gate = Utc::now() + Duration::hours(1);
+        let mut verbs = SERVICE_WRITES_THAT_LEAVE_THE_BINDINGS.to_vec();
+        verbs.push(ServiceWrite::Close);
+        for verb in verbs {
+            let kept = Kept::Durable(Durable::new(true));
+            let (item, _) = scene_of_a_service_write(&kept, verb, gate).await;
+            let Kept::Durable(scene) = &kept else {
+                continue;
+            };
+            let not_opted_in = Arc::new(scene.handle_with_no_witness());
+            assert!(!not_opted_in.holds_attention_continuity_witness());
+            let members =
+                WorkGraphService::with_scope(not_opted_in, "realm", WorkNamespace::default())
+                    .for_caller(bound_member("a-member-of-a-host-that-did-not-opt-in"))
+                    .await
+                    .expect("the member's service value");
+            refuse_commit_calls_that_move_an_item(scene);
+            let answer = write_through_the_service(&members, verb, &item, gate).await;
+            assert!(
+                matches!(answer, Err(WorkGraphError::Store(_))),
+                "{verb:?}: {answer:?}"
+            );
+            assert_eq!(scene.item_read_again(&item).await, item, "{verb:?}");
         }
     }
 

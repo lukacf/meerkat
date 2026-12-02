@@ -884,6 +884,25 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     // The arm of `ResumeDeclaredNoAction`: a resumed run that had declared
     // goes to its boundary without a model request.
     "ResumeDeclaredNoActionToBoundary",
+    // The replay a live channel's close detaches: its begin and the two
+    // arms of its end. Both inputs are declared after the appended-input
+    // section, so rendering refuses an arm of theirs that is not listed
+    // here.
+    "BeginLiveCloseReplayIdle",
+    "BeginLiveCloseReplayAttached",
+    "BeginLiveCloseReplayRunning",
+    "BeginLiveCloseReplayRetired",
+    "BeginLiveCloseReplayStopped",
+    "EndLiveCloseReplayChannelGoneIdle",
+    "EndLiveCloseReplayChannelGoneAttached",
+    "EndLiveCloseReplayChannelGoneRunning",
+    "EndLiveCloseReplayChannelGoneRetired",
+    "EndLiveCloseReplayChannelGoneStopped",
+    "EndLiveCloseReplayChannelStillBoundIdle",
+    "EndLiveCloseReplayChannelStillBoundAttached",
+    "EndLiveCloseReplayChannelStillBoundRunning",
+    "EndLiveCloseReplayChannelStillBoundRetired",
+    "EndLiveCloseReplayChannelStillBoundStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -1557,6 +1576,9 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // variant 0.9.16 published.
             "AuthorizeExternalPeerReciprocalTrustRemovalRunning",
             "AuthorizeExternalPeerReciprocalTrustRemovalStopped",
+            // The verdict on a peer wake ask, after every variant
+            // 0.9.19 published.
+            "ResolvePeerWakeAdmissionRunning",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

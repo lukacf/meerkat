@@ -28311,6 +28311,13 @@ RecoverIdentityLifeResetsDestroyed(resets) ==
     /\ UnchangedFrame_9d7571f8a961246c
 
 
+ResolvePeerWakeAdmissionRunning(agent_identity, signer_peer_id) ==
+    /\ phase = "Running"
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c428e187b00bc7e6
+
+
 Next ==
     \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E status \in FlowRunStatusValues : ClassifyFlowRunTerminalityTerminalRunning(run_id, status)
     \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E status \in FlowRunStatusValues : ClassifyFlowRunTerminalityNonTerminalRunning(run_id, status)
@@ -30354,6 +30361,7 @@ Next ==
     \/ (phase = "Stopped") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsStopped(resets)
     \/ (phase = "Completed") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsCompleted(resets)
     \/ (phase = "Destroyed") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsDestroyed(resets)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E signer_peer_id \in PeerIdValues : ResolvePeerWakeAdmissionRunning(agent_identity, signer_peer_id)
     \/ TerminalStutter
 
 stopped_mob_holds_member_run_starts == (IF (phase # "Stopped") THEN TRUE ELSE (member_run_starts_held = TRUE))

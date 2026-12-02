@@ -82,6 +82,36 @@ the design, not a gap. The wider `MessageIntent` table in the guide
 classification of incoming traffic and is never valid `send_request` input.
 Ordinary collaboration should use `send_message` or `reply_to_peer`.
 
+### Briefs: the latest word on a topic
+
+`send_message` takes an optional `brief`: `{"topic": "<text>"}`. It marks the
+message as the sender's latest word on that topic for this peer. The topic is
+the sender's own text, at most 128 bytes, with no control character and no
+white space at either end; a topic that does not read refuses the call as an
+invalid argument and nothing is sent.
+
+| Fact | Contract |
+| --- | --- |
+| What a brief replaces | The same sender's earlier brief on the same topic at the same receiver, while that one is unread: still waiting, taken by no run and not joined to a running turn |
+| What is never replaced | A brief a run has taken or one written into a running turn; another sender's brief on the same topic; the same sender's brief on another topic; a message without `brief`; a request |
+| How the replaced one ends | With the existing outcome "superseded by" the later brief. It stays in the session's inputs as ended and is never dropped without a record |
+| Who decides | The receiving session. It keys a brief by the sender its transport established (a verified signature, or a sender in the same process) and the topic. Nothing in a message's content sets a key, and a sender that is not authenticated has no mark, so its messages all arrive |
+| A brief with attachments | One message can carry both marks, `brief` and `attachments`. The key is the sender and the topic alone: what a brief attaches changes no key. The attachment lines a receiving host derives are held with their own message, so when a later brief takes an earlier one's place only the later one's lines wait to be shown, and the replaced message's row keeps its marks as an ended row (`InputState::message_marks()`) |
+| What the sender learns | The answer of a send that carries a mark has `marks_delivery` beside `receipt`. Under `taken` it names the marks the receiver said it took, in the fixed order `brief`, `attachments`: `{"taken": ["brief"]}` for a brief it took. A mark that was sent and is not listed was not taken. `{}`: the receiver named nothing and the sender cannot tell (a receiver that does not know delivery marks, or one that does not authenticate its peers, delivers every brief as an ordinary message and replaces nothing) |
+| What the sender is not told | Nothing is sent to the sender about the replaced brief: it sent the replacement itself. A send without `brief` answers the released shape |
+| A replaced brief is not given back | When the brief that replaced it later ends before a run took it (cancelled, or its session ended), the replaced one stays ended. The later brief's sender is told that end as for any message and can send again |
+| A brief a run holds | Is not replaced by a later one, then or afterwards. If it returns to the queue (its run failed and it is taken again) it is delivered before the later one: old, then new |
+
+A reader of a session's inputs can ask what an input answers and what it
+replaced, by typed ids and without reading content:
+`SessionServiceRuntimeExt::session_input_cause(session, input)` (Rust) answers
+the delivery a message says it answers (`in_reply_to`), the inputs that ended
+superseded by it, and the input that took its own place.
+`SessionInputsRead::cause_of` gives the same answer over the rows of one
+read: what the input replaced is named only among the rows of that read, and
+what took its place is the input's own recorded outcome, which its row
+already carries. No tool and no RPC method exposes it yet.
+
 ## Peer Identity And Naming
 
 | Fact | Contract |

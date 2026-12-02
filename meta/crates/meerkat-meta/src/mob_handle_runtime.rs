@@ -6660,6 +6660,12 @@ macro_rules! delegate_mob_session_service {
             async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
                 self.inner.await_removed_actor_exit(session_id).await;
             }
+            // The trait default answers "cannot say". Forwarded, so the read
+            // of the removed actors that have not finished is the inner
+            // service's, which retains them.
+            fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+                self.inner.removed_actor_exits_read()
+            }
             async fn await_event_projection_drain(
                 &self,
                 session_id: &meerkat_core::types::SessionId,
@@ -8023,6 +8029,11 @@ impl MobSessionService for AfterCreateMobSessionService {
     // `delegate_mob_session_service!`).
     async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
         self.inner.await_removed_actor_exit(session_id).await;
+    }
+    // Default answers "cannot say" (see the same seam in
+    // `delegate_mob_session_service!`).
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        self.inner.removed_actor_exits_read()
     }
     async fn await_event_projection_drain(
         &self,
@@ -12289,6 +12300,11 @@ struct MobRuntimeProcessPart {
     member_model_config: Option<Arc<meerkat::Config>>,
     agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
+    /// The gateway's record of its members' links to members of other
+    /// gateways: one slot for every mob of the process, filled once where
+    /// the runtime is composed (see
+    /// [`crate::unified_runtime::cross_mob::CrossGatewayLinkRecords`]).
+    cross_gateway_links: crate::unified_runtime::cross_mob::CrossGatewayLinkRecords,
     binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
     /// Slot shared with the agent mob-tool dispatchers. A console-bearing
     /// runtime fills it so agent-tool spawns project into the console.
@@ -13925,6 +13941,7 @@ impl MobRuntime {
                 member_model_config,
                 agent_mob_mcp_state,
                 implicit_delegate_retirement_overrides,
+                cross_gateway_links: Default::default(),
                 binary_blob_store,
                 console_spawn_sink_slot,
                 composition_release: Some(spec.composition_release),
@@ -14023,6 +14040,7 @@ impl MobRuntime {
                 member_model_config: None,
                 agent_mob_mcp_state: None,
                 implicit_delegate_retirement_overrides: None,
+                cross_gateway_links: Default::default(),
                 binary_blob_store: None,
                 console_spawn_sink_slot: None,
                 composition_release: None,
@@ -14295,9 +14313,15 @@ impl MobRuntime {
         deadline: std::time::Instant,
     ) -> crate::child_mob_storage::ChildMobStandDownOutcome {
         let outcome = self.stand_down_child_mob_root(deadline).await;
-        // A clean stand-down with its delivery owner retired leaves nothing of
-        // this runtime using the state directory. Retiring again only reads
-        // the owner the stand-down already stopped.
+        // A clean stand-down with its delivery owner retired has ended this
+        // runtime's own use of the state directory. The mob-tool state's
+        // stand-down waits, inside the deadline, for the blocking work of
+        // the mob crate's stores that a task it aborted was awaiting, and
+        // for the file work it runs under its persistent root. Not counted
+        // there: blocking work behind the session service, the runtime
+        // machine and the continuation owner that such a task had called
+        // into. Retiring again only reads the owner the stand-down already
+        // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();
         }
@@ -14899,6 +14923,15 @@ impl MobRuntime {
         &self,
     ) -> Option<ImplicitDelegateRetirementOverrides> {
         self.process.implicit_delegate_retirement_overrides.clone()
+    }
+
+    /// The gateway's record of cross-gateway links: the process's one slot,
+    /// shared by every clone of this runtime and by the runtime of every
+    /// mob the process hosts.
+    pub(crate) fn cross_gateway_links(
+        &self,
+    ) -> &crate::unified_runtime::cross_mob::CrossGatewayLinkRecords {
+        &self.process.cross_gateway_links
     }
 
     pub async fn set_baseline_member_specs(&self, specs: Vec<SpawnMemberSpec>) {
@@ -23069,6 +23102,11 @@ comms = true
             self.record("await_removed_actor_exit");
         }
 
+        fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+            self.record("removed_actor_exits_read");
+            Some(meerkat_mob::RemovedActorExitsRead::default())
+        }
+
         async fn load_persisted_session_metadata(
             &self,
             session_id: &meerkat_core::SessionId,
@@ -25087,9 +25125,10 @@ comms = true
     }
 
     /// Both decorators, alone and stacked, forward the removed-actor exit
-    /// wait and the durable MCP attachment intent change to the inner
-    /// service instead of answering their trait defaults (an immediate
-    /// return and a typed `Unsupported`).
+    /// wait, the read of the removed actors that have not finished and the
+    /// durable MCP attachment intent change to the inner service instead of
+    /// answering their trait defaults (an immediate return, "cannot say"
+    /// and a typed `Unsupported`).
     #[tokio::test]
     async fn mob_session_wrappers_forward_removed_actor_exit_and_mcp_attachment_intent() {
         let session_id = meerkat_core::types::SessionId::new();
@@ -25097,6 +25136,11 @@ comms = true
         for (shape, wrapper) in decorated_shapes(&probe) {
             probe.calls.lock().expect("probe calls").clear();
             wrapper.await_removed_actor_exit(&session_id).await;
+            assert_eq!(
+                wrapper.removed_actor_exits_read(),
+                Some(meerkat_mob::RemovedActorExitsRead::default()),
+                "{shape}: the inner service's read, not the default"
+            );
             let recorded = wrapper
                 .update_session_mcp_attachment_intent(
                     &session_id,
@@ -25119,6 +25163,7 @@ comms = true
                 probe.calls(),
                 vec![
                     "await_removed_actor_exit",
+                    "removed_actor_exits_read",
                     "update_session_mcp_attachment_intent"
                 ],
                 "{shape}: each reaches the inner service exactly once"

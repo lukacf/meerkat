@@ -2000,6 +2000,27 @@ impl MobSupervisorBridge {
         }
     }
 
+    /// The descriptor another process dials to reach this mob's supervisor
+    /// runtime: the supervisor's identity at its routable address (the
+    /// process acceptor's advertised address when the mob uses one, else the
+    /// runtime's own listener). `None` when the supervisor has no socket
+    /// address. The mob gives it out as its wake contact.
+    pub(crate) async fn routable_descriptor(&self) -> Option<TrustedPeerDescriptor> {
+        let _authority_guard = self.authority_gate.read().await;
+        let runtime = self.runtime_with_gate_held().await;
+        let address = PeerAddress::parse(&self.supervisor_routable_address(&runtime).ok()?).ok()?;
+        if address.transport() != PeerTransport::Tcp {
+            return None;
+        }
+        let core: &dyn CoreCommsRuntime = runtime.as_ref();
+        let mut descriptor =
+            super::provisioner::trusted_peer_spec_from_runtime(&self.participant_name, core)
+                .ok()
+                .flatten()?;
+        descriptor.address = address;
+        Some(descriptor)
+    }
+
     fn supervisor_routable_address(
         &self,
         runtime: &meerkat_comms::CommsRuntime,

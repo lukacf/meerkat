@@ -15516,6 +15516,33 @@ impl MeerkatMachine {
         .await
     }
 
+    /// The one place this crate builds the live open admission and applies
+    /// it: through the session apply, the seam that counts an admitted open
+    /// for the quiescence read. The shipped admission calls it under the
+    /// session's mutation gate; the test-support door calls it bare.
+    #[cfg(any(feature = "live", test, feature = "test-support"))]
+    async fn apply_live_open_admission(
+        &self,
+        session_id: &SessionId,
+        channel_id: String,
+        llm_identity: crate::meerkat_machine::dsl::SessionLlmIdentity,
+        member_turn_reasoning: Option<crate::meerkat_machine::dsl::LiveMemberTurnReasoning>,
+    ) -> Result<DslTransitionEffects, String> {
+        let (_, effects) = self
+            .apply_session_dsl_input(
+                session_id,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveOpenAdmission {
+                    session_id: session_id.to_string(),
+                    channel_id,
+                    llm_identity,
+                    member_turn_reasoning,
+                },
+                "ResolveLiveOpenAdmission",
+            )
+            .await?;
+        Ok(effects)
+    }
+
     /// [`Self::resolve_live_open_admission`] sealing the reasoning-effort
     /// preference for the member turns this channel's delegations start
     /// (#1823). The machine keeps it on the admitted channel, keyed by its
@@ -15542,18 +15569,12 @@ impl MeerkatMachine {
             .lock_current_durability_ready_session_mutation_gate(session_id)
             .await?;
         let channel_id_string = channel_id.to_string();
-        let (_, effects) = self
-            .apply_session_dsl_input(
+        let effects = self
+            .apply_live_open_admission(
                 session_id,
-                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveOpenAdmission {
-                    session_id: session_id.to_string(),
-                    channel_id: channel_id_string.clone(),
-                    llm_identity: crate::meerkat_machine::dsl::SessionLlmIdentity::from_domain(
-                        llm_identity,
-                    ),
-                    member_turn_reasoning,
-                },
-                "ResolveLiveOpenAdmission",
+                channel_id_string.clone(),
+                crate::meerkat_machine::dsl::SessionLlmIdentity::from_domain(llm_identity),
+                member_turn_reasoning,
             )
             .await
             .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
@@ -15746,6 +15767,333 @@ impl MeerkatMachine {
         self.persist_live_bridge_recovery_state(session_id, "ResolveLiveCloseSettlement")
             .await?;
         Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    /// Record, before `channel_id`'s close is recorded, that the close's
+    /// host realization may replay deferred rows on this session after it,
+    /// and take the custody that reports the replay's end. Only a close of
+    /// a live channel calls this.
+    ///
+    /// The custody is counted for the session in this process first, before
+    /// the machine is asked, and stays counted until its end was reported:
+    /// from here on the quiescence read cannot answer quiet for the session
+    /// on this close's account, whatever the machine answers below.
+    ///
+    /// The machine then admits the begin only while the channel is still
+    /// bound to the session, so no instant shows the channel closed with a
+    /// replay to come and no record of it. A begin the machine refused (the
+    /// channel is not bound, a replay of it is already running, the session
+    /// is gone or its durability degraded) leaves the custody counted and
+    /// not recorded ([`LiveCloseReplayCustody::is_recorded`]): the session
+    /// reads a replay as running until that custody ends, and no outcome is
+    /// kept for it.
+    ///
+    /// Every close that can detach a replay takes one and ends it: at once
+    /// when the close detached nothing, at the replay's end otherwise.
+    ///
+    /// Provisional and hidden: a seam between the runtime and the close's
+    /// host realization, not a stable contract.
+    #[doc(hidden)]
+    pub async fn begin_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        let outstanding = self.enter_live_close_replay_custody(session_id).await;
+        // The custody reports its end from its drop too, on the process's
+        // cleanup runtime. Without one a dropped custody stays counted.
+        let cleanup = match MachineCleanupTaskSpawner::acquire() {
+            Ok(cleanup) => Some(cleanup),
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "no cleanup runtime for a live close's replay custody: if its holder drops it, the session keeps reading a replay as running"
+                );
+                None
+            }
+        };
+        let begun = async {
+            let _mutation_guard = self
+                .lock_current_durability_ready_session_mutation_gate(session_id)
+                .await?;
+            self.apply_session_dsl_input(
+                session_id,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::BeginLiveCloseReplay {
+                    session_id: session_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                },
+                "BeginLiveCloseReplay",
+            )
+            .await
+            .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+        }
+        .await;
+        let recorded = match begun {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "the session machine did not record a live close's replay; its custody stays counted until it ends"
+                );
+                false
+            }
+        };
+        LiveCloseReplayCustody::begun(self, session_id, channel_id, outstanding, recorded, cleanup)
+    }
+
+    /// Enter one close replay custody of `session_id` into this process's
+    /// outstanding set. When the session has an entry the change is made
+    /// inside a hold of its authority's lock, with a bump of its quiescence
+    /// counter: a quiescence read samples the set and the counter under that
+    /// lock, so it never sees one without the other.
+    #[cfg(feature = "live")]
+    async fn enter_live_close_replay_custody(&self, session_id: &SessionId) -> u64 {
+        let sessions = self.sessions.read().await;
+        match sessions.get(session_id) {
+            Some(entry) => {
+                let _authority = entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let custody = self.live_close_replay_custodies.enter(session_id);
+                entry.quiescence.bump();
+                custody
+            }
+            None => self.live_close_replay_custodies.enter(session_id),
+        }
+    }
+
+    /// Take one close replay custody of `session_id` out of this process's
+    /// outstanding set, as [`Self::enter_live_close_replay_custody`] put it
+    /// in. The entry the session has now is the one whose counter moves,
+    /// whichever entry the custody began under.
+    #[cfg(feature = "live")]
+    async fn leave_live_close_replay_custody(&self, session_id: &SessionId, custody: u64) {
+        let sessions = self.sessions.read().await;
+        match sessions.get(session_id) {
+            Some(entry) => {
+                let _authority = entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.live_close_replay_custodies.leave(session_id, custody);
+                entry.quiescence.bump();
+            }
+            None => self.live_close_replay_custodies.leave(session_id, custody),
+        }
+    }
+
+    /// A custody that was never begun, for a row that drives a close's
+    /// deferred settlement on a fixture that closed its channel without the
+    /// shipped close (test support). It is counted nowhere and reports
+    /// nothing; no input is applied and no gate is taken to make it.
+    #[cfg(all(feature = "live", any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    pub fn __unrecorded_live_close_replay_custody_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        LiveCloseReplayCustody::never_begun(self, session_id, channel_id)
+    }
+
+    #[cfg(feature = "live")]
+    /// The one end of a close replay's custody, called only by
+    /// [`LiveCloseReplayCustody`] (its report and its drop).
+    ///
+    /// When the machine recorded the begin, the end is reported to it first:
+    /// this is the one place that builds `EndLiveCloseReplay`. The channel
+    /// leaves the machine's set of running replays, and its outcome is kept
+    /// with the channel when the channel is gone. The machine refuses an end
+    /// for a channel whose replay is not running (a second report, or the
+    /// report of an earlier entry's replay to a new entry of the session).
+    /// Then the custody leaves this process's outstanding set, whatever the
+    /// machine answered: the replay has ended.
+    ///
+    /// An end that is refused is not retried, because no later report could
+    /// be accepted by the same authority. The session's mutation gate
+    /// refuses only an entry whose durability degraded, and such an entry
+    /// has no way back to ready: it keeps its authority, with the channel
+    /// still in the running set, until its registration is replaced by an
+    /// entry whose recovered authority holds no replay. Until then the read
+    /// answers it as degraded. The session apply refuses only an entry that
+    /// is draining for its unregister, and the machine only one that is
+    /// destroyed or holds no such replay.
+    pub(super) async fn end_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+        custody: u64,
+        recorded: bool,
+        outcome: crate::meerkat_machine::dsl::LiveCloseReplayOutcome,
+    ) {
+        if recorded {
+            let ended = async {
+                let _mutation_guard = self
+                    .lock_current_durability_ready_session_mutation_gate(session_id)
+                    .await?;
+                self.apply_session_dsl_input(
+                    session_id,
+                    crate::meerkat_machine::dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                        session_id: session_id.to_string(),
+                        channel_id: channel_id.to_string(),
+                        outcome,
+                    },
+                    "EndLiveCloseReplay",
+                )
+                .await
+                .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+            }
+            .await;
+            if let Err(error) = ended {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    ?outcome,
+                    %error,
+                    "the end of a live close's replay could not be recorded in the session machine"
+                );
+            }
+        }
+        self.leave_live_close_replay_custody(session_id, custody)
+            .await;
+    }
+
+    #[cfg(feature = "live")]
+    /// What the session shows of the replay a live channel's close detaches,
+    /// or `None` when the session has no runtime entry. The value
+    /// [`Self::session_quiescence`] answers as `live_close_replay`, for a
+    /// caller that may wait for the session map and holds no comms runtime
+    /// to pass. It changes nothing.
+    #[doc(hidden)]
+    pub async fn session_live_close_replay(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::session_quiescence::SessionLiveCloseReplay> {
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(session_id)?;
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(crate::session_quiescence::SessionLiveCloseReplay::sample(
+            authority.state(),
+            &session_id.to_string(),
+            self.live_close_replay_custodies.any(session_id),
+        ))
+    }
+
+    /// Admit a live open of `channel_id` on `session_id` through the session
+    /// apply, as the shipped admission is applied, and answer whether the
+    /// machine admitted it (test support; needs no `live` feature). With the
+    /// three doors below it lets a row of another crate drive the machine
+    /// facts the quiescence read's `live_close_replay` is decided from. They
+    /// apply the machine's own inputs and write no state beside them; no
+    /// custody is taken, so the read follows the machine alone.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __admit_live_open_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<bool, String> {
+        let effects = self
+            .apply_live_open_admission(
+                session_id,
+                channel_id.to_string(),
+                crate::meerkat_machine::dsl::SessionLlmIdentity {
+                    model: "live-close-replay-row".to_string(),
+                    provider: crate::meerkat_machine::dsl::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params_repr: None,
+                    auth_binding: None,
+                },
+                None,
+            )
+            .await?;
+        Ok(effects.as_slice().iter().any(|effect| {
+            matches!(
+                effect,
+                crate::meerkat_machine::dsl::MeerkatMachineEffect::LiveOpenAdmissionResolved {
+                    admitted: true,
+                    ..
+                }
+            )
+        }))
+    }
+
+    /// Begin the replay of `channel_id`'s close in the session machine
+    /// (`BeginLiveCloseReplay`), as the shipped close does before it records
+    /// the close (test support; see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __begin_live_close_replay_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::BeginLiveCloseReplay {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+            },
+            "BeginLiveCloseReplay",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Record the close of `channel_id` in the session machine
+    /// (`RecordLiveCloseClosed`), as the close result does (test support;
+    /// see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __record_live_close_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveCloseClosed {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+                close_observation_sequence: 1,
+            },
+            "RecordLiveCloseClosed",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// End the replay of `channel_id`'s close in the session machine with
+    /// `outcome` (`EndLiveCloseReplay`), as the replay's custody does (test
+    /// support; see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __end_live_close_replay_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+        outcome: crate::meerkat_machine::dsl::LiveCloseReplayOutcome,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+                outcome,
+            },
+            "EndLiveCloseReplay",
+        )
+        .await
+        .map(|_| ())
     }
 
     #[cfg(feature = "live")]
@@ -16266,6 +16614,7 @@ impl MeerkatMachine {
         let rejection = crate::meerkat_machine::dsl::LiveCommandRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveCommandRejected {
                 channel_id: channel_id.clone(),
                 command,
@@ -16388,6 +16737,7 @@ impl MeerkatMachine {
             crate::meerkat_machine::dsl::LiveChannelRequestRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveChannelRequestRejected {
                 channel_id: channel_id.clone(),
                 request,
@@ -16875,6 +17225,7 @@ impl MeerkatMachine {
         let token = token.to_string();
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveWebsocketTokenAdmission {
                 session_id: String::new(),
                 channel_id: channel_id.clone(),
@@ -17226,7 +17577,7 @@ impl MeerkatMachine {
                     .await
                     .map_err(degraded_gate_wait_refusal)?,
             };
-            let captured_dsl_authority = {
+            let (captured_dsl_authority, captured_quiescence) = {
                 let sessions = self.sessions.read().await;
                 let Some(entry) = sessions.get(session_id) else {
                     return Err(if member_lease.is_some() {
@@ -17250,7 +17601,7 @@ impl MeerkatMachine {
                         reason: required.to_string(),
                     }
                 })?;
-                Arc::clone(&entry.dsl_authority)
+                (Arc::clone(&entry.dsl_authority), entry.quiescence.clone())
             };
             let state = self
                 .existing_session_runtime_state(session_id)
@@ -17296,6 +17647,7 @@ impl MeerkatMachine {
                 // ambient CancelAfterBoundary input in Retired.
                 Self::stage_dsl_transition_on_authority(
                     &captured_dsl_authority,
+                    &captured_quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::CancelAfterBoundaryForRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(requested_run_id),
                         reason: "boundary cancel".to_string(),

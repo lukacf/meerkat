@@ -12,6 +12,7 @@ use rusqlite::{
 };
 
 use crate::WorkGraphError;
+use crate::attention_weighing_view::{AttentionIncompleteEndsView, AttentionWeighingReading};
 use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
@@ -112,6 +113,7 @@ pub struct WorkGraphNamespaceRead {
 /// configured one. The default is a host that stated nothing: opted out, no
 /// place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionLedgerHostStart {
     /// `true` when the host opted in to starting attention turns. The store
     /// hands the fact on; whether anything starts is the machine's to say.
@@ -124,10 +126,28 @@ pub struct AttentionLedgerHostStart {
 /// witness's own directory (outside the data a restore puts back) and the
 /// label the host gives this store there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionWitnessPlace {
     pub state_root: std::path::PathBuf,
     pub directory: std::path::PathBuf,
     pub store_label: String,
+}
+
+impl AttentionWitnessPlace {
+    /// The place, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        state_root: std::path::PathBuf,
+        directory: std::path::PathBuf,
+        store_label: String,
+    ) -> Self {
+        Self {
+            state_root,
+            directory,
+            store_label,
+        }
+    }
 }
 
 /// Who made a new attention binding, as the authenticated operation that
@@ -138,6 +158,7 @@ pub struct AttentionWitnessPlace {
 /// that pursues its item and was made by another than its target owes its
 /// first turn at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionBindingCreator {
     /// The creating act did not say. Nothing is owed by the creation. A
     /// replacement made so, in place of a binding that was owed a turn
@@ -155,6 +176,7 @@ pub enum AttentionBindingCreator {
 /// its ledger, not a failure of its start. Nothing starts until a declared
 /// restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionTurnsClosed {
     /// The ledger exists and no continuity witness is enrolled for it.
     LedgerExistsClosed,
@@ -170,6 +192,7 @@ pub enum AttentionTurnsClosed {
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionLedgerHostStartOutcome {
     /// The store keeps no attention weighing ledger of its own and took
     /// nothing: the host's opt-in was not read and no witness is held. A
@@ -806,6 +829,40 @@ pub trait WorkGraphStore: Send + Sync {
         _filter: AttentionPruneRequest,
     ) -> Result<u64, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// One reading of a binding's attention weighing, for a reader: the
+    /// machine's answer to the host's switch (`turn_starts_enabled`, the
+    /// host's statement as the raw value the machine takes), and what the
+    /// ledger holds for the binding: its record, its counts, and whether
+    /// the ledger's evidence carries it. It writes nothing and creates no
+    /// ledger. A store without a ledger, a ledger this binary cannot read,
+    /// a binding without a row and a row that cannot be read are answers,
+    /// not errors. A store that does not offer the read answers
+    /// `unanswered`, which says nothing about a ledger or the switch.
+    async fn read_attention_weighing(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _binding_id: &WorkAttentionBindingId,
+        _turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        Ok(AttentionWeighingReading::unanswered())
+    }
+
+    /// The records of one realm and namespace whose weighing record still
+    /// carries the marker of an incomplete end nobody acknowledged, read
+    /// in one snapshot. It writes nothing and creates no ledger. A store
+    /// without a ledger and a ledger this binary cannot read are answers,
+    /// not errors, and a row that cannot be read is named. A store that
+    /// does not offer the read answers `unanswered`, which says nothing
+    /// about any record.
+    async fn read_attention_incomplete_ends(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        Ok(AttentionIncompleteEndsView::Unanswered)
     }
 
     async fn insert_edge(
@@ -3632,6 +3689,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok((before - guard.attention.len()) as u64)
     }
 
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading(realm_id, namespace, binding_id, turn_starts_enabled)
+            .await
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace).await
+    }
+
     async fn insert_edge(
         &self,
         edge: WorkEdge,
@@ -4824,21 +4900,19 @@ impl SqliteWorkGraphStore {
     /// carries a mark for the attention weighing ledger, once its
     /// transaction has ended: told when the write committed, and when its
     /// commit call failed, so that whether it committed is not known (a
-    /// notice that finds nothing costs the wait host one pass). A write
-    /// that is known to be refused, the one let go for a mark it could not
-    /// make included, tells nothing.
+    /// notice that finds nothing costs the wait host one pass). That the
+    /// commit call failed is the transaction's own fact and is kept apart
+    /// from the ledger's typed answer, which a handle that holds no
+    /// continuity witness is not given: the notice is the same through
+    /// every handle. A write that is known to be refused, the one let go
+    /// for a mark it could not make included, tells nothing.
     fn wakes_may_be_owed_after_marked_write<T>(
         &self,
         written: &Result<T, WorkGraphError>,
-        typed_answer: Option<&AttentionMarkedWriteError>,
+        commit_call_failed: &std::cell::Cell<bool>,
         ended_waits: &std::cell::Cell<bool>,
     ) {
-        let may_have_committed = match typed_answer {
-            None => written.is_ok(),
-            Some(AttentionMarkedWriteError::CommitNotKnown { .. }) => true,
-            Some(_) => false,
-        };
-        if may_have_committed {
+        if written.is_ok() || commit_call_failed.get() {
             self.wakes_may_be_owed_after_commit(ended_waits);
         }
     }
@@ -5033,6 +5107,9 @@ impl SqliteWorkGraphStore {
     ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -5098,6 +5175,7 @@ impl SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
                 // Through a handle that holds the witness, whether the write
                 // and its mark were committed is not known. A handle that
                 // holds none marked nothing and is answered the store's
@@ -5111,7 +5189,7 @@ impl SqliteWorkGraphStore {
             }
             Ok((item, next))
         });
-        self.wakes_may_be_owed_after_marked_write(&written, typed_answer.as_ref(), &ended_waits);
+        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 }
@@ -6488,6 +6566,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -6578,6 +6659,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
                 // Through a handle that holds the witness, whether the write
                 // and its mark were committed is not known. A handle that
                 // holds none marked nothing and is answered the store's
@@ -6591,7 +6673,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             Ok(item)
         });
-        self.wakes_may_be_owed_after_marked_write(&written, typed_answer.as_ref(), &ended_waits);
+        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 
@@ -7066,6 +7148,30 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(pruned)
         })
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading_at(
+            realm_id,
+            namespace,
+            binding_id,
+            turn_starts_enabled,
+            Utc::now(),
+        )
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace)
     }
 
     async fn insert_edge(
@@ -11561,5 +11667,140 @@ mod legacy_schema_tests {
             meerkat_sqlite::domain_version(&conn, WORKGRAPH_DOMAIN.name).expect("ledger"),
             None
         );
+    }
+}
+
+// The wait notice after an item write whose commit call fails, through a
+// handle that holds the continuity witness. The same case through a handle
+// that holds none is a row of the wait host target.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod wait_notice_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+
+    use super::{KeptWitness, SqliteWorkGraphStore, WorkGraphStore};
+    use crate::{
+        CloseWorkItemRequest, OpenWorkWaitRequest, WorkGraphError, WorkGraphService, WorkItemId,
+        WorkNamespace, WorkStatus, WorkWaitStatus, WorkWaitTimer, WorkWaitTimerArmed,
+        WorkWaitTimerError, WorkWaitTimerRequest, handle_unscoped_workgraph_tools_call,
+    };
+
+    /// A host's timer that counts how often it is told that wakes may be
+    /// owed. No row here asks it to arm a deadline.
+    #[derive(Default)]
+    struct CountingTimer {
+        told: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkWaitTimer for CountingTimer {
+        async fn arm(
+            &self,
+            _request: &WorkWaitTimerRequest,
+        ) -> Result<WorkWaitTimerArmed, WorkWaitTimerError> {
+            Err(WorkWaitTimerError::refused("no row here arms a deadline"))
+        }
+
+        fn wakes_may_be_owed(&self) {
+            self.told.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A close that ends a wait and whose commit call fails tells the timer
+    /// once through a handle that holds the continuity witness too. Such a
+    /// handle's marked writes answer that the commit is not known and its
+    /// plain close answers the store's failure; the notice follows neither
+    /// answer but the commit call itself.
+    ///
+    /// The failure is SQLite's own, as in the wait host target's row for a
+    /// handle with no witness: a deferred foreign key that every later
+    /// update of an item row violates is checked at the commit call and
+    /// nowhere before it. This kind commits nothing, so the wait still
+    /// waits afterwards.
+    #[tokio::test]
+    async fn a_failed_commit_call_of_a_close_tells_the_timer_once_with_the_witness_held() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store = SqliteWorkGraphStore::open(&path).expect("open the store");
+        store
+            .hold_attention_continuity_witness(Arc::new(KeptWitness::default()))
+            .expect("the store takes its witness");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(store);
+        let timer = Arc::new(CountingTimer::default());
+        store
+            .wait_timer_slot()
+            .expect("the store keeps a timer slot")
+            .install(timer.clone());
+        let service = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            "realm-a",
+            WorkNamespace::new("default").expect("namespace"),
+        );
+        let created = handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({ "title": "report somebody waits for" }),
+        )
+        .await
+        .expect("create the item");
+        let waited = &created["item"];
+        let id: WorkItemId = serde_json::from_value(waited["id"].clone()).expect("the item's id");
+        let expected_revision = waited["revision"].as_u64().expect("the item's revision");
+        let request: OpenWorkWaitRequest = serde_json::from_value(json!({
+            "id": waited["id"],
+            "until": "closed",
+            "deadline_at": Utc::now() + Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+        }))
+        .expect("wait request");
+        let wait = service.open_wait(request).await.expect("open the wait");
+
+        rusqlite::Connection::open(&path)
+            .expect("open the file to make its commit calls fail")
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("install the refusal of commit calls");
+
+        let refused = service
+            .close(CloseWorkItemRequest {
+                id: id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision,
+                status: WorkStatus::Completed,
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(WorkGraphError::Store(_))),
+            "the close whose commit call failed answers the store's failure: {refused:?}"
+        );
+        assert_eq!(
+            timer.told.load(Ordering::SeqCst),
+            1,
+            "a close that ended a wait and whose commit is not known tells the timer once"
+        );
+
+        // What this kind of failure leaves: nothing was committed.
+        let stored = store
+            .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored");
+        assert_eq!(stored.status, WorkWaitStatus::Waiting);
+        let item = service.get(None, None, id).await.expect("the item");
+        assert_eq!(item.revision, expected_revision, "the item was not moved");
     }
 }

@@ -1091,7 +1091,7 @@ impl MobActor {
         let provisioner = Arc::clone(&self.provisioner);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("retained_spawn_cleanup", async move {
             let result = provisioner
                 .abort_member_provision(&custody.member_ref, &custody.operation_id, &reason)
                 .await;
@@ -1166,7 +1166,7 @@ impl MobActor {
         let provisioner = Arc::clone(&self.provisioner);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("pending_spawn_anchor_cleanup", async move {
             let result = task_anchor.settle(&provisioner).await;
             if command_tx
                 .send(RoutedMobCommand::internal(
@@ -1714,7 +1714,7 @@ impl MobActor {
                     let worker = self.spawn_activation_worker_context();
                     let command_tx = self.command_tx.clone();
                     let mob_id = self.definition.id.clone();
-                    self.actor_io_tasks.spawn(async move {
+                    self.spawn_work("spawn_activation_stage", async move {
                         let result = worker.run(&custody, *work).await;
                         if command_tx
                             .send(RoutedMobCommand::internal(
@@ -3418,7 +3418,7 @@ impl MobActor {
                 let command_tx = self.command_tx.clone();
                 let mob_id = self.definition.id.clone();
                 let identity = agent_identity.clone();
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("policy_spawn_waiters_release", async move {
                     for (authority, payload, reply_tx) in resubmit {
                         if command_tx
                             .send(RoutedMobCommand {

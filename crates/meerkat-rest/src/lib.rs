@@ -897,8 +897,13 @@ impl AppState {
         // confinement mode. Without --context-root the tools are rooted in
         // the instance root and the factory reads its hooks and skills from
         // that root, so its convention sources are the ones declared.
+        // The host's limits on its sessions' shell processes, read once
+        // from the four operational variables. A variable that is set to
+        // something the host cannot take refuses the start.
+        let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
         factory = factory
             .with_host_confinement(&host_confinement)
+            .with_shell_limits(shell_limits)
             .with_protected_host_inputs(
                 &host_inputs,
                 &meerkat::HostConfinement::realm_documents(&realm_paths.root),
@@ -916,6 +921,8 @@ impl AppState {
 
         // The embedding host's finishing touches (its MCP attempt guards).
         let factory = customize(factory);
+        // The limits in force, as the factory holds them.
+        tracing::info!("{}", factory.shell_limits());
         let skill_runtime = factory.build_skill_runtime(&config).await?;
         let provider_registry = factory.provider_runtime_registry();
         // Each session's live router launches inside the factory's own
@@ -6726,10 +6733,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::WorkGoalView>, ApiError> {
+) -> Result<Json<meerkat::GoalAttentionStatus>, ApiError> {
     state
         .workgraph_service
-        .goal_status_view(request)
+        .goal_attention_status(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)

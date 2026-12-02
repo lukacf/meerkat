@@ -18,20 +18,16 @@ use super::{
 use crate::WorkGraphError;
 use crate::machine::WorkGraphMachine;
 use crate::machines::workgraph_lifecycle as wg_dsl;
-use crate::store::{
-    AttentionBindingCreator, AttentionItemWriteMark, AttentionWriteAttribution, AttentionWriter,
-    WorkGraphAdmissionFence, WorkItemAdmissionInsert, the_writers_sessions,
-};
+use crate::store::{WorkGraphAdmissionFence, WorkItemAdmissionInsert};
 use crate::targets::{
     CreateWorkItemWithTargets, WorkGoalView, WorkGraphItemViewsResponse, WorkGraphSnapshotView,
     WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
 };
 use crate::types::{
-    AttentionListRequest, CreateWorkItemRequest, GoalCreateRequest, GoalStatusRequest,
-    ReadyWorkFilter, UpdateWorkItemRequest, WorkAdmissionKey, WorkAdmissionOutcome,
-    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkAttentionTarget,
-    WorkGraphEvent, WorkGraphEventKind, WorkGraphSnapshotFilter, WorkItem, WorkItemFilter,
-    WorkItemId, WorkItemRef, WorkNamespace, WorkOwnerKey, WorkOwnerKind,
+    CreateWorkItemRequest, GoalCreateRequest, GoalStatusRequest, ReadyWorkFilter,
+    UpdateWorkItemRequest, WorkAdmissionKey, WorkAdmissionOutcome, WorkAttentionBinding,
+    WorkAttentionBindingId, WorkAttentionStatus, WorkGraphEvent, WorkGraphEventKind,
+    WorkGraphSnapshotFilter, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef, WorkNamespace,
 };
 
 /// Whether an item read also answers the targets of its items, from the same
@@ -117,9 +113,10 @@ impl WorkGraphService {
     }
 
     /// `item`, which the caller already holds, with the targets it has now;
-    /// see [`Self::item_targets`]. This is how a write that names no target
-    /// answers its item: the item as the write left it, with its targets
-    /// read after the write.
+    /// see [`Self::item_targets`]. This is how a write that is no create and
+    /// no update answers its item: the item as the write left it, with its
+    /// targets read after the write. A create and an update answer from
+    /// their own write and do not come here.
     pub async fn item_view(&self, item: WorkItem) -> Result<WorkItemView, WorkGraphError> {
         let targets = self
             .item_targets(std::slice::from_ref(&item))
@@ -339,8 +336,8 @@ impl WorkGraphService {
     /// ([`crate::WorkGraphStore::insert_goal_with_targets_created_by`]): in
     /// a store that keeps the attention weighing ledger, a binding that
     /// pursues its item and was made by another than its target owes its
-    /// first turn at once. With no target the goal is `create_goal`'s and
-    /// states no creator.
+    /// first turn at once. With no target the goal is `create_goal`'s,
+    /// which states its creator in the same way.
     pub async fn create_goal_with_targets(
         &self,
         request: GoalCreateRequest,
@@ -405,7 +402,7 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = match self.targets_goal_creator(&attention.target).await {
+        let (item, attention) = match self.binding_creator(&attention.target).await {
             Some(creator) => {
                 self.store
                     .insert_goal_with_targets_created_by(
@@ -442,21 +439,34 @@ impl WorkGraphService {
     /// revision check. A terminal item takes no update, so it refuses a set
     /// and a clear as it refuses every other member, and nothing is written;
     /// an item that became terminal after it was read fails the revision
-    /// check inside the same write. With every target kept this is `update`.
+    /// check inside the same write.
+    ///
+    /// The answer is taken from that write: the item and the targets it
+    /// then has. With every target kept it writes what `update` writes,
+    /// with the same refusals, and leaves the targets as they were; nothing
+    /// is read after the commit, so a write that happened is never answered
+    /// as a failure of a later read. A store that keeps no targets has none
+    /// to answer: with every target kept this is `update` there, answered
+    /// with the item alone.
     ///
     /// A value the host bound to a caller ([`Self::for_caller`]) names that
-    /// caller as the writer of a set or a clear, so the write and what it
-    /// owes the attention weighing ledger are one store write
-    /// ([`crate::WorkGraphStore::update_item_with_targets_cas_written_by`]).
-    /// With every target kept the write is `update`'s and names nobody.
+    /// caller as the writer of a set, a clear and a keep that reaches the
+    /// store, so the write and what it owes the attention weighing ledger
+    /// are one store write
+    /// ([`crate::WorkGraphStore::update_item_with_targets_cas_written_by`]):
+    /// a keep writes the item's next revision and carries that write's
+    /// mark. On a store that keeps no targets a keep is `update`'s write,
+    /// which names its writer in the same way.
     pub async fn update_with_targets(
         &self,
         request: UpdateWorkItemRequest,
         targets: WorkItemTargetsUpdate,
     ) -> Result<WorkItemView, WorkGraphError> {
-        if targets.is_keep() {
+        if targets.is_keep() && !self.store.keeps_item_targets() {
+            // Such a store refuses the write that carries targets, and
+            // reads none: the released update, and no target to answer.
             let item = self.update(request).await?;
-            return self.item_view(item).await;
+            return Ok(WorkItemView::without_targets(item));
         }
         let now = self.store.get_store_time_utc().await?;
         let item = self
@@ -479,7 +489,9 @@ impl WorkGraphService {
             }
         }
         let expected_previous_revision = item.revision;
-        let written_by = self.targets_write_mark(&item, now).await;
+        let written_by = self
+            .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
+            .await;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
         let (item, targets) = match written_by {
             Some(written_by) => {
@@ -500,184 +512,6 @@ impl WorkGraphService {
             }
         };
         Ok(WorkItemView::new(item, targets))
-    }
-
-    /// What a targets write of this service value carries for the attention
-    /// weighing ledger, when the host bound the value to a caller
-    /// ([`Self::for_caller`]): that caller as the writer, read at `now`,
-    /// with the sessions the host says are the caller's own, so that a
-    /// binding which names one of them is the writer's own record. A
-    /// member's or a session's key names a member; a person's principal
-    /// names the host's operator by that principal. `None` for a value
-    /// bound to nobody: such a write names nobody and goes through the
-    /// store's method without the suffix, as it did before.
-    ///
-    /// Nothing here refuses the write: what the host cannot say is left
-    /// out ([`Self::sessions_the_host_says_are`]).
-    async fn targets_write_mark(
-        &self,
-        item: &WorkItem,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<AttentionItemWriteMark> {
-        let caller = self.caller()?;
-        let writer = match caller.kind {
-            WorkOwnerKind::Principal => AttentionWriter::HostOperator {
-                principal: caller.id.clone(),
-            },
-            WorkOwnerKind::Agent
-            | WorkOwnerKind::Session
-            | WorkOwnerKind::Mob
-            | WorkOwnerKind::Label => AttentionWriter::Member(caller.clone()),
-        };
-        let mark = AttentionItemWriteMark::new(
-            AttentionWriteAttribution::AnotherThanAPursuer { writer },
-            now,
-        );
-        let sessions = self.sessions_the_host_says_are(caller, item).await;
-        Some(mark.with_the_writers_sessions(sessions))
-    }
-
-    /// The sessions the host's resolver answers with `caller`'s key, among
-    /// the sessions that the bindings of `item` name which are neither
-    /// stopped nor superseded. With no resolver installed nothing is read
-    /// and no session is the caller's.
-    ///
-    /// The bindings are read before the write's own transaction, in one
-    /// read of the namespace's bindings. A binding made in between is not
-    /// in the answer. A session the resolver cannot answer for is left
-    /// out, and so is every session when that read fails. Whatever is left
-    /// out is nobody's own: on a host that opted in to the ledger the
-    /// binding that names it is then another's for the write, so one more
-    /// turn is owed, never one excused, and a member's own write can so
-    /// owe its own session-bound record a turn while the host cannot
-    /// answer. The write itself is never refused for it: a host that did
-    /// not opt in is answered exactly as before.
-    async fn sessions_the_host_says_are(
-        &self,
-        caller: &WorkOwnerKey,
-        item: &WorkItem,
-    ) -> Vec<WorkOwnerKey> {
-        let Some(resolver) = self.attention_realm_resolver.as_deref() else {
-            return Vec::new();
-        };
-        let bindings = match self
-            .store
-            .list_attention(AttentionListRequest {
-                realm_id: Some(item.realm_id.clone()),
-                namespace: Some(item.namespace.clone()),
-                target: None,
-                status: None,
-            })
-            .await
-        {
-            Ok(bindings) => bindings,
-            Err(error) => {
-                tracing::warn!(
-                    item_id = %item.id,
-                    error = %error,
-                    "the attention bindings of a target write's item could not be read; no session is taken as the writer's own"
-                );
-                return Vec::new();
-            }
-        };
-        let mut sessions: Vec<WorkOwnerKey> = Vec::new();
-        for binding in bindings
-            .iter()
-            .filter(|binding| binding.work_ref.item_id == item.id)
-            .filter(|binding| {
-                !matches!(
-                    binding.status,
-                    WorkAttentionStatus::Stopped | WorkAttentionStatus::Superseded
-                )
-            })
-        {
-            match the_writers_sessions(Some(resolver), caller, None, std::slice::from_ref(binding))
-                .await
-            {
-                Ok(own) => {
-                    for session in own {
-                        if !sessions.contains(&session) {
-                            sessions.push(session);
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        item_id = %item.id,
-                        binding_id = binding.binding_id.as_str(),
-                        error = %error,
-                        "the host could not say whose session a binding of a target write's item names; the session is left out"
-                    );
-                }
-            }
-        }
-        sessions
-    }
-
-    /// Who made the binding of a goal created through this service value,
-    /// when the host bound the value to a caller ([`Self::for_caller`]).
-    /// The caller is the target when the target is known to be that caller:
-    /// the target's owner key is of the caller's kind and equal to it, or
-    /// the target is a session that the host's resolver says is the
-    /// caller's. It is another than the target when the target is known to
-    /// be somebody else: a key of the caller's kind that differs, a session
-    /// the resolver says is another's, and a person against a member, in
-    /// either direction (a principal's key is never a member's key). Where
-    /// the target cannot be told (a session with no resolver here or one
-    /// the resolver does not know, against a key of another kind; a
-    /// member's key against a mob's or a label's), nothing is stated: a
-    /// target that makes its own binding never owes itself a start for
-    /// want of knowing.
-    /// `None` for a value bound to nobody: the goal is then created through
-    /// the store's method that states no creator, as it was before.
-    ///
-    /// The doubt is resolved the other way here than for a write's mark.
-    /// A creator that is not stated owes nothing: on a host with no
-    /// resolver a goal that a member hands to another member's session
-    /// begins baselined and its first turn is not owed. A write through a
-    /// session the host cannot tie to its writer is another's, and a turn
-    /// is owed for it ([`Self::sessions_the_host_says_are`]).
-    ///
-    /// A resolver that fails is no case of its own here: the goal's
-    /// creation asks the same resolver about the same session first, for
-    /// the realm rule of its target, and refuses the goal when it cannot
-    /// answer, so the resolver has answered for that session when this is
-    /// asked.
-    async fn targets_goal_creator(
-        &self,
-        target: &WorkAttentionTarget,
-    ) -> Option<AttentionBindingCreator> {
-        let caller: &WorkOwnerKey = self.caller()?;
-        if let Ok(key) = target.owner_key()
-            && key.kind == caller.kind
-        {
-            return Some(if &key == caller {
-                AttentionBindingCreator::Target
-            } else {
-                AttentionBindingCreator::AnotherThanTheTarget
-            });
-        }
-        // A person is never a member: a principal against a key that is
-        // neither a principal nor a session is somebody else. A session is
-        // left to the resolver below, since the host may know whose it is.
-        if let Ok(key) = target.owner_key()
-            && (caller.kind == WorkOwnerKind::Principal || key.kind == WorkOwnerKind::Principal)
-            && caller.kind != WorkOwnerKind::Session
-            && key.kind != WorkOwnerKind::Session
-        {
-            return Some(AttentionBindingCreator::AnotherThanTheTarget);
-        }
-        if let WorkAttentionTarget::Session { session_id } = target
-            && let Some(resolver) = self.attention_realm_resolver.as_ref()
-            && let Ok(Some(owner)) = resolver.member_owner_key_for_session(session_id).await
-        {
-            return Some(if &owner == caller {
-                AttentionBindingCreator::Target
-            } else {
-                AttentionBindingCreator::AnotherThanTheTarget
-            });
-        }
-        Some(AttentionBindingCreator::NotStated)
     }
 }
 

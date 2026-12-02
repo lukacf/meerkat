@@ -573,3 +573,175 @@ async fn retiring_an_owner_of_an_unshared_store_reports_no_registration() {
         .expect("the owner stops");
     assert_eq!(retired.notification_registration_retained, None);
 }
+
+// ---------------------------------------------------------------------------
+// A waiting shell job and a job of another host process
+// ---------------------------------------------------------------------------
+
+struct NoJobDelivery;
+
+#[async_trait::async_trait]
+impl meerkat_tools::builtin::shell::ShellJobDeliveryProjector for NoJobDelivery {
+    async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn wall_clock_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_millis(),
+    )
+    .expect("milliseconds fit")
+}
+
+/// A shell job that waits for a place under the realm's limit starts when a
+/// job of ANOTHER host process ends. The other process's commit raises no
+/// signal in this one; this process's delivery owner watches the shared
+/// store, and its watch tells the session's queue to judge the limit again.
+/// No shell call is made in this process after the submit.
+///
+/// The peer process is a second handle on the same job store file, with a
+/// commit signal of its own, as a second process has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_shell_job_starts_when_another_process_ends_a_job() {
+    use meerkat::{
+        AgentToolDispatcher, BuiltinToolConfig, CompositeDispatcher, DetachedJobStore,
+        MemoryTaskStore, SqliteDetachedJobStore, ToolPolicyLayer,
+    };
+    use meerkat_tools::builtin::shell::{DurableShellJobRuntime, ShellConfig};
+
+    let shared = shared_store();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let work = work.canonicalize().expect("canonical work dir");
+    let jobs_path = dir.path().join("jobs.sqlite3");
+    let peer_store: Arc<dyn DetachedJobStore> =
+        Arc::new(SqliteDetachedJobStore::open(&jobs_path).expect("the peer opens the job store"));
+    let own_store: Arc<dyn DetachedJobStore> =
+        Arc::new(SqliteDetachedJobStore::open(&jobs_path).expect("this process opens it"));
+    assert!(
+        !peer_store
+            .outbox_commit_signal()
+            .shares_signal_with(&own_store.outbox_commit_signal()),
+        "the two handles signal apart, as two processes do"
+    );
+
+    // The peer runs a shell job: it holds the realm's only place.
+    let peer = DetachedJobService::new(peer_store);
+    let held = peer
+        .submit(JobSpec::new(
+            "default",
+            SessionId::new(),
+            meerkat::ExecutionIntentId::new(),
+            InteractionLineageId::new(),
+            ToolIdentity::new("shell", "v1").expect("tool"),
+            RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+            RestartClass::NonResumable,
+            CanonicalArgumentsHash::new("sha256:peer").expect("hash"),
+            JobSubmissionKey::new("peer-job").expect("submission key"),
+        ))
+        .await
+        .expect("the peer submits");
+    let now = wall_clock_ms();
+    let claim = peer
+        .claim_attempt(
+            &held.job_id,
+            AttemptClaim::new(
+                WorkerId::new("peer-worker").expect("worker"),
+                now,
+                now + 600_000,
+                RunnerHandleRef::new("peer-handle").expect("handle"),
+            ),
+        )
+        .await
+        .expect("the peer claims");
+
+    // This process: a delivery owner over the shared runtime store, whose
+    // store watch sweeps, and one session's shell tools over its own handle.
+    let _owner = RuntimeDeliveryOwner::new(own_store.clone(), shared.inbox.clone())
+        .with_store_sweep(TEST_SWEEP)
+        .arm(Arc::new(ClaimHost::new(
+            &shared.capability,
+            Arc::new(RecordingSink::default()),
+        )))
+        .expect("arm owner");
+    let session = SessionId::new();
+    let mut one_in_the_realm = meerkat_tools::builtin::shell::ShellJobLimits::default();
+    one_in_the_realm.max_concurrent_processes_per_realm = 1;
+    let runtime = DurableShellJobRuntime::new(
+        "default",
+        session.clone(),
+        own_store,
+        Arc::new(meerkat_store::FsBlobStore::new(dir.path().join("blobs"))),
+        Arc::new(NoJobDelivery),
+    )
+    .expect("durable shell runtime")
+    .with_job_limits(one_in_the_realm);
+    let shell = ShellConfig {
+        enabled: true,
+        shell: "sh".into(),
+        shell_path: Some(PathBuf::from("/bin/sh")),
+        project_root: work.clone(),
+        ..ShellConfig::default()
+    };
+    let dispatcher = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+        Arc::new(MemoryTaskStore::new()),
+        &BuiltinToolConfig {
+            policy: ToolPolicyLayer::new().enable_tool("shell"),
+            ..Default::default()
+        },
+        None,
+        Some(shell),
+        None,
+        Some(session.to_string()),
+        Some(Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new())),
+        Some(runtime),
+    )
+    .expect("composite dispatcher");
+
+    let args = serde_json::value::RawValue::from_string(
+        serde_json::json!({ "command": "touch started", "background": true }).to_string(),
+    )
+    .expect("arguments");
+    let receipt = dispatcher
+        .dispatch(meerkat_core::ToolCallView {
+            id: "call-1",
+            name: "shell",
+            args: &args,
+        })
+        .await
+        .expect("the background call is admitted")
+        .result
+        .text_content();
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).expect("receipt");
+    assert_eq!(
+        receipt["queue"]["scope"], "realm",
+        "the job waits for the realm's place the peer holds: {receipt}"
+    );
+
+    // Several sweeps pass while the peer's job runs: nothing starts.
+    tokio::time::sleep(TEST_SWEEP * 6).await;
+    assert!(!work.join("started").exists());
+
+    // The peer's job ends, in the peer's process.
+    peer.complete_attempt(
+        &held.job_id,
+        (&claim).into(),
+        wall_clock_ms(),
+        Some(JobResultRef::new("result").expect("result")),
+    )
+    .await
+    .expect("the peer completes");
+
+    tokio::time::timeout(EVENT_GUARD, async {
+        while !work.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the waiting job starts once the peer's job has ended, with no shell call here");
+}

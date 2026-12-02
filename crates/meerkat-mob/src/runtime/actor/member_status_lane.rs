@@ -755,7 +755,7 @@ impl MobActor {
         let capacity = Arc::clone(&self.member_status_observation_capacity);
         let view_reads = self.member_status_view_reads.clone();
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_service("member_status_observation_read", async move {
             let refusal = match admit_member_status_observation(
                 capacity,
                 &waiters,

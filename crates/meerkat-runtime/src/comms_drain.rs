@@ -118,12 +118,14 @@ pub fn spawn_comms_drain(
             );
         }
         let inbox_notify = comms_runtime.inbox_notify();
-        match adapter
-            .peer_ingress_runtime_is_current(&session_id, &comms_runtime)
+        // The session entry's in-flight marker, handed over in the same look
+        // that proves this task is the entry's installed drain.
+        let drain_in_flight = match adapter
+            .peer_ingress_runtime_drain_marker(&session_id, &comms_runtime)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(marker)) => marker,
+            Ok(None) => {
                 tracing::warn!(%session_id, "stale comms drain refused startup");
                 return;
             }
@@ -131,7 +133,7 @@ pub fn spawn_comms_drain(
                 tracing::warn!(%session_id, %error, "comms drain lost session before startup");
                 return;
             }
-        }
+        };
         if let Err(error) = async {
             adapter
                 .stage_local_endpoint_for_comms_runtime(&session_id, comms_runtime.as_ref())
@@ -255,6 +257,19 @@ pub fn spawn_comms_drain(
                 // keeps them only for a sender whose authentication was
                 // established, so a mark read here is that sender's.
                 let message_marks = claim.message_marks().clone();
+                // A volatile item leaves the inbox at its hand-off below and
+                // is then held only by this task until the runtime accepted
+                // it. Raise the entry's in-flight marker BEFORE that pop, so
+                // no instant shows the inbox and the marker both empty; the
+                // guard lowers it at the end of this item's step, on every
+                // way out of it, and when this task is aborted. A durable
+                // item stays in the inbox until its acceptance is finalized
+                // and needs no marker. Observation only.
+                let _volatile_item_in_hand = matches!(
+                    claim.delivery_contract(),
+                    meerkat_core::PeerIngressDeliveryContract::VolatileControl
+                )
+                .then(|| drain_in_flight.raise());
                 let (claim, candidate) = match claim.delivery_contract() {
                     meerkat_core::PeerIngressDeliveryContract::DurableRuntime => {
                         let candidate = claim.candidate().cloned();
@@ -863,6 +878,12 @@ pub fn spawn_comms_drain(
                             }
                         };
                         if candidate_class == PeerInputClass::ActionableMessage {
+                            // A plain message its sender marked as a brief is keyed
+                            // by that sender and the brief's topic, so the machine's
+                            // admission can let it take the place of the same
+                            // sender's earlier unread brief. What the message
+                            // attaches changes no key.
+                            crate::peer_brief::key_a_brief(&mut input, &message_marks);
                             // What the message attaches is shown to the
                             // receiving agent by this host, as host context
                             // before the message's own notice.
@@ -8987,6 +9008,7 @@ mod tests {
     use uuid::Uuid;
 
     mod accept_failed_after_admission;
+    mod drain_in_flight_marker;
     mod governed_peer_ingress;
     mod kept_delivery_stream;
     mod kept_delivery_subscription;
@@ -9052,6 +9074,11 @@ mod tests {
         /// id.
         message_marks:
             std::sync::Mutex<HashMap<InteractionId, meerkat_core::comms::PeerMessageMarks>>,
+        /// Row probe, called at the top of every `claim`.
+        claim_probe: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        /// Row probe, called at the top of every `handoff_volatile`, before
+        /// the item is popped.
+        handoff_probe: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
         /// While set, the queue refuses the commit of a claim, as the comms
         /// queue does when it cannot authorize one. The claim's item stays
         /// the head.
@@ -9069,6 +9096,8 @@ mod tests {
                 ),
                 governed_send_origin: std::sync::Mutex::new(None),
                 message_marks: std::sync::Mutex::new(HashMap::new()),
+                claim_probe: std::sync::Mutex::new(None),
+                handoff_probe: std::sync::Mutex::new(None),
                 refuse_commits: std::sync::atomic::AtomicBool::new(false),
             })
         }
@@ -9088,6 +9117,17 @@ mod tests {
                 .lock()
                 .expect("message marks mutex")
                 .insert(id, marks);
+        }
+
+        /// Call `probe` at the top of every later `claim`.
+        fn probe_claims(&self, probe: Arc<dyn Fn() + Send + Sync>) {
+            *self.claim_probe.lock().expect("claim probe mutex") = Some(probe);
+        }
+
+        /// Call `probe` at the top of every later volatile hand-off, before
+        /// the item is popped.
+        fn probe_handoffs(&self, probe: Arc<dyn Fn() + Send + Sync>) {
+            *self.handoff_probe.lock().expect("handoff probe mutex") = Some(probe);
         }
 
         /// Claim every later item as carrying `origin`, as an in-process
@@ -9142,6 +9182,10 @@ mod tests {
         }
 
         fn claim(self: &Arc<Self>) -> Option<PeerIngressQueueClaim> {
+            let probe = self.claim_probe.lock().expect("claim probe mutex").clone();
+            if let Some(probe) = probe {
+                probe();
+            }
             let mut outstanding = self.outstanding.lock().expect("outstanding claim mutex");
             if outstanding.is_some() {
                 return None;
@@ -9241,6 +9285,14 @@ mod tests {
             &self,
             claim_id: PeerIngressClaimId,
         ) -> Result<(), PeerIngressClaimCommitError> {
+            let probe = self
+                .handoff_probe
+                .lock()
+                .expect("handoff probe mutex")
+                .clone();
+            if let Some(probe) = probe {
+                probe();
+            }
             let mut outstanding = self.outstanding.lock().expect("outstanding claim mutex");
             let Some((current_claim_id, raw_item_id)) = *outstanding else {
                 return Err(PeerIngressClaimCommitError::NoOutstandingClaim);

@@ -1,5 +1,7 @@
 //! Cross-mob communication — peering and messaging between members in different mobs.
 
+use std::sync::Arc;
+
 use meerkat_comms::{InprocRegistry, PeerMeta, PubKey};
 use meerkat_core::comms::TrustedPeerDescriptor;
 use meerkat_mob::ids::AgentIdentity;
@@ -70,6 +72,12 @@ pub(crate) struct LocalMemberPeerFacts {
     /// The member's socket endpoint, when a peer in another process can
     /// dial one; `None` for a member that only has in-process comms.
     pub(crate) dialable_address: Option<String>,
+    /// The mob's wake contact, for a member with a socket endpoint: where a
+    /// peer in another process asks once when nothing listens at that
+    /// endpoint because the member is not built. `None` for a member
+    /// without a socket endpoint and for a mob whose own identity has no
+    /// TCP address.
+    pub(crate) wake_contact: Option<TrustedPeerDescriptor>,
 }
 
 struct BilateralAliasRollback<'a> {
@@ -1794,6 +1802,16 @@ pub(super) async fn member_peer_facts_of(
         let dialable_address = member_comms_advertised_address(&mob_runtime, &handle, &mid)
             .await?
             .filter(|advertised| !advertised.starts_with("inproc://"));
+        // The contact goes with a socket endpoint only: a member another
+        // process cannot dial is never asked for from another process.
+        let wake_contact = match &dialable_address {
+            Some(_) => handle
+                .member_peer_endpoint(&mid)
+                .await
+                .map_err(CrossMobError::Mob)?
+                .and_then(|endpoint| endpoint.wake_contact),
+            None => None,
+        };
         Ok(LocalMemberPeerFacts {
             peer_id: info.peer_id,
             comms_name: info.comms_name,
@@ -1804,6 +1822,7 @@ pub(super) async fn member_peer_facts_of(
                 .trim_start_matches("ed25519:")
                 .to_string(),
             dialable_address,
+            wake_contact,
         })
     })
     .await
@@ -2243,6 +2262,11 @@ pub(super) async fn wire_local_in(
     // table, which the start-time read of its entry creates: a no-op here
     // for every mob that was started through its bootstrap.
     mob.entry().restore_cross_mob_wake_routes().await;
+    // So with the wake contacts the gateway recorded for the mob's links to
+    // other gateways: handed to the mob at its first load, once.
+    mob.entry()
+        .supply_recorded_wake_contacts(mob.runtime().persistent_metadata())
+        .await;
     with_member_under_authority(
         mob.entry().mob_runtime.handle(),
         identity_runtime.or_else(|| mob.identity_runtime_ref()),
@@ -2279,13 +2303,20 @@ pub(super) async fn unwire_local_in(
         remote_address,
         remote_pubkey,
     )?;
+    let links = mob.entry().mob_runtime.cross_gateway_links().clone();
     with_member_under_authority(
         mob.entry().mob_runtime.handle(),
         identity_runtime.or_else(|| mob.identity_runtime_ref()),
         local_member_id,
         mob.mob_id().as_ref(),
         move |handle, current_member_id| async move {
-            unwire_local_edge(&handle, local_roster_member(&current_member_id), spec).await
+            unwire_local_edge(
+                &handle,
+                local_roster_member(&current_member_id),
+                spec,
+                &links,
+            )
+            .await
         },
     )
     .await
@@ -3396,6 +3427,376 @@ fn build_peer_spec(
     build_external_peer_spec(comms_name, peer_id, &address, pubkey)
 }
 
+/// Record the wake contact a peer gateway gave with its member's endpoint,
+/// for the member `local_member_id` of the resolved mob `mob` and its
+/// external peer `remote_comms_name`, which the member must be wired to
+/// (`wire_local_in`). The contact is not trusted: the member's router sends
+/// it one ask when nothing listens at the peer's own address, and nothing
+/// else.
+///
+/// The mob holds the contact as a cache for its process. The gateway's own
+/// record of the link is what lasts: once the mob took the contact, one
+/// link document is written for it ([`keep_cross_gateway_link`]), and the
+/// mob's next first load hands the contact to the mob again
+/// ([`supply_recorded_wake_contacts`]).
+pub(super) async fn record_local_wire_wake_contact_in(
+    mob: &super::MobEntryRef<'_>,
+    local_member_id: &str,
+    remote_comms_name: &str,
+    contact: TrustedPeerDescriptor,
+    identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+) -> Result<(), WakeContactRefusal> {
+    let peer_name = remote_comms_name.to_string();
+    let mob_contact = contact.clone();
+    // The link as the mob holds it now: the member as the roster names it,
+    // and the peer's id and endpoint as the member's edge holds them. The
+    // record is of those typed facts, never of a caller's spelling of them,
+    // so the next load finds the same link by the same facts.
+    let held_link = std::sync::Arc::new(std::sync::OnceLock::<(
+        String,
+        meerkat_core::comms::PeerId,
+        meerkat_core::comms::PeerAddress,
+    )>::new());
+    let taken_by = std::sync::Arc::clone(&held_link);
+    with_member_under_authority(
+        mob.entry().mob_runtime.handle(),
+        identity_runtime.or_else(|| mob.identity_runtime_ref()),
+        local_member_id,
+        mob.mob_id().as_ref(),
+        move |handle, current_member_id| async move {
+            let member = local_roster_member(&current_member_id);
+            handle
+                .record_external_peer_wake_contact(&member, &peer_name, Some(mob_contact))
+                .await
+                .map_err(CrossMobError::Mob)?;
+            let held = handle
+                .get_member(&member)
+                .await
+                .map_err(CrossMobError::Mob)?
+                .and_then(|entry| {
+                    entry
+                        .external_peer_descriptor(&peer_name)
+                        .map(|peer| (peer.peer_id, peer.address.clone()))
+                });
+            if let Some((peer_id, peer_address)) = held {
+                let _ = taken_by.set((member.as_str().to_string(), peer_id, peer_address));
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map_err(WakeContactRefusal::Mob)?;
+    // A link the mob no longer shows (it ended between the two reads) is
+    // not recorded.
+    let Some((member, peer_id, peer_address)) = held_link.get().cloned() else {
+        return Ok(());
+    };
+    keep_cross_gateway_link(
+        mob.runtime().persistent_metadata(),
+        &CrossGatewayLink {
+            v: CROSS_GATEWAY_LINK_VERSION,
+            mob_id: mob.mob_id().to_string(),
+            member,
+            peer_name: remote_comms_name.to_string(),
+            peer_id,
+            peer_address,
+            contact,
+        },
+    )
+    .await
+    .map_err(WakeContactRefusal::Record)
+}
+
+/// Why a wake contact given with a wire was not taken whole.
+#[derive(Debug)]
+pub(crate) enum WakeContactRefusal {
+    /// The mob refused the contact: nothing is held and nothing is recorded.
+    /// Or the mob took the contact and then failed the read of the member's
+    /// link that the record is written from: the contact is held for the
+    /// mob's process and nothing is recorded.
+    Mob(CrossMobError),
+    /// The mob took the contact and holds it for its process, and the
+    /// gateway's own record of the link could not be written: the contact
+    /// is not given again after a restart until the wire is made again.
+    Record(crate::runtime::MetadataStoreError),
+}
+
+impl std::fmt::Display for WakeContactRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mob(error) => write!(f, "{error}"),
+            Self::Record(error) => write!(
+                f,
+                "the wire stands and its wake contact is held until this gateway stops, but \
+                 the gateway's record of the link was not written ({error}); wire again to \
+                 record it"
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-gateway link documents
+// ---------------------------------------------------------------------------
+
+/// Key prefix of the realm documents that record cross-gateway links.
+pub(crate) const CROSS_GATEWAY_LINK_PREFIX: &str = "cross_gateway_link/";
+
+/// The format version of the link documents this build writes and reads.
+pub(crate) const CROSS_GATEWAY_LINK_VERSION: u32 = 1;
+
+/// One member's link to a member of another gateway, as its own gateway
+/// records it when `wire_local` is given the peer mob's wake contact: the
+/// link (which member, which peer, at which endpoint) and that contact.
+///
+/// It is the gateway's record, not the mob's: a realm document of the
+/// gateway's metadata store, one per link, under
+/// [`CROSS_GATEWAY_LINK_PREFIX`]. The mob holds the contact only as a cache
+/// for its process and is handed it again from here at its next first load.
+/// A store that keeps no realm documents keeps no link.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CrossGatewayLink {
+    /// The format version: [`CROSS_GATEWAY_LINK_VERSION`].
+    pub(crate) v: u32,
+    pub(crate) mob_id: String,
+    /// The local member, as its mob's roster names it.
+    pub(crate) member: String,
+    /// The remote member's comms name: the name of the member's external
+    /// peer edge.
+    pub(crate) peer_name: String,
+    /// The remote member's peer id and endpoint when the link was recorded,
+    /// as the member's edge held them (typed, never a caller's spelling). A
+    /// document whose member is wired to that name with another peer or
+    /// endpoint names a link that ended, and is removed.
+    pub(crate) peer_id: meerkat_core::comms::PeerId,
+    pub(crate) peer_address: meerkat_core::comms::PeerAddress,
+    /// The peer mob's wake contact.
+    pub(crate) contact: TrustedPeerDescriptor,
+}
+
+/// The key prefix of one mob's link documents. The mob id's length comes
+/// first, so no mob's prefix is the start of another mob's.
+pub(crate) fn cross_gateway_link_prefix(mob_id: &str) -> String {
+    format!("{CROSS_GATEWAY_LINK_PREFIX}{}:{mob_id}/", mob_id.len())
+}
+
+/// The key of one link's document: the mob, then the member (its length
+/// first, for the same reason), then the peer's name.
+pub(crate) fn cross_gateway_link_key(mob_id: &str, member: &str, peer_name: &str) -> String {
+    format!(
+        "{}{}:{member}/{peer_name}",
+        cross_gateway_link_prefix(mob_id),
+        member.len()
+    )
+}
+
+/// Write (or replace) one link's document. A store that keeps no realm
+/// documents keeps no link, and that is not an error.
+pub(crate) async fn keep_cross_gateway_link(
+    store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    link: &CrossGatewayLink,
+) -> Result<(), crate::runtime::MetadataStoreError> {
+    if store.realm_document_retention().is_none() {
+        return Ok(());
+    }
+    let document = serde_json::to_string(link).map_err(|error| {
+        crate::runtime::MetadataStoreError::Io(format!("encode cross-gateway link: {error}"))
+    })?;
+    store
+        .set_realm_document(
+            &cross_gateway_link_key(&link.mob_id, &link.member, &link.peer_name),
+            Some(&document),
+        )
+        .await
+}
+
+/// Remove one link's document; removing an absent one is not an error.
+pub(crate) async fn forget_cross_gateway_link(
+    store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    mob_id: &str,
+    member: &str,
+    peer_name: &str,
+) -> Result<(), crate::runtime::MetadataStoreError> {
+    if store.realm_document_retention().is_none() {
+        return Ok(());
+    }
+    store
+        .set_realm_document(&cross_gateway_link_key(mob_id, member, peer_name), None)
+        .await
+}
+
+/// Remove every link document of the mob `mob_id`: what the release of a
+/// mob's records does for the links, which are kept as realm documents and
+/// so are not among the mob's own rows. Answers how many went.
+pub(crate) async fn forget_cross_gateway_links_of(
+    store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    mob_id: &str,
+) -> Result<usize, crate::runtime::MetadataStoreError> {
+    if store.realm_document_retention().is_none() {
+        return Ok(0);
+    }
+    let keys = store
+        .realm_document_keys(&cross_gateway_link_prefix(mob_id))
+        .await?;
+    for key in &keys {
+        store.set_realm_document(key, None).await?;
+    }
+    Ok(keys.len())
+}
+
+/// The gateway's link records as a mob runtime carries them: one slot of
+/// the process, the same for every mob the gateway hosts (each link's key
+/// names its mob), filled once where the runtime is composed with the
+/// gateway's metadata store. It is how the one body of an unwire
+/// ([`unwire_local_edge`]), which the RPC door and the Console both call
+/// with nothing but their mob runtime, removes the link's document.
+///
+/// A slot that was never filled keeps nothing and removes nothing.
+#[derive(Clone, Default)]
+pub(crate) struct CrossGatewayLinkRecords {
+    store: Arc<std::sync::OnceLock<Arc<dyn crate::runtime::PersistentMetadataStore>>>,
+}
+
+impl CrossGatewayLinkRecords {
+    /// Fill the slot. The first store stays: a second fill changes nothing.
+    pub(crate) fn attach(&self, store: Arc<dyn crate::runtime::PersistentMetadataStore>) {
+        let _ = self.store.set(store);
+    }
+
+    /// Remove one link's document; nothing to do on an unfilled slot.
+    pub(crate) async fn forget(
+        &self,
+        mob_id: &str,
+        member: &str,
+        peer_name: &str,
+    ) -> Result<(), crate::runtime::MetadataStoreError> {
+        match self.store.get() {
+            Some(store) => forget_cross_gateway_link(store, mob_id, member, peer_name).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Hand the mob of `handle` the wake contacts its gateway recorded for its
+/// members' cross-gateway links. Nobody is built, nothing is dialed and
+/// nothing is asked: each contact goes into the mob's cache, from which the
+/// mob sets it on a member's comms runtime when it installs the peer's
+/// trust row.
+///
+/// The mob judges each document against the edge it stores. A document
+/// whose member is no longer wired to that peer at that endpoint, or that
+/// the mob refuses as not wired, names a link that ended and is removed. A
+/// document this build cannot read is left as it is. The removal is by the
+/// document's key: a wire of the same link to another endpoint that landed
+/// between this read and the removal would lose the document it just wrote
+/// (the mob keeps that wire's contact for its process; the same wire again
+/// records it).
+///
+/// Answers whether the store's list of this mob's links was read: a load
+/// whose list read failed has handed nothing and may be tried again.
+pub(super) async fn supply_recorded_wake_contacts(
+    store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    handle: &MobHandle,
+) -> bool {
+    if store.realm_document_retention().is_none() {
+        return true;
+    }
+    let mob_id = handle.mob_id().to_string();
+    let keys = match store
+        .realm_document_keys(&cross_gateway_link_prefix(&mob_id))
+        .await
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            tracing::warn!(
+                mob_id = %mob_id,
+                %error,
+                "the recorded cross-gateway links were not read; their wake contacts are not \
+                 given to the mob"
+            );
+            return false;
+        }
+    };
+    for key in keys {
+        let document = match store.realm_document(&key).await {
+            Ok(Some(document)) => document,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(mob_id = %mob_id, %error, "a cross-gateway link was not read");
+                continue;
+            }
+        };
+        let link = match serde_json::from_str::<CrossGatewayLink>(&document) {
+            Ok(link) if link.v == CROSS_GATEWAY_LINK_VERSION && link.mob_id == mob_id => link,
+            _ => {
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    "a cross-gateway link document of another format is left as it is"
+                );
+                continue;
+            }
+        };
+        let member = AgentIdentity::from(link.member.as_str());
+        let peer_name = link.peer_name.clone();
+        let stands = match handle.get_member(&member).await {
+            Ok(Some(entry)) => {
+                entry
+                    .external_peer_descriptor(&link.peer_name)
+                    .is_some_and(|peer| {
+                        peer.peer_id == link.peer_id && peer.address == link.peer_address
+                    })
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    %error,
+                    "a recorded cross-gateway link was not judged; its contact is not given"
+                );
+                continue;
+            }
+        };
+        let ended = if stands {
+            match handle
+                .record_external_peer_wake_contact(&member, &link.peer_name, Some(link.contact))
+                .await
+            {
+                Ok(()) => false,
+                // The mob holds no such edge (or the member is placed on
+                // another host): the link ended.
+                Err(meerkat_mob::MobError::WiringError(_)) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        %error,
+                        "a recorded wake contact was not given to the mob"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if !ended {
+            continue;
+        }
+        match store.set_realm_document(&key, None).await {
+            Ok(()) => tracing::info!(
+                mob_id = %mob_id,
+                member = %member,
+                peer_name = %peer_name,
+                "the record of a cross-gateway link the mob no longer holds was removed"
+            ),
+            Err(error) => tracing::warn!(
+                mob_id = %mob_id,
+                %error,
+                "the document of a cross-gateway link that ended was not removed"
+            ),
+        }
+    }
+    true
+}
+
 /// Build a [`TrustedPeerDescriptor`] for an external (non-inproc) peer.
 ///
 /// The address scheme decides the policy:
@@ -3954,10 +4355,18 @@ pub(crate) async fn wire_local_edge(
 /// another mob goes first, before the row changes (`cross_mob_routes`); an
 /// unwire that fails reads the link back from the row. The one body of
 /// `UnifiedRuntime::unwire_local` and the Console's `unwire_local`.
+///
+/// The gateway's record of the link ends here too, for every caller: once
+/// the edge is gone, the link's document is removed through `links`, the
+/// slot the mob runtime carries ([`CrossGatewayLinkRecords`]). A runtime
+/// whose slot was never filled (a rig that composes no gateway, a host
+/// without a metadata store) keeps no link documents: it unwires as before
+/// and removes nothing.
 pub(crate) async fn unwire_local_edge(
     handle: &MobHandle,
     member: AgentIdentity,
     spec: TrustedPeerDescriptor,
+    links: &CrossGatewayLinkRecords,
 ) -> Result<(), CrossMobError> {
     let mob_id = handle.mob_id().to_string();
     let (spec, route) = installed_local_wire_route(&mob_id, spec)?;
@@ -3970,6 +4379,15 @@ pub(crate) async fn unwire_local_edge(
         // The edge is still in the row, so the link is still held.
         super::cross_mob_routes::sync_member_links(handle, &member).await;
         return Err(CrossMobError::Mob(error));
+    }
+    // The link ended: the gateway's record of it goes. A removal the store
+    // refused is told, not hidden.
+    if let Err(error) = links.forget(&mob_id, member.as_str(), &peer_name).await {
+        tracing::warn!(
+            mob_id = %mob_id,
+            %error,
+            "the record of an unwired cross-gateway link was not removed"
+        );
     }
     if let Some(route) = route {
         route.remove_unless_referenced(handle, &peer_name).await;

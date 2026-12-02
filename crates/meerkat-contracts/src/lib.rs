@@ -1,4 +1,9 @@
-#![recursion_limit = "2048"]
+// The schema registry (`emit.rs`, under the `schema` feature) builds one
+// `serde_json::json!` map with an entry for every wire type, and the depth
+// of the macro's expansion grows with the number of entries: 884 entries
+// built under a limit of 2048 and 885 did not. The limit is sized well
+// above the registry, so that one more wire type does not stop the build.
+#![recursion_limit = "4096"]
 
 //! Meerkat contracts — canonical wire types, surface schemas, and error contracts.
 //!
@@ -649,6 +654,7 @@ pub use wire::{
     WireMobRunUsageAttribution,
     WireMobRuntimeMode,
     WireMobStanding,
+    WireMobStandingComposed,
     WireMobStandingCounts,
     WireMobStandingReason,
     WireMobToolConfig,

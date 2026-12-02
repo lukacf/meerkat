@@ -1496,6 +1496,25 @@ pub enum LiveClosePublicStatus {
     Closed,
 }
 
+/// How the replay a live channel's close detached ended. A close can leave
+/// rows the member's held turn boundary deferred; the close's host realization
+/// replays them on a task of its own after the close result is recorded. The
+/// owner of that task reports its end here, once per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LiveCloseReplayOutcome {
+    /// Every row the replay held was applied, or the close detached none.
+    #[default]
+    Clean,
+    /// The replay ran to its end, and the session refused at least one row:
+    /// that row is not in the transcript.
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end (its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded). Nothing of it runs any more; whether every row
+    /// landed is not known.
+    Interrupted,
+}
+
 /// Closed classifier for live adapter commands whose queue acceptance backs a
 /// public RPC result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -5021,6 +5040,30 @@ macro_rules! meerkat_catalog_machine_dsl {
             // recovered completion reads the declaration from its stored
             // result.
             turn_no_action_reason: Option<Enum<NoActionReason>>,
+
+            // The replay a live channel's close detaches (the live channel
+            // facts above hold the close itself). These three are declared
+            // after every field an earlier release published: the published
+            // kernel state is a struct with public fields, and that
+            // release's fields stay a prefix of this one's.
+            //
+            // Channels whose close detached a replay of deferred rows that
+            // has not ended yet. A channel enters while it is still bound,
+            // before its close is recorded, and leaves when the replay's
+            // owner reports the end, once.
+            live_close_replay_running_channels: Set<String>,
+            // How the replay of a channel's close ended, kept with its
+            // channel: written by the end of a replay whose channel is gone
+            // (closed, or its open abandoned), never by the end of a replay
+            // whose close was not recorded. A channel id is never bound
+            // again once it is gone, so an entry is written once and no later
+            // channel's replay touches it.
+            live_close_replay_outcome_by_channel: Map<String, Enum<LiveCloseReplayOutcome>>,
+            // The channel admitted last: the one whose close a read of the
+            // outcome speaks of. An earlier channel's outcome stays with
+            // that channel and is not what is read after a later open,
+            // whenever its replay ends.
+            live_close_replay_subject_channel: Option<String>,
         }
 
         init(Initializing) {
@@ -5390,6 +5433,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             live_close_observation_sequence_by_channel = EmptyMap,
             live_close_status_by_channel = EmptyMap,
             live_close_settlement_deferred_channels = EmptySet,
+            live_close_replay_running_channels = EmptySet,
+            live_close_replay_outcome_by_channel = EmptyMap,
+            live_close_replay_subject_channel = None,
             live_command_result_sequence = 0,
             live_command_acceptance_sequence_by_channel = EmptyMap,
             live_command_kind_by_channel = EmptyMap,
@@ -7827,6 +7873,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 run_id: RunId,
                 reason: Enum<NoActionReason>,
             },
+            // The replay a live channel's close detaches (declared after
+            // every input an earlier release published, so no published
+            // input moves): its begin, recorded while the channel is still
+            // bound, and its one end.
+            BeginLiveCloseReplay { session_id: String, channel_id: String },
+            EndLiveCloseReplay {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
         }
 
         surface_only [
@@ -9250,6 +9306,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             InboundPeerIdClaimResolved {
                 verdict: Enum<InboundPeerIdClaimVerdict>,
             },
+            // The begin and the end of the replay a live channel's close
+            // detaches (at the end of the list, so no published effect
+            // moves).
+            LiveCloseReplayBegun { session_id: String, channel_id: String },
+            LiveCloseReplayEnded {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
         }
 
         // =====================================================================
@@ -9424,6 +9489,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition LiveDelegationRequeued => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementDeferred => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementResolved => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayBegun => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayEnded => local seam OwnerRealizationOnly,
         disposition LiveDelegationQueuedCancelled => local seam OwnerRealizationOnly,
         disposition LiveDelegationNarrationAuthorized => external seam OwnerRealizationOnly,
         disposition LiveDelegationSteerAuthorized => external seam OwnerRealizationOnly,
@@ -10534,6 +10601,24 @@ macro_rules! meerkat_catalog_machine_dsl {
             for_all(channel_id in self.live_close_settlement_deferred_channels,
                 !self.live_execution_runtime_id_by_channel.contains_key(channel_id)
                 && !self.live_channel_session_by_channel.contains_key(channel_id))
+        }
+
+        // A replay is begun only for a bound channel, and a channel leaves
+        // its binding only by a close or an abandoned open, both of which
+        // revoke its id for good.
+        invariant live_close_replay_running_channel_is_bound_or_revoked {
+            for_all(channel_id in self.live_close_replay_running_channels,
+                self.live_channel_session_by_channel.contains_key(channel_id)
+                || self.live_revoked_execution_channels.contains(channel_id))
+        }
+
+        // An outcome is kept only for a channel that is gone, and only by
+        // the end that takes the channel out of the running set: a channel
+        // with an outcome is neither bound nor running.
+        invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended {
+            for_all(channel_id in self.live_close_replay_outcome_by_channel.keys(),
+                !self.live_channel_session_by_channel.contains_key(channel_id)
+                && !self.live_close_replay_running_channels.contains(channel_id))
         }
 
         invariant live_delegation_operation_has_exact_join_identity {
@@ -20783,8 +20868,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
                 self.input_runtime_execution_kind.insert(input_id, if input_kind == AdmissionInputKind::Continuation {
                     RecoveredRuntimeExecutionKind::ResumePending
@@ -20815,8 +20918,28 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Queue,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: without_wake == false
                     && silent_intent_match == false
                     && runtime_running == false
@@ -20916,8 +21039,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 });
                 self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, if silent_intent_match {
                     RecoveredRunApplyBoundary::RunStart
                 } else {
@@ -20952,8 +21093,28 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Steer,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: true,
                 runtime_boundary: if silent_intent_match { AdmissionRunApplyBoundary::RunStart } else { AdmissionRunApplyBoundary::RunCheckpoint },
                 runtime_execution_kind: if input_kind == AdmissionInputKind::Continuation {
@@ -21160,8 +21321,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
                 self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
@@ -21188,8 +21367,28 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Queue,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: without_wake == false && silent_intent_match == false,
                 runtime_boundary: AdmissionRunApplyBoundary::RunStart,
                 runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
@@ -23441,6 +23640,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.runtime_completion_result_resolved == true
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // While a run is marked resumable no drain begins a run. In
+            // Retired the marked run is settled or released, never resumed
+            // (the resume step prepares it from Idle or Attached), so the
+            // marked run's own id is refused too: a drain under another id
+            // would commit over the marked run's provisional tail, and one
+            // under its id would make it current outside `ResumeRun`. The
+            // retire ends the marked run before its drain begins.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {
@@ -23463,6 +23670,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.runtime_completion_result_resolved == false
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // As for `DrainQueuedRunRetired`.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {
@@ -27257,6 +27466,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.next_admission_seq += 1;
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work: the registration keeps nothing at its
                 // unregister (registration_live_input_seen).
                 self.registration_live_input_seen = true;
@@ -27296,6 +27536,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_live_boundary_delivery.remove(input_id);
                 }
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work, as for QueueAccepted.
                 self.registration_live_input_seen = true;
                 if self.unregister_queued_inputs == UnregisterQueuedInputsDisposition::Keep {
@@ -28425,6 +28696,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "input_tracked" { self.input_phases.contains_key(input_id) }
             guard "input_not_live_boundary_joined" {
                 !self.input_live_boundary_join_run.contains_key(input_id)
+            }
+            // An input a run has taken has left its lane and is never
+            // superseded, and only a tracked input that itself waits can
+            // supersede. A plan to supersede is applied and removed in its
+            // planner's accept step (QueueAccepted, SteerAccepted), so no
+            // plan stands once its planner is tracked: this transition is
+            // not enabled by any admission of today's machine.
+            guard "input_waits_in_a_lane" { self.input_lane.contains_key(input_id) }
+            guard "superseder_tracked_and_waiting" {
+                self.input_phases.contains_key(superseded_by)
+                && self.input_lane.contains_key(superseded_by)
             }
             guard "live_admission_authorized_supersede_target" {
                 self.admission_authorized_existing_actions.contains_key(superseded_by)
@@ -30140,6 +30422,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_active_channel_by_session.insert(session_id, channel_id);
                 self.live_channel_session_by_channel.insert(channel_id, session_id);
                 self.live_channel_identity_by_channel.insert(channel_id, llm_identity);
+                // A new channel: from here on the replay outcome that is
+                // read is this channel's. An earlier channel's outcome stays
+                // with it, and its replay, if still running, stays in the
+                // running set and reports its own end.
+                self.live_close_replay_subject_channel = Some(channel_id);
                 if member_turn_reasoning != None {
                     self.live_member_turn_reasoning_by_channel.insert(
                         channel_id,
@@ -36828,6 +37115,89 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit LiveCloseSettlementResolved {
                 session_id: session_id,
                 channel_id: channel_id
+            }
+        }
+
+        // A close can detach a replay of rows the member's held turn
+        // boundary deferred: it runs on a task of its own after the close
+        // result is recorded, with no bound on its wait. The close's host
+        // realization records that debt here while the channel is still
+        // bound, before the close is recorded, so no instant shows the
+        // channel closed with a replay to come and no record of it. A
+        // close that detaches nothing ends the replay at once. The machine
+        // refuses a begin for a channel that is not bound; that the close
+        // begins before it records the close is the host's order (the
+        // shipped close's first statement), shown by its rows.
+        transition BeginLiveCloseReplay {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input BeginLiveCloseReplay { session_id, channel_id }
+            guard "session_id_present" { session_id != "" }
+            guard "channel_id_present" { channel_id != "" }
+            guard "channel_is_bound_to_session" {
+                self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
+            }
+            guard "replay_not_running" {
+                !self.live_close_replay_running_channels.contains(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.insert(channel_id);
+            }
+            to Idle
+            emit LiveCloseReplayBegun {
+                session_id: session_id,
+                channel_id: channel_id
+            }
+        }
+
+        // The owner of a close's replay reports its end, once: the channel
+        // leaves the running set. An end is an end whatever the outcome; a
+        // second report for the channel is refused. When the channel is gone
+        // (its close was recorded, or its open abandoned) the outcome is
+        // kept with the channel.
+        transition EndLiveCloseReplayChannelGone {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EndLiveCloseReplay { session_id, channel_id, outcome }
+            guard "session_id_present" { session_id != "" }
+            guard "replay_is_running" {
+                self.live_close_replay_running_channels.contains(channel_id)
+            }
+            guard "channel_is_gone" {
+                !self.live_channel_session_by_channel.contains_key(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.remove(channel_id);
+                self.live_close_replay_outcome_by_channel.insert(channel_id, outcome);
+            }
+            to Idle
+            emit LiveCloseReplayEnded {
+                session_id: session_id,
+                channel_id: channel_id,
+                outcome: outcome
+            }
+        }
+
+        // The end of a replay whose channel is still bound: the close that
+        // began it was not recorded (it failed first), so nothing was
+        // detached. The channel leaves the running set and no outcome is
+        // kept: the channel is open, and its next close begins anew.
+        transition EndLiveCloseReplayChannelStillBound {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EndLiveCloseReplay { session_id, channel_id, outcome }
+            guard "session_id_present" { session_id != "" }
+            guard "replay_is_running" {
+                self.live_close_replay_running_channels.contains(channel_id)
+            }
+            guard "channel_is_still_bound" {
+                self.live_channel_session_by_channel.contains_key(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.remove(channel_id);
+            }
+            to Idle
+            emit LiveCloseReplayEnded {
+                session_id: session_id,
+                channel_id: channel_id,
+                outcome: outcome
             }
         }
 

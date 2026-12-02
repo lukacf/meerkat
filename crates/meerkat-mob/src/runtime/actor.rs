@@ -25,6 +25,8 @@ mod host_preparation_hold;
 mod identity_change;
 mod identity_entry_admission;
 mod identity_preparation;
+#[cfg(feature = "runtime-adapter")]
+pub(super) mod idle_scan;
 pub(super) mod kickoff_notice;
 #[cfg(feature = "openai-live")]
 pub(super) mod live_durable_source_loads;
@@ -3130,6 +3132,33 @@ pub(super) mod stop_idle_wait_probe {
     }
 }
 
+/// Test-only fault: the rollback of the next failed unwire of one member's
+/// external edge is refused, so the test reaches an unwire that answers a
+/// failure after its edge was gone. Keyed by member identity, which each
+/// test keeps unique; a fault applies to the next such rollback only.
+#[cfg(test)]
+pub(super) mod unwire_rollback_test_fault {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, PoisonError};
+
+    static REFUSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    /// Refuse the rollback of the next failed unwire of `local`'s edge.
+    pub(crate) fn refuse_next_for(local: &str) {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(local.to_string());
+    }
+
+    pub(super) fn take(local: &str) -> bool {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(local)
+    }
+}
+
 /// Test-only hold of one member's retirement at one stage: the stage is
 /// dispatched (the member effect lane owns its ticket, with its fence and
 /// park sets) but its effect waits until the test releases it. Keyed by
@@ -3723,6 +3752,9 @@ impl member_effect_lane::MemberEffectCommit for SubmitWorkPumpCommit {
 #[derive(Clone)]
 pub(super) struct DetachedMemberReadinessContext {
     provisioner: Arc<dyn MobProvisioner>,
+    /// The actor's marks for the idle scan: an inbox hand-over made on the
+    /// detached task is recorded there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     #[cfg(feature = "runtime-adapter")]
     runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
     mob_id: MobId,
@@ -4224,15 +4256,18 @@ impl DetachedMemberReadinessContext {
                 "autonomous inbox delivery for '{agent_identity}' cannot carry a requester"
             )));
         }
-        let injector = self
-            .provisioner
-            .interaction_event_injector(&bridge_session_id)
-            .await
-            .ok_or_else(|| MobError::MissingMemberCapability {
-                member_id: agent_identity.clone(),
-                capability: crate::error::MobMemberCapability::InteractionEventInjector,
-                context: "autonomous direct turn delivery",
-            })?;
+        let injector = super::idle_marks::marked_interaction_event_injector(
+            &self.idle_marks,
+            &*self.provisioner,
+            &bridge_session_id,
+            super::idle_marks::HandoverSite::DirectTurn,
+        )
+        .await
+        .ok_or_else(|| MobError::MissingMemberCapability {
+            member_id: agent_identity.clone(),
+            capability: crate::error::MobMemberCapability::InteractionEventInjector,
+            context: "autonomous direct turn delivery",
+        })?;
         // A host-supplied interaction id rides the injected inbox event so the
         // comms classification (and therefore the runtime transcript identity)
         // carries the SAME id as the host's live interaction frames instead
@@ -9480,6 +9515,9 @@ struct ExplicitResumePreparationContext {
     /// at a time): another member's unreadable session never fails a
     /// member's search.
     member_bound_sessions: HashSet<SessionId>,
+    /// The actor's marks for the idle scan: a live attachment retired with
+    /// its queued inputs requeued is recorded there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// What the explicit resume's preparation does for one member, before the
@@ -9768,6 +9806,9 @@ struct ResumeOperationBindingIo {
     session_service: Arc<dyn MobSessionService>,
     runtime_metadata: Arc<dyn crate::store::MobRuntimeMetadataStore>,
     mob_id: MobId,
+    /// The actor's marks for the idle scan: a take over that met a stop
+    /// cleanup still running records it there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9959,7 +10000,30 @@ pub(super) struct MobActor {
     /// identity-status projections use their dedicated process-lifetime
     /// executor instead. Mutating live Open/Control work uses
     /// `member_live_mutation_tasks` below.
-    pub(super) actor_io_tasks: tokio::task::JoinSet<()>,
+    ///
+    /// Two sets behind one type: every spawn site names its class. A task
+    /// that carries work of the mob is spawned with `spawn_work` and counts
+    /// in `work_len()` from its spawn to this actor's join of it; a read, a
+    /// timer that outlives what it bounds, or a loop for the actor's lifetime
+    /// is spawned with `spawn_service` and never counts. Both sets are joined
+    /// and torn down alike (see `actor_task_sets`).
+    pub(super) actor_tasks: super::actor_task_sets::ActorTaskSets,
+    /// The shared work guard of this actor (see `work_guard`): the count of
+    /// work that has left its caller and that no task set or table of this
+    /// actor holds. The builder makes it and hands clones to the
+    /// provisioner, the signal receiver and the launched handle (and through
+    /// the handle to the turn executor, the delegation service and the
+    /// lifetime loops); `mob_handle_for_tools` hands it on. This actor reads
+    /// `open()`, `total()` and `lost()`.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// What the idle scan keeps between observations (see `idle_scan`): the
+    /// sessions this actor bound, and the pending exits it already logged.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) idle_scan_state: idle_scan::IdleScanState,
+    /// The facts this actor, its tasks and its loops record for the idle
+    /// scan (see `idle_marks`), shared with the code that learns them. Only
+    /// the scan reads them.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     /// The member-status observation in flight for each member; a second
     /// request for the same member joins it (see `member_status_lane`).
     pub(super) member_status_observations:
@@ -9982,7 +10046,7 @@ pub(super) struct MobActor {
     /// lane. Lifecycle admission drains this set before publishing its durable
     /// work-origin fence, so an operation admitted while Running linearizes
     /// before Stop/Complete/Reset/Destroy instead of completing through it.
-    /// Close/Status remain in `actor_io_tasks`: they are cleanup/read-only and
+    /// Close/Status remain in `actor_tasks`: they are cleanup/read-only and
     /// must stay usable while lifecycle reconciliation is in progress.
     pub(super) member_live_mutation_tasks: tokio::task::JoinSet<MemberLiveMutationCompletion>,
     /// Member wiring comms effects (trust rows and peer-lifecycle notices)
@@ -10270,6 +10334,19 @@ pub(super) struct MobActor {
     pub(super) dsl_authority: mob_dsl::MobMachineAuthority,
     pub(super) dsl_topology_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(super) dsl_authority_owner_token: Arc<dyn std::any::Any + Send + Sync>,
+    /// The wake contact a host recorded for an external peer of a member
+    /// ([`super::handle::MobHandle::record_external_peer_wake_contact`]), by
+    /// the edge's key, with the peer the edge named when it was recorded. A
+    /// cache the host supplies, not a fact of the mob and no machine state:
+    /// the host holds the link and gives the contact again whenever it may
+    /// have been lost. It is set on the member's comms runtime when it is
+    /// recorded and whenever that peer's trust row is installed again. It
+    /// ends with the edge, judged by the machine: after every attempt to
+    /// end an external edge, each record whose edge the machine no longer
+    /// holds is ended (`end_wake_contacts_of_ended_edges`). It does not
+    /// outlive this process: a mob that starts again holds none.
+    pub(super) external_peer_wake_contacts:
+        BTreeMap<mob_dsl::ExternalPeerKey, (meerkat_core::comms::PeerId, TrustedPeerDescriptor)>,
     /// Read-only MobMachine state projection for handle-side status/list
     /// surfaces. The actor is the sole writer; handles can borrow the latest
     /// state without enqueueing behind long shell cleanup work.
@@ -14033,9 +14110,12 @@ impl MobActor {
         });
         let feed = self.lifecycle_observations.materialization_feed();
         let mut moved_members = None;
+        let mut session_bindings_changed = false;
         self.machine_state_watch_tx.send_if_modified(|published| {
             let state_changed = published != state;
             if state_changed {
+                session_bindings_changed =
+                    published.member_session_bindings != state.member_session_bindings;
                 moved_members = feed.changes_between(published, state);
                 published.clone_from(state);
             }
@@ -14045,6 +14125,15 @@ impl MobActor {
         // member's wake reads the state the change names.
         if let Some(moved_members) = moved_members {
             feed.publish(moved_members);
+        }
+        // Every session the machine records bound to a member is one this
+        // actor bound: recorded for the idle scan when the bindings moved.
+        if session_bindings_changed {
+            for session_id in state.member_session_bindings.values() {
+                if let Ok(session_id) = SessionId::parse(&session_id.0) {
+                    self.idle_marks.note_bound_session(&session_id);
+                }
+            }
         }
     }
 
@@ -17398,6 +17487,8 @@ impl MobActor {
                 .unwrap_or_default(),
             member_grant_mint: self.member_residency.member_grant_mint.clone(),
             member_tool_audience: self.member_residency.member_tool_audience.clone(),
+            work_guards: self.work_guards.clone(),
+            idle_marks: Arc::clone(&self.idle_marks),
             // The residency holds a build preparer only with the runtime
             // adapter (`MobBuilder::with_member_build_preparer`).
             #[cfg(feature = "runtime-adapter")]
@@ -17931,13 +18022,34 @@ impl MobActor {
         }
     }
 
-    fn drain_completed_actor_io_tasks(&mut self) {
-        while let Some(result) = self.actor_io_tasks.try_join_next() {
+    /// Hand a task that carries work of the mob to the actor's work set (see
+    /// `actor_task_sets`): it counts as work from here until this actor has
+    /// joined it. `label` is the static name of the spawn site.
+    pub(super) fn spawn_work<F>(&mut self, label: &'static str, task: F)
+    where
+        F: super::actor_task_sets::ActorTask,
+    {
+        self.actor_tasks.spawn_work(label, task);
+    }
+
+    /// Hand an exempt task to the actor's service set (see
+    /// `actor_task_sets`): a read, a timer that outlives what it bounds, or a
+    /// loop for the actor's lifetime. It is joined and torn down like a work
+    /// task and never counts as work.
+    pub(super) fn spawn_service<F>(&mut self, label: &'static str, task: F)
+    where
+        F: super::actor_task_sets::ActorTask,
+    {
+        self.actor_tasks.spawn_service(label, task);
+    }
+
+    fn drain_completed_actor_tasks(&mut self) {
+        while let Some(result) = self.actor_tasks.try_join_next() {
             self.reconcile_actor_io_task_join(result);
         }
     }
 
-    async fn abort_and_join_actor_io_tasks(&mut self) {
+    async fn abort_and_join_actor_tasks(&mut self) {
         // A parked stop's member wait is one of these tasks: answer it typed
         // instead of leaving its caller waiting on a wait that no longer runs.
         if let Some(pending) = self.pending_autonomous_stop.take() {
@@ -17950,8 +18062,8 @@ impl MobActor {
                 &self.current_stop_report(),
             );
         }
-        self.actor_io_tasks.abort_all();
-        while let Some(result) = self.actor_io_tasks.join_next().await {
+        self.actor_tasks.abort_all();
+        while let Some(result) = self.actor_tasks.join_next().await {
             if let Err(error) = result
                 && actor_task_join_error_is_panic(&error)
             {
@@ -18219,9 +18331,13 @@ impl MobActor {
                             "orchestrator lifecycle notification for '{agent_identity}' has no bridge session for autonomous-host injection"
                         )));
                     };
-                    let Some(injector) = provisioner
-                        .interaction_event_injector(bridge_session_id)
-                        .await
+                    let Some(injector) = super::idle_marks::marked_interaction_event_injector(
+                        &self.idle_marks,
+                        &*provisioner,
+                        bridge_session_id,
+                        super::idle_marks::HandoverSite::OrchestratorLifecycle,
+                    )
+                    .await
                     else {
                         return Err(MobError::MissingMemberCapability {
                             member_id: agent_identity.clone(),
@@ -18413,6 +18529,10 @@ impl MobActor {
             started.generated_started,
             generated_mob_command_capabilities::CommandPlanKind::SpawnStarted
         );
+        // The spawn names the session it is admitted for: this actor has
+        // tried to bind that session, whether or not the spawn completes.
+        self.idle_marks
+            .note_bound_session(&pending.admitted_bridge_session_id);
         let impact = self.pending_spawns.insert(spawn_ticket, pending, task);
         if let PendingSpawnInsertImpact::Collided { replaced } = impact {
             let mut replaced = *replaced;
@@ -18422,6 +18542,12 @@ impl MobActor {
             let mut cleanup_errors = Vec::new();
 
             if let Some(task) = replaced.task.take() {
+                // The mob keeps running: what the aborted task started is
+                // unaccounted until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &replaced.spawn.agent_identity,
+                    &replaced.spawn.admitted_bridge_session_id,
+                );
                 task.abort();
                 let _ = task.await;
             }
@@ -19711,6 +19837,7 @@ impl MobActor {
     pub(super) fn detached_member_readiness_context(&self) -> DetachedMemberReadinessContext {
         DetachedMemberReadinessContext {
             provisioner: Arc::clone(&self.provisioner),
+            idle_marks: Arc::clone(&self.idle_marks),
             #[cfg(feature = "runtime-adapter")]
             runtime_adapter: self.runtime_adapter.clone(),
             mob_id: self.definition.id.clone(),
@@ -20442,7 +20569,7 @@ impl MobActor {
         let command_tx = self.command_tx.clone();
         #[cfg(test)]
         let backlog = Arc::clone(&self.member_admission_backlog);
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_turn_admission", async move {
             match pending {
                 ParkedMemberTurnAdmission::Turn { pending, reply_tx } => {
                     let (admitted_tx, admitted_rx) = oneshot::channel();
@@ -21691,7 +21818,7 @@ impl MobActor {
             let expected_member = incarnation.expected_member.clone();
             let (result_tx, result_rx) = oneshot::channel();
             let command_tx = self.command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("autonomous_stop_interrupt", async move {
                 // Subscribe to the local session's turn activity BEFORE the
                 // interrupt, pinning the exact session actor whose turn the
                 // stop then awaits. Placed sessions are fenced by the
@@ -22512,65 +22639,83 @@ impl MobActor {
     /// members' native accepted work when those are idle, the foreground
     /// leases and why admission is closed when it is. Nothing is closed,
     /// and no owner is taken.
+    ///
+    /// On a running mob with admission open, whose released counts are idle
+    /// and whose machine holds nothing, the observation also runs the idle
+    /// scan (`idle_scan`): the evidence on which its typed answer may say
+    /// idle. Every other observation carries no accounted work and only
+    /// what it knows without asking a member: the placed members and a
+    /// missing runtime adapter. `command_rx` is the actor's own queue, whose
+    /// length the scan reads last. The idle close reads none of this.
+    ///
+    /// What a read may write: nothing of the mob, its machine or its
+    /// members. The scan does keep its own bookkeeping: it ends the marks
+    /// it found no longer standing, forgets the first ending reads of the
+    /// observation before, and moves the sessions this actor bound into its
+    /// own set. Nothing is decided on that bookkeeping but a later scan's
+    /// answer.
     async fn observe_admission_idle(
-        &self,
+        &mut self,
         deferred_commands: &VecDeque<RoutedMobCommand>,
+        command_rx: &mpsc::Receiver<RoutedMobCommand>,
     ) -> super::admission_close::MobIdleObservation {
         let busy = self.admission_in_flight(deferred_commands).await;
         let machine_held = self.dsl_authority.state().held_work_for_idle_observation();
-        let unread = self.observation_unread().await;
-        self.ownership
-            .observe(busy, self.state(), machine_held, unread)
-    }
-
-    /// What an idle observation does not read, each as the fact it is: the
-    /// members the machine records a placement for, the members with no
-    /// session the runtime of this process holds, whether there is a
-    /// runtime adapter at all, and the two stretches no observation of this
-    /// release reads (a peer message between its delivery and the member's
-    /// accepted input, and work handed to a task of the actor's own that
-    /// has not come back). Reads only; the idle close is not decided on it.
-    async fn observation_unread(&self) -> super::admission_close::MobUnread {
-        let (members_placed, local_sessions) = {
-            let roster = self.roster.read().await;
-            let state = self.dsl_authority.state();
-            let mut members_placed = 0_usize;
-            let mut local_sessions: Vec<Option<SessionId>> = Vec::new();
-            for entry in roster.list() {
-                let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
-                if state.member_placement.contains_key(&identity) {
-                    members_placed = members_placed.saturating_add(1);
-                } else {
-                    local_sessions.push(entry.bridge_session_id().cloned());
-                }
-            }
-            (members_placed, local_sessions)
-        };
-        let sessionless = local_sessions
-            .iter()
-            .filter(|session| session.is_none())
-            .count();
+        let phase = self.state();
+        let (closed, leases) = self.ownership.closed_and_leases();
+        let scan = phase == MobState::Running
+            && closed.is_none()
+            && leases == 0
+            && busy.is_idle()
+            && machine_held.is_none();
+        // The scan's result is a value only the scan builds: where the scan
+        // does not run there is none, and the answer says so itself.
         #[cfg(feature = "runtime-adapter")]
-        let (no_runtime_adapter, unregistered) = match self.runtime_adapter.as_ref() {
-            Some(runtime) => {
-                let mut unregistered = 0_usize;
-                for session_id in local_sessions.iter().flatten() {
-                    if !runtime.contains_session(session_id).await {
-                        unregistered = unregistered.saturating_add(1);
-                    }
-                }
-                (false, unregistered)
-            }
-            None => (true, 0_usize),
+        let scanned = if scan {
+            Some(self.idle_scan(command_rx).await)
+        } else {
+            None
         };
         #[cfg(not(feature = "runtime-adapter"))]
-        let (no_runtime_adapter, unregistered) = (true, 0_usize);
-        super::admission_close::MobUnread {
-            no_runtime_adapter,
+        let scanned = {
+            let _ = (scan, command_rx);
+            None
+        };
+        let cheap = self.observation_cheap_facts().await;
+        #[cfg(all(test, feature = "runtime-adapter"))]
+        idle_scan::test_seam::run_before_answer(&self.definition.id);
+        // The leases and the close are read again here, under the ownership
+        // lock, as the answer's own: a lease taken during the scan reads
+        // busy, and a lease that kept the scan from running and was
+        // released since does not make the answer idle (the answer carries
+        // that its scan did not run).
+        self.ownership
+            .observe(busy, phase, machine_held, scanned, cheap)
+    }
+
+    /// What an observation knows without asking a member: the members the
+    /// machine records a placement for, and whether there is a runtime
+    /// adapter at all. Reads only; the idle close is not decided on it.
+    async fn observation_cheap_facts(&self) -> super::admission_close::MobObservationCheapFacts {
+        let members_placed = {
+            let roster = self.roster.read().await;
+            let state = self.dsl_authority.state();
+            roster
+                .list()
+                .filter(|entry| {
+                    state
+                        .member_placement
+                        .contains_key(&mob_dsl::AgentIdentity::from_domain(&entry.agent_identity))
+                })
+                .count()
+        };
+        #[cfg(feature = "runtime-adapter")]
+        let no_runtime_adapter = self.runtime_adapter.is_none();
+        #[cfg(not(feature = "runtime-adapter"))]
+        let no_runtime_adapter = true;
+        super::admission_close::MobObservationCheapFacts {
             members_placed,
-            sessions_not_readable: sessionless.saturating_add(unregistered),
-            peer_delivery_not_traced: true,
-            handoffs_not_tracked: true,
+            no_runtime_adapter,
         }
     }
 
@@ -22827,7 +22972,7 @@ impl MobActor {
         let context = self.detached_member_readiness_context();
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("autonomous_member_end_of_turn_wait", async move {
             let outcomes = context
                 .finish_autonomous_member_stops_until(targets, deadline)
                 .await;
@@ -23212,7 +23357,7 @@ impl MobActor {
                 Ok(targets) => break targets,
                 Err(error @ MobError::AutonomousStopInterruptsPending { .. }) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(remaining, self.actor_io_tasks.join_next()).await {
+                    match tokio::time::timeout(remaining, self.actor_tasks.join_next()).await {
                         Ok(Some(joined)) => self.reconcile_actor_io_task_join(joined),
                         // Nothing in flight can settle it, or the guard passed.
                         Ok(None) | Err(_) => return Err(error),
@@ -23251,6 +23396,7 @@ impl MobActor {
             session_service: Arc::clone(&self.session_service),
             spawn_member_customizer: self.spawn_member_customizer.clone(),
             member_bound_sessions,
+            idle_marks: Arc::clone(&self.idle_marks),
         }
     }
 }
@@ -23412,6 +23558,12 @@ impl ExplicitResumePreparationContext {
                                     + super::provisioner::EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT,
                             )
                             .await?;
+                        if retired {
+                            // The attachment is gone and its queued inputs
+                            // were requeued for the rebuild: owed to no
+                            // registration until the member is read again.
+                            self.idle_marks.note_inputs_requeued(&session_id);
+                        }
                         tracing::info!(
                             agent_identity = %entry.agent_identity,
                             %session_id,
@@ -24070,7 +24222,8 @@ impl MobActor {
         let definition = Arc::clone(&self.definition);
         let profiles = self.realm_profile_store.clone();
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        let idle_marks = Arc::clone(&self.idle_marks);
+        self.spawn_work("explicit_resume_member_observation", async move {
             // The lift never closes its permits; were they closed, the
             // observation would run unbounded rather than not at all.
             let permit = permits.acquire_owned().await.ok();
@@ -24111,6 +24264,12 @@ impl MobActor {
                                     + super::provisioner::EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT,
                             )
                             .await?;
+                        if retired {
+                            // The attachment is gone and its queued inputs
+                            // were requeued for the rebuild: owed to no
+                            // registration until the member is read again.
+                            idle_marks.note_inputs_requeued(session_id);
+                        }
                         if !retired {
                             if let Err(error) =
                                 super::live_actor_binding::retire_conflicting_live_actor(
@@ -24897,7 +25056,7 @@ impl MobActor {
         let context = self.explicit_resume_preparation_context().await;
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_lifecycle_preparation", async move {
             let result = context.prepare(candidates, admission, &progress).await;
             if command_tx
                 .send(RoutedMobCommand::internal(
@@ -25092,7 +25251,7 @@ impl MobActor {
         let readiness = self.spawn_member_readiness_tasks(targets, progress);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_readiness_fanout", async move {
             let outcomes = collect_member_readiness_outcomes(readiness, expected, &mob_id).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(
@@ -25463,6 +25622,9 @@ impl MobActor {
                 ));
             return;
         };
+        // The resume's topology worker installed the members' trust rows:
+        // the wake contacts the mob holds for their external peers follow.
+        self.set_recorded_wake_contacts_after_resume().await;
         self.begin_resume_post_topology_members(pending, result)
             .await;
     }
@@ -27599,7 +27761,7 @@ impl MobActor {
                 );
             }
         }
-        self.abort_and_join_actor_io_tasks().await;
+        self.abort_and_join_actor_tasks().await;
         // Every observation task is joined; dropping the in-flight lanes
         // closes each waiting caller's reply channel.
         self.member_status_observations.clear();
@@ -31418,7 +31580,7 @@ impl MobActor {
                     {
                         Ok(RespawnProgress::DeferredRetirement { result }) => {
                             if !self.respawn_topology_reply_withheld {
-                                self.actor_io_tasks.spawn(async move {
+                                self.spawn_work("respawn_deferred_retirement_reply", async move {
                                     if let Ok(result) = result.await {
                                         let _ = reply_tx.send(result);
                                     }
@@ -31682,7 +31844,7 @@ impl MobActor {
                                                 &error,
                                             );
                                             let _ = reply_tx.send(Err(error));
-                                            self.actor_io_tasks.spawn(async move {
+                                            self.spawn_work("placed_cancel_after_refused_wait", async move {
                                                 Self::persist_placed_completion_cancellation_until_durable(
                                                     &aftercare_handle,
                                                     &aftercare_identity,
@@ -31718,7 +31880,7 @@ impl MobActor {
                                     };
                                     let _ = reply_tx.send(Err(error));
                                     if let Some((handle, identity, obligation)) = aftercare {
-                                        self.actor_io_tasks.spawn(async move {
+                                        self.spawn_work("placed_cancel_after_shape_drift", async move {
                                             Self::persist_placed_completion_cancellation_until_durable(
                                                 &handle,
                                                 &identity,
@@ -31914,9 +32076,28 @@ impl MobActor {
                         {
                             return Err(super::LiveBridgeOperationStartError::Rejected);
                         }
-                        self.session_service
+                        // The operation runs in the session's crate and is
+                        // answered to the caller as a future: that future
+                        // carries a caller-held work guard, taken before the
+                        // hand-over. The caller going away ends it.
+                        let work_guard = self
+                            .work_guards
+                            .take_caller_held("live_bridge_operation");
+                        match self
+                            .session_service
                             .start_live_bridge_member_operation(request, cancellation)
                             .await
+                        {
+                            Ok(terminal) => {
+                                let terminal: super::LiveBridgeOperationTerminalFuture =
+                                    Box::pin(work_guard.settled_after(terminal));
+                                Ok(terminal)
+                            }
+                            Err(error) => {
+                                work_guard.settle();
+                                Err(error)
+                            }
+                        }
                     }
                     .await;
                     let _ = reply_tx.send(result);
@@ -31945,7 +32126,7 @@ impl MobActor {
                             // authority: the sender is ready by then.
                             let command_tx = self.command_tx.clone();
                             let authority = authority.clone();
-                            self.actor_io_tasks.spawn(async move {
+                            self.spawn_work("peer_message_after_sender_wake", async move {
                                 match member_wake::MemberWakeAdmission::Pending(answer)
                                     .settled_for_host(&from)
                                     .await
@@ -32762,6 +32943,14 @@ impl MobActor {
                     let result = self
                         .apply_external_peer_reciprocal_trust(key, target_comms, peer)
                         .await;
+                    let _ = reply_tx.send(result);
+                }
+                MobCommand::RecordExternalPeerWakeContact {
+                    key,
+                    contact,
+                    reply_tx,
+                } => {
+                    let result = self.record_external_peer_wake_contact(key, contact).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::ProjectMachineSignal { signal } => {
@@ -33920,7 +34109,7 @@ impl MobActor {
                         Some(member_wake::MemberWakeAdmission::Pending(answer)) => {
                             let command_tx = self.command_tx.clone();
                             let authority = authority.clone();
-                            self.actor_io_tasks.spawn(async move {
+                            self.spawn_work("member_live_open_after_wake", async move {
                                 match member_wake::MemberWakeAdmission::Pending(answer)
                                     .settled_for_host(&agent_identity)
                                     .await
@@ -34088,7 +34277,10 @@ impl MobActor {
                     let _ = reply_tx.send(self.drain_runs_snapshot().await);
                 }
                 MobCommand::ObserveIdle { reply_tx } => {
-                    let _ = reply_tx.send(Ok(self.observe_admission_idle(deferred_commands).await));
+                    let observed = self
+                        .observe_admission_idle(deferred_commands, command_rx)
+                        .await;
+                    let _ = reply_tx.send(Ok(observed));
                 }
                 MobCommand::CloseIfIdle { reply_tx } => {
                     // A caller that stopped waiting has already read the
@@ -34392,7 +34584,7 @@ impl MobActor {
         {
             return ActorLoopWakeSelection::Routed(command);
         }
-        self.drain_completed_actor_io_tasks();
+        self.drain_completed_actor_tasks();
         self.drain_completed_peer_delivery_tasks();
         if boxed_arm_future(|| self.continue_retirement_batch_after_settlement()).await {
             return ActorLoopWakeSelection::Continue;
@@ -34446,7 +34638,7 @@ impl MobActor {
             PublicOwnerReleased,
         }
 
-        let actor_io_pending = !self.actor_io_tasks.is_empty();
+        let actor_io_pending = !self.actor_tasks.is_empty();
         let peer_delivery_pending = !self.peer_delivery_tasks.is_empty();
         let lifecycle_pending = !self.lifecycle_tasks.is_empty();
         let member_live_mutation_pending = !self.member_live_mutation_tasks.is_empty();
@@ -34503,7 +34695,7 @@ impl MobActor {
             async { ready_deferred.and_then(|index| deferred_commands.remove(index)) };
         let routed = tokio::select! {
             biased;
-            joined = self.actor_io_tasks.join_next(), if actor_io_pending => {
+            joined = self.actor_tasks.join_next(), if actor_io_pending => {
                 if let Some(joined) = joined {
                     self.reconcile_actor_io_task_join(joined);
                 }
@@ -35723,6 +35915,7 @@ impl MobActor {
                 session_service: Arc::clone(&self.session_service),
                 runtime_metadata: Arc::clone(&self.runtime_metadata),
                 mob_id: self.definition.id.clone(),
+                idle_marks: Arc::clone(&self.idle_marks),
             })
     }
 
@@ -35966,6 +36159,7 @@ impl MobActor {
             return Ok(None);
         };
         let adapter = Arc::clone(&io.adapter);
+        let found_registration = registration.clone();
         // The unregister saga is owned by the runtime once admitted, so a
         // late completion after a cancelled start is harmless.
         let takeover = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
@@ -36004,6 +36198,11 @@ impl MobActor {
                     session_id = %session_id,
                     "the mob start did not take over a member whose stop cleanup was still running at its bound; the restore goes on as before"
                 );
+                // The previous attachment's cleanup goes on under this
+                // actor: recorded for the idle scan until that registration
+                // has ended.
+                io.idle_marks
+                    .note_previous_attachment_cleanup(session_id, found_registration);
                 Ok(None)
             }
             // Not the completed residue of a stopped attachment, or no longer
@@ -37057,7 +37256,7 @@ impl MobActor {
             let command_tx = self.command_tx.clone();
             let context = self.detached_member_readiness_context();
             let drain_required = member_requires_comms_drain(self.dsl_authority.state(), &entry);
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("startup_member_recovery", async move {
                 let stage = member_readiness_stage(&entry);
                 let cause = recovery.cause;
                 let Some(result) = Self::recover_member_after_start(
@@ -37307,6 +37506,14 @@ impl MobActor {
             // await ensures the task has fully stopped before destroy commits).
             let task_handle = slot.task.take();
             if let Some(handle) = task_handle {
+                // Where the mob keeps running after this (a reset, a stop,
+                // a retirement of every member), what the aborted task
+                // started is unaccounted until its session's registration
+                // has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    &slot.spawn.admitted_bridge_session_id,
+                );
                 handle.abort();
                 let _ = handle.await;
             }
@@ -42838,7 +43045,7 @@ impl MobActor {
         // this task only re-enters with the terminal classification.
         let settle_identity = agent_identity.clone();
         let settle_command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("policy_spawn_receipt", async move {
             let result = match pending_reply_rx.await {
                 Ok(Ok(receipt)) => Ok(receipt),
                 Ok(Err(error)) => Err(error),
@@ -44521,7 +44728,7 @@ impl MobActor {
             None => None,
         };
         let provisioner = self.provisioner.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("stop_member_run", async move {
             let result = match expected_member.as_ref() {
                 Some(expected_member) => {
                     provisioner
@@ -44607,7 +44814,7 @@ impl MobActor {
         // registration a reload repairs.
         let provisioner = self.provisioner.clone();
         let member_ref = entry.member_ref.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("settle_member_retained_run", async move {
             let result = provisioner
                 .settle_member_retained_run(&member_ref, &agent_identity)
                 .await;
@@ -44680,7 +44887,7 @@ impl MobActor {
         }
         let provisioner = self.provisioner.clone();
         let member_ref = entry.member_ref.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("request_member_compaction", async move {
             let result = provisioner
                 .request_member_compaction(&member_ref, &agent_identity)
                 .await;
@@ -44792,7 +44999,7 @@ impl MobActor {
         // round-trip (the spawn_turn_completed_reply pattern). Lane choice
         // is the machine placement fact (ADJ-24), never the ref shape.
         let provisioner = self.provisioner.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("hard_cancel_member", async move {
             let result = match expected_member.as_ref() {
                 Some(expected_member) => {
                     provisioner
@@ -45616,7 +45823,11 @@ impl MobActor {
         };
         let (spawn_tx, spawn_rx) = oneshot::channel();
         let command_tx = self.command_tx.clone();
-        tokio::spawn(async move {
+        // Between the spawn's reply and the arrival of the completion
+        // command only this bare task holds the completion and its custody:
+        // it holds a work guard from here to its end.
+        let work_guard = self.work_guards.take("attached_fork_spawn_completion");
+        tokio::spawn(work_guard.settled_after(async move {
             let spawn = spawn_rx.await.unwrap_or_else(|_| {
                 Err(MobError::Internal(
                     "attached forked-participant spawn dropped its reply channel".to_string(),
@@ -45653,7 +45864,7 @@ impl MobActor {
                     )));
                 }
             }
-        });
+        }));
 
         Box::pin(self.enqueue_spawn(
             spec,
@@ -45738,7 +45949,11 @@ impl MobActor {
         let forward_attachment_id = attachment_id;
         let forward_host_id = host_id;
         let forward_identity = agent_identity;
-        tokio::spawn(async move {
+        // Between the spawn's reply and the arrival of the completion
+        // command only this bare task holds the completion: it holds a work
+        // guard from here to its end.
+        let work_guard = self.work_guards.take("host_fork_spawn_completion");
+        tokio::spawn(work_guard.settled_after(async move {
             let spawn = spawn_rx.await.unwrap_or_else(|_| {
                 Err(MobError::Internal(
                     "host-owned forked-participant spawn dropped its reply channel".to_string(),
@@ -45770,7 +45985,7 @@ impl MobActor {
                     )));
                 }
             }
-        });
+        }));
 
         Box::pin(self.enqueue_spawn(
             spec,
@@ -46343,7 +46558,7 @@ impl MobActor {
             let command_tx = self.command_tx.clone();
             let completion_identity = agent_identity.clone();
             let completion_incarnation = expected_member.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_service("member_history_placed_read", async move {
                 let result = super::member_history_proxy::read_remote_member_history_page(
                     &bridge,
                     &peer,
@@ -46401,7 +46616,7 @@ impl MobActor {
             &agent_identity,
         );
         let session_service = self.session_service.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_service("member_history_local_read", async move {
             let result = local_member_history_page(
                 session_service.as_ref(),
                 &session_id,
@@ -48207,7 +48422,7 @@ impl MobActor {
                     peer: peer.clone(),
                     expected_member: expected_member.clone(),
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("member_live_close_placed", async move {
                     let attempted = std::panic::AssertUnwindSafe(
                         super::member_live_proxy::close_remote_member_live_channel(
                             &bridge,
@@ -48262,7 +48477,7 @@ impl MobActor {
                     session_id: session_id.clone(),
                     generation,
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("member_live_close_local", async move {
                     let timeout = super::member_live_proxy::LIVE_CHANNEL_BRIDGE_TIMEOUT;
                     let attempted = std::panic::AssertUnwindSafe(async {
                         tokio::time::timeout(
@@ -48332,7 +48547,7 @@ impl MobActor {
                     peer: peer.clone(),
                     expected_member: expected_member.clone(),
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_service("member_live_status_placed_read", async move {
                     let attempted = std::panic::AssertUnwindSafe(
                         super::member_live_proxy::remote_member_live_status(
                             &bridge,
@@ -48387,7 +48602,7 @@ impl MobActor {
                     session_id: session_id.clone(),
                     generation,
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_service("member_live_status_local_read", async move {
                     let timeout = super::member_live_proxy::LIVE_CHANNEL_BRIDGE_TIMEOUT;
                     let attempted = std::panic::AssertUnwindSafe(async {
                         tokio::time::timeout(timeout, live_host.status(&session_id, channel_id))
@@ -48951,7 +49166,7 @@ impl MobActor {
         reply_tx: Option<oneshot::Sender<Result<(), MobError>>>,
     ) {
         let pumps = self.member_event_pump_manager();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_event_pump_install", async move {
             Self::install_member_event_pump_with_manager(&pumps, material, obligation_keepalive)
                 .await;
             if let Some(reply_tx) = reply_tx {
@@ -52404,6 +52619,182 @@ impl MobActor {
         Ok(())
     }
 
+    /// Record the wake contact a host gives for the external peer of `key`,
+    /// or clear it with `None`. The edge must be the machine's: a contact
+    /// is kept only for a peer the member is wired to. It is set on the
+    /// member's comms runtime now when the member is built, and again
+    /// whenever that peer's trust row is installed
+    /// ([`Self::prepare_external_peer_wire`]). The contact is given no trust
+    /// row: the member's router sends it one ask and nothing else.
+    async fn record_external_peer_wake_contact(
+        &mut self,
+        key: mob_dsl::ExternalPeerKey,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        let local = AgentIdentity::from(key.local.0.as_str());
+        if super::member_runtime_is_host_owned(self.dsl_authority.state(), &local) {
+            return Err(MobError::WiringError(format!(
+                "placed member '{local}' is never dormant on this mob's host and takes no wake contact"
+            )));
+        }
+        let Some(edge) = self
+            .dsl_authority
+            .state()
+            .external_peer_edges_by_key
+            .get(&key)
+            .cloned()
+        else {
+            return Err(MobError::WiringError(format!(
+                "member '{local}' is not wired to an external peer named '{}'",
+                key.name.0
+            )));
+        };
+        if let Some(contact) = &contact {
+            TrustedPeerDescriptor::validate_pubkey_for_peer_id(contact.peer_id, &contact.pubkey)
+                .map_err(|error| {
+                    MobError::WiringError(format!("wake contact descriptor is invalid: {error}"))
+                })?;
+        }
+        let peer_id = Self::trusted_peer_descriptor_from_machine_endpoint(&edge.endpoint)?.peer_id;
+        // The member's runtime first: a set it refuses leaves no record.
+        // A member that is not built holds no comms runtime: its next build
+        // installs the peer's trust row, and the contact with it.
+        let member_ref = self
+            .roster
+            .read()
+            .await
+            .get(&local)
+            .map(|entry| entry.member_ref.clone());
+        if let Some(member_ref) = member_ref
+            && let Some(comms) = self.provisioner_comms(&member_ref).await
+        {
+            comms
+                .set_peer_wake_contact(peer_id, contact.clone())
+                .map_err(MobError::CommsError)?;
+        }
+        match contact {
+            Some(contact) => {
+                self.external_peer_wake_contacts
+                    .insert(key, (peer_id, contact));
+            }
+            None => {
+                self.external_peer_wake_contacts.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// A wake contact ends with its edge, and the machine says which edges
+    /// stand: every recorded contact of `local` whose edge MobMachine no
+    /// longer holds is ended here, in this one place. The mob's record is
+    /// dropped and the contact is cleared on the member's comms runtime (a
+    /// member that is not built holds no runtime to clear, and a runtime
+    /// that is gone holds no contact).
+    ///
+    /// Called after every attempt to end an external edge of `local`,
+    /// whatever the attempt answered: an explicit unwire, a retiring
+    /// member's edges (the disposal step and the retire command's staged
+    /// path), and the rollback of a wire. An attempt that left the edge
+    /// leaves its contact; an attempt that failed after the edge was gone
+    /// ends it all the same. Called also before a wire of `local` reads the
+    /// machine for a new edge, so a contact whose edge ended some other way
+    /// (MobMachine drops a member's edges with the member) is never taken
+    /// by a later edge of the same key.
+    ///
+    /// One member only: a retirement takes an edge out of the machine
+    /// before it knows whether the edge stays out, and puts it back when
+    /// the member's trust removal fails. Another member's command in that
+    /// window must end no contact of that edge, and does not, because it
+    /// asks about its own member alone. A wire of the retiring member
+    /// itself does not run in that window: it waits for the retirement
+    /// (the row
+    /// `the_retiring_members_own_wire_leaves_the_wake_contact_of_an_edge_its_retirement_holds`).
+    /// An unwire of that very peer, were it taken in the window, would end
+    /// the contact: the host that unwires the peer is the one that gave
+    /// it. The row
+    /// `every_end_of_an_external_edge_has_the_wake_contact_sweep` names
+    /// the functions that end an edge and the ones that call this.
+    pub(super) async fn end_wake_contacts_of_ended_edges(&mut self, local: &AgentIdentity) {
+        let ended: Vec<(mob_dsl::ExternalPeerKey, meerkat_core::comms::PeerId)> = {
+            let edges = &self.dsl_authority.state().external_peer_edges_by_key;
+            self.external_peer_wake_contacts
+                .iter()
+                .filter(|(key, _)| {
+                    key.local.0.as_str() == local.as_str() && !edges.contains_key(*key)
+                })
+                .map(|(key, (peer_id, _))| (key.clone(), *peer_id))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let member_ref = self
+            .roster
+            .read()
+            .await
+            .get(local)
+            .map(|entry| entry.member_ref.clone());
+        let comms = match member_ref {
+            Some(member_ref) => self.provisioner_comms(&member_ref).await,
+            None => None,
+        };
+        for (key, peer_id) in ended {
+            self.external_peer_wake_contacts.remove(&key);
+            if let Some(comms) = comms.as_ref()
+                && let Err(error) = comms.set_peer_wake_contact(peer_id, None)
+            {
+                tracing::debug!(
+                    error = %error,
+                    "an ended edge's wake contact was not cleared on its member's comms runtime"
+                );
+            }
+        }
+    }
+
+    /// The mob's resume installed its members' trust rows again, and built
+    /// again a member whose session was gone: every recorded wake contact
+    /// whose edge the machine holds is set on its member's comms runtime,
+    /// as a wire of that member sets it. The resume's topology worker
+    /// installs an external peer's trust row and knows no contact; this is
+    /// where the contact follows the row.
+    async fn set_recorded_wake_contacts_after_resume(&mut self) {
+        let recorded: Vec<(
+            AgentIdentity,
+            meerkat_core::comms::PeerId,
+            TrustedPeerDescriptor,
+        )> = {
+            let edges = &self.dsl_authority.state().external_peer_edges_by_key;
+            self.external_peer_wake_contacts
+                .iter()
+                .filter(|(key, _)| edges.contains_key(*key))
+                .map(|(key, (peer_id, contact))| {
+                    (
+                        AgentIdentity::from(key.local.0.as_str()),
+                        *peer_id,
+                        contact.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (local, peer_id, contact) in recorded {
+            let member_ref = self
+                .roster
+                .read()
+                .await
+                .get(&local)
+                .map(|entry| entry.member_ref.clone());
+            if let Some(member_ref) = member_ref
+                && let Some(comms) = self.provisioner_comms(&member_ref).await
+                && let Err(error) = comms.set_peer_wake_contact(peer_id, Some(contact))
+            {
+                tracing::debug!(
+                    error = %error,
+                    "a recorded wake contact was not set on its member's comms runtime after the resume"
+                );
+            }
+        }
+    }
+
     /// Ask MobMachine for the removal of the reciprocal trust row that
     /// [`Self::apply_external_peer_reciprocal_trust`] added for `key`'s
     /// member on the external peer's runtime, and realize it there. Called
@@ -52981,6 +53372,12 @@ impl MobActor {
             )
         };
 
+        // Before this wire can add an edge: a wake contact recorded for an
+        // edge of this member the machine no longer holds ends here,
+        // whatever ended that edge, so an edge this wire adds under the same
+        // key takes none.
+        self.end_wake_contacts_of_ended_edges(&local_identity).await;
+
         // MobMachine's verdict says what the local member's runtime is owed:
         // a member that is not materialized is owed no trust row now (its
         // wake installs the row from the machine edge), so the edge and its
@@ -53004,6 +53401,17 @@ impl MobActor {
                 "wire requires comms runtime for '{local}' (external peer wire)"
             ))
         })?;
+
+        // A wake contact the host recorded for this peer is set again on
+        // the runtime that takes the peer's trust row.
+        if let Some((_, contact)) = self.external_peer_wake_contacts.get(&key)
+            && let Err(error) = comms.set_peer_wake_contact(spec.peer_id, Some(contact.clone()))
+        {
+            tracing::debug!(
+                error = %error,
+                "an external peer's wake contact was not set on its member's comms runtime"
+            );
+        }
 
         let authority = self.apply_wire_external_peer_idempotent(&key, &edge)?;
         let removal_key = Self::trusted_peer_removal_key(&spec);
@@ -53043,21 +53451,26 @@ impl MobActor {
         edge: &mob_dsl::ExternalPeerEdge,
         dsl_added: bool,
     ) {
-        if dsl_added
-            && let Err(error) = self.apply_dsl_input(
-                mob_dsl::MobMachineInput::UnwireExternalPeer {
-                    key: key.clone(),
-                    edge: edge.clone(),
-                },
-                "external_wire_rollback",
-            )
-        {
+        if !dsl_added {
+            return;
+        }
+        // The edge this wire added ends here, and a wake contact a host
+        // gave for it meanwhile ends with it, once the edge is gone.
+        if let Err(error) = self.apply_dsl_input(
+            mob_dsl::MobMachineInput::UnwireExternalPeer {
+                key: key.clone(),
+                edge: edge.clone(),
+            },
+            "external_wire_rollback",
+        ) {
             tracing::warn!(
                 mob_id = %self.definition.id,
                 %error,
                 "external wire rollback: failed to revert DSL wire"
             );
         }
+        let local = AgentIdentity::from(key.local.0.as_str());
+        self.end_wake_contacts_of_ended_edges(&local).await;
     }
 
     /// D-external-peer (#31): unwire a local member from an external trusted peer.
@@ -53069,6 +53482,46 @@ impl MobActor {
     /// Idempotent: unwiring an already-absent external peer is a no-op
     /// success.
     async fn handle_unwire_external(
+        &mut self,
+        local: AgentIdentity,
+        peer_name: meerkat_core::comms::PeerName,
+        stale_cleanup_spec: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        // A wake contact a host gave for this peer ends with the edge, and
+        // the machine says whether the edge ended: after the attempt,
+        // whatever it answered. An unwire that fails and leaves the edge
+        // leaves the contact with it.
+        let member = local.clone();
+        let unwired =
+            Box::pin(self.unwire_external_edge(local, peer_name, stale_cleanup_spec)).await;
+        self.end_wake_contacts_of_ended_edges(&member).await;
+        unwired
+    }
+
+    /// The rollback of an unwire whose trust removal failed: the machine
+    /// takes the edge back, so the caller reads a failed unwire that changed
+    /// nothing. When the machine refuses, the edge stays gone.
+    fn put_back_external_edge_after_failed_unwire(
+        &mut self,
+        key: &mob_dsl::ExternalPeerKey,
+        edge: &mob_dsl::ExternalPeerEdge,
+    ) -> Result<(), MobError> {
+        #[cfg(test)]
+        if unwire_rollback_test_fault::take(key.local.0.as_str()) {
+            return Err(MobError::Internal(
+                "the unwire's rollback is refused by a test fault".to_string(),
+            ));
+        }
+        self.apply_dsl_input(
+            mob_dsl::MobMachineInput::WireExternalPeer {
+                key: key.clone(),
+                edge: edge.clone(),
+            },
+            "external_unwire_trust_remove_rollback",
+        )
+    }
+
+    async fn unwire_external_edge(
         &mut self,
         local: AgentIdentity,
         peer_name: meerkat_core::comms::PeerName,
@@ -53216,13 +53669,8 @@ impl MobActor {
             .await
         {
             if dsl_removed
-                && let Err(rollback_err) = self.apply_dsl_input(
-                    mob_dsl::MobMachineInput::WireExternalPeer {
-                        key: key.clone(),
-                        edge: edge.clone(),
-                    },
-                    "external_unwire_trust_remove_rollback",
-                )
+                && let Err(rollback_err) =
+                    self.put_back_external_edge_after_failed_unwire(&key, &edge)
             {
                 tracing::warn!(
                     mob_id = %self.definition.id,
@@ -55575,8 +56023,15 @@ impl MobActor {
                 if ctx.preserve_machine_topology {
                     Ok(None)
                 } else {
-                    boxed_arm_future(|| self.cleanup_retiring_external_peer_edges(&ctx.entry))
-                        .await?;
+                    let cleaned =
+                        boxed_arm_future(|| self.cleanup_retiring_external_peer_edges(&ctx.entry))
+                            .await;
+                    // The retiring member's edges ended, or some of them:
+                    // the wake contacts of its edges the machine no longer
+                    // holds end with them, whatever the cleanup answered.
+                    self.end_wake_contacts_of_ended_edges(&ctx.entry.agent_identity)
+                        .await;
+                    cleaned?;
                     self.cleanup_retired_member_machine_wiring(ctx)?;
                     Ok(None)
                 }
@@ -56792,6 +57247,13 @@ impl MobActor {
             .member_placement
             .contains_key(&dsl_identity);
         let is_peer_only = Self::runtime_binding_for_entry(&ctx.entry).is_some() && !is_placed;
+        // The session this retirement archives, where it archives one: the
+        // idle scan's marks of that session end once the terminal below is
+        // committed.
+        let archived_session = (!is_peer_only
+            && disposal == mob_dsl::MemberSessionDisposal::Archived)
+            .then(|| session_id.clone())
+            .flatten();
         let terminal_signal = if is_peer_only {
             mob_dsl::MobMachineSignal::ObserveRemoteMemberRetirementArchivedAndSupervisorRevoked {
                 agent_identity: dsl_identity,
@@ -56917,6 +57379,16 @@ impl MobActor {
                 "MemberRetired journal committed for '{}' but final machine publication failed; actor is fail-stopping for cold recovery: {error}",
                 ctx.agent_identity
             ))));
+        }
+        // The terminal is committed and it archived the member's session:
+        // the marks that end on "no registration of the session" end with
+        // it (`idle_marks`). A disposal that only released the runtime, and
+        // a peer-only member, end none.
+        if let Some(session) = archived_session
+            && let Ok(session) = meerkat_core::types::SessionId::parse(&session.0)
+        {
+            self.idle_marks
+                .note_session_archived_by_retirement(&session);
         }
         Ok(())
     }
@@ -60551,7 +61023,7 @@ impl MobActor {
                     acc.wrapping_mul(33).wrapping_add(byte as u64)
                 })
                 % 750;
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_service("host_status_poll", async move {
                 tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
                 let result = Self::poll_bound_host_status_once(
                     bridge,
@@ -61304,7 +61776,7 @@ impl MobActor {
             };
             let provisioner = Arc::clone(&self.provisioner);
             let command_tx = self.command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("host_orphan_release", async move {
                 let result = provisioner.release_host_member(release).await;
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(
@@ -66555,6 +67027,9 @@ impl MobActor {
                 );
             }
         });
+        // The run enters the actor's tables: so does the record of the
+        // members it dispatches to (empty until its first dispatch).
+        self.idle_marks.note_flow_run_started(&run_id);
         self.run_tasks.insert(run_id.clone(), handle);
         self.ensure_flow_tracker_alignment("handle_run_flow completion")
             .await?;
@@ -66770,6 +67245,10 @@ impl MobActor {
 
         let _ = self.run_tasks.remove(&run_id);
         let _ = self.run_cancel_tokens.remove(&run_id);
+        // The run has ended and leaves the actor's tables: the record of
+        // the members it dispatched to is dropped (a run aborted past its
+        // grace had its record taken at the abort).
+        self.idle_marks.forget_flow_run(&run_id);
         let _ = self.flow_streams.lock().await.remove(&run_id);
         self.resolve_flow_exact_operation(&run_id).await;
         self.flow_exact_operations.remove(&run_id);
@@ -66846,6 +67325,7 @@ impl MobActor {
             );
         let cleanup_run_tracker = run_id.clone();
         let cleanup_run_id_for_error = run_id.clone();
+        let cleanup_idle_marks = Arc::clone(&self.idle_marks);
         let cleanup_handle = tokio::spawn(async move {
             let cleanup_run_id = run_id.clone();
             let completed = tokio::select! {
@@ -66881,6 +67361,11 @@ impl MobActor {
                 return;
             }
 
+            // The run did not end within its grace: its task is aborted
+            // while the mob keeps running, and what it started on the
+            // members it dispatched to is unaccounted until their
+            // registrations have ended.
+            cleanup_idle_marks.note_aborted_flow_task(&run_id);
             handle.abort();
             let mut terminalized = true;
             if let Err(error) = flow_engine
@@ -67505,8 +67990,15 @@ impl MobActor {
 
             token.cancel();
             if let Some(handle) = self.run_tasks.remove(&run_id) {
+                // A flow run's task is aborted while the mob may keep
+                // running (a stop, a reset): what it started on the members
+                // it dispatched to is unaccounted until their registrations
+                // have ended.
+                self.idle_marks.note_aborted_flow_task(&run_id);
                 handle.abort();
             }
+            // The run leaves the actor's tables here: so does its record.
+            self.idle_marks.forget_flow_run(&run_id);
             self.flow_streams.lock().await.remove(&run_id);
 
             self.terminalize_canceled_in_actor(
@@ -68052,6 +68544,34 @@ impl MobActor {
         self.provisioner.comms_runtime(member_ref).await
     }
 
+    /// Record for the idle scan that `comms` is the object a peer message or
+    /// a lifecycle notice for this hosted member is addressed to (see
+    /// `idle_marks`): the endpoint the mob resolves for a hosted member
+    /// carries this object, and its address is this object's own key. The
+    /// session's registration is read without waiting, with this same
+    /// object, where the runtime answers it.
+    fn note_member_inbox_handover(
+        &self,
+        entry: &RosterEntry,
+        comms: &Arc<dyn CoreCommsRuntime>,
+        site: super::idle_marks::HandoverSite,
+    ) {
+        let Some(session_id) = entry.bridge_session_id() else {
+            return;
+        };
+        #[cfg(feature = "runtime-adapter")]
+        let registration = self.runtime_adapter.as_ref().and_then(|runtime| {
+            match runtime.session_quiescence(session_id, comms) {
+                meerkat_runtime::SessionQuiescenceRead::Registered(read) => Some(read.registration),
+                _ => None,
+            }
+        });
+        #[cfg(not(feature = "runtime-adapter"))]
+        let registration = None;
+        self.idle_marks
+            .note_inbox_handover(session_id, comms, registration, site);
+    }
+
     fn trusted_peer_descriptor_from_machine_endpoint(
         endpoint: &mob_dsl::ExternalPeerEndpoint,
     ) -> Result<TrustedPeerDescriptor, MobError> {
@@ -68242,6 +68762,11 @@ impl MobActor {
             let spec = self
                 .local_wiring_spec(entry, &member_ref, &comms, &comms_name, &public_key)
                 .await?;
+            self.note_member_inbox_handover(
+                entry,
+                &comms,
+                super::idle_marks::HandoverSite::WiringEndpoint,
+            );
             return Ok(WiringEndpoint::Local {
                 entry: Box::new(entry.clone()),
                 comms,
@@ -68341,6 +68866,11 @@ impl MobActor {
                 let spec = self
                     .local_wiring_spec(entry, &entry.member_ref, &comms, &comms_name, &public_key)
                     .await?;
+                self.note_member_inbox_handover(
+                    entry,
+                    &comms,
+                    super::idle_marks::HandoverSite::RetiringUnwireEndpoint,
+                );
                 return Ok(WiringEndpoint::Local {
                     entry: Box::new(entry.clone()),
                     comms,

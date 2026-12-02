@@ -1509,6 +1509,24 @@ pub trait MobSessionService:
     /// Services without actors have nothing to wait for.
     async fn await_removed_actor_exit(&self, _session_id: &SessionId) {}
 
+    /// One read of the removed session actors this service still retains:
+    /// the session of each whose task has not finished, and how many were
+    /// ever retained (a count that only grows). It waits for nothing and
+    /// changes nothing.
+    ///
+    /// `None` is the default and means THIS SERVICE CANNOT ANSWER; it is
+    /// never "nothing pending". A mob over a service that answers `None`
+    /// cannot be observed idle. A wrapper forwards the read to the service
+    /// it wraps, as it forwards [`Self::await_removed_actor_exit`]; a
+    /// service that keeps no session actor task answers an empty read.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        None
+    }
+
     /// Record a typed system notice in the live session's durable transcript
     /// without a turn (no model call). The caller holds the runtime
     /// turn-finalization boundary and the actor is idle. Services without
@@ -3183,6 +3201,19 @@ where
         let _ = session_id;
     }
 
+    // This service owns the retained exits. On wasm32 it retains none and
+    // cannot say whether a removed actor has finished: `None`.
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(meerkat_session::EphemeralSessionService::<B>::removed_actor_exits_read(self))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
     async fn recorded_auth_binding(
         &self,
         auth_binding: &meerkat_core::AuthBindingRef,
@@ -3975,6 +4006,11 @@ where
             .await;
         #[cfg(target_arch = "wasm32")]
         let _ = session_id;
+    }
+
+    // Forwarded to the service that owns the retained exits.
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        Some(meerkat_session::PersistentSessionService::<B>::removed_actor_exits_read(self))
     }
 
     async fn recorded_auth_binding(

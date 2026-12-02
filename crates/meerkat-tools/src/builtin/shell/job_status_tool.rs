@@ -85,9 +85,25 @@ impl BuiltinTool for ShellJobStatusTool {
                 )
             })?;
 
-        let text = job.render_for_model();
-        let value = serde_json::to_value(job)
+        // A job that a limit on running processes holds back also says why
+        // it waits and where it stands. The facts are read beside the job's
+        // value and only for a job that reads queued.
+        let waits = if matches!(job.status, super::types::JobStatus::Queued) {
+            self.job_manager
+                .job_queue(&job_id)
+                .await
+                .map_err(BuiltinToolError::from)?
+        } else {
+            None
+        };
+        let mut text = job.render_for_model();
+        let mut value = serde_json::to_value(job)
             .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+        if let Some(waits) = waits {
+            text = format!("{text}: {}", waits.render_for_model());
+            value["queue"] = serde_json::to_value(&waits)
+                .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+        }
         Ok(ToolOutput::JsonRenderedAsText { value, text })
     }
 }

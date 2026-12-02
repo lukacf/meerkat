@@ -1984,6 +1984,10 @@ impl MeerkatMcpState {
         // convention sources, in any confinement mode; without a context
         // root the tools are rooted in the realm directory, where the realm
         // documents are kept too.
+        // The host's limits on its sessions' shell processes, read once
+        // from the four operational variables. A variable that is set to
+        // something the host cannot take refuses the start.
+        let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
         let mut factory = AgentFactory::new(store_path)
             .session_store(session_store.clone())
             .runtime_root(realm_paths.root.clone())
@@ -1993,11 +1997,14 @@ impl MeerkatMcpState {
             .workgraph(true)
             .schedule(true)
             .with_host_confinement(&host_confinement)
+            .with_shell_limits(shell_limits)
             .with_protected_host_inputs(
                 &host_inputs,
                 &meerkat::HostConfinement::realm_documents(&realm_paths.root),
                 &tool_convention_sources,
             );
+        // The limits in force, as the factory holds them.
+        tracing::info!("{}", factory.shell_limits());
         if let Some(context_root) = conventions_context_root {
             factory = factory.context_root(context_root);
         }

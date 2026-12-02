@@ -719,10 +719,10 @@ storage declarations (`runtime_store`, `event_log`) are documented in
 ## Mobs of a host
 
 A gateway hosts the mob its launch names, the launch mob, and any number of
-mobs beside it. These six methods list and read the mobs of the host, create
-one, stop and resume one, replace the definition of a stopped one, and
-destroy one. They are the host's own methods: they act on the host's set of
-mobs, not on one mob's members.
+mobs beside it. These seven methods list and read the mobs of the host, say
+whether one is idle, create one, stop and resume one, replace the definition
+of a stopped one, and destroy one. They are the host's own methods: they act
+on the host's set of mobs, not on one mob's members.
 
 `meta/capabilities` lists `hosted_mobs` in `feature_capabilities`, and the
 methods in `methods`, when the gateway serves them. A gateway serves them
@@ -732,18 +732,25 @@ the other methods: where its requests address a mob beside the launch mob
 mob alone lists neither the feature nor the methods. A gateway that does not
 list the feature answers each of them `-32601` (method not found). Call a
 method of this family only on a gateway that lists `hosted_mobs`.
+`meta/mobs/standing` has a feature capability of its own: a gateway that serves it
+lists `mob_standing`, and a gateway that does not list `mob_standing`
+answers the method `-32601`. The stdio gateway lists `mob_standing` beside
+`hosted_mobs`. A Console lists it, with the method, also to a caller without
+`runtime.admin`, to whom it lists neither `hosted_mobs` nor the other six
+methods.
 
 | Method | Params | Result |
 |--------|--------|--------|
 | `meta/mobs/list` | none | `{mobs: [<entry>, ...]}`: the launch mob first, then the others by id |
 | `meta/mobs/get` | `{mob_id}` | `{mob: <entry>}` |
+| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either |
 | `meta/mobs/create` | `{mob_config}` | `{mob: <entry>}` |
 | `meta/mobs/lifecycle` | `{mob_id, action}`; `action` is `"stop"` or `"resume"` | `{mob: <entry>}`, and `stop_report` for a stop |
 | `meta/mobs/redefine` | `{mob_id, mob_config, expected_revision}` | `{mob: <entry>, receipt}` |
 | `meta/mobs/destroy` | `{mob_id}` | `{mob_id, destroy_report}` |
 
-On `get`, `lifecycle`, `redefine` and `destroy` the `mob_id` is required and
-is the mob the method acts on. A request without one is refused `-32602`; it
+On `get`, `standing`, `lifecycle`, `redefine` and `destroy` the `mob_id` is
+required and is the mob the method acts on. A request without one is refused `-32602`; it
 never means the launch mob. `list` and `create` name no mob; on them a
 `mob_id` is the addressing id of [Addressing a mob](#addressing-a-mob), as on
 every other method of the host.
@@ -805,6 +812,127 @@ loaded. Where the host's records do not say who created a mob that is not
 loaded, the mob is loaded to read that: a mob one of the host's agents
 created is then answered as an id the host does not have, and nothing else
 about it changes.
+
+### `meta/mobs/standing`
+
+Says whether the named mob is idle, busy, or not known to be either. The
+answer is Meerkat's own standing of the mob (the result of its
+`mob/standing`, see
+[Shutdown, destroy and admission](https://docs.rkat.ai/guides/mobs#shutdown-destroy-and-admission-rust-hosts)),
+handed on member for member: the gateway chooses no word of it and adds
+none.
+
+```json
+{
+  "mob_id": "support-desk",
+  "standing": "idle",
+  "counts": {
+    "roster_transitions": 0,
+    "runs": 0,
+    "parked_admission": 0,
+    "foreground_owners": 0
+  }
+}
+```
+
+| Member | Meaning |
+|--------|---------|
+| `mob_id` | The mob's id. |
+| `standing` | Where the mob stands, see below. |
+| `reason` | Present with `finished` (`completed` or `destroyed`) and with `closed` (why admission closed: `idle_close`, `last_owner_released`, `stand_down`, `shutdown`, `durability_fail_stop`, `actor_lost`, `dispatch_failed`). |
+| `causes` | Present with `unknown`, and never empty there: one word for each piece of evidence the read did not have. |
+| `counts` | Present when the mob's actor answered: roster changes in flight, member turns and flow runs in flight or accepted (`runs`), commands parked before their admission, and foreground owners. Diagnostics: all four at zero is not by itself idle. They are the asked mob's own, also in a composed answer. |
+| `composed` | Present when the host composed `standing` over the mobs the mob's members own (see `owned_mob_members_unread` below): `{own_standing, own_causes}`, what the mob's own observation said (`own_standing` is `unknown` or `idle`). Absent when nothing was composed. |
+
+`standing` is one of:
+
+| Standing | Meaning |
+|----------|---------|
+| `idle` | A running mob in which nothing is in flight, said on evidence: every piece of evidence the read uses was read, was empty, and held still while it was read. |
+| `busy` | Work is in flight or owed in the mob: a member's turn or a flow run, a roster change, a parked command, a foreground owner, or work the read accounted for itself. |
+| `unknown` | Nothing was counted in flight, and the read cannot say that the mob is idle. `causes` says what was missing. |
+| `finished`, `closed`, `stopped` | The mob has finished, its admission is closed, or it is stopped. |
+| `dormant`, `loading`, `unloading`, `held`, `quarantined`, `changed`, `set_incomplete` | The mob has no actor to ask: it is not loaded, is being loaded or unloaded, is held before activation, has a quarantined store, is served by another actor by now, or the host has not read every mob it holds yet. No `counts`. |
+
+Only `idle` means idle. The three vocabularies (`standing`, `reason`,
+`causes`) may grow: keep a word you do not know and never read it as idle.
+The causes are those of Meerkat's own read; the guide linked above lists
+each. Three on a gateway:
+
+- `owned_mob_members_unread`: a member of this mob created or owns another
+  mob that has members. The mob's own read does not read those members, so
+  by itself this mob does not read `idle` while one of its sessions holds
+  such a member. The host serves that mob too and reads the mobs together;
+  it finds the mobs a member created also after this mob was unloaded and
+  loaded again, when the mob's own read no longer names the cause and can
+  read `idle`, and it keeps a mob below the mob its creator sat in after
+  that member was retired, for as long as that mob exists (Meerkat's guide
+  linked above says which mobs are found below a mob). When it could read
+  every such mob, and each stands `idle`,
+  `busy` or `unknown` with this one cause, the answer is composed: `busy`
+  when one of them is working, `idle` when none is and nothing moved while
+  they were read. A mob below that has finished, was destroyed or is no
+  longer held by the host's mob set is left out. A composed
+  answer has no `causes`, keeps the asked mob's own
+  `counts` (a composed `busy` has all four at zero: the work is in a mob
+  below) and carries `composed`:
+
+  ```json
+  {
+    "mob_id": "support-desk",
+    "standing": "idle",
+    "counts": {
+      "roster_transitions": 0,
+      "runs": 0,
+      "parked_admission": 0,
+      "foreground_owners": 0
+    },
+    "composed": {
+      "own_standing": "unknown",
+      "own_causes": ["owned_mob_members_unread"]
+    }
+  }
+  ```
+
+  `composed` holds what the mob's own observation said: `own_standing` is
+  `unknown` with this cause in `own_causes`, or `idle` where the mob's own
+  read named no cause: a mob that was loaded again, or one whose member
+  that created the mob below was retired. `composed.own_causes` are not
+  causes of the answer: read
+  the causes of an answer from its own `causes`. In every other case
+  nothing is composed, and the answer is `unknown` with this cause and no
+  `composed`, never `idle` or `busy`: a mob below that is not loaded, or
+  stands stopped, closed or `unknown` for another reason, or a member's
+  operation that no such mob accounts for. That `unknown` is the mob's own
+  observation where its read named the cause, and the host's word where
+  the mob read `idle` and a mob was found below it; the answer is the same
+  in both. A host unloads a mob that is idle, and the read loads nothing:
+  once a mob below is unloaded the answer is that `unknown` again. A mob
+  one of the host's agents created is a mob of the host and has a standing
+  of its own here.
+- `observation_timed_out`: the mob's actor did not answer within five
+  seconds.
+- `members_not_visible`: the Console's answer for a loaded mob to a caller
+  who is no administrator of the access configuration, as the one cause and
+  without counts (see
+  [A mob's standing on the Console](#a-mobs-standing-on-the-console)). The
+  stdio gateway never answers it.
+
+`idle` speaks for the mob's own admission, in a composed answer also for
+the mobs its members own, and for nothing outside them: a schedule that is
+due and a delivery another owner holds for a member are not part of the
+answer, and the mob may be busy again when the caller next acts.
+
+The method loads nothing. A mob that is not loaded is answered from the
+host's records: `stopped` when the records keep its stop, `dormant`
+otherwise. A loaded mob's actor is asked on the mob's own loop: once per
+request for a mob whose members own no mob with members. For a mob whose
+members do, the mob and each loaded mob below it are asked once, and once
+more when every one of them read quiet. The wait for one answer, over every
+mob read for it, is bounded at five seconds; past it the answer is
+`unknown` with `observation_timed_out` and no counts. An id the host
+does not have is refused as on `meta/mobs/get`; the method never answers
+`absent` for it.
 
 ### `meta/mobs/create`
 
@@ -968,20 +1096,23 @@ Not under that code, because each has a form already:
 
 ### The hosting methods on the Console
 
-`POST /console/rpc` serves the six methods. Every one of them, the reads
-included, needs the `runtime.admin` grant, with no resource: they show the
-mobs of the host and change which mobs it has. On a Console with access
-rules a caller without the grant is refused each of them with the Console's
-access refusal (`-32030`, `data.kind = "access_denied"`), and
-`meta/capabilities` lists neither the feature nor the methods to that
-caller.
+`POST /console/rpc` serves the seven methods. Six of them, the reads `list`
+and `get` included, need the `runtime.admin` grant, with no resource: they
+show the mobs of the host and change which mobs it has. On a Console with
+access rules a caller without the grant is refused each of the six with the
+Console's access refusal (`-32030`, `data.kind = "access_denied"`), and
+`meta/capabilities` lists neither `hosted_mobs` nor those six methods to
+that caller. The seventh, `meta/mobs/standing`, needs no grant
+([A mob's standing on the Console](#a-mobs-standing-on-the-console)):
+`meta/capabilities` lists it and `mob_standing` to every caller of a Console
+that serves the family.
 
 The grant lets a caller in; the mob a request names is then judged with the
 caller, as the `mob_id` of any other Console request is. The launch mob is
 every such caller's. A mob beside it is the caller's to address when access
 is not enforced, when the caller is an administrator, or when an allow rule
-that applies to the caller lists that mob in `mobs`. `get`, `lifecycle`,
-`redefine` and `destroy` name their mob in `mob_id`, and `create` names it
+that applies to the caller lists that mob in `mobs`. `get`, `standing`,
+`lifecycle`, `redefine` and `destroy` name their mob in `mob_id`, and `create` names it
 in the `[mob] id` of its definition, so, where access is enforced, a caller
 who is no administrator creates a mob only under an id a rule already lists
 for it. A request that
@@ -1007,12 +1138,88 @@ method of the family.
 read-only console refuses them with `-32010`, and right before the change is
 made the caller's sign-in is checked again (`-32056`) and its grants and the
 mobs its rules list are read again, so a grant or a rule withdrawn meanwhile
-refuses the change. A read-only console lists only the two reads in
-`meta/capabilities` and still lists `hosted_mobs`. The multipart route does
+refuses the change. A read-only console lists only the three reads in
+`meta/capabilities` and still lists `hosted_mobs` and `mob_standing`. The multipart route does
 not serve the family.
 
 A launch that must act nowhere (a candidate launch) refuses the four changes
-and answers the two reads.
+and answers the three reads.
+
+### A mob's standing on the Console
+
+`meta/mobs/standing` needs no grant on the Console. A caller reads it for a
+mob the caller may address: the launch mob, and a mob beside it as described
+above. A mob the caller may not address is answered the `foreign_mob_target`
+refusal, as for an id no mob has.
+
+What the caller reads follows what the caller is entitled to, and nothing
+the mob holds:
+
+- An administrator of the access configuration reads what the host reads:
+  Meerkat's verdict with its `reason`, `causes` and `counts`, composed over
+  the mobs the mob's members own where the host composes one (`composed`).
+  No member of any mob is kept from an administrator.
+- Every other caller reads, for a loaded mob, `unknown` with the one cause
+  `members_not_visible`, no `reason` and no `counts`:
+
+  ```json
+  {
+    "mob_id": "support-desk",
+    "standing": "unknown",
+    "causes": ["members_not_visible"]
+  }
+  ```
+
+  Neither the mob nor a mob below it is asked for this answer. It is the
+  same answer, byte for byte, whatever the mob holds: whether it has a
+  member, whether the Console shows the caller each of its members, what
+  its members are doing, and whether one of them owns a mob. Such a caller
+  may be kept from a member of the mob (by a rule, or because the member is
+  private to another person) or of a mob below it, and an answer given only
+  where no member is kept would say that one exists. So this caller does
+  not learn from `meta/mobs/standing` whether a loaded mob is idle.
+
+Holding `runtime.admin` changes none of this for a loaded mob: a caller with
+the grant who is no administrator of the access configuration reads the
+`members_not_visible` answer.
+
+An administrator is a signed-in person the access configuration lists under
+`admins`, whether its rules are enforced or not. A Console without a
+sign-in, and a Console whose access configuration names no administrator,
+have no caller who reads a loaded mob's verdict. An operator who wants that
+verdict, composed where the host composes one, lists the operators under
+`admins` and signs them in on the Console, or reads it on the stdio gateway
+as its host.
+
+Limits:
+
+- A mob that is not loaded has no roster and no actor to ask: the host reads
+  a word of its records (`dormant`, `stopped`, `loading`, `unloading`,
+  `held`, `quarantined`, `changed`, `set_incomplete`). This holds for every
+  mob of the host that is not loaded, a mob one of its agents created too.
+  The word goes to a caller whose `meta/mobs/get` of the same mob the
+  Console's access check lets through: an administrator, a caller who holds
+  `runtime.admin` where access is enforced, every caller where it is not.
+  `meta/mobs/list` shows such a caller the mob's `state` from the same
+  records. Every other caller reads the `members_not_visible` answer. Only
+  one of these eight words is handed on in this way: an answer the mob's
+  actor gave goes to an administrator, and every other caller reads the
+  `members_not_visible` answer in its place, also where the host's read of
+  the mob was refused or did not answer within the bound; a mob that is
+  gone by the time it is asked is refused as an id the host does not have.
+- A mob one of the host's agents created is answered like every other mob:
+  while it is loaded, an administrator reads its verdict and any other
+  caller who may address it reads the `members_not_visible` answer.
+
+What the tests of this release do not show:
+
+- The decisions for a mob one of the host's agents created are tested with
+  the caller's two facts (administrator or not, told the mob's state or
+  not) set by the test, and on a Console with a sign-in for an
+  administrator and for one caller who is none.
+
+The stdio gateway answers its host: the host reads Meerkat's verdict always
+and never `members_not_visible`.
 
 ---
 
@@ -1216,6 +1423,7 @@ not establish that no identities are registered.
 | `meta/reload_member` | `{member_id}` | `{reloaded, disposition, session_id?, generation?, identity, identity_first}`; non-destructive cold reload, same bound session and generation (identity-first only). A session bridge without Core's registration reload falls back to retiring the member and waking it onto the same session at a new generation; Core's retirement ends the member's wiring, so Meta then wires the identity's managed edges again, bounded, and a re-wire that fails is logged and the next reconcile retries it |
 | `meta/member_health` | `{member_id}` | `MemberHealthReport`: lifecycle state, materialization in flight, last delivery error class, actor-loop verdict and open `stall_id`; in-process reads only, so it answers during an actor stall |
 | `meta/mob_status` (Console only) | `{members?: string[]}` | for the members of one mob, each member's work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries; see [`meta/mob_status`](#meta%2Fmob_status-console) |
+| `meta/member_inbox` (Console only) | `{identity, member_mob_id?}` | what one member of one mob was sent and has not finished, by sender, as the caller is shown it; see [`meta/member_inbox`](#meta%2Fmember_inbox-console) |
 | `meta/reconcile_edges` | none | `UnifiedRuntimeReconcileEdgesReport`; the definition's wiring leaves out every member exempt from it, a Console side chat among them, and a host's own edge discovery policy is never handed one |
 | `meta/rediscover` (SDK/stdin only) | none | `RediscoverReport`, or `{status: "no_discovery_configured"}` |
 | `meta/reconcile_identity` (SDK/stdin only) | none | `{outcomes: {identity: {outcome, ...}}, managed_edges}` (identity-first runtimes only). `outcome` is `created` (with `agent_runtime_id` and `session_id`: the identity was seated, or created by a held pass, on a fresh session; `replaced_session_id` is always `null`), `resumed` (with `agent_runtime_id` and `session_id`: the identity is bound to its own committed session), `dormant`, or `refused` with an `error` object: the `code`, `message` and `data` the same refusal answers as a JSON-RPC error |
@@ -1300,6 +1508,96 @@ facts enters no actor queue, reads no session and wakes no member.
   roster entry that is a generated runtime id other than its identity's
   current one, or an entry whose binding could not be read. The answer
   carries no count of members left out and no total over members.
+
+### `meta/member_inbox` (Console)
+
+What one member was sent and has not finished: what its comms queue holds,
+what waits for a run, what a run has taken, what the queue handed on and
+still keeps a row of, and the inputs that ended most recently, with counts
+per sender. The answer holds no content of any message and no total. Served
+on `POST /console/rpc` only, per mob: `mob_id` selects a mob the caller may
+address, as on every Console method served per mob, and a mob the gateway
+does not serve to the caller is refused like an id no mob has. `identity`
+names a member as that mob's roster names it. On the launch mob's door it
+also names a member of a mob nested under the launch mob: by the one string
+`<nested mob id>/<name>`, or by `member_mob_id` and the member's bare name
+there. One string that two members spell is refused `-32602`
+`member_mob_id_required` to a caller who is answered for both, as on the
+other methods that take `member_mob_id`. A nested member is read in its own
+mob while that mob is loaded: the read loads no mob, and a member of a nested
+mob that is not loaded is answered as a name no member holds. For a member
+of a mob nested under another hosted mob nothing is promised in this
+version, and the Console does not ask for it. The
+answer's `mob_id` is the mob the member sits in and `agent_identity` its name
+there. For a mob whose identity plane is not attached yet the
+request is answered `-32004` before the member is read; the caller may ask
+again. The Console shows the answer in the Inbox section of an agent's
+details.
+
+What a caller is shown is stated from the access view of the caller the door
+bound to the request, in the member's mob, and from nothing
+the request carries.
+
+- `meta/member_inbox` answers a name the caller is not shown exactly as a
+  name no member holds: `-32001` (unknown identity, no `data`), the same
+  answer apart from the name the request gave, spelled as the request
+  spelled it. Where access rules are
+  enforced, a caller without `agent.view` on the member is refused as for
+  the member's status (`-32030`).
+- `completeness` is `complete` only for a named access administrator, whom
+  no member can be kept from. Every other caller reads `may_be_incomplete`
+  on every read, whether or not anything was left out, and is shown only
+  what members it may view have sent that is queued, waiting or running
+  now. Such a caller is shown no `delivered` and no `ended` part (both read
+  `hidden`), no input that no peer sent (a person's message from the
+  Console, a flow step, an external event, the system's own), nothing of a
+  peer that is no member of the mob, no peer lifecycle notice and no row
+  whose sender is not known. So on a console with no named administrator
+  that holds for every caller: a person who sends an agent a message and
+  reads its inbox is shown nothing of that message.
+- A row or a count of a sender the caller may not view is left out. The
+  answer carries no count, name or mark of what was left out.
+- `queued`, `waiting`, `running`, `delivered` and `ended` are each
+  `{"state": "observed", "value": [...]}`,
+  `{"state": "not_observed", "cause": ...}` or `{"state": "hidden"}`. A
+  part that was not read is never an empty list. The causes are
+  `member_not_built`, `no_comms_runtime`, `comms_read_failed`,
+  `no_runtime_adapter`, `runtime_read_failed` and `not_read`; a reader
+  shows a cause it does not know as not read.
+- `senders` is a plain list of the senders seen in the parts that were
+  read. Each row holds `from` and four counts, `queued`, `waiting`,
+  `running` and `delivered_kept`, each a part holding an integer; no count
+  is a bare number, so a count that was not read is never read as `0`. The
+  list is left out of the answer when none of `queued`, `waiting` and
+  `running` was read: an absent list is not an empty one.
+- `from` is `{"kind": "member", "agent_identity": ...}`,
+  `{"kind": "peer", "peer_id": ..., "display_name"?: ...}`,
+  `{"kind": "no_peer"}` (a person's message, a flow step, an event or the
+  system's own) or `{"kind": "not_known"}`. A caller who is not shown every
+  member reads `member` senders only.
+
+```json
+{
+  "mob_id": "support",
+  "agent_identity": "triage",
+  "completeness": "may_be_incomplete",
+  "queued": { "state": "observed", "value": [
+    { "from": { "kind": "member", "agent_identity": "reviewer" },
+      "kind": "request", "queued_at": "2026-12-01T08:00:00.000Z" }
+  ] },
+  "waiting": { "state": "observed", "value": [] },
+  "running": { "state": "not_observed", "cause": "runtime_read_failed" },
+  "delivered": { "state": "hidden" },
+  "ended": { "state": "hidden" },
+  "senders": [
+    { "from": { "kind": "member", "agent_identity": "reviewer" },
+      "queued": { "state": "observed", "value": 1 },
+      "waiting": { "state": "observed", "value": 0 },
+      "running": { "state": "not_observed", "cause": "runtime_read_failed" },
+      "delivered_kept": { "state": "hidden" } }
+  ]
+}
+```
 
 ### `meta/fork_member` (Console)
 

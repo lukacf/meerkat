@@ -1196,6 +1196,13 @@ impl MobActor {
         continuation.pending_slots = slots.into();
         for slot in &continuation.pending_slots {
             if let Some(task) = slot.task.as_ref() {
+                // A retirement over a spawn still in flight: the mob keeps
+                // running, and what the aborted task started is unaccounted
+                // until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    &slot.spawn.admitted_bridge_session_id,
+                );
                 task.abort();
             }
         }
@@ -1729,6 +1736,11 @@ impl MobActor {
         match stored {
             Ok(stored) => {
                 self.roster.write().await.apply_event(&stored);
+                // The edge ended with its member: a wake contact a host
+                // gave for its peer ends with it, while the member's
+                // runtime may still be there to clear.
+                let member = continuation.entry.agent_identity.clone();
+                self.end_wake_contacts_of_ended_edges(&member).await;
                 Box::pin(self.retirement_next_external_edge(continuation)).await;
             }
             Err(error) => {
@@ -1917,6 +1929,7 @@ impl MobActor {
             plans.push((identity, plan));
         }
         let provisioner = self.provisioner.clone();
+        let idle_marks = Arc::clone(&self.idle_marks);
         let bridge = self.supervisor_bridge.clone();
         let expected_name = self.comms_name_for(&continuation.entry);
         let rollback_profile = continuation
@@ -1940,6 +1953,17 @@ impl MobActor {
                     RetirementEndpointPlan::Refused(error) => Err(error),
                     RetirementEndpointPlan::Local { entry, member_ref, comms_name, recorded } => async {
                         if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
+                            // The notices of this retirement, or of this spawn rollback, are
+                            // addressed to this object: marked for the idle scan (see
+                            // `idle_marks`), as the wiring resolvers mark theirs.
+                            if let Some(session_id) = entry.bridge_session_id() {
+                                idle_marks.note_inbox_handover(
+                                    session_id,
+                                    &comms,
+                                    None,
+                                    crate::runtime::idle_marks::HandoverSite::RetirementNotices,
+                                );
+                            }
                             let public_key = comms.public_key().ok_or_else(|| MobError::WiringError(format!(
                                 "retirement endpoint requires public key for '{}'", entry.agent_identity,
                             )))?;
@@ -5164,6 +5188,9 @@ impl MobActor {
         let adapter = self.runtime_adapter.clone();
         #[cfg(feature = "runtime-adapter")]
         let ops = self.session_ops_adapter.clone();
+        // The cancel owners this step detaches hold this actor's work guard.
+        #[cfg(feature = "runtime-adapter")]
+        let work_guards = self.work_guards.clone();
         let stage = match quiesce {
             RetirementQuiesce::BeforeAdmission | RetirementQuiesce::BeforeDetach => {
                 "retire-runtime-quiesce"
@@ -5185,7 +5212,7 @@ impl MobActor {
                 #[cfg(feature = "runtime-adapter")]
                 if let Some(session) = session.as_ref() {
                     super::super::provisioner::MemberSessionDisposalArc::cancel_active_runtime_turn_before_retire_with_adapter_until(
-                        adapter.as_ref(), Some(&ops), session, deadline,
+                        adapter.as_ref(), Some(&ops), &work_guards, session, deadline,
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
@@ -6011,6 +6038,12 @@ impl MobActor {
         result: Result<(), MobError>,
     ) -> ActorCommandFuture<'_, ()> {
         boxed_arm_future(move || async move {
+            // Whatever the retirement answered, the wake contacts of this
+            // member's external edges the machine no longer holds end here:
+            // a retirement that failed after an edge was gone ends that
+            // edge's contact too, and one that put an edge back leaves it.
+            let member = continuation.entry.agent_identity.clone();
+            self.end_wake_contacts_of_ended_edges(&member).await;
             if let Some(rollback) = continuation.rollback.as_mut() {
                 if let Err(error) = result {
                     rollback.failure = Some(error);
@@ -6156,7 +6189,7 @@ impl MobActor {
                     .await;
                     if !self.respawn_topology_reply_withheld {
                         let roster = self.roster.clone();
-                        self.actor_io_tasks.spawn(async move {
+                        self.spawn_work("respawn_reply_after_retirement", async move {
                             if let Some(result) = Self::complete_respawn(
                                 roster,
                                 identity,

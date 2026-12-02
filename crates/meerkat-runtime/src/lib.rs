@@ -125,6 +125,7 @@ pub mod mob_operator_authority;
 pub mod ops_lifecycle;
 pub(crate) mod panic_boundary;
 pub(crate) mod peer_attachments;
+mod peer_brief;
 pub mod peer_handling_mode;
 pub mod policy;
 pub mod policy_table;
@@ -157,7 +158,9 @@ pub(crate) mod runtime_loop;
 pub mod runtime_state;
 pub mod service_ext;
 pub mod session_hosting;
+pub mod session_input_cause;
 pub mod session_inputs;
+pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
 pub mod store;
@@ -764,6 +767,11 @@ pub use session_hosting::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use session_hosting::{DELIVERY_STORE_SWEEP, DeliveryStoreWatch, watch_delivery_store};
+#[doc(hidden)]
+pub use session_quiescence::{
+    SessionLiveCloseReplay, SessionLiveCloseReplayEnd, SessionQuiescence, SessionQuiescenceRead,
+    SessionQuiescenceUnavailable, StandingMemberOperation,
+};
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 #[doc(hidden)]

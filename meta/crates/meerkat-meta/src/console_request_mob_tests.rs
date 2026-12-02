@@ -3167,7 +3167,9 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// registrations), the delivery history's own row, the row of the
 /// family of a mob's long-term
 /// agents (it needs a launch with an identity policy and a second mob the
-/// mob set created), the row of the schedule door (those rows need a frame
+/// mob set created), the read of a member's inbox (its row gives each of
+/// the two mobs a member of its own and asks for each in both), the row of
+/// the schedule door (those rows need a frame
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
 /// (its row asks for a member only one of the two mobs has), and the row
@@ -3245,6 +3247,10 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/identity/withdraw",
         "the_consoles_withdraw_of_a_held_change_tells_two_mobs_apart",
+    ),
+    (
+        "meta/member_inbox",
+        "a_hosted_mobs_member_is_answered_from_its_own_mob",
     ),
     (
         "meta/schedule/create",
@@ -4393,7 +4399,7 @@ async fn a_method_of_the_host_that_names_no_mob_or_the_launch_mob_is_served() {
         HOST_SCOPED_CONSOLE_METHODS.len() - 2,
         "every method of the host but the two that end a sign-in is asked"
     );
-    assert_eq!(asked, 48, "the host's methods");
+    assert_eq!(asked, 49, "the host's methods");
 
     drop(app);
     launch.shutdown().await;
@@ -10256,12 +10262,19 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 
 /// The methods over the mobs of the host (`meta/mobs/*`) need the runtime
 /// admin grant on a console that requires a sign-in and enforces access
-/// rules. A signed-in person no rule names is refused on each of the six
-/// with the door's access refusal, the reads too, and nothing is read or
-/// changed. A person a rule gives the grant, and an administrator, are
-/// answered by the family.
+/// rules, all but the standing. A signed-in person no rule names is refused
+/// on each of the other six with the door's access refusal, the reads too,
+/// and nothing is read or changed. The standing of the launch mob, which
+/// every caller addresses, is answered to that person with no grant: the
+/// person is no administrator and reads the withheld answer, not the idle
+/// the host reads. A person a rule gives the grant reads the list.
+/// An administrator is answered by the family on each of the seven; for
+/// the standing the row asks only that an answer comes, and which answer
+/// each caller reads is rowed with the hosting family
+/// (`rpc::mob_hosting_tests`).
 #[tokio::test]
-async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_grant() {
+async fn the_methods_over_the_mobs_of_the_host_but_the_standing_are_refused_without_the_admin_grant()
+ {
     let temp = tempfile::tempdir().expect("tempdir");
     let launch_mob = format!("door-rows-hosting-{}", uuid::Uuid::new_v4().simple());
     let second = format!("{launch_mob}-second");
@@ -10300,6 +10313,30 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             ));
         }
     }
+    // The standing needs no grant at the entry: the same person is answered
+    // it for the launch mob. The person is no administrator, so the answer
+    // is the withheld one, though the mob has no member and stands idle
+    // for the host.
+    let of_the_host = crate::rpc::mob_hosting_tests::stood(&launch, &launch_mob, "idle").await;
+    let withheld = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["members_not_visible"],
+    });
+    let answer = ask_as(
+        &app,
+        rpc_request("meta/mobs/standing", &json!({"mob_id": launch_mob})),
+        DOOR_ROWS_WITHOUT_RULES,
+    )
+    .await;
+    let body = body_of(&answer);
+    if body.get("error").is_some() || body["result"] != withheld || of_the_host == withheld {
+        wrong.push(format!(
+            "meta/mobs/standing: a person without the admin grant does not read the withheld \
+             answer for the launch mob (the host reads {of_the_host}): {} {:.200}",
+            answer.0, answer.2
+        ));
+    }
     let set = launch
         .mob_runtime()
         .agent_mob_mcp_state()
@@ -10334,7 +10371,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "meta/mobs/list: a person with the grant is not served: {listed}"
         ));
     }
-    // An administrator is answered by the family on each of the six. The
+    // An administrator is answered by the family on each of the seven. The
     // redefinition of a mob that lives in memory is the family's own
     // refusal, not the door's.
     for (method, params, served) in [
@@ -10345,6 +10382,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "result",
         ),
         ("meta/mobs/get", json!({"mob_id": second}), "result"),
+        ("meta/mobs/standing", json!({"mob_id": second}), "result"),
         (
             "meta/mobs/lifecycle",
             json!({"mob_id": second, "action": "stop"}),
@@ -10656,12 +10694,13 @@ async fn kept_of_the_hosts_mobs(
 }
 
 /// The requests of the methods over the mobs of the host that name the mob
-/// `mob_id`, each with a word for it: the read, the stop, the resume, the
-/// redefinition, a create under the id, and the destroy last.
+/// `mob_id`, each with a word for it: the read, the standing, the stop, the
+/// resume, the redefinition, a create under the id, and the destroy last.
 fn requests_over_the_mob(mob_id: &str) -> Vec<(&'static str, &'static str, Value)> {
     let config = crate::rpc::mob_hosting_tests::config;
     vec![
         ("get", "meta/mobs/get", json!({"mob_id": mob_id})),
+        ("standing", "meta/mobs/standing", json!({"mob_id": mob_id})),
         (
             "stop",
             "meta/mobs/lifecycle",
@@ -11237,7 +11276,7 @@ async fn a_change_over_a_mob_of_the_host_judges_the_mob_with_its_callers_rules_r
     }
     let before = kept_of_the_hosts_mobs(&set, &second_id).await;
     for (what, method, params) in requests_over_the_mob(&second) {
-        if matches!(what, "get" | "resume") {
+        if matches!(what, "get" | "standing" | "resume") {
             continue;
         }
         let answer = asks(method, params).await;

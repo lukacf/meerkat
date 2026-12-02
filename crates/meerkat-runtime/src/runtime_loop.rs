@@ -5427,6 +5427,34 @@ fn failed_run_contributor_disposition(
     }
 }
 
+/// Whether the executor's failure is a teardown with the reason that the
+/// session is unavailable: the one teardown answer after which a resumed run
+/// is kept for the next start (see the failed apply's branch in the loop).
+///
+/// The reason has two sources. An executor that holds no live session for
+/// the dispatch gives it before anything of the run runs in this
+/// registration. Core's conversion of a session error gives it too, for an
+/// agent error raised in the middle of a run
+/// (`AgentError::StickyModelFallbackAuthorityUnknown`: a model fallback made
+/// sticky whose durable commit's authority is unknown): part of the run then
+/// ran here. Either way the run is kept as a crash at that point would leave
+/// it: the rounds the store holds stand, and a later registration that holds
+/// the session resumes the run from them.
+///
+/// `CoreExecutorTeardownReason` is `#[non_exhaustive]`, so this stays a
+/// `matches!` on the one reason: an archived session never runs again, and a
+/// reason added later keeps today's end until it is judged.
+fn session_unavailable_teardown(error: &CoreExecutorError) -> bool {
+    matches!(
+        error,
+        CoreExecutorError::TeardownRequired {
+            reason: meerkat_core::lifecycle::core_executor::
+                CoreExecutorTeardownReason::SessionUnavailable,
+            ..
+        }
+    )
+}
+
 /// Whether the loop dispatches `primitive` as a resumed run: it carries the
 /// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
 /// from its provisional tail. A call of such a run's committed rounds may
@@ -5449,7 +5477,9 @@ fn failed_run_contributor_disposition(
 /// suspension; a failure that requires the runtime's teardown, a lost store
 /// fence included, whose failed-run realization still hands the run's
 /// inputs back before the teardown ends them or the store keeps them as
-/// last committed; and a registration that must reload. A run without a
+/// last committed (but a teardown answered because the session is
+/// unavailable keeps the run for the next start, realizing nothing of it);
+/// and a registration that must reload. A run without a
 /// tail keeps its batch's own kind and is not such a dispatch.
 fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
     primitive
@@ -6170,6 +6200,25 @@ impl RuntimeLoopAuthorityBinding {
                 })?;
         machine
             .begin_unregister_from_runtime_loop_teardown(&self.session_id, driver)
+            .await
+    }
+
+    /// Same as [`Self::begin_durable_unregister_for_teardown`], for a
+    /// teardown that keeps the session's work for its next start: the
+    /// unregister begins with the disposition a graceful shutdown uses when
+    /// its host names none.
+    async fn begin_durable_unregister_keeping_work(
+        &self,
+        driver: &crate::meerkat_machine::SharedDriver,
+    ) -> Result<(), crate::traits::RuntimeDriverError> {
+        let machine =
+            self.machine
+                .upgrade()
+                .ok_or(crate::traits::RuntimeDriverError::NotReady {
+                    state: crate::runtime_state::RuntimeState::Destroyed,
+                })?;
+        machine
+            .begin_unregister_from_runtime_loop_teardown_keeping_work(&self.session_id, driver)
             .await
     }
 
@@ -8326,6 +8375,102 @@ async fn realize_suspended_run(
                 "failed to suspend the run; it is cancelled"
             );
             SuspendedRunRealization::Refused
+        }
+    }
+}
+
+/// What became of the loop's request to keep a resumed run for the next
+/// start.
+enum KeptResumedRun {
+    /// The machine marked the run resumable; nothing else is realized.
+    Kept,
+    /// The machine refused: the run takes the failed-run route.
+    /// `stop_requeues_queued_work` is whether the stop that stands requeues
+    /// queued work for the next start, read under the lock the refusal was
+    /// given under: under such a stop the failed run's inputs must end with
+    /// the run, because one handed back to its lane would be kept without
+    /// its run and run again from its beginning. Under every other stop,
+    /// one that keeps a never-served registration's recovered inputs
+    /// included, the route is unchanged.
+    Refused { stop_requeues_queued_work: bool },
+    /// The loop lost its driver authority, so nothing was asked. The
+    /// failed-run route finds the same and answers the inputs' waiters.
+    NotAsked,
+}
+
+/// Keep the still-current resumed run `run_id` for the next start, once the
+/// teardown's unregister has begun: the machine's suspension for a requeue
+/// stop (`SuspendRunForStop`), asked by the loop itself for a run whose
+/// executor answered that the session is unavailable. The run stops being
+/// current and is marked resumable, with no terminal and no input change, so
+/// the stop that follows keeps its inputs bound to it with the stop's
+/// requeue mark, and the next start resumes it from its last committed
+/// round. The run's tail is left as it stands.
+///
+/// The machine refuses unless the registration drains for an unregister that
+/// requeues (an unregister already in progress keeps its own disposition,
+/// and a runtime without a persistence store stops), for a session that is
+/// not durable, while a live-boundary join is still published, for a
+/// retiring runtime, and for a run whose turn terminal is already published.
+/// The caller then realizes the failure, and ends the run's inputs with the
+/// run where the stop that stands requeues queued work
+/// ([`KeptResumedRun::Refused`]).
+async fn keep_resumed_run_for_the_next_start(
+    driver: &crate::meerkat_machine::SharedDriver,
+    authority_binding: &RuntimeLoopAuthorityBinding,
+    run_id: &RunId,
+) -> KeptResumedRun {
+    let _authority_guard = match authority_binding
+        .lock_current_driver_authority(driver, "runtime loop keeps a resumed run")
+        .await
+    {
+        Ok(guard) => guard,
+        Err(_) => return KeptResumedRun::NotAsked,
+    };
+    let mut d = driver.lock().await;
+    let durable_session = matches!(
+        &*d,
+        crate::meerkat_machine::driver::DriverEntry::Persistent(_)
+    );
+    match crate::meerkat_machine::driver::machine_suspend_run_for_stop(
+        &mut d,
+        run_id,
+        durable_session,
+        crate::meerkat_machine::dsl::RunSuspensionCause::RequeueStop,
+    ) {
+        Ok(true) => {
+            tracing::warn!(
+                %run_id,
+                "the session is unavailable to the resumed run; the run is kept and the next \
+                 start resumes it"
+            );
+            KeptResumedRun::Kept
+        }
+        Ok(false) => {
+            let stop_requeues_queued_work = d.stop_requeues_queued_work();
+            tracing::warn!(
+                %run_id,
+                durable_session,
+                stop_requeues_queued_work,
+                "the machine refused to keep the resumed run whose session is unavailable; the \
+                 run ends with the teardown"
+            );
+            KeptResumedRun::Refused {
+                stop_requeues_queued_work,
+            }
+        }
+        Err(error) => {
+            let stop_requeues_queued_work = d.stop_requeues_queued_work();
+            tracing::error!(
+                %run_id,
+                %error,
+                stop_requeues_queued_work,
+                "failed to keep the resumed run whose session is unavailable; the run ends \
+                 with the teardown"
+            );
+            KeptResumedRun::Refused {
+                stop_requeues_queued_work,
+            }
         }
     }
 }
@@ -10537,6 +10682,66 @@ async fn process_queue(
                             );
                             answer_waiters_for_store_kept_inputs(driver, completions).await;
                         }
+                        // A resumed run whose executor answers that the
+                        // session is unavailable is kept for the next start,
+                        // as a graceful stop that requeues keeps a run it
+                        // interrupts. The teardown's unregister begins with a
+                        // graceful shutdown's default disposition, and the
+                        // machine marks the run resumable under it, before
+                        // the stop classifies any input: the stop then keeps
+                        // the run's inputs bound to it and every eligible
+                        // queued prompt queued, each with the stop's mark,
+                        // and tells their waiters so. Nothing of the run is
+                        // realized: no terminal, no input change, and its
+                        // tail stays, so the failed-run route below never
+                        // queues its inputs again over that tail. The
+                        // suspension can only be asked once the registration
+                        // drains for an unregister that requeues, so one the
+                        // machine refuses takes the failed-run route under
+                        // the unregister that stands. Where that unregister
+                        // requeues, the route below ends the run's
+                        // inputs with the run instead of handing them back:
+                        // the stop would keep a prompt handed back to its
+                        // lane, without its run, and the next start would
+                        // run it from its beginning over rounds the run
+                        // already committed.
+                        let mut refused_keep_ends_inputs_with_the_run = false;
+                        if dispatched_as_resumed_run
+                            && session_unavailable_teardown(&e)
+                            && !completed_terminal_before_failure
+                            && !store_fence_lost
+                            && !store_refuses_session
+                        {
+                            match authority_binding
+                                .begin_durable_unregister_keeping_work(driver)
+                                .await
+                            {
+                                Ok(()) => match keep_resumed_run_for_the_next_start(
+                                    driver,
+                                    authority_binding,
+                                    &run_id,
+                                )
+                                .await
+                                {
+                                    KeptResumedRun::Kept => return true,
+                                    KeptResumedRun::Refused {
+                                        stop_requeues_queued_work,
+                                    } => {
+                                        refused_keep_ends_inputs_with_the_run =
+                                            stop_requeues_queued_work;
+                                    }
+                                    KeptResumedRun::NotAsked => {}
+                                },
+                                Err(error) => tracing::error!(
+                                    session_id = %authority_binding.session_id,
+                                    %run_id,
+                                    %error,
+                                    "the teardown of a resumed run whose session is unavailable \
+                                     could not begin an unregister that keeps the run; the run \
+                                     ends with the teardown"
+                                ),
+                            }
+                        }
                         let terminal_authority_guard = match authority_binding
                             .lock_current_driver_authority(driver, "runtime loop terminal failure")
                             .await
@@ -10608,7 +10813,17 @@ async fn process_queue(
                             && !teardown_required
                             && contributor_disposition
                                 == crate::meerkat_machine::FailedRunContributorDisposition::Replayed;
-                        let contributor_disposition = if settles_resumed_run {
+                        // A resumed run whose keep the machine refused under
+                        // a stop that requeues queued work is not settled here
+                        // (the teardown goes on and the run's tail stands for
+                        // the next start to close), but its inputs end with
+                        // it for the same reason: none of them returns to a
+                        // lane.
+                        let contributor_disposition = if settles_resumed_run
+                            || (refused_keep_ends_inputs_with_the_run
+                                && contributor_disposition
+                                    == crate::meerkat_machine::FailedRunContributorDisposition::Replayed)
+                        {
                             crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun
                         } else {
                             contributor_disposition

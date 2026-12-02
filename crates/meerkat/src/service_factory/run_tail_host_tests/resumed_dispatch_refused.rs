@@ -40,6 +40,10 @@ struct RefusesTheResumedDispatch {
     /// Take the resumed dispatch and never answer it, instead of refusing
     /// it: the host then commits nothing about the dispatch.
     holds_instead: bool,
+    /// Answer the resumed dispatch that the session is unavailable and the
+    /// executor must be torn down, instead of refusing it: what the surface's
+    /// executor answers when it holds no live session for the dispatch.
+    answers_session_unavailable: bool,
     /// Refuse every dispatch before it runs, a resumed one or not. The
     /// counter then counts every dispatch the step refused.
     refuses_everything: bool,
@@ -177,6 +181,11 @@ impl CoreExecutor for RefusesTheResumedDispatch {
             self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
             if self.holds_instead {
                 return std::future::pending().await;
+            }
+            if self.answers_session_unavailable {
+                return Err(CoreExecutorError::session_unavailable_requires_teardown(
+                    "the step holds no live session for the resumed dispatch",
+                ));
             }
             return Err(CoreExecutorError::apply_failed_primitive_rejected(
                 "the resumed dispatch is refused ahead of the session service",
@@ -326,6 +335,45 @@ async fn materialize_with_step(
     refuses_the_first: bool,
     published: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 ) -> Arc<AtomicUsize> {
+    let (resumed_dispatches, materialized) = try_materialize_with_step(
+        start,
+        session,
+        holds_instead,
+        false,
+        refuses_everything,
+        refuses_the_first,
+        published,
+    )
+    .await;
+    materialized.expect("materialize the session and its refusing executor");
+    resumed_dispatches
+}
+
+/// Materialize `session` with the surface's executor behind a step that
+/// answers the resumed dispatch that the session is unavailable. Returns how
+/// many resumed dispatches the step received. The materialization's own
+/// result is not judged: the registration it made is torn down under it.
+async fn materialize_answering_session_unavailable(
+    start: &Start,
+    session: meerkat_core::Session,
+) -> Arc<AtomicUsize> {
+    let (resumed_dispatches, _materialized) =
+        try_materialize_with_step(start, session, false, true, false, false, None).await;
+    resumed_dispatches
+}
+
+async fn try_materialize_with_step(
+    start: &Start,
+    session: meerkat_core::Session,
+    holds_instead: bool,
+    answers_session_unavailable: bool,
+    refuses_everything: bool,
+    refuses_the_first: bool,
+    published: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+) -> (
+    Arc<AtomicUsize>,
+    Result<(), crate::surface::SurfaceRuntimeMaterializeError>,
+) {
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
     let request = CreateSessionRequest {
         model: "claude-sonnet-4-5".into(),
@@ -339,7 +387,7 @@ async fn materialize_with_step(
         build: None,
         labels: None,
     };
-    Box::pin(crate::surface::materialize_session(
+    let materialized = Box::pin(crate::surface::materialize_session(
         &start.service,
         &start.machine,
         session,
@@ -353,6 +401,7 @@ async fn materialize_with_step(
                     inner: crate::surface::default_persistent_executor(service, machine, id),
                     resumed_dispatches,
                     holds_instead,
+                    answers_session_unavailable,
                     refuses_everything,
                     refuses_the_first,
                     published,
@@ -361,8 +410,8 @@ async fn materialize_with_step(
         },
     ))
     .await
-    .expect("materialize the session and its refusing executor");
-    resumed_dispatches
+    .map(|_| ());
+    (resumed_dispatches, materialized)
 }
 
 /// The first host: run A holds a round commit and waits on the model, a
@@ -1190,6 +1239,175 @@ async fn a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal_he
 #[tokio::test]
 async fn a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal_whole_blob() {
     a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal(false).await;
+}
+
+/// A run WITH a round commit that a graceful requeueing stop kept, whose
+/// next start answers its resumed dispatch that the session is unavailable
+/// and tears the registration down. That start cannot serve the run, and it
+/// keeps it as the stop did: the registration ends, the prompt's row still
+/// names its run with no terminal and carries a stop's mark with the default
+/// max age, the run's tail stands, and no model is asked. The start after
+/// that one resumes the run under its own id from its tail: the input is
+/// consumed, the model is asked once, and the transcript holds the run's
+/// round once with no interrupted-run notice. RED before: the teardown ended
+/// the prompt's input as stopped, and the start after it had no run to
+/// resume.
+///
+/// What this row does not show: a stock surface whose own executor answers a
+/// resumed dispatch this way. The step stands in for it.
+async fn a_kept_run_answered_session_unavailable_is_kept_and_completes_at_the_start_after(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let first_client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &first_client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+    first_client.push(Step::Tool);
+    first_client.push(Step::Held);
+    let prompt = Input::Prompt(PromptInput::new("kept", None));
+    let kept = prompt.id().clone();
+    let (accepted, kept_waiter) = first
+        .machine
+        .accept_input_with_completion(&id, prompt)
+        .await
+        .expect("the runtime admits the prompt");
+    assert!(accepted.is_accepted());
+    tokio::time::timeout(DEADLINE, first_client.entered.acquire())
+        .await
+        .expect("the run reaches its second model call")
+        .expect("model gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the run's round commit stands as the provisional tail");
+    graceful_requeue_stop(&first, &id, kept_waiter.expect("the prompt's waiter")).await;
+    let stopped = kept_prompt_row(&first, &id, &kept).await;
+    assert_eq!(
+        (
+            stopped.seed.last_run_id.as_ref(),
+            stopped.seed.terminal_outcome.as_ref(),
+            stopped
+                .state
+                .stop_requeue
+                .as_ref()
+                .map(|mark| mark.max_age_ms),
+        ),
+        (Some(&run), None, Some(900_000)),
+        "the stop keeps the prompt bound to its run, marked with the default max age"
+    );
+
+    // The next start cannot serve the run.
+    let after_the_stop = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_stop);
+    let second_client = Arc::new(ScriptedModel::new());
+    let second = restarted.open(&after_the_stop, &second_client);
+    let answered = materialize_answering_session_unavailable(
+        &second,
+        restarted.stored_session(&second, &id).await,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let registered = second
+            .machine
+            .current_session_registration_witnesses()
+            .await
+            .into_iter()
+            .any(|registration| registration.session_id() == &id);
+        if !registered && answered.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the teardown ends the registration: registered {registered}, resumed dispatches {}",
+            answered.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kept_again = kept_prompt_row(&second, &id, &kept).await;
+    assert_eq!(
+        (
+            kept_again.seed.phase,
+            kept_again.seed.last_run_id.as_ref(),
+            kept_again.seed.terminal_outcome.as_ref(),
+            kept_again
+                .state
+                .stop_requeue
+                .as_ref()
+                .map(|mark| mark.max_age_ms),
+        ),
+        (stopped.seed.phase, Some(&run), None, Some(900_000)),
+        "the start that cannot serve the run keeps the prompt as the stop left it: bound to its \
+         run, with no terminal, marked with the default max age"
+    );
+    assert_eq!(
+        (
+            tail_run(&second, &id).await,
+            answered.load(Ordering::SeqCst),
+            second_client.requests.load(Ordering::SeqCst),
+        ),
+        (Some(run.clone()), 1, 0),
+        "the run's tail stands, the run was dispatched as a resumed run once, and no model was \
+         asked"
+    );
+
+    // The start after that one serves it.
+    let after_the_teardown = TempDir::new().expect("temp");
+    let again = restarted.power_cut_copy(&after_the_teardown);
+    let resumed_client = Arc::new(ScriptedModel::new());
+    resumed_client.push(Step::Text("kept answer"));
+    let third = again.open(&after_the_teardown, &resumed_client);
+    let opened = try_materialize_session(&third, again.stored_session(&third, &id).await).await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let settled = loop {
+        let row = kept_prompt_row(&third, &id, &kept).await;
+        if row.seed.terminal_outcome.is_some() || tokio::time::Instant::now() >= deadline {
+            break row;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        (
+            settled.seed.phase,
+            settled.seed.terminal_outcome,
+            settled.seed.last_run_id.as_ref(),
+        ),
+        (
+            InputLifecycleState::Consumed,
+            Some(meerkat_runtime::InputTerminalOutcome::Consumed),
+            Some(&run),
+        ),
+        "the start after resumes the kept run under its own id, and its input is consumed"
+    );
+    opened.expect("the start after opens the session");
+    assert_eq!(
+        resumed_client.requests.load(Ordering::SeqCst),
+        1,
+        "the resumed run asks the model once"
+    );
+    assert_eq!(
+        committed_rows(&third, &id).await,
+        vec![
+            "user kept".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "assistant kept answer".to_string(),
+        ],
+        "the run completes once, its tool round kept once, with no interrupted-run notice"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_run_answered_session_unavailable_is_kept_and_completes_at_the_start_after_head_canonical()
+ {
+    a_kept_run_answered_session_unavailable_is_kept_and_completes_at_the_start_after(true).await;
+}
+
+#[tokio::test]
+async fn a_kept_run_answered_session_unavailable_is_kept_and_completes_at_the_start_after_whole_blob()
+ {
+    a_kept_run_answered_session_unavailable_is_kept_and_completes_at_the_start_after(false).await;
 }
 
 /// PIN, green before and after: the ordinary stop path, which the settlement

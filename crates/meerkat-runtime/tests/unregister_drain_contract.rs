@@ -1345,3 +1345,193 @@ async fn a_prompt_offered_right_after_a_requeue_unregister_returned_is_refused()
         "the refused offer leaves the kept prompt's requeue mark"
     );
 }
+
+/// Executor whose every run answers that the session it was registered for
+/// is unavailable and that its registration must be torn down.
+struct SessionUnavailableExecutor {
+    entered: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for SessionUnavailableExecutor {
+    async fn apply(
+        &mut self,
+        _run_id: RunId,
+        _primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        self.entered.store(true, Ordering::SeqCst);
+        Err(CoreExecutorError::teardown_required(
+            meerkat_core::lifecycle::core_executor::CoreExecutorTeardownReason::SessionUnavailable,
+            "the session this executor was registered for is not available",
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// PIN of today's end, and a stated limit: an input that a graceful
+/// unregister that requeues kept as a QUEUED prompt, whose waiter was told
+/// that it stays queued, is not kept when the session's next registration
+/// cannot run it. That registration runs the prompt as a new run (staging
+/// clears the stop's mark); its executor answers the run with "teardown
+/// required: the session is unavailable"; the failed run's input goes back
+/// to its lane, and the teardown that follows ends it as stopped.
+///
+/// A run that was kept at a committed round and is RESUMED by the next
+/// registration is kept across such a teardown (rowed with the runtime's
+/// resumed-run rows). A prompt that runs fresh is not; this row pins that
+/// end.
+///
+/// The order is seeded by facts: the prompt is queued behind a run the
+/// executor holds, the requeue unregister runs to its end, the waiter's
+/// answer and the stored record are read, the session registers again with
+/// the executor that requires teardown, and the row waits until that
+/// executor was entered and the registration is gone.
+#[tokio::test]
+async fn a_kept_queued_prompt_that_runs_fresh_ends_stopped_at_a_teardown_for_a_missing_session() {
+    use meerkat_runtime::completion::CompletionWaitError;
+    use meerkat_runtime::store::RuntimeStore;
+    use meerkat_runtime::{
+        AcceptOutcome, InMemoryRuntimeStore, InputLifecycleState, SessionServiceRuntimeExt,
+        UnregisterQueuedInputs,
+    };
+
+    const BOUND: Duration = Duration::from_secs(30);
+
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store) as Arc<dyn RuntimeStore>)
+            .expect("persistent machine"),
+    );
+    let sid = CoreSessionId::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    adapter
+        .register_session_with_executor(
+            sid.clone(),
+            Box::new(GatedExecutor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+        )
+        .await
+        .expect("register session with executor");
+    let (first_outcome, _first_completion) = adapter
+        .accept_input_with_completion(&sid, make_prompt("run 1, held in the executor"))
+        .await
+        .expect("accept prompt 1");
+    assert!(first_outcome.is_accepted());
+    wait_for_flag(&entered, "executor should enter apply").await;
+    let (kept_outcome, kept_completion) = adapter
+        .accept_input_with_completion(&sid, make_prompt("queued behind run 1, kept by the stop"))
+        .await
+        .expect("accept the prompt queued behind run 1");
+    let AcceptOutcome::Accepted {
+        input_id: kept_id, ..
+    } = kept_outcome
+    else {
+        panic!("the prompt queued behind run 1 is accepted");
+    };
+
+    // The requeue unregister, to its end: the queued prompt is kept and its
+    // waiter is told so.
+    let registration = adapter
+        .current_session_registration_witness(&sid)
+        .await
+        .expect("the session is registered");
+    adapter
+        .observe_unregister_session_registration_with_queued_inputs_if_current(
+            &registration,
+            UnregisterQueuedInputs::Requeue {
+                max_age: Duration::from_secs(90),
+            },
+        )
+        .await
+        .expect("the requeue unregister begins");
+    release.notify_one();
+    tokio::time::timeout(BOUND, async {
+        while adapter.contains_session(&sid).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the unregister completes once run 1 returns");
+    let kept_waited = tokio::time::timeout(
+        BOUND,
+        kept_completion
+            .expect("the queued prompt has a waiter")
+            .wait(),
+    )
+    .await
+    .expect("the queued prompt's waiter is answered");
+    assert!(
+        matches!(
+            kept_waited,
+            Err(CompletionWaitError::RequeuedAcrossStop { .. })
+        ),
+        "the queued prompt's waiter is told that it stays queued across the stop: \
+         {kept_waited:?}"
+    );
+    let kept_record = adapter
+        .input_state(&sid, &kept_id)
+        .await
+        .expect("read the kept prompt's record")
+        .expect("the kept prompt's record is on the store");
+    assert_eq!(kept_record.seed.phase, InputLifecycleState::Queued);
+    assert!(
+        kept_record.state.stop_requeue.is_some(),
+        "the kept prompt carries the stop's requeue mark"
+    );
+
+    // The session's next registration cannot run it: its executor requires
+    // teardown, and the teardown ends the registration.
+    let entered_again = Arc::new(AtomicBool::new(false));
+    adapter
+        .register_session_with_executor(
+            sid.clone(),
+            Box::new(SessionUnavailableExecutor {
+                entered: Arc::clone(&entered_again),
+            }),
+        )
+        .await
+        .expect("the session registers again on the same store");
+    tokio::time::timeout(BOUND, async {
+        while !entered_again.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the next registration runs the kept prompt");
+    tokio::time::timeout(BOUND, async {
+        while adapter.contains_session(&sid).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the required teardown ends the registration");
+
+    let kept_after = adapter
+        .input_state(&sid, &kept_id)
+        .await
+        .expect("read the kept prompt's record after the teardown")
+        .expect("the kept prompt's record is still on the store");
+    assert_eq!(
+        (kept_after.seed.phase, kept_after.seed.terminal_outcome),
+        (
+            InputLifecycleState::Abandoned,
+            Some(
+                meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                    reason: meerkat_runtime::input_state::InputAbandonReason::Stopped,
+                }
+            ),
+        ),
+        "a kept queued prompt that ran as a new run ends as stopped at the teardown its run \
+         required"
+    );
+}

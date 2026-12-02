@@ -2215,28 +2215,18 @@ mod tests {
         handle.shutdown().await;
     }
 
-    /// A kept message carries its delivery marks into the admission that
-    /// follows the landed row: the queue entry holds the marks the sender
-    /// signed, and the acknowledgement names them as taken, as for a marked
-    /// message that is answered at once.
+    /// A message with `marks` that arrives at the host's one listener while
+    /// its sender's row is owed, and is admitted once the row lands: the
+    /// queue entry holds the marks the sender signed, and the
+    /// acknowledgement names `named` as taken, as for a marked message that
+    /// is answered at once.
     #[cfg(feature = "workspace-tests")]
-    #[tokio::test]
-    async fn a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks() {
+    async fn a_kept_marked_message_is_taken_with(
+        marks: meerkat_core::comms::PeerMessageMarks,
+        named: Vec<meerkat_core::comms::PeerMessageMember>,
+    ) {
         use crate::signed_extras::SignedKindExtras;
-        use meerkat_core::comms::{
-            PeerAttachment, PeerBrief, PeerBriefTopic, PeerMessageMarks, PeerMessageMember,
-        };
 
-        let marks = PeerMessageMarks::default()
-            .with_brief(PeerBrief::new(
-                PeerBriefTopic::parse("status").expect("a topic"),
-            ))
-            .with_attachments(vec![PeerAttachment::too_large(
-                Some("report.pdf".to_string()),
-                "application/pdf",
-                7_000_000,
-                1_048_576,
-            )]);
         let sender = Keypair::generate();
         let member = member_trusting_somebody_else();
         let (registry, owner) = registry_with_owner();
@@ -2309,13 +2299,7 @@ mod tests {
             ack.verify_signature(),
             "the naming acknowledgement is signed"
         );
-        assert_eq!(
-            SignedKindExtras::of_received(&ack).took,
-            Some(vec![
-                PeerMessageMember::Brief,
-                PeerMessageMember::Attachments
-            ])
-        );
+        assert_eq!(SignedKindExtras::of_received(&ack).took, Some(named));
         let (entry_marks, candidate) = claim.await.expect("claim task");
         assert_eq!(
             entry_marks, marks,
@@ -2325,6 +2309,53 @@ mod tests {
         wait_for_kept(&mut kept, 0).await;
 
         handle.shutdown().await;
+    }
+
+    /// A kept message carries its delivery marks into the admission that
+    /// follows the landed row: a brief and the fact that an attachment was
+    /// too large.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks() {
+        use meerkat_core::comms::{
+            PeerAttachment, PeerBrief, PeerBriefTopic, PeerMessageMarks, PeerMessageMember,
+        };
+
+        a_kept_marked_message_is_taken_with(
+            PeerMessageMarks::default()
+                .with_brief(PeerBrief::new(
+                    PeerBriefTopic::parse("status").expect("a topic"),
+                ))
+                .with_attachments(vec![PeerAttachment::too_large(
+                    Some("report.pdf".to_string()),
+                    "application/pdf",
+                    7_000_000,
+                    1_048_576,
+                )]),
+            vec![PeerMessageMember::Brief, PeerMessageMember::Attachments],
+        )
+        .await;
+    }
+
+    /// A reference to a blob of the sender's store crosses the host's one
+    /// listener as any mark does: the member's queue entry holds the
+    /// reference with its name, media type, size and blob id, and the
+    /// acknowledgement names the attachments as taken.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_reference_to_a_senders_blob_is_taken_through_the_hosts_listener() {
+        use meerkat_core::comms::{PeerAttachment, PeerMessageMarks, PeerMessageMember};
+
+        a_kept_marked_message_is_taken_with(
+            PeerMessageMarks::default().with_attachments(vec![PeerAttachment::blob(
+                Some("report.pdf".to_string()),
+                "application/pdf",
+                5,
+                meerkat_core::BlobId::from("sha256:host-listener-document".to_string()),
+            )]),
+            vec![PeerMessageMember::Attachments],
+        )
+        .await;
     }
 
     /// The span, not the key, decides. Inside it an envelope for a key no

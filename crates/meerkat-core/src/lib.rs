@@ -281,12 +281,15 @@ pub use comms::{
     SessionEventSubscription, StreamError, StreamScope, encoded_envelope_len,
 };
 pub use compact::{
-    AnsweredRequestInput, COMPACTION_SUMMARY_PREFIX, CompactionConfig, CompactionContext,
-    CompactionCurator, CompactionCuratorError, CompactionDiscard, CompactionResult,
+    AnsweredRequestInput, COMPACTION_HANDOVER_TOOL_NAME, COMPACTION_NEAR_NOTICE_CATEGORY,
+    COMPACTION_SUMMARY_PREFIX, CompactionConfig, CompactionContext, CompactionCurator,
+    CompactionCuratorError, CompactionDiscard, CompactionHandover, CompactionHandoverEdit,
+    CompactionHandoverEditError, CompactionHandoverReceipt, CompactionNearNotice, CompactionResult,
     CompactionRetained, CompactionSummary, CompactionWindow, Compactor, CuratedCompactionSummary,
-    InputTokenProjection, ProviderRequestPressure, SESSION_COMPACTION_CADENCE_KEY,
-    SessionCompactionCadence, SummarizationSource, SummarizationSourceBound,
-    SummarizationSourceBudget, SummarizationTrimStage,
+    HandoverId, InputTokenProjection, MAX_HANDOVER_FIELD_BYTES, MAX_HANDOVER_FIELD_ENTRIES,
+    ProviderRequestPressure, SESSION_COMPACTION_CADENCE_KEY, SessionCompactionCadence,
+    SummarizationSource, SummarizationSourceBound, SummarizationSourceBudget,
+    SummarizationTrimStage,
 };
 pub use completion_feed::{
     CompletionBatch, CompletionEnrichmentData, CompletionEnrichmentProvider, CompletionEntry,

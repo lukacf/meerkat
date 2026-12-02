@@ -3452,6 +3452,10 @@ impl MethodRouter {
                 .await
             }
             #[cfg(feature = "mob")]
+            "mob/member_inbox" => {
+                routed_arm(|| handlers::mob::handle_member_inbox(id, params, &self.mob_state)).await
+            }
+            #[cfg(feature = "mob")]
             "mob/snapshot" => {
                 routed_arm(|| handlers::mob::handle_snapshot(id, params, &self.mob_state)).await
             }
@@ -17254,6 +17258,73 @@ mod tests {
         );
     }
 
+    /// A member retired through the router has a journal row that holds what
+    /// its archived session left not ended: this host's wrapper of the
+    /// persistent service hands the retirement's read on to it. The session
+    /// ran no background job, so the read behind the wrapper answers that
+    /// none was left: an empty list. A wrapper that kept the trait default
+    /// answered that it is not known, whatever the session left.
+    ///
+    /// RED (before the forward): the row says it is not known.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn a_member_retired_through_the_router_records_what_its_session_left() {
+        let mob_id = "mob-retired-member-journal-jobs";
+        let (router, _notif_rx, _session_id, _mob_realm) =
+            a_member_whose_status_counts_its_jobs(mob_id, Some("realm-a")).await;
+        let retired = router
+            .dispatch(make_request(
+                "mob/retire",
+                serde_json::json!({"mob_id": mob_id, "agent_identity": "worker-1"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            retired.error.is_none(),
+            "the member retires: {:?}",
+            retired.error
+        );
+        let handle = router
+            .runtime
+            .mob_state()
+            .expect("the mob surface")
+            .handle_for(&meerkat_mob::MobId::from(mob_id))
+            .await
+            .expect("the mob runs");
+        // The retirement records its row when the session's archive is done:
+        // wait for that fact, bounded.
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let page = handle
+                    .member_lifecycle_events(
+                        meerkat_mob::MobJournalCursor::START,
+                        meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+                    )
+                    .await
+                    .expect("the member lifecycle journal");
+                let row = page.records.iter().find_map(|record| match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        jobs_not_ended,
+                        ..
+                    } if agent_identity.as_str() == "worker-1" => Some(jobs_not_ended.clone()),
+                    _ => None,
+                });
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind the wrapper: none was left"
+        );
+    }
+
     /// On a host with no realm of its own the member status read still
     /// counts the member's jobs under its mob's realm tag. Before, such a
     /// host's answer left the summary out.
@@ -17386,6 +17457,179 @@ mod tests {
         .unwrap();
         let mob_realm = meerkat_core::mob_realm_id(mob_id).unwrap();
         (router, notif_rx, session_id, mob_realm)
+    }
+
+    /// `mob/member_inbox` answers one member's inbox in the wire's members
+    /// and no others: every part names one of its three states, nothing is a
+    /// total, the sender list is there exactly when a part a sender is
+    /// counted in was read, and a sender's count is a part too, never a bare
+    /// number. A member the mob does not hold is refused with the mob's
+    /// member-not-found error, the same for any name.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_answers_parts_in_three_states_and_refuses_an_absent_member() {
+        let (router, _notif_rx) = test_router().await;
+
+        let create_resp = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": "mob-member-inbox-wire",
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        let mob_id = result_value(&create_resp)["mob_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let inbox_resp = router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "agent_identity": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        let inbox = result_value(&inbox_resp);
+        let mut members: std::collections::BTreeSet<&str> = inbox
+            .as_object()
+            .expect("the answer is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let has_senders = members.remove("senders");
+        assert_eq!(
+            members,
+            std::collections::BTreeSet::from([
+                "agent_identity",
+                "completeness",
+                "delivered",
+                "ended",
+                "mob_id",
+                "queued",
+                "running",
+                "waiting",
+            ]),
+            "beside the sender list the answer holds the wire's members and nothing else: \
+             no total, no note"
+        );
+        assert_eq!(inbox["mob_id"], mob_id.as_str());
+        assert_eq!(inbox["agent_identity"], "worker-1");
+        // The test router's mobs carry no member tool audience: nothing is
+        // left out for who asked.
+        assert_eq!(inbox["completeness"], "complete");
+        for part in ["queued", "waiting", "running", "delivered", "ended"] {
+            let state = inbox[part]["state"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{part} names no state: {inbox}"));
+            match state {
+                "observed" => assert!(
+                    inbox[part]["value"].is_array(),
+                    "an observed {part} carries its rows: {inbox}"
+                ),
+                "not_observed" => assert!(
+                    inbox[part]["cause"].is_string(),
+                    "a {part} that was not read names its cause: {inbox}"
+                ),
+                "hidden" => panic!("no audience hides {part} here: {inbox}"),
+                other => panic!("{part} is in no state the wire names: {other}"),
+            }
+        }
+        // The sender list is there exactly when a part a sender is counted
+        // in was read: an inbox that was not read names no senders, which is
+        // not an empty list. A sender's count is a part in one of the three
+        // states, never a bare number.
+        let counted_part_was_read = ["queued", "waiting", "running"]
+            .iter()
+            .any(|part| inbox[*part]["state"] == "observed");
+        assert_eq!(has_senders, counted_part_was_read, "{inbox}");
+        if has_senders {
+            for sender in inbox["senders"].as_array().expect("senders is a list") {
+                for count in ["queued", "waiting", "running", "delivered_kept"] {
+                    assert!(
+                        sender[count]["state"].is_string(),
+                        "a sender's {count} is a part: {inbox}"
+                    );
+                }
+            }
+        }
+
+        // A member the mob does not hold: the mob's member-not-found error
+        // as this door writes every mob error, value for value, and the
+        // same for any name that is asked.
+        let refusal_of = |member: &'static str| {
+            let router = &router;
+            let mob_id = mob_id.clone();
+            async move {
+                let refused = router
+                    .dispatch(make_request(
+                        "mob/member_inbox",
+                        serde_json::json!({
+                            "mob_id": mob_id,
+                            "agent_identity": member
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                assert!(refused.result.is_none(), "{member} is refused");
+                let written = serde_json::to_value(
+                    refused.error.as_ref().expect("the inbox read is refused"),
+                )
+                .unwrap();
+                let expected = crate::handlers::mob::mob_call_error(
+                    None,
+                    &meerkat_mob::MobError::MemberNotFound(meerkat_mob::AgentIdentity::from(
+                        member,
+                    )),
+                );
+                assert_eq!(
+                    written,
+                    serde_json::to_value(expected.error.as_ref().expect("an error")).unwrap(),
+                    "{member}"
+                );
+                written.to_string().replace(member, "<asked>")
+            }
+        };
+        assert_eq!(refusal_of("nobody").await, refusal_of("someone-else").await);
+
+        // The request names the mob and the member, and nothing of a caller.
+        let with_caller = router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "agent_identity": "worker-1",
+                    "caller": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(error_code(&with_caller), error::INVALID_PARAMS);
     }
 
     #[cfg(feature = "mob")]

@@ -20182,6 +20182,17 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::archived_session_background_work_not_ended(
+            &self.inner,
+            session_id,
+        )
+        .await
+    }
+
     async fn load_revivable_retired_session(
         &self,
         session_id: &SessionId,
@@ -40859,6 +40870,141 @@ default_model = "gpt-5.4"
                 .expect("read the worker's durable runtime state"),
             Some(meerkat_runtime::RuntimeState::Retired),
             "the worker's runtime is durably Retired"
+        );
+    }
+
+    /// A member retired on a mob state over rkat's persistent surface has a
+    /// journal row that holds what its archived session left not ended. The
+    /// surface is the real one (its persistent service and runtime adapter,
+    /// from the realm's own persistence), wrapped in `MobCliSessionService`
+    /// and handed to `hydrate_mob_state`, as a run with the mob tools hands
+    /// it. The retirement's read goes through that wrapper to the persistent
+    /// service; the session ran no background job, so the read answers that
+    /// none was left: an empty list. A wrapper that kept the trait default
+    /// answered that it is not known, whatever the session left.
+    ///
+    /// The member needs a model to be built, and the run's own composition
+    /// takes none from a test, so the row gives `hydrate_mob_state` a
+    /// scripted one. It therefore does not hold
+    /// `hydrate_cli_mob_state_cached` itself: that the run's composition
+    /// wraps the surface's service in `MobCliSessionService` stays with the
+    /// source row in the facade's `host_launch_sites` tests.
+    ///
+    /// RED (with the wrapper's forward taken out): the row says it is not
+    /// known.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_retired_over_the_persistent_surface_records_what_its_session_left() {
+        let state_root = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(
+            state_root.path().to_path_buf(),
+            "surface-mob-retired-journal",
+        );
+        let (manifest, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm's persistence opens");
+        let surface = get_or_create_cli_persistent_surface_from_bundle(
+            &scope,
+            Config::default(),
+            manifest,
+            persistence,
+        )
+        .await
+        .expect("the persistent surface composes");
+        let mob_service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(MobCliSessionService::new(Arc::clone(&surface.service)));
+        let llm: Arc<dyn LlmClient> = Arc::new(CapturingLlmClient::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(None)),
+        ));
+        let scripted_model: LlmClientProvider = Arc::new(move || Some(Arc::clone(&llm)));
+        let mob_state = hydrate_mob_state(
+            &scope,
+            mob_service,
+            None,
+            Some(Arc::clone(&surface.runtime_adapter)),
+            Some(scripted_model),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("the mob state composes over the surface");
+
+        // Unique per test: the mob id names the process-global in-process
+        // supervisor participant.
+        let mob_id = meerkat_mob::MobId::from(format!(
+            "surface-mob-retired-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": mob_id.to_string(),
+            "profiles": {
+                "worker": {
+                    "model": "claude-sonnet-4-5",
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("the test mob definition decodes");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob is created on the mob state");
+        let handle = mob_state.handle_for(&mob_id).await.expect("the mob runs");
+        let identity = meerkat_mob::AgentIdentity::from("worker-1");
+        handle
+            .spawn_spec(meerkat_mob::SpawnMemberSpec::new(
+                "worker",
+                identity.clone(),
+            ))
+            .await
+            .expect("spawn the worker");
+
+        let retired = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match handle.retire(identity.clone()).await {
+                    Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    settled => return settled,
+                }
+            }
+        })
+        .await
+        .expect("retiring the worker settles");
+        retired.expect("the worker retires");
+
+        // The retirement records its row when the session's archive is done:
+        // wait for that fact, bounded.
+        let recorded = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let page = handle
+                    .member_lifecycle_events(
+                        meerkat_mob::MobJournalCursor::START,
+                        meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+                    )
+                    .await
+                    .expect("the member lifecycle journal");
+                let row = page.records.iter().find_map(|record| match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        jobs_not_ended,
+                        ..
+                    } if agent_identity == &identity => Some(jobs_not_ended.clone()),
+                    _ => None,
+                });
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind the wrapper: none was left"
         );
     }
 

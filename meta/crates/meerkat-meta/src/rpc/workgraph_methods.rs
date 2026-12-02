@@ -214,8 +214,10 @@ fn to_result_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// The answer of a verb that returns its item: the item with its targets
-/// beside its released members, as every item is answered.
+/// The answer of a write that returns its item: the item as the write left
+/// it, with its targets, read after the write, beside its released members.
+/// A read of an item does not answer through this: it takes the item and
+/// its targets from one store read (`get_view` and the page views).
 async fn item_answer(
     service: &WorkGraphService,
     item: meerkat::WorkItem,
@@ -227,8 +229,8 @@ async fn item_answer(
     Ok(serde_json::json!({ "item": item }))
 }
 
-/// The answer of a goal verb: the goal's item, with its targets, and its
-/// attention binding.
+/// The answer of a goal write: the goal's item as the write left it, with
+/// its targets read after the write, and its attention binding.
 async fn goal_answer(
     service: &WorkGraphService,
     item: meerkat::WorkItem,
@@ -790,11 +792,13 @@ pub(crate) async fn handle_workgraph_method(
         }
         "meta/workgraph/get" => {
             let request: WorkGraphIdParams = parse_request(object)?;
+            // The item and its targets from one store read, as every read
+            // of an item answers them.
             let item = service
-                .get(None, request.namespace, request.id)
+                .get_view(None, request.namespace, request.id)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(serde_json::json!({ "item": item }))
         }
         "meta/workgraph/ready" => {
             let filter: ReadyWorkFilter = parse_request(object)?;

@@ -102,6 +102,148 @@ async fn held_turns_are_released_until(
     shown
 }
 
+/// A session's inputs as its runtime lists them, without content: the ones
+/// that wait, the ones a run holds, and how each of the last ended ones
+/// ended.
+async fn inputs_of(trio: &Trio, session_id: &SessionId) -> String {
+    let read = <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::list_session_inputs(
+        &trio.service.runtime_adapter,
+        session_id,
+        meerkat_runtime::session_inputs::SESSION_INPUTS_ENDED_TAIL_DEFAULT,
+    )
+    .await;
+    match read {
+        Ok(read) => {
+            let standing = |rows: &[meerkat_runtime::session_inputs::SessionInputRow]| {
+                rows.iter()
+                    .map(|row| {
+                        format!(
+                            "({:?}, {} attempt(s), from a peer: {})",
+                            row.phase,
+                            row.attempt_count,
+                            row.origin_peer_id().is_some()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "{} waiting [{}], {} a run holds [{}], the last ended [{}]",
+                read.waiting.len(),
+                standing(&read.waiting),
+                read.running.len(),
+                standing(&read.running),
+                read.ended_tail
+                    .iter()
+                    .map(|row| format!(
+                        "({:?}, {} attempt(s))",
+                        row.terminal_outcome, row.attempt_count
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+        Err(error) => format!("not readable ({error})"),
+    }
+}
+
+/// The facts a missing report for one of the two messages is judged by,
+/// late or lost: read from the receiver's machine, the sender's trust and
+/// the sender's runtime, with no hold and no wait of their own.
+struct AnswerFacts<'a> {
+    trio: &'a Trio,
+    receiver: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
+    sender: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
+    receiver_peer: meerkat_core::comms::PeerId,
+    held: meerkat_core::PeerCorrelationId,
+    behind: meerkat_core::PeerCorrelationId,
+    baseline: (usize, usize),
+}
+
+impl<'a> AnswerFacts<'a> {
+    /// Taken before the retirement: the row reads the receiver's machine
+    /// after the member is gone, through the handle kept here.
+    async fn of(
+        trio: &'a Trio,
+        held: uuid::Uuid,
+        behind: uuid::Uuid,
+        baseline: (usize, usize),
+    ) -> Self {
+        let receiver_comms = trio
+            .service
+            .real_comms(&trio.sid_receiver)
+            .await
+            .expect("the receiver's comms");
+        Self {
+            trio,
+            receiver: CoreCommsRuntime::peer_interaction_handle(&*receiver_comms)
+                .expect("the receiver's peer interaction handle"),
+            sender: CoreCommsRuntime::peer_interaction_handle(&*trio.sender_comms)
+                .expect("the sender's peer interaction handle"),
+            receiver_peer: receiver_comms.public_key().to_peer_id(),
+            held: meerkat_core::PeerCorrelationId::from_uuid(held),
+            behind: meerkat_core::PeerCorrelationId::from_uuid(behind),
+            baseline,
+        }
+    }
+
+    /// What stands now. For each message, at the receiver's machine:
+    /// whether its input is still on record as not ended, and whether its
+    /// answer is owed and unclaimed. An input that ended and whose answer
+    /// was claimed reads `false, false`, and that alone does not say the
+    /// answer went out: the one that claimed it sent it, is sending it, or
+    /// was refused by the wire, and a refused send is not repeated.
+    async fn read(&self) -> String {
+        let at_the_receiver = |corr_id| {
+            format!(
+                "(its input has not ended: {}, its answer is owed and unclaimed: {})",
+                self.receiver.inbound_message_sender(corr_id).is_some(),
+                self.receiver.end_answer_owed(corr_id).is_some()
+            )
+        };
+        format!(
+            "at the receiver the held message {}, the message behind it {}; the sender trusts \
+             the receiver: {}; the sender's reports (unfinished, without a run): {:?}; the \
+             sender's inputs: {}",
+            at_the_receiver(self.held),
+            at_the_receiver(self.behind),
+            self.trio
+                .sender_comms
+                .trusted_peers_shared()
+                .contains(&self.receiver_peer),
+            the_senders_reports(self.trio, self.baseline).await,
+            inputs_of(self.trio, &self.trio.sid_sender).await
+        )
+    }
+
+    /// Asked of the sender's machine at a red and only then, because the
+    /// asking ends the record it finds: does the machine still hold each
+    /// send on record, waiting for the receiver's answer? It ends a send's
+    /// record when the receiver's answer for it arrives, so a record that
+    /// still stands says no answer for that send reached the sender's
+    /// machine. The machine keeps hundreds of sends on record and the row
+    /// makes two, so a record that is gone ended with its answer: the answer
+    /// reached the sender's machine. That is not yet a report: the record
+    /// ends before the notice is admitted to the sender's runtime, and a
+    /// notice whose admission fails is lost there. The sender's inputs in
+    /// the failure text say which: a notice that waits or that a run holds
+    /// is late.
+    fn the_senders_records(&self) -> String {
+        let record_of = |corr_id| match self
+            .sender
+            .message_end_answer_arrived(corr_id, self.receiver_peer)
+        {
+            Ok(()) => "still stood: no answer for it had reached the sender's machine".to_string(),
+            Err(error) => format!("was gone ({error}): an answer for it had arrived"),
+        };
+        format!(
+            "the sender's record of the held message {}; of the message behind it {}",
+            record_of(self.held),
+            record_of(self.behind)
+        )
+    }
+}
+
 /// The session of a member's current incarnation.
 async fn current_session_of(trio: &Trio, identity: &str) -> SessionId {
     trio.handle
@@ -127,6 +269,12 @@ async fn current_session_of(trio: &Trio, identity: &str) -> SessionId {
 /// - The first is reported as unfinished, never as ended without a run.
 /// - Each is reported once, nothing names an id of a send, and the
 ///   bystander, wired to both, is shown nothing of either.
+///
+/// A missing report prints what tells a late one from a lost one
+/// ([`AnswerFacts`]): what the receiver's machine held of each message when
+/// the retirement returned and at the end of the wait, whether the sender
+/// still trusted the receiver, what the sender's runtime held, and whether
+/// the sender's machine had been given an answer for each send.
 #[tokio::test]
 async fn a_message_accepted_behind_held_work_that_no_run_takes_is_reported_as_ended_without_a_run()
 {
@@ -154,10 +302,14 @@ async fn a_message_accepted_behind_held_work_that_no_run_takes_is_reported_as_en
         the_receiver_counts(&trio, behind, 0).await,
         "the second message waits in the receiver's queue with no attempt counted"
     );
+    let facts = AnswerFacts::of(&trio, held, behind, sender_baseline).await;
 
+    let retirement_began = tokio::time::Instant::now();
     retire_the_receiver(&trio)
         .await
         .expect("the receiver is retired");
+    let retired_in = retirement_began.elapsed();
+    let when_the_retirement_returned = facts.read().await;
 
     let reported =
         held_turns_are_released_until(&trio, sender_baseline, &[&trio.sid_sender], 2).await;
@@ -165,12 +317,16 @@ async fn a_message_accepted_behind_held_work_that_no_run_takes_is_reported_as_en
     let shown = shown_since(&trio, &trio.sid_sender, sender_baseline)
         .await
         .join("\n");
+    let at_the_end = facts.read().await;
     assert_eq!(
         (reported, reports),
         (true, (1, 1)),
         "(both reports reached the sender, (the unfinished notice, the without-a-run notice)): \
          the held message is reported unfinished and the one no run took as ended without a \
-         run, each once; everything the sender was shown: {shown}"
+         run, each once; everything the sender was shown: {shown}\nWHEN THE RETIREMENT \
+         RETURNED (after {retired_in:?}): {when_the_retirement_returned}\nAT THE END OF THE \
+         WAIT: {at_the_end}\nTHE SENDER'S RECORDS, asked now: {}",
+        facts.the_senders_records()
     );
     assert!(
         !shown.contains(&held.to_string()) && !shown.contains(&behind.to_string()),

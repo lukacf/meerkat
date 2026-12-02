@@ -69,7 +69,7 @@ When composed with generated operator authority, `AgentMobToolSurface`
 (`crates/meerkat-mob-mcp/src/agent_tools.rs`) provides
 `delegate`, `conclude_objective`, `fork_off`, `council`, `mob_create`, `mob_destroy`,
 `mob_spawn_member`, `mob_retire_member`, `mob_check_member`,
-`mob_member_inbox`, `mob_list_members`, `mob_list`, `mob_wire`, and
+`mob_member_inbox`, `mob_member_input_cause`, `mob_list_members`, `mob_list`, `mob_wire`, and
 `mob_unwire`. When a realm
 profile store is present it also exposes `mob_profile_create`,
 `mob_profile_get`, `mob_profile_list`, `mob_profile_update`,

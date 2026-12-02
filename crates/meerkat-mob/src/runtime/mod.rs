@@ -612,7 +612,7 @@ pub use member_history_proxy::MemberHistoryPageDomain;
 pub use member_inbox::{
     MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
     MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
-    MemberInboxUnread,
+    MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
 };
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;

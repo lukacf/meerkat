@@ -110,7 +110,11 @@ superseded by it, and the input that took its own place.
 `SessionInputsRead::cause_of` gives the same answer over the rows of one
 read: what the input replaced is named only among the rows of that read, and
 what took its place is the input's own recorded outcome, which its row
-already carries. No tool and no RPC method exposes it yet.
+already carries. An agent reads it for a member of a mob with the mob tool
+`mob_member_input_cause`, over the inputs `mob_member_inbox` shows it (see
+[What an input answers and what it replaced](/reference/builtin-tools#what-an-input-answers-and-what-it-replaced));
+a session that is no member of a mob has no tool for it, and no RPC method
+exposes it.
 
 ## Peer Identity And Naming
 

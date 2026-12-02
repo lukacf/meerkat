@@ -11994,7 +11994,8 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_member_inbox`, `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_member_inbox`, `mob_member_input_cause`, `mob_retire_member`,
+    /// `mob_wire`, `mob_unwire`,
     /// `mob_list_members`, `council` and `mob_destroy` (the members its
     /// report names).
     ///

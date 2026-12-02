@@ -51,6 +51,25 @@
 //!   who is not entitled to every member is told so on every read, with no
 //!   count and no name.
 //!
+//! # What one input answers and what it replaced
+//!
+//! [`MobHandle::member_input_cause`] reads, for one input of a member, the
+//! delivery its message says it answers, the inputs that ended superseded by
+//! it (a sender's latest word on a topic ends the same sender's earlier
+//! unread one that way) and the input that took its own place. It is the
+//! runtime's read of the same facts
+//! ([`SessionInputsRead::cause_of`](meerkat_runtime::session_inputs::SessionInputsRead::cause_of))
+//! computed over the rows the inbox read shows the same caller, and over no
+//! other row:
+//!
+//! - an input the caller is not shown (its sender is hidden from the caller,
+//!   or it is a row the inbox read leaves out for this caller) is answered
+//!   exactly as an id the member's session holds no row of;
+//! - what an input replaced is named only among the rows the caller is
+//!   shown, and is hidden, on every answer, from a caller who is not entitled
+//!   to every member: the replaced inputs are ended ones, and the ledger's
+//!   ended tail is one tail over all senders.
+//!
 //! [`MemberToolAudience::shows_every_member_to`]: super::MemberToolAudience::shows_every_member_to
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,7 +86,9 @@ use meerkat_core::{
     PeerIngressKind,
 };
 use meerkat_runtime::input::InputOrigin;
-use meerkat_runtime::session_inputs::{SESSION_INPUTS_ENDED_TAIL_MAX, SessionInputRow};
+use meerkat_runtime::session_inputs::{
+    SESSION_INPUTS_ENDED_TAIL_MAX, SessionInputRow, SessionInputsRead,
+};
 use meerkat_runtime::{InputLifecycleState, InputTerminalOutcome};
 
 use super::MobHandle;
@@ -259,6 +280,81 @@ pub struct MemberInboxRead {
     /// all in a part that was not read has no entry, and that part says
     /// that it was not read.
     pub senders: Vec<MemberInboxSenderCounts>,
+}
+
+/// The inputs one input replaced, among the rows a caller is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberInputReplaced {
+    /// The inputs that ended superseded by the asked one, oldest end first.
+    pub inputs: Vec<InputId>,
+    /// Whether `inputs` is the whole answer: `false` when the member's
+    /// ledger holds ended inputs beyond the ones this read took, among which
+    /// an input the asked one replaced may be. An empty `inputs` then means
+    /// "not known", not "none".
+    pub complete: bool,
+}
+
+/// What one input a caller is shown answers and what it replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberInputCauseShown {
+    /// The delivery the input's message says it answers, by the id its
+    /// sender signed. `None` for an input that names none, and once the
+    /// ledger no longer holds the input itself.
+    pub answers: Option<InteractionId>,
+    /// The inputs that ended superseded by this one, among the rows the
+    /// caller is shown. Hidden from a caller who is not entitled to every
+    /// member, on every answer: the replaced inputs are ended ones, and the
+    /// ledger's ended tail is one tail over all senders.
+    pub replaces: Observed<MemberInputReplaced, MemberInboxUnread>,
+    /// The input that took this one's place, when this one ended superseded:
+    /// the asked row's own recorded outcome.
+    pub replaced_by: Option<InputId>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl MemberInputCauseShown {
+    /// A cause with the facts given, for a row of another crate that writes
+    /// a read out and has to hold one: the type is non-exhaustive, so such a
+    /// row cannot build it itself. `replaces` is the replaced inputs with
+    /// whether they are the whole answer, or `None` for an answer that hides
+    /// them. Test support only: a read's own cause comes from
+    /// [`MobHandle::member_input_cause`].
+    pub fn for_test(
+        answers: Option<InteractionId>,
+        replaces: Option<(Vec<InputId>, bool)>,
+        replaced_by: Option<InputId>,
+    ) -> Self {
+        Self {
+            answers,
+            replaces: match replaces {
+                Some((inputs, complete)) => Observed::Observed {
+                    value: MemberInputReplaced { inputs, complete },
+                },
+                None => Observed::Hidden,
+            },
+            replaced_by,
+        }
+    }
+}
+
+/// What one input of a member answers and what it replaced, as one caller is
+/// shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberInputCause {
+    pub member: AgentIdentity,
+    /// The input asked about.
+    pub input_id: InputId,
+    /// Said from the caller's entitlement alone.
+    pub completeness: MemberInboxCompleteness,
+    /// The cause, where the ledger was read. A read that holds no row of the
+    /// input among the rows the caller is shown says `None`: an input of a
+    /// sender the caller is not shown, an input the inbox read leaves out
+    /// for this caller and an id the session holds no row of all read so,
+    /// and nothing tells them apart.
+    pub cause: Observed<Option<MemberInputCauseShown>, MemberInboxUnread>,
 }
 
 /// The caller's sight of the senders of one read.
@@ -675,17 +771,77 @@ async fn read_ledger(
     entitled_to_all: bool,
     ended_tail: usize,
 ) -> Result<LedgerRows, MemberInboxUnread> {
-    use meerkat_runtime::SessionServiceRuntimeExt as _;
-
-    let read = adapter
-        .list_session_inputs(session_id, if entitled_to_all { ended_tail } else { 0 })
-        .await
-        .map_err(|_| MemberInboxUnread::RuntimeReadFailed)?;
+    let read = read_session_inputs(adapter, session_id, entitled_to_all, ended_tail).await?;
     Ok(LedgerRows {
         waiting: read.waiting,
         running: read.running,
         ended: read.ended_tail,
     })
+}
+
+/// The runtime's read of `session_id`'s inputs for one caller: every row
+/// that has not ended, and `ended_tail` ended rows for a caller entitled to
+/// every member. For any other caller the tail is not read at all.
+async fn read_session_inputs(
+    adapter: &Arc<meerkat_runtime::MeerkatMachine>,
+    session_id: &meerkat_core::types::SessionId,
+    entitled_to_all: bool,
+    ended_tail: usize,
+) -> Result<SessionInputsRead, MemberInboxUnread> {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+
+    adapter
+        .list_session_inputs(session_id, if entitled_to_all { ended_tail } else { 0 })
+        .await
+        .map_err(|_| MemberInboxUnread::RuntimeReadFailed)
+}
+
+/// What the input `input_id` replaced and what took its place, as the viewer
+/// of `sight` is shown it, from one read of the ledger: `None` when no row
+/// the viewer is shown has that id.
+fn shown_cause(
+    sight: &SenderSight,
+    read: SessionInputsRead,
+    input_id: &InputId,
+) -> Option<(
+    Observed<MemberInputReplaced, MemberInboxUnread>,
+    Option<InputId>,
+)> {
+    let complete = read.ended_beyond_tail == 0;
+    let source = read.source;
+    // The ended tail is one tail over all senders: a caller who is not
+    // entitled to every member is shown no ended row, whatever was read.
+    let ended = if sight.entitled_to_all {
+        read.ended_tail
+    } else {
+        Vec::new()
+    };
+    // The rows the inbox read shows this caller. The queue's delivered rows
+    // name a sender only to a caller entitled to every member, who is shown
+    // a row without a sender as well: no sender is taken from them here.
+    let no_queue_rows = BTreeMap::new();
+    let shown: Vec<SessionInputRow> = read
+        .waiting
+        .into_iter()
+        .chain(read.running)
+        .chain(ended)
+        .filter(|row| matches!(sight.input_sight(row, &no_queue_rows), InputSight::Shown(_)))
+        .collect();
+    // The runtime's own rule, over the shown rows and over no other row.
+    let cause = SessionInputsRead::from_rows(source, shown, SESSION_INPUTS_ENDED_TAIL_MAX)
+        .cause_of(input_id)?;
+    let replaces = if sight.entitled_to_all {
+        Observed::Observed {
+            value: MemberInputReplaced {
+                inputs: cause.replaces,
+                complete,
+            },
+        }
+    } else {
+        // Said from who asked alone: the replaced inputs are ended ones.
+        Observed::Hidden
+    };
+    Some((replaces, cause.replaced_by))
 }
 
 /// A viewer's sight of a mob's members for one inbox read, as the host
@@ -763,6 +919,18 @@ impl MobHandle {
         member: &AgentIdentity,
         ended_tail: usize,
     ) -> Result<MemberInboxRead, MobError> {
+        let sight = self.stated_sender_sight(sight, member).await?;
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+    }
+
+    /// The sight a host states, for a read of `member`: a member `sight`
+    /// hides, and a member the mob does not hold, both answer
+    /// [`MobError::MemberNotFound`], before anything of the member is read.
+    async fn stated_sender_sight(
+        &self,
+        sight: &dyn MemberInboxSight,
+        member: &AgentIdentity,
+    ) -> Result<SenderSight, MobError> {
         let roster = self.roster().await;
         // A member the sight hides, and a member the mob does not hold,
         // answer the same, before anything of the member is read.
@@ -770,13 +938,12 @@ impl MobHandle {
             Some(entry) if !sight.hides(member, &entry.labels) => {}
             _ => return Err(MobError::MemberNotFound(member.clone())),
         }
-        let sight = sight_stated_over(
+        Ok(sight_stated_over(
             roster
                 .list()
                 .map(|entry| (&entry.agent_identity, &entry.labels, entry.peer_id())),
             sight,
-        );
-        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+        ))
     }
 
     /// Read member `member`'s inbox as `caller` is shown it: the items its
@@ -797,6 +964,19 @@ impl MobHandle {
         member: &AgentIdentity,
         ended_tail: usize,
     ) -> Result<MemberInboxRead, MobError> {
+        let sight = self.caller_sender_sight(caller, member).await?;
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+    }
+
+    /// The sight of `caller`, as the host's member tool audience gives it,
+    /// for a read of `member`: a member the audience hides from the caller,
+    /// and a member the mob does not hold, both answer
+    /// [`MobError::MemberNotFound`], before anything of the member is read.
+    async fn caller_sender_sight(
+        &self,
+        caller: Option<&AgentIdentity>,
+        member: &AgentIdentity,
+    ) -> Result<SenderSight, MobError> {
         let roster = self.roster().await;
         if roster.get(member).is_none()
             || !self
@@ -823,12 +1003,128 @@ impl MobHandle {
             }
             members.push(entry.agent_identity.clone());
         }
-        let sight = SenderSight {
+        Ok(SenderSight {
             by_peer,
             hidden: self.members_hidden_from(caller, &members).await,
             entitled_to_all,
+        })
+    }
+
+    /// What the input `input_id` of member `member` answers and what it
+    /// replaced, as `caller` is shown it: the delivery its message says it
+    /// answers, the inputs that ended superseded by it and the input that
+    /// took its own place.
+    ///
+    /// `caller` is the member the call was made for, as the host bound it:
+    /// `None` for a call made by no member of this mob. The caller's sight
+    /// is the one [`Self::member_inbox`] reads with, and the cause is
+    /// computed over the rows that read shows the same caller:
+    ///
+    /// - a member the host's member tool audience hides from the caller,
+    ///   and a member the mob does not hold, both answer
+    ///   [`MobError::MemberNotFound`];
+    /// - an input the caller is not shown, and an id the member's session
+    ///   holds no row of, both read `None` in
+    ///   [`MemberInputCause::cause`];
+    /// - what the input replaced is named only among the rows the caller is
+    ///   shown, and is hidden, on every answer, from a caller who is not
+    ///   entitled to every member.
+    ///
+    /// The read sends nothing, admits nothing and wakes nobody.
+    pub async fn member_input_cause(
+        &self,
+        caller: Option<&AgentIdentity>,
+        member: &AgentIdentity,
+        input_id: &InputId,
+    ) -> Result<MemberInputCause, MobError> {
+        let sight = self.caller_sender_sight(caller, member).await?;
+        Ok(self.read_member_input_cause(member, &sight, input_id).await)
+    }
+
+    /// The same read as [`Self::member_input_cause`], for a viewer the host
+    /// states the sight of itself, as [`Self::member_inbox_seen_by`] does.
+    pub async fn member_input_cause_seen_by(
+        &self,
+        sight: &dyn MemberInboxSight,
+        member: &AgentIdentity,
+        input_id: &InputId,
+    ) -> Result<MemberInputCause, MobError> {
+        let sight = self.stated_sender_sight(sight, member).await?;
+        Ok(self.read_member_input_cause(member, &sight, input_id).await)
+    }
+
+    /// The cause of one input of `member` for the viewer of `sight`. The
+    /// caller has already answered a hidden or absent member.
+    async fn read_member_input_cause(
+        &self,
+        member: &AgentIdentity,
+        sight: &SenderSight,
+        input_id: &InputId,
+    ) -> MemberInputCause {
+        let cause = match self.read_shown_cause(member, sight, input_id).await {
+            Ok(value) => Observed::Observed { value },
+            Err(cause) => Observed::NotObserved { cause },
         };
-        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+        MemberInputCause {
+            member: member.clone(),
+            input_id: input_id.clone(),
+            completeness: if sight.entitled_to_all {
+                MemberInboxCompleteness::Complete
+            } else {
+                MemberInboxCompleteness::MayBeIncomplete
+            },
+            cause,
+        }
+    }
+
+    /// The ledger's reading of one input of `member`, as the viewer of
+    /// `sight` is shown it: `Ok(None)` when no row the viewer is shown has
+    /// that id.
+    async fn read_shown_cause(
+        &self,
+        member: &AgentIdentity,
+        sight: &SenderSight,
+        input_id: &InputId,
+    ) -> Result<Option<MemberInputCauseShown>, MemberInboxUnread> {
+        use meerkat_runtime::SessionServiceRuntimeExt as _;
+
+        let session_id = self
+            .resolve_bridge_session_id(member)
+            .await
+            .ok_or(MemberInboxUnread::MemberNotBuilt)?;
+        #[cfg(feature = "runtime-adapter")]
+        let adapter: Option<Arc<meerkat_runtime::MeerkatMachine>> = self.runtime_adapter.clone();
+        #[cfg(not(feature = "runtime-adapter"))]
+        let adapter: Option<Arc<meerkat_runtime::MeerkatMachine>> = None;
+        let adapter = adapter.ok_or(MemberInboxUnread::NoRuntimeAdapter)?;
+
+        let read = read_session_inputs(
+            &adapter,
+            &session_id,
+            sight.entitled_to_all,
+            SESSION_INPUTS_ENDED_TAIL_MAX,
+        )
+        .await?;
+        let Some((replaces, replaced_by)) = shown_cause(sight, read, input_id) else {
+            return Ok(None);
+        };
+        // The delivery the input's message says it answers: the signed
+        // `in_reply_to` of a peer message, read for a row the viewer is
+        // shown and for no other.
+        let answers = adapter
+            .input_state(&session_id, input_id)
+            .await
+            .map_err(|_| MemberInboxUnread::RuntimeReadFailed)?
+            .and_then(|stored| stored.state.persisted_input)
+            .and_then(|input| match input {
+                meerkat_runtime::input::Input::Peer(peer) => peer.in_reply_to,
+                _ => None,
+            });
+        Ok(Some(MemberInputCauseShown {
+            answers,
+            replaces,
+            replaced_by,
+        }))
     }
 
     /// The two owners' readings of `member`, joined for the viewer of
@@ -1716,6 +2012,274 @@ mod tests {
         assert_eq!(
             all_caller.queue_sender(PeerInputClass::PlainEvent, None, None),
             Some(MemberInboxSender::NoPeer)
+        );
+    }
+
+    /// A ledger row of `peer` that ended superseded by the input `by`.
+    fn superseded_row(
+        input_id: InputId,
+        peer: PeerId,
+        by: &InputId,
+        updated_secs: i64,
+        sequence: u64,
+    ) -> SessionInputRow {
+        let mut row = input_row_admitted(
+            input_id,
+            InputLifecycleState::Superseded,
+            peer_origin(peer),
+            updated_secs,
+            sequence,
+        );
+        row.terminal_outcome = Some(InputTerminalOutcome::Superseded {
+            superseded_by: by.clone(),
+        });
+        row
+    }
+
+    /// The runtime's read over `rows`, with a tail of `ended_tail` ended rows.
+    fn ledger_read(rows: Vec<SessionInputRow>, ended_tail: usize) -> SessionInputsRead {
+        SessionInputsRead::from_rows(
+            meerkat_runtime::terminal_status::TerminalWitnessSource::LiveRuntime,
+            rows,
+            ended_tail,
+        )
+    }
+
+    /// What a caller is told an input replaced.
+    fn replaced(
+        inputs: Vec<InputId>,
+        complete: bool,
+    ) -> Observed<MemberInputReplaced, MemberInboxUnread> {
+        Observed::Observed {
+            value: MemberInputReplaced { inputs, complete },
+        }
+    }
+
+    /// A caller entitled to every member is told what an input replaced and
+    /// what took its place, by ids: a sender's latest word names the earlier
+    /// ones it ended, oldest end first, an ended one names the input that
+    /// took its place, and an input beside them names neither. The answer
+    /// says whether it is the whole one from the ledger's own count of
+    /// ended rows beyond the read. An id the ledger holds no row of has no
+    /// cause.
+    #[test]
+    fn a_caller_entitled_to_every_member_is_told_what_an_input_replaced() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let [first, second, latest, beside] = [(); 4].map(|()| InputId(uuid::Uuid::new_v4()));
+        let rows = || {
+            vec![
+                superseded_row(first.clone(), seen_peer, &second, 1, 1),
+                superseded_row(second.clone(), seen_peer, &latest, 2, 2),
+                input_row_admitted(
+                    latest.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(seen_peer),
+                    3,
+                    3,
+                ),
+                input_row_admitted(
+                    beside.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(kept_peer),
+                    4,
+                    4,
+                ),
+            ]
+        };
+        let all_caller = two_sender_sight(seen_peer, kept_peer, true);
+        let cause = |id: &InputId, ended_tail: usize| {
+            shown_cause(&all_caller, ledger_read(rows(), ended_tail), id)
+        };
+
+        assert_eq!(
+            cause(&latest, 8),
+            Some((replaced(vec![second.clone()], true), None))
+        );
+        assert_eq!(
+            cause(&second, 8),
+            Some((replaced(vec![first.clone()], true), Some(latest.clone())))
+        );
+        assert_eq!(
+            cause(&first, 8),
+            Some((replaced(Vec::new(), true), Some(second.clone())))
+        );
+        assert_eq!(cause(&beside, 8), Some((replaced(Vec::new(), true), None)));
+        assert_eq!(cause(&InputId(uuid::Uuid::new_v4()), 8), None);
+
+        // A tail of one ended row: the older ended row lies beyond it, and
+        // the answer says that it may not be the whole one.
+        assert_eq!(
+            cause(&latest, 1),
+            Some((replaced(vec![second.clone()], false), None))
+        );
+    }
+
+    /// An input of a sender the caller is not shown has no cause for that
+    /// caller, as an id the ledger holds no row of has none: waiting,
+    /// running or ended, and whether or not the caller is entitled to every
+    /// member. And what an input replaced is named only among the rows the
+    /// caller is shown: a row of a hidden sender is never named.
+    #[test]
+    fn an_input_of_a_hidden_sender_has_no_cause_and_is_never_named() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let [seen_latest, kept_first, kept_latest, kept_running] =
+            [(); 4].map(|()| InputId(uuid::Uuid::new_v4()));
+        let rows = || {
+            vec![
+                // The kept sender's earlier word ended superseded by an
+                // input of the seen sender: a pair no sender's brief makes,
+                // which the read must still not name.
+                superseded_row(kept_first.clone(), kept_peer, &seen_latest, 1, 1),
+                input_row_admitted(
+                    seen_latest.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(seen_peer),
+                    2,
+                    2,
+                ),
+                input_row_admitted(
+                    kept_latest.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(kept_peer),
+                    3,
+                    3,
+                ),
+                input_row_admitted(
+                    kept_running.clone(),
+                    InputLifecycleState::Applied,
+                    peer_origin(kept_peer),
+                    4,
+                    4,
+                ),
+            ]
+        };
+        // A sight that hides the kept sender and still says it is entitled
+        // to every member (a host's sight that broke its contract), and the
+        // sight of a caller who is not entitled.
+        let mut hides_kept = two_sender_sight(seen_peer, kept_peer, true);
+        hides_kept.hidden = BTreeSet::from([AgentIdentity::from("kept")]);
+        let restricted = two_sender_sight(seen_peer, kept_peer, false);
+
+        for sight in [&hides_kept, &restricted] {
+            for hidden in [&kept_first, &kept_latest, &kept_running] {
+                assert_eq!(
+                    shown_cause(sight, ledger_read(rows(), 8), hidden),
+                    None,
+                    "an input of a hidden sender reads as an id the ledger does not hold"
+                );
+            }
+        }
+        // The seen sender's input is shown, and the hidden sender's row that
+        // ended superseded by it is not named.
+        assert_eq!(
+            shown_cause(&hides_kept, ledger_read(rows(), 8), &seen_latest),
+            Some((replaced(Vec::new(), true), None))
+        );
+    }
+
+    /// A caller who is not entitled to every member can ask only about an
+    /// input that waits or runs of a sender it is shown. What such an input
+    /// replaced reads hidden on every answer, and an ended input has no
+    /// cause for that caller: the ledger's ended tail is one tail over all
+    /// senders. So the caller is answered the same, byte for byte, whatever
+    /// ended, however many inputs ended, whatever the senders it is not
+    /// shown sent and whatever no peer sent.
+    #[test]
+    fn a_restricted_caller_is_told_nothing_that_moves_with_ended_or_hidden_inputs() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let [seen_first, seen_latest, seen_running] =
+            [(); 3].map(|()| InputId(uuid::Uuid::new_v4()));
+        let quiet = || {
+            vec![
+                input_row_admitted(
+                    seen_latest.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(seen_peer),
+                    2,
+                    2,
+                ),
+                input_row_admitted(
+                    seen_running.clone(),
+                    InputLifecycleState::Applied,
+                    peer_origin(seen_peer),
+                    3,
+                    3,
+                ),
+            ]
+        };
+        let busy = || {
+            let mut rows = quiet();
+            // The seen sender's earlier word, ended superseded by its latest.
+            rows.push(superseded_row(
+                seen_first.clone(),
+                seen_peer,
+                &seen_latest,
+                1,
+                1,
+            ));
+            // Ended inputs of the kept sender beyond every tail, one of them
+            // superseded by the seen sender's latest, and inputs of the kept
+            // sender and of no peer that wait.
+            let beyond_every_tail =
+                u64::try_from(SESSION_INPUTS_ENDED_TAIL_MAX).expect("a small bound") + 5;
+            for n in 0..beyond_every_tail {
+                rows.push(superseded_row(
+                    InputId(uuid::Uuid::new_v4()),
+                    kept_peer,
+                    &seen_latest,
+                    10 + i64::try_from(n).expect("a small count"),
+                    10 + n,
+                ));
+            }
+            rows.push(input_row_admitted(
+                InputId(uuid::Uuid::new_v4()),
+                InputLifecycleState::Queued,
+                peer_origin(kept_peer),
+                500,
+                500,
+            ));
+            rows.push(input_row_admitted(
+                InputId(uuid::Uuid::new_v4()),
+                InputLifecycleState::Queued,
+                Some(InputOrigin::Operator),
+                501,
+                501,
+            ));
+            rows
+        };
+        let restricted = two_sender_sight(seen_peer, kept_peer, false);
+
+        for asked in [&seen_latest, &seen_running] {
+            let quiet_answer = shown_cause(&restricted, ledger_read(quiet(), 8), asked);
+            assert_eq!(
+                quiet_answer,
+                Some((Observed::Hidden, None)),
+                "what a shown input replaced reads hidden to a caller who is not entitled"
+            );
+            // Whatever tail the ledger was read with, and whatever else it
+            // holds, the answer is the same one.
+            for ended_tail in [0, 8, SESSION_INPUTS_ENDED_TAIL_MAX] {
+                let busy_answer = shown_cause(&restricted, ledger_read(busy(), ended_tail), asked);
+                assert_eq!(busy_answer, quiet_answer);
+                assert_eq!(format!("{busy_answer:?}"), format!("{quiet_answer:?}"));
+            }
+        }
+        // An ended input, the seen sender's own, has no cause for this
+        // caller, as an id the ledger does not hold has none.
+        assert_eq!(
+            shown_cause(&restricted, ledger_read(busy(), 8), &seen_first),
+            None
+        );
+        assert_eq!(
+            shown_cause(
+                &restricted,
+                ledger_read(busy(), 8),
+                &InputId(uuid::Uuid::new_v4())
+            ),
+            None
         );
     }
 }

@@ -39,10 +39,10 @@ pub use store::{
 };
 pub use types::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
-    CheckpointRef, ExecutionIntentId, FenceToken, InteractionLineageId, JobCapacityWait,
-    JobDeliveryKind, JobDescription, JobEndHostEvent, JobEndHostEventClaim, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot, JobId,
-    JobNotification, JobNotificationReceipt, JobOutboxEntry, JobOutboxPayload, JobPhase,
+    CheckpointRef, ExecutionIntentId, FenceToken, InteractionLineageId, JobCancelCause,
+    JobCapacityWait, JobDeliveryKind, JobDescription, JobEndHostEvent, JobEndHostEventClaim,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobNotificationReceipt, JobOutboxEntry, JobOutboxPayload, JobPhase,
     JobProgress, JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
     JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
     JobTerminalResult, NotificationId, NotificationIdempotencyKey, OriginMemberId,

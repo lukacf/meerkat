@@ -973,6 +973,49 @@ impl DetachedJobService {
     /// which proves another writer committed, so it ends once the request
     /// lands or the job turns terminal (after which no attempt writes).
     pub async fn request_cancel(&self, job_id: &JobId) -> Result<JobSnapshot, DetachedJobError> {
+        self.request_cancel_by(job_id, || dsl::DetachedJobInput::RequestCancel {})
+            .await
+    }
+
+    /// [`Self::request_cancel`] for a job whose origin session was archived.
+    ///
+    /// It asks and answers exactly as `request_cancel` does. The request
+    /// that sets the job's cancel request also records its cause
+    /// ([`crate::JobCancelCause::OriginSessionArchived`], read with
+    /// [`Self::cancel_cause`]); a job whose cancel was already requested
+    /// keeps what that first request recorded.
+    pub async fn request_cancel_for_archived_origin(
+        &self,
+        job_id: &JobId,
+    ) -> Result<JobSnapshot, DetachedJobError> {
+        self.request_cancel_by(job_id, || {
+            dsl::DetachedJobInput::RequestCancelForArchivedOrigin
+        })
+        .await
+    }
+
+    /// Why the job's cancel was requested, where the request named a cause.
+    ///
+    /// `None` is a job with no cancel request, or one whose request named
+    /// none: a caller's own cancel, or a request recorded before the cause
+    /// existed.
+    pub async fn cancel_cause(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<crate::JobCancelCause>, DetachedJobError> {
+        Ok(self
+            .required(job_id)
+            .await?
+            .machine_state
+            .cancel_cause
+            .map(crate::JobCancelCause::from))
+    }
+
+    async fn request_cancel_by(
+        &self,
+        job_id: &JobId,
+        request: impl Fn() -> dsl::DetachedJobInput,
+    ) -> Result<JobSnapshot, DetachedJobError> {
         loop {
             let current = self.required(job_id).await?;
             if current.terminal_result.is_some() {
@@ -980,14 +1023,10 @@ impl DetachedJobService {
             }
             let result = JobTerminalResult::Cancelled;
             let outcome = self
-                .apply_from(
-                    current,
-                    dsl::DetachedJobInput::RequestCancel {},
-                    move |job, effects| {
-                        project_optional_terminal(job, effects, &result)?;
-                        Ok(())
-                    },
-                )
+                .apply_from(current, request(), move |job, effects| {
+                    project_optional_terminal(job, effects, &result)?;
+                    Ok(())
+                })
                 .await;
             match outcome {
                 Ok((stored, _)) => return job_snapshot(stored),

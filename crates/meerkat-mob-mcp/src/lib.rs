@@ -6360,12 +6360,7 @@ impl MobMcpState {
             // are durable. Coupling the two capabilities makes a legitimate
             // ephemeral session service silently downgrade the Mob itself to
             // in-memory storage even though its durable root was configured.
-            tokio::fs::create_dir_all(root).await.map_err(|error| {
-                MobError::Internal(format!(
-                    "failed to create persistent mob root '{}': {error}",
-                    root.display()
-                ))
-            })?;
+            Self::create_persistent_root(root).await?;
             let path = Self::persistent_storage_path(root, mob_id);
             let fresh = !matches!(tokio::fs::try_exists(&path).await, Ok(true));
             let storage = self.bind_realm_profile_store(MobStorage::persistent(&path)?);
@@ -7254,12 +7249,34 @@ impl MobMcpState {
         Ok(())
     }
 
+    /// Create the persistent root. The call runs through the mob store's
+    /// runner, not as a bare file call: a restore pass can run inside a
+    /// task a stand-down aborts, and work left behind by such a task is
+    /// counted and waited for only through that runner. A bare call would
+    /// make the root again after a host removed it.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn create_persistent_root(root: &Path) -> Result<(), MobError> {
+        let owned = root.to_path_buf();
+        meerkat_mob::store::run_store_file_work(move || std::fs::create_dir_all(owned))
+            .await
+            .map_err(|error| {
+                MobError::Internal(format!(
+                    "failed to create persistent mob root '{}': {error}",
+                    root.display()
+                ))
+            })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     async fn remove_one_storage_file(path: &Path) -> Result<(), MobError> {
         let mut last_error = None;
         let mut delay = Duration::from_millis(10);
         for attempt in 0..5 {
-            match tokio::fs::remove_file(path).await {
+            // Through the mob store's runner, as the root's creation is: a
+            // sweep a stand-down aborts removes a held child's store files.
+            let owned = path.to_path_buf();
+            match meerkat_mob::store::run_store_file_work(move || std::fs::remove_file(owned)).await
+            {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => {
@@ -7318,12 +7335,7 @@ impl MobMcpState {
             // store an earlier pass quarantined is found afresh by this one:
             // its record returns to dormant and it is judged again at its
             // next load.
-            tokio::fs::create_dir_all(root).await.map_err(|error| {
-                MobError::Internal(format!(
-                    "failed to create persistent mob root '{}': {error}",
-                    root.display()
-                ))
-            })?;
+            Self::create_persistent_root(root).await?;
 
             let mut dir = tokio::fs::read_dir(root).await.map_err(|error| {
                 MobError::Internal(format!(
@@ -8940,8 +8952,9 @@ impl MobMcpState {
     }
 
     /// Stand this state down: close its admission and wait for the work it
-    /// owns, so a host can release what that work writes to (a durable
-    /// child-mob root) in this process.
+    /// owns. A host stands the state down before it releases what that work
+    /// writes to (a durable child-mob root) in this process; what a clean
+    /// answer does not cover is said below ("Not counted").
     ///
     /// The state stops admitting mob creates, inserts, restores, council
     /// runs and new periodic or convergent work, aborts its periodic and
@@ -8952,6 +8965,15 @@ impl MobMcpState {
     /// holder (a create already past its admission, a live delegation
     /// delivery) to finish. Owned work admitted before the close may still
     /// start its second half while this runs; it is waited for too.
+    /// Aborting a periodic or convergent task does not stop blocking store
+    /// work it was awaiting (a store operation of the mob crate's SQLite
+    /// stores, a file call under the persistent root): that work is counted
+    /// and waited for too, and work still out at `deadline` is reported as
+    /// "store work of an aborted task". Not counted: the SQLite runtime
+    /// store's operations other than its delivery operations, the SQLite
+    /// session store's reads and writes, and blocking work of its own that
+    /// a store a host supplies runs. Such work of an aborted task can still
+    /// read or write under the state directory after a clean answer.
     /// [`MobStateStandDown::Clean`] then seals the state: it admits nothing
     /// more. The task set stays in the state, so a concurrent or cancelled
     /// call never reports clean while work runs, and a later call waits for
@@ -26934,6 +26956,137 @@ mod tests {
         assert!(
             late_finished.load(std::sync::atomic::Ordering::SeqCst),
             "the late owned work was joined before the state sealed"
+        );
+    }
+
+    /// Blocking store work that a periodic or convergent task was awaiting
+    /// when a stand-down aborted it holds the stand-down until it has
+    /// returned. Aborting the task drops the task, not that work: the
+    /// stand-down read the state settled with the work still out, and a
+    /// host then released what the work was about to open. Shown for an
+    /// operation of each store the state's aborted tasks reach in the mob
+    /// crate: each is held before its open, the stand-down names the work
+    /// as unsettled, and once the work is released the next one is clean.
+    #[tokio::test]
+    async fn stand_down_waits_for_the_store_work_of_the_tasks_it_aborts() {
+        for (operation, kind) in [
+            (
+                "council store listing",
+                state_tasks::StateTaskKind::Convergent,
+            ),
+            (
+                "forked-participant store listing",
+                state_tasks::StateTaskKind::Periodic,
+            ),
+            ("realm profile read", state_tasks::StateTaskKind::Convergent),
+            (
+                "event store read of the creation record",
+                state_tasks::StateTaskKind::Convergent,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("store.sqlite3");
+            let work: futures::future::BoxFuture<'static, ()> = match operation {
+                "council store listing" => {
+                    let store = meerkat_mob::store::SqliteTemporaryCouncilStore::open(&path)
+                        .expect("open council store");
+                    Box::pin(async move {
+                        let _ = store.list_all().await;
+                    })
+                }
+                "forked-participant store listing" => {
+                    let store = meerkat_mob::store::SqliteForkedParticipantStore::open(&path)
+                        .expect("open forked-participant store");
+                    Box::pin(async move {
+                        let _ = store.list_all().await;
+                    })
+                }
+                "realm profile read" => {
+                    let store = meerkat_mob::SqliteRealmProfileStore::open(&path)
+                        .expect("open realm profile store");
+                    Box::pin(async move {
+                        let _ = meerkat_mob::RealmProfileStore::get(&store, "absent").await;
+                    })
+                }
+                _ => {
+                    let storage = MobStorage::persistent(&path).expect("open mob store");
+                    Box::pin(async move {
+                        let _ = storage.creation_provenance().await;
+                    })
+                }
+            };
+            let state = standing_state();
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = meerkat_mob::store::hold_next_store_open_for_test(&path);
+            state
+                .state_tasks
+                .spawn(kind, "test task", work)
+                .expect("an open state admits background work");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), held.reached())
+                    .await
+                    .expect("the operation reaches its door"),
+                "{operation}: held before its open"
+            );
+
+            let early = state
+                .stand_down(std::time::Instant::now() + Duration::from_millis(50))
+                .await;
+            assert!(
+                matches!(&early, MobStateStandDown::Unsettled { reasons } if reasons.iter().any(|reason| reason.contains("store work of an aborted task"))),
+                "{operation}: the work of the aborted task is still out: {early:?}"
+            );
+
+            held.release();
+            assert_eq!(
+                state.stand_down(far_deadline()).await,
+                MobStateStandDown::Clean,
+                "{operation}: clean once the work has returned"
+            );
+        }
+    }
+
+    /// The same for file work under the persistent root that goes through
+    /// the mob store's runner, as the root's creation and the removal of a
+    /// store's files do.
+    #[tokio::test]
+    async fn stand_down_waits_for_the_file_work_of_the_tasks_it_aborts() {
+        let state = standing_state();
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        state
+            .state_tasks
+            .spawn(
+                state_tasks::StateTaskKind::Convergent,
+                "test task",
+                async move {
+                    let _ = meerkat_mob::store::run_store_file_work(move || {
+                        let _ = entered_tx.send(());
+                        let _ = parked.recv();
+                        Ok(())
+                    })
+                    .await;
+                },
+            )
+            .expect("an open state admits background work");
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .expect("the file work starts")
+            .expect("the task is alive");
+
+        let early = state
+            .stand_down(std::time::Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(
+            matches!(&early, MobStateStandDown::Unsettled { reasons } if reasons.iter().any(|reason| reason.contains("store work of an aborted task"))),
+            "the file work of the aborted task is still out: {early:?}"
+        );
+
+        release.send(()).expect("the parked work is still there");
+        assert_eq!(
+            state.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
         );
     }
 

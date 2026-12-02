@@ -755,9 +755,55 @@ where
         let _carried = caller_busy_wait::carry(wait);
         let result = work();
         // The work has returned and closed what it opened: only now does
-        // its owner stop counting it.
+        // its owner stop counting it. Its answer is not counted: work whose
+        // answer holds something open goes through `spawn_store_hold`.
         drop(in_flight);
         result
+    })
+}
+
+/// The answer of store work that holds something open (a fence, an
+/// operation guard), with the count of that work behind it.
+///
+/// The fields drop in this order: the hold first, the count after. Where
+/// the task that awaited the work was aborted, nobody takes this answer:
+/// the runtime drops it on the blocking thread, or, where the work had
+/// already returned, whoever drops the join handle does. On either thread
+/// the hold is released before the work's owner stops counting it. A
+/// caller that is still there takes the
+/// hold ([`Self::take`]) and the count falls then: the hold is the
+/// caller's from there on.
+struct HeldAnswer<T> {
+    hold: T,
+    _in_flight: Option<meerkat_core::store_work::StoreWorkInFlight>,
+}
+
+impl<T> HeldAnswer<T> {
+    /// The hold, for the caller that awaited the work.
+    fn take(self) -> T {
+        self.hold
+    }
+}
+
+/// [`spawn_store_work`] for work whose answer holds something open: the
+/// count stays with the answer ([`HeldAnswer`]) until the hold is taken or
+/// dropped, so an owner that reads zero knows that the hold of an aborted
+/// task's work is released too.
+fn spawn_store_hold<T>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<HeldAnswer<T>>
+where
+    T: Send + 'static,
+{
+    let wait = caller_busy_wait::in_force();
+    // Counted here, on the calling task, as in `spawn_store_work`.
+    let in_flight = meerkat_core::store_work::begin_store_work();
+    tokio::task::spawn_blocking(move || {
+        let _carried = caller_busy_wait::carry(wait);
+        HeldAnswer {
+            hold: work(),
+            _in_flight: in_flight,
+        }
     })
 }
 
@@ -10458,9 +10504,11 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionUpdateClaim, MobStoreError> {
         let process = self.definition_resume_gate().write_owned().await;
         let path = self.path.clone();
-        // Through the store's runner, so the wait is counted for the
-        // calling task's owner like a store operation's work.
-        let fence = spawn_store_work(move || {
+        // Through the store's runner for an answer that is a hold: the
+        // wait is counted for the calling task's owner like a store
+        // operation's work, and the fence it answers stays counted until
+        // this caller has taken it or, with the caller gone, it is released.
+        let fence = spawn_store_hold(move || {
             meerkat_sqlite::ExclusiveFence::acquire(&path, fence_claim_wait(&path))
         })
         .await
@@ -10469,6 +10517,7 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "definition update fence task failed before acquisition: {error}"
             ))
         })?
+        .take()
         // A fence that could not be taken within its bound (operations in
         // flight, or another holder) has written nothing and passes by
         // itself: the typed answer ([`door_error`]).
@@ -10484,8 +10533,9 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionResumeClaim, MobStoreError> {
         let process = self.definition_resume_gate().read_owned().await;
         let path = self.path.clone();
-        // Through the store's runner, as the definition update's claim.
-        let guard = spawn_store_work(move || {
+        // Through the store's runner for an answer that is a hold, as the
+        // definition update's claim.
+        let guard = spawn_store_hold(move || {
             let started = std::time::Instant::now();
             let wait = fence_claim_wait(&path);
             loop {
@@ -10506,6 +10556,7 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "verified resume fence task failed before acquisition: {error}"
             ))
         })?
+        .take()
         // The fence another holder still has after the wait above refuses
         // this resume for now: the typed answer ([`door_error`]), so a
         // restore that meets it here is classed as it is at the open.
@@ -19371,7 +19422,9 @@ mod tests {
     /// blocking wait has returned: both claims start that wait through the
     /// store's runner. Another holder keeps the fence meanwhile, by a lock
     /// on the fence's lock file through a descriptor of its own, as another
-    /// process's fence is to this one.
+    /// process's fence is to this one. Once the owner is settled the fence
+    /// is free: the hold the claim's work answered was released before the
+    /// count fell.
     #[tokio::test]
     async fn a_fence_claim_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
         use private::MobEventStoreSealed as _;
@@ -19420,7 +19473,87 @@ mod tests {
                 .await
                 .expect("the claim's wait returns once the fence is free");
             assert_eq!(owner.in_flight(), 0, "{claim}");
+            let free =
+                meerkat_sqlite::ExclusiveFence::try_acquire(&path).expect("the fence's lock files");
+            assert!(
+                free.is_some(),
+                "{claim}: the fence is free once the owner is settled"
+            );
         }
+    }
+
+    /// A hold that store work answers (a fence, an operation guard) is
+    /// released before the work's owner stops counting it, where the task
+    /// that awaited the work was aborted: the runtime drops the answer on
+    /// the blocking thread, and the count sits behind the hold in it. The
+    /// hold here says when its drop begins and waits there for the test.
+    #[tokio::test]
+    async fn a_hold_answered_to_an_aborted_task_is_released_before_its_owner_stops_counting() {
+        struct Hold {
+            dropping: std::sync::mpsc::Sender<()>,
+            released: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                let _ = self.dropping.send(());
+                let _ = self.released.recv_timeout(OBSERVER_HANG_GUARD);
+            }
+        }
+        let owner = StoreWorkOwner::new();
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+        let (dropping, is_dropping) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+            spawn_store_hold(move || {
+                let _ = started.send(());
+                let _ = may_answer.recv_timeout(OBSERVER_HANG_GUARD);
+                Hold { dropping, released }
+            })
+            .await
+            .map(|_| ())
+        }));
+        tokio::task::spawn_blocking(move || has_started.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the work's start returns")
+            .expect("the work started");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        answer.send(()).expect("the work is still there");
+        tokio::task::spawn_blocking(move || is_dropping.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the hold's drop returns")
+            .expect("the runtime drops the hold nobody awaits");
+        assert_eq!(
+            (
+                owner.in_flight(),
+                tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                    .await
+                    .is_ok()
+            ),
+            (1, false),
+            "still counted while the hold is not released"
+        );
+        release.send(()).expect("the hold is still being dropped");
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the count falls once the hold is released");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// A caller that is still there takes the hold, and the count falls
+    /// with the taking: the hold is the caller's from there on.
+    #[tokio::test]
+    async fn a_hold_taken_by_its_caller_is_counted_no_more() {
+        let owner = StoreWorkOwner::new();
+        let hold = with_store_work_owner(owner.clone(), async {
+            spawn_store_hold(|| String::from("hold"))
+                .await
+                .map(HeldAnswer::take)
+        })
+        .await
+        .expect("the work returns");
+        assert_eq!((hold.as_str(), owner.in_flight()), ("hold", 0));
     }
 
     /// Store work that panics on its blocking thread answers its caller as

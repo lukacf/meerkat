@@ -259,6 +259,14 @@ impl WaitingHolds {
     }
 }
 
+/// What the session's own tool call states of the start of the job it asks
+/// for: the retained work of the run that made the call, if that run holds
+/// any. A call the session's own tool did not make states nothing.
+#[derive(Debug, Clone, Copy)]
+struct CallStarter<'a> {
+    retained_work: Option<&'a meerkat_core::retained_work::RetainedWorkIdentity>,
+}
+
 /// The failure code of a recorded monitor that was not run again because its
 /// session may no longer start one.
 const MONITOR_START_NOT_PERMITTED: &str = "monitor_start_not_permitted";
@@ -1193,13 +1201,23 @@ impl JobManager {
                 Ok(hydrated) => hydrated.status,
                 Err(error) => terminal_projection_status(terminal_result, error.to_string()),
             };
-            project_legacy_operation(
-                &*self.ops_registry,
-                &operation_id,
-                &status,
-                StarterJobEndApplier::RecoveryPass,
-            )
-            .map_err(shell_ops_error)?;
+            // The stored end was read into a status with the admission lock
+            // let go, and another party may have applied the same end
+            // meanwhile: the job's own worker, a shell cancel, the queue's
+            // pass, a pass of the session's other manager. The operation is
+            // therefore read again here, after the last thing this pass
+            // awaits for the job, and the end is applied only to an
+            // operation that is not over.
+            {
+                let _admission = self.admission_lock.lock().await;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &status,
+                    stored_end_applier(&job),
+                )
+                .map_err(shell_ops_error)?;
+            }
             durable
                 .delivery_projector
                 .acknowledge_applied(public_job_id.as_ref())
@@ -1251,6 +1269,31 @@ impl JobManager {
                     && operation.status == OperationStatus::Provisioning
             })
             .count())
+    }
+
+    /// The jobs whose operations this manager registered and that are still
+    /// registered and not started: the jobs it holds waiting, by the
+    /// session's registry.
+    fn waiting_operation_jobs(&self) -> Result<Vec<JobId>, ShellError> {
+        let registered: Vec<(JobId, OperationId)> = self
+            .canonical_job_ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(job_id, operation_id)| (job_id.clone(), operation_id.clone()))
+            .collect();
+        let mut waiting = Vec::new();
+        for (job_id, operation_id) in registered {
+            if self
+                .ops_registry
+                .snapshot(&operation_id)
+                .map_err(shell_ops_error)?
+                .is_some_and(|snapshot| snapshot.status == OperationStatus::Provisioning)
+            {
+                waiting.push(job_id);
+            }
+        }
+        Ok(waiting)
     }
 
     /// Register the operation of a job that waits: registered in the
@@ -1754,8 +1797,21 @@ impl JobManager {
             // A background shell job: the limits decide whether it starts now
             // or waits.
             Some(queue) => {
+                // Only the session's own tool call states a starter for the
+                // job it asks for.
+                let call_starter = (job_starter == Some(BackgroundJobStarter::SessionTool))
+                    .then_some(CallStarter {
+                        retained_work: starter_work,
+                    });
                 match self
-                    .admit_submitted_shell_job(&durable, &service, &receipt, timeout_secs, queue)
+                    .admit_submitted_shell_job(
+                        &durable,
+                        &service,
+                        &receipt,
+                        timeout_secs,
+                        queue,
+                        call_starter,
+                    )
                     .await?
                 {
                     Some(admitted) => admitted,
@@ -1842,33 +1898,13 @@ impl JobManager {
         };
         let write = AttemptWriteAuthority::from(&claim);
 
-        // The one start that declares the starter fact: a fresh start of a
-        // background shell job (never a monitor) by the session's own tool
-        // call, before the job's process exists. A registry that cannot hold
-        // the fact refuses: the job runs, and its end is a notice only.
-        // The shell states one more raw fact with it: whether the run that
-        // made the call holds retained work (a governed run), read from the
-        // dispatch. It decides nothing from that fact.
-        if monitor.is_none()
-            && job_starter == Some(BackgroundJobStarter::SessionTool)
-            && let Err(error) = match starter_work {
-                Some(retained_work) => self
-                    .ops_registry
-                    .declare_operation_starter_job_with_retained_work(
-                        &operation_id,
-                        public_job_id.as_ref(),
-                        retained_work.clone(),
-                    ),
-                None => self
-                    .ops_registry
-                    .declare_operation_starter_job(&operation_id, public_job_id.as_ref()),
-            }
-        {
-            debug!(
-                job_id = %public_job_id,
-                %error,
-                "the operation registry holds no starter fact for this job; its end will be a notice only"
-            );
+        // The one call that declares the starter fact for a job that starts
+        // at once: a fresh start of a background shell job (never a monitor)
+        // by the session's own tool call, before the job's process exists.
+        // A job the call leaves waiting is declared where it is held
+        // (`admit_submitted_shell_job`).
+        if monitor.is_none() && job_starter == Some(BackgroundJobStarter::SessionTool) {
+            self.declare_starter_job(&operation_id, &public_job_id, starter_work);
         }
 
         let submission_key = format!("{runner_label}:{}:{stable_call}", durable.origin_session_id);
@@ -2307,10 +2343,45 @@ impl JobManager {
         })
     }
 
+    /// Declare `job_id` as the starter job of `operation_id`: the session's
+    /// own tool call asked for the job. A registry that cannot hold the fact
+    /// refuses: the job runs, and its end is a notice only. The shell states
+    /// one more raw fact with it: the retained work of the run that made the
+    /// call, if that run holds any (a governed run), read from the dispatch.
+    /// It decides nothing from that fact.
+    fn declare_starter_job(
+        &self,
+        operation_id: &OperationId,
+        job_id: &JobId,
+        retained_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    ) {
+        let declared = match retained_work {
+            Some(retained_work) => self
+                .ops_registry
+                .declare_operation_starter_job_with_retained_work(
+                    operation_id,
+                    job_id.as_ref(),
+                    retained_work.clone(),
+                ),
+            None => self
+                .ops_registry
+                .declare_operation_starter_job(operation_id, job_id.as_ref()),
+        };
+        if let Err(error) = declared {
+            debug!(
+                %job_id,
+                %error,
+                "the operation registry holds no starter fact for this job; its end will be a notice only"
+            );
+        }
+    }
+
     /// Admit a background shell job that was just submitted, or leave it
     /// waiting. `Some` is the claim and the operation of a job that starts
     /// now; `None` means the job waits for a slot (or the call joined a job
-    /// that already does), and nothing started.
+    /// that already does), and nothing started. `starter` is what the call
+    /// states of the job's start when the session's own tool made it: a job
+    /// this call leaves waiting is declared with it here, in this call.
     async fn admit_submitted_shell_job(
         &self,
         durable: &DurableShellJobRuntime,
@@ -2318,6 +2389,7 @@ impl JobManager {
         receipt: &JobReceipt,
         timeout_secs: u64,
         queue: QueueJudgement,
+        starter: Option<CallStarter<'_>>,
     ) -> Result<Option<(AttemptClaimReceipt, OperationId)>, ShellError> {
         let stored = durable
             .job_store
@@ -2392,7 +2464,24 @@ impl JobManager {
                 }
                 // The job's operation exists from here on, registered and
                 // not started; the queue pass starts it under the same id.
-                self.register_waiting_operation(&JobId::from_string(receipt.job_id.as_str()))?;
+                let waiting_job = JobId::from_string(receipt.job_id.as_str());
+                let operation_id = self.register_waiting_operation(&waiting_job)?;
+                // The session's own tool call asked for this job, and this
+                // is still that call: it declares the job as its operation's
+                // starter job now, as the call of a job that starts at once
+                // does. The fact is the registry's from here on. The session
+                // reads as owing the job a turn while the job waits, so the
+                // end of something else does not retire the registration
+                // that waits for it; the job's own end, whenever a pass has
+                // started it, gives the agent its turn; and an end no
+                // attempt observed (a cancel while it waits, a job that
+                // cannot be started from its specification) withdraws the
+                // fact as for any job. A replay that joins a job that
+                // already waits declares nothing: the first call's fact
+                // stands, in the registration that took it.
+                if let Some(starter) = starter {
+                    self.declare_starter_job(&operation_id, &waiting_job, starter.retained_work);
+                }
                 self.arm_queue_waiter(durable);
                 info!(
                     job_id = %receipt.job_id,
@@ -2482,6 +2571,55 @@ impl JobManager {
         // one the session's rebuilt tools found waiting in this process.
         for stored in &waiting {
             self.register_waiting_operation(&JobId::from_string(stored.job_id.as_str()))?;
+        }
+        // A job this manager holds waiting that another door ended in the
+        // store (the host's cancel of a job, the end of an archived
+        // session's jobs) is in no queue any more, and no attempt will ever
+        // observe its end. Its operation is still registered and not
+        // started, and may hold the starter its call declared: it is closed
+        // here, as the session's recovery pass closes an ended job, so the
+        // session does not go on holding an operation, and owing a turn,
+        // for a job that is over. An operation that another manager of the
+        // session started or ended no longer reads as registered and not
+        // started, and is not taken here. The rule for what such a close
+        // wakes is the one for every job: an end applied by anyone but the
+        // job's own worker or its own failed start wakes nobody.
+        for job_id in self.waiting_operation_jobs()? {
+            if waiting
+                .iter()
+                .any(|stored| stored.job_id.as_str() == job_id.as_ref())
+            {
+                continue;
+            }
+            let Ok(domain_id) = meerkat_jobs::JobId::new(job_id.to_string()) else {
+                continue;
+            };
+            let Some(stored) = durable
+                .job_store
+                .get(&domain_id)
+                .await
+                .map_err(shell_job_error)?
+            else {
+                continue;
+            };
+            let Some(terminal_result) = stored.terminal_result.clone() else {
+                continue;
+            };
+            durable.waiting_holds.release(&domain_id);
+            let status = match hydrate_job(&durable, stored).await {
+                Ok(hydrated) => hydrated.status,
+                Err(error) => terminal_projection_status(&terminal_result, error.to_string()),
+            };
+            if let Err(error) = self.close_unstarted_job(&durable, &job_id, &status).await {
+                // The job is over in the store: the session's next shell
+                // job call delivers its end and ends its operation.
+                warn!(
+                    %job_id,
+                    %error,
+                    "the end of a waiting shell job that another door ended was not delivered \
+                     in this pass"
+                );
+            }
         }
         let mut still_waiting = waiting.len();
         let mut recheck_at_ms = None;
@@ -2700,8 +2838,11 @@ impl JobManager {
             .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
         let operation_id = self.register_operation_within(job_id, None)?;
         // No attempt ran this job, so no attempt observed its end: it is
-        // applied as a recovery pass applies an end it finds in the store.
-        project_legacy_operation(
+        // applied as a recovery pass applies an end it finds in the store,
+        // and like that pass only to an operation that is not over (the
+        // session's other manager has a lock of its own and may have
+        // applied the end while this pass delivered it).
+        apply_end_unless_over(
             &*self.ops_registry,
             &operation_id,
             status,
@@ -2723,6 +2864,11 @@ impl JobManager {
     /// from the specification it was stored with. The call that submitted it
     /// has returned, so the process is recorded with no call and no run, as
     /// a recovered monitor's is.
+    ///
+    /// A job the session's own tool asked for was declared as its
+    /// operation's starter job by the call that left it waiting
+    /// (`admit_submitted_shell_job`), in the registration that took the
+    /// call: nothing is declared here.
     async fn start_admitted_shell_job(
         &self,
         durable: DurableShellJobRuntime,
@@ -3330,17 +3476,28 @@ impl JobManager {
             // The job is over and runs nothing: its operation is registered
             // without a capacity check, so a job that waited because the
             // session was full can be cancelled.
-            let operation_id = {
+            //
+            // Another party may have applied this end already. The write of
+            // this cancel is what wakes the queue's pass, which closes a
+            // waiting job it finds ended in the store (`waiting_jobs_pass`),
+            // and a recovery pass of the session finds the ended job too.
+            // Whoever applies it, the rule is the same (an end no attempt
+            // observed wakes nobody). So the registration, the read of the
+            // operation and the apply are made under the admission lock,
+            // with nothing awaited between them, and an operation that is
+            // over is left as it is: only the delivery is acknowledged, as
+            // the recovery pass does for an operation it finds ended.
+            {
                 let _admission = self.admission_lock.lock().await;
-                self.register_operation_within(job_id, None)?
-            };
-            project_legacy_operation(
-                &*self.ops_registry,
-                &operation_id,
-                &JobStatus::Cancelled { duration_secs: 0.0 },
-                StarterJobEndApplier::CancelEntry,
-            )
-            .map_err(shell_ops_error)?;
+                let operation_id = self.register_operation_within(job_id, None)?;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &JobStatus::Cancelled { duration_secs: 0.0 },
+                    StarterJobEndApplier::CancelEntry,
+                )
+                .map_err(shell_ops_error)?;
+            }
             durable
                 .delivery_projector
                 .acknowledge_applied(job_id.as_ref())
@@ -4822,6 +4979,99 @@ fn project_legacy_operation(
             registry.cancel_operation(operation_id, Some("cancelled by caller".into()))
         }
         JobStatus::Queued | JobStatus::Running { .. } => Ok(()),
+    }
+}
+
+/// Whether the registry holds `operation_id` as over.
+fn operation_is_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+) -> Result<bool, OpsLifecycleError> {
+    Ok(registry
+        .snapshot(operation_id)?
+        .is_some_and(|snapshot| snapshot.terminal))
+}
+
+/// Apply a job's end to its operation unless the operation is over, and say
+/// whether this call applied it.
+///
+/// One stored end can be found by several parties: the job's own worker, a
+/// shell cancel of a job that never ran, the queue's pass, and a recovery
+/// pass of each manager of the session. The registry takes one end for an
+/// operation and refuses a second. So the operation is read first, and an
+/// operation that is over is left as it is. The parties do not all share a
+/// lock (the worker holds none, and each manager of a session has its own),
+/// so one of them can still end the operation between that read and the
+/// apply: see [`over_after_refusal`].
+fn apply_end_unless_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    status: &JobStatus,
+    applied_by: StarterJobEndApplier,
+) -> Result<bool, OpsLifecycleError> {
+    if operation_is_over(registry, operation_id)? {
+        return Ok(false);
+    }
+    match project_legacy_operation(registry, operation_id, status, applied_by) {
+        Ok(()) => Ok(true),
+        Err(refusal) => over_after_refusal(registry, operation_id, refusal).map(|()| false),
+    }
+}
+
+/// What a refused apply of a job's end means. The operation is read again:
+/// one that reads over was ended by another party after this one read it,
+/// which is the state this party was about to make, and is no error. One
+/// that does not read over was refused for another reason, and the refusal
+/// stands. The registry's typed state decides; the refusal's text is not
+/// read.
+fn over_after_refusal(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    refusal: OpsLifecycleError,
+) -> Result<(), OpsLifecycleError> {
+    if operation_is_over(registry, operation_id)? {
+        Ok(())
+    } else {
+        Err(refusal)
+    }
+}
+
+/// Whether a stored cancelled end is the write of the job's own attempt.
+///
+/// The detached job machine ends a job as cancelled in two ways. An attempt
+/// acknowledges a requested cancel, from running or from waiting on an
+/// external party, and only while it is claimed and its lease is not
+/// recorded as run out. Or the request itself ends a job that no attempt
+/// runs: a queued job, which no attempt ever claimed (its count of attempts
+/// is zero), or a job whose worker was lost (loss observed, or a retry
+/// scheduled), whose lease the machine recorded as run out when the loss
+/// was observed. Only a claim clears that record, and a claim leaves the job
+/// running. So these two stored members tell the two ways apart.
+///
+/// Nothing here reads a clock: a cancellation its attempt acknowledged
+/// inside its lease reads as the attempt's own however long after that
+/// lease's time it is read.
+fn cancelled_by_its_attempt(job: &meerkat_jobs::StoredJob) -> bool {
+    job.terminal_result == Some(JobTerminalResult::Cancelled)
+        && job.machine_state.attempt_count > 0
+        && !job.machine_state.lease_expired
+}
+
+/// Who a pass states as the applier of a stored end it applies.
+///
+/// A cancelled end that the job's own attempt wrote is that attempt's
+/// settlement, as every completed and failed end is, and the pass applies
+/// it as the attempt does ([`StarterJobEndApplier::LiveAttempt`] is what the
+/// registry is told for an end the job's own attempt observed). The job
+/// then keeps the agent that started it whichever of the attempt and a pass
+/// applies the end first, and whichever manager of the session the pass
+/// belongs to. Every other end a pass finds is applied as a recovery
+/// pass's.
+fn stored_end_applier(job: &meerkat_jobs::StoredJob) -> StarterJobEndApplier {
+    if cancelled_by_its_attempt(job) {
+        StarterJobEndApplier::LiveAttempt
+    } else {
+        StarterJobEndApplier::RecoveryPass
     }
 }
 
@@ -11020,6 +11270,311 @@ mod durable_tests {
                 .expect("read again")
                 .is_empty(),
             "once its end is recorded the job is named no more"
+        );
+    }
+
+    /// A job's end that the registry refuses, for an operation that then
+    /// reads over, is no error: another party ended the operation after this
+    /// one read it. A refusal for an operation that does not read over
+    /// stands. And a party that reads the operation first applies nothing to
+    /// one that is over.
+    #[test]
+    fn a_refused_end_of_an_operation_that_reads_over_is_no_error() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let ended = OperationId::new();
+        registry
+            .register_operation_with_admission_limit(
+                OperationSpec {
+                    id: ended.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: "shell background job of this row".to_string(),
+                    source_label: JOB_OPERATION_SOURCE.to_string(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                },
+                None,
+            )
+            .expect("register the operation");
+        registry
+            .provisioning_succeeded(&ended)
+            .expect("start the operation");
+        let cancelled = JobStatus::Cancelled { duration_secs: 0.0 };
+
+        // The first party applies the end.
+        assert!(
+            apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::CancelEntry
+            )
+            .expect("the first apply"),
+            "the first party applied the end"
+        );
+        // A party that read the operation before that end applies it too:
+        // the registry takes one end for an operation.
+        let refusal = project_legacy_operation(
+            &registry,
+            &ended,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("the registry refuses a second end");
+        over_after_refusal(&registry, &ended, refusal)
+            .expect("the operation reads over, so the refusal is no error");
+        // A party that reads first applies nothing.
+        assert!(
+            !apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::RecoveryPass
+            )
+            .expect("the later apply"),
+            "nothing is applied to an operation that is over"
+        );
+
+        // A refusal for an operation that is not over stands.
+        let unknown = OperationId::new();
+        let refusal = project_legacy_operation(
+            &registry,
+            &unknown,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("an operation the registry does not hold is refused");
+        assert!(
+            over_after_refusal(&registry, &unknown, refusal).is_err(),
+            "a refusal for an operation that does not read over stands"
+        );
+    }
+
+    /// The store and service of the rows that pin which stored cancelled
+    /// end is its attempt's own write.
+    fn cancel_fact_store(temp: &TempDir) -> (Arc<dyn DetachedJobStore>, DetachedJobService) {
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("cancel-fact.db"))
+                .expect("open detached job store"),
+        );
+        (store.clone(), DetachedJobService::new(store))
+    }
+
+    /// A claim whose lease runs from `claimed_at_ms` to `lease_expires_at_ms`.
+    fn claim_between(worker: &str, claimed_at_ms: u64, lease_expires_at_ms: u64) -> AttemptClaim {
+        AttemptClaim::new(
+            WorkerId::new(worker).expect("worker"),
+            claimed_at_ms,
+            lease_expires_at_ms,
+            RunnerHandleRef::new(format!("handle-of-{worker}")).expect("handle"),
+        )
+    }
+
+    async fn stored_cancelled(
+        store: &Arc<dyn DetachedJobStore>,
+        job_id: &meerkat_jobs::JobId,
+    ) -> StoredJob {
+        let stored = store
+            .get(job_id)
+            .await
+            .expect("read the stored job")
+            .expect("the stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: the job is cancelled"
+        );
+        stored
+    }
+
+    /// A job cancelled while it was queued: no attempt was ever claimed, so
+    /// the end is not an attempt's write, and a pass applies it as a
+    /// recovery pass's.
+    #[tokio::test]
+    async fn a_job_cancelled_while_queued_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 0);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled after its worker's lease ran out and the loss was
+    /// observed: the request ended it, no attempt did.
+    #[tokio::test]
+    async fn a_job_cancelled_after_its_lease_ran_out_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-that-is-lost", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(
+            stored.machine_state.lease_expired,
+            "the machine recorded the lease as run out"
+        );
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled while a retry was scheduled after its worker was
+    /// lost: scheduling the retry does not clear the record that the lease
+    /// ran out, and the request ended the job.
+    #[tokio::test]
+    async fn a_job_cancelled_with_a_retry_scheduled_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, _config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_monitor_job_spec(&runtime, session_id, "cancel-fact-retry").await)
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-before-the-retry", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &job,
+                (&claimed).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service
+            .schedule_retry(&job, unix_time_ms().saturating_add(60_000))
+            .await
+            .expect("schedule the retry");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(stored.machine_state.lease_expired);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A running job whose attempt acknowledged the requested cancel inside
+    /// its lease: the end is the attempt's own write, and a pass applies it
+    /// as the attempt does.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_is_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let now = unix_time_ms();
+        let claimed = service
+            .claim_attempt(
+                &job,
+                claim_between("worker-that-acknowledges", now, now.saturating_add(60_000)),
+            )
+            .await
+            .expect("claim");
+        let requested = service.request_cancel(&job).await.expect("request");
+        assert_eq!(
+            requested.terminal_result, None,
+            "staging: a running job's cancel is only requested"
+        );
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), now)
+            .await
+            .expect("the attempt acknowledges the cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
+        );
+    }
+
+    /// The same end read long after the lease's time, and after a recovery
+    /// pass of the session's manager has run over the job: it still reads as
+    /// the attempt's own. The fact is the stored members as the machine left
+    /// them; no clock is compared with the lease when it is read.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_reads_the_same_after_the_leases_time() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_job_spec(session_id))
+            .await
+            .expect("submit")
+            .job_id;
+        // A lease that ran from 1 ms to 2 ms of the epoch: its time is long
+        // past whenever this row runs.
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-of-a-short-lease", 1, 2))
+            .await
+            .expect("claim");
+        service.request_cancel(&job).await.expect("request");
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), 2)
+            .await
+            .expect("the attempt acknowledges the cancel inside its lease");
+        assert!(unix_time_ms() > 2, "staging: the lease's time has passed");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the recovery pass runs over the ended job");
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(
+            !stored.machine_state.lease_expired,
+            "a pass records no lease expiry for a job that has ended"
+        );
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
         );
     }
 }

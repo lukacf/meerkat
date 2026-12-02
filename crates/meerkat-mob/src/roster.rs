@@ -304,6 +304,73 @@ pub struct Roster {
     sessions_with_recorded_endpoint: BTreeSet<SessionId>,
 }
 
+/// Whether a kickoff whose last journal row is at `phase` is one a start
+/// holds as owed. MobMachine holds two phases so (`member_kickoff_pending`,
+/// `member_kickoff_starting`), counts them as work of the mob and wakes
+/// the member for them: `Pending` (the kickoff was recorded) and `Starting`
+/// (it was marked before its input was admitted; the row says the
+/// admission was about to be made, not that it was). Every later row
+/// (`Started`, `CallbackPending`, `Failed`, `Cancelled`) records the
+/// kickoff's outcome.
+pub(crate) fn kickoff_row_is_owed(phase: MobMemberKickoffPhase) -> bool {
+    matches!(
+        phase,
+        MobMemberKickoffPhase::Pending | MobMemberKickoffPhase::Starting
+    )
+}
+
+/// Where the journal's last epoch starts: after its last `MobReset`, or at
+/// its first event when it holds none. A start replays member lifecycle
+/// from there.
+pub(crate) fn last_epoch_start(events: &[MobEvent]) -> usize {
+    events
+        .iter()
+        .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
+        .map_or(0, |pos| pos + 1)
+}
+
+/// The (identity, generation) pairs whose retirement `events` record as
+/// ended: a `MemberRetired` row of the pair.
+pub(crate) fn completed_retirements(events: &[MobEvent]) -> BTreeSet<(String, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            MobEventKind::MemberRetired {
+                agent_identity,
+                generation,
+                ..
+            } => Some((agent_identity.as_str().to_string(), generation.get())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The positions in `events` of the retirement-started rows a start
+/// recovers as PENDING: the first such row of each (identity, generation)
+/// pair that has no retired row in `events`. `events` is one epoch of the
+/// journal ([`last_epoch_start`]). The one pairing of a start
+/// (`recover_pending_member_retirements`) and of a cold read of the stored
+/// roster ([`Roster::stored_members`]).
+pub(crate) fn pending_retirement_starts(events: &[MobEvent]) -> BTreeSet<usize> {
+    let completed = completed_retirements(events);
+    let mut seen = BTreeSet::new();
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match &event.kind {
+            MobEventKind::MemberRetirementStarted {
+                agent_identity,
+                generation,
+                ..
+            } => {
+                let key = (agent_identity.as_str().to_string(), generation.get());
+                (!completed.contains(&key) && seen.insert(key)).then_some(at)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl Roster {
     /// Create an empty roster.
     pub fn new() -> Self {
@@ -317,6 +384,105 @@ impl Roster {
             roster.apply(event);
         }
         roster
+    }
+
+    /// The members a start of the mob would read on its roster, from the
+    /// journal `events` and the store-owned identity rows `label_rows`
+    /// alone, as cold rows ([`crate::StoredRosterMember`]) in the order of
+    /// their identities. Nothing here is a second rule: each fact is
+    /// computed by the function a start computes it with.
+    ///
+    /// - The entries are the roster the whole journal projects
+    ///   ([`Self::project`]).
+    /// - The labels follow the identity rows where a start makes them
+    ///   ([`Self::follow_identity_row_labels`]): in the journal's last
+    ///   epoch of a running or stopped mob whose storage is not being
+    ///   finalized for a destroy.
+    /// - `retirement_started` marks the member whose retirement a start
+    ///   would recover as pending ([`pending_retirement_starts`] over the
+    ///   last epoch, [`last_epoch_start`]): a retirement-started row of its
+    ///   identity and generation with no retired row of the same pair. A
+    ///   row before the last reset, and a row of a pair whose retirement
+    ///   ended, say nothing of the member seated now.
+    /// - `kickoff_owed` marks the member whose kickoff a start would hold
+    ///   as owed ([`kickoff_row_is_owed`]): the entry's last kickoff row is
+    ///   the one a start replays last for it. A seat row of a later
+    ///   incarnation starts the entry with none, and a reset row (an older
+    ///   store's) leaves it none, as a start's replay of each does.
+    pub(crate) fn stored_members(
+        events: &[MobEvent],
+        label_rows: &[(AgentIdentity, crate::identity::SeatLabelRow<'_>)],
+    ) -> Vec<crate::StoredRosterMember> {
+        let mut roster = Self::project(events);
+        let epoch = &events[last_epoch_start(events)..];
+        let phase = crate::runtime::recovered_public_phase_from_events(epoch);
+        let destroy_storage_finalizing = epoch
+            .iter()
+            .any(|event| matches!(event.kind, MobEventKind::MobDestroyStorageFinalizing));
+        if matches!(phase, crate::MobState::Running | crate::MobState::Stopped)
+            && !destroy_storage_finalizing
+        {
+            for (identity, row) in label_rows {
+                roster.follow_identity_row_labels(identity, row);
+            }
+        }
+        let retiring: BTreeSet<(&AgentIdentity, Generation)> = if matches!(
+            phase,
+            crate::MobState::Running | crate::MobState::Stopped | crate::MobState::Completed
+        ) {
+            pending_retirement_starts(epoch)
+                .into_iter()
+                .filter_map(|at| match &epoch.get(at)?.kind {
+                    MobEventKind::MemberRetirementStarted {
+                        agent_identity,
+                        generation,
+                        ..
+                    } => Some((agent_identity, *generation)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        roster
+            .list_all()
+            .map(|entry| crate::StoredRosterMember {
+                agent_identity: entry.agent_identity.clone(),
+                generation: entry.generation,
+                role: entry.role.clone(),
+                labels: entry.labels.clone(),
+                spawned_by: entry.spawned_by.clone(),
+                fork_source: entry.fork_source.clone(),
+                bridge_session_id: entry.member_ref.bridge_session_id().cloned(),
+                retirement_started: retiring.contains(&(&entry.agent_identity, entry.generation)),
+                kickoff_owed: entry
+                    .kickoff
+                    .as_ref()
+                    .is_some_and(|kickoff| kickoff_row_is_owed(kickoff.phase)),
+            })
+            .collect()
+    }
+
+    /// Let `agent_identity`'s roster entry read the labels of its
+    /// store-owned row `row`, where the row is the identity's record for
+    /// them: the row records that its seat is owed a label restamp, or an
+    /// adoption from a roster spec wrote it and the member's last seat row
+    /// is still the one the adoption found ([`Self::seat_is_as_adopted`]).
+    /// Every other seat is left as the journal projected it. Answers
+    /// whether the entry changed. The one rule of a start and of a cold
+    /// read of the stored roster ([`Self::stored_members`]).
+    pub(crate) fn follow_identity_row_labels(
+        &mut self,
+        agent_identity: &AgentIdentity,
+        row: &crate::identity::SeatLabelRow<'_>,
+    ) -> bool {
+        if row.label_restamp_owed
+            || (row.adopted_from_roster && self.seat_is_as_adopted(agent_identity))
+        {
+            self.set_store_owned_seat_labels(agent_identity, row.labels)
+        } else {
+            false
+        }
     }
 
     /// Apply a single event to update roster state.
@@ -468,6 +634,12 @@ impl Roster {
                     entry.generation = *new_generation;
                     entry.fence_token = *fence_token;
                     entry.agent_runtime_id = agent_runtime_id.clone();
+                    // A start's replay of this row clears every kickoff the
+                    // machine held for the member
+                    // (`RecoverRosterMemberResetRunning`): the entry's
+                    // kickoff goes with it, so that it stays the one a
+                    // start replays last for the member.
+                    entry.kickoff = None;
                 }
             }
             MobEventKind::MemberSessionBindingRecovered(recovered) => {
@@ -2115,6 +2287,446 @@ mod tests {
         let roster = Roster::new();
         let sid = session_id();
         assert!(roster.find_by_bridge_session_id(&sid).is_none());
+    }
+
+    /// THE COLD ROWS OF A JOURNAL. The members a journal holds seated are
+    /// the entries its events project, each with the facts of its seat row
+    /// (identity, generation, role, labels, session), in the order of the
+    /// identities. A retirement-started row marks exactly its member, and
+    /// leaves the row in place: the journal cannot say whether that member
+    /// is still retiring or has ended. The retired row removes the member.
+    #[test]
+    fn the_stored_members_of_a_journal_carry_the_retirement_the_journal_holds() {
+        let kept = session_id();
+        let leaving = session_id();
+        let labels = BTreeMap::from([("team".to_string(), "blue".to_string())]);
+        let seat = |name: &str, session: &SessionId, labels: BTreeMap<String, String>| {
+            spawned_kind(
+                name,
+                "worker",
+                MobRuntimeMode::TurnDriven,
+                MemberRef::from_bridge_session_id(session.clone()),
+                labels,
+            )
+        };
+        let seated = vec![
+            make_event(1, seat("kept", &kept, labels.clone())),
+            make_event(2, seat("leaving", &leaving, BTreeMap::new())),
+        ];
+        let rows = Roster::stored_members(&seated, &[]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].agent_identity, AgentIdentity::from("kept"));
+        assert_eq!(rows[0].generation, Generation::INITIAL);
+        assert_eq!(rows[0].role, ProfileName::from("worker"));
+        assert_eq!(rows[0].labels, labels);
+        assert_eq!(rows[0].spawned_by, None);
+        assert_eq!(rows[0].fork_source, None);
+        assert_eq!(rows[0].bridge_session_id, Some(kept.clone()));
+        assert_eq!(rows[1].agent_identity, AgentIdentity::from("leaving"));
+        assert_eq!(rows[1].bridge_session_id, Some(leaving.clone()));
+        assert!(rows.iter().all(|row| !row.retirement_started), "{rows:?}");
+
+        let mut retiring = seated;
+        retiring.push(make_event(
+            3,
+            MobEventKind::MemberRetirementStarted {
+                agent_identity: AgentIdentity::from("leaving"),
+                agent_runtime_id: AgentRuntimeId::initial(AgentIdentity::from("leaving")),
+                generation: Generation::INITIAL,
+                role: ProfileName::from("worker"),
+                releasing: None,
+                session_id: Some(leaving),
+                retiring_peer_endpoint: None,
+                preserve_machine_topology: false,
+                rotation: None,
+                cause: None,
+            },
+        ));
+        let rows = Roster::stored_members(&retiring, &[]);
+        let started: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|row| (row.agent_identity.as_str(), row.retirement_started))
+            .collect();
+        assert_eq!(started, vec![("kept", false), ("leaving", true)]);
+
+        let mut retired = retiring;
+        retired.push(make_event(4, retired_kind("leaving", "worker")));
+        let rows = Roster::stored_members(&retired, &[]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].agent_identity, AgentIdentity::from("kept"));
+        assert!(!rows[0].retirement_started);
+    }
+
+    /// WHICH RETIREMENT A COLD ROW MARKS: the one a start would recover as
+    /// pending, by the start's own pairing ([`pending_retirement_starts`]
+    /// over the journal's last epoch): a retirement-started row of the
+    /// member's identity and generation with no retired row of the same
+    /// pair. A journal can hold one (identity, generation) pair twice (an
+    /// epoch that reused a generation), so the mark is not "any such row
+    /// of the journal":
+    ///
+    /// - a row before the last reset says nothing of the member seated
+    ///   after it at the same generation;
+    /// - a row whose retirement ended (its retired row is there) says
+    ///   nothing of a member seated again at that generation;
+    /// - a retirement that ended, with the member seated again at the next
+    ///   generation, leaves the member seated now unmarked;
+    /// - WHERE THE TWO READINGS DIFFER: a seat row of the same generation
+    ///   AFTER a retirement-started row, with no retired row. A start
+    ///   recovers that retirement as pending whatever seat row follows, so
+    ///   the member is retiring after a load, and the cold row is marked.
+    #[test]
+    fn a_cold_row_marks_the_retirement_a_start_would_recover_as_pending() {
+        let session = session_id();
+        let desk = AgentIdentity::from("desk");
+        let seat = || {
+            spawned_kind(
+                "desk",
+                "worker",
+                MobRuntimeMode::TurnDriven,
+                MemberRef::from_bridge_session_id(session.clone()),
+                BTreeMap::new(),
+            )
+        };
+        let second = Generation::new(1);
+        let seat_at_the_next_generation = || {
+            let mut event = crate::event::MemberSpawnedEvent::new(
+                desk.clone(),
+                second,
+                FenceToken::new(1),
+                AgentRuntimeId::new(desk.clone(), second),
+                ProfileName::from("worker"),
+            )
+            .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(session_id())));
+            event.runtime_mode = MobRuntimeMode::TurnDriven;
+            MobEventKind::MemberSpawned(event)
+        };
+        let started = || MobEventKind::MemberRetirementStarted {
+            agent_identity: desk.clone(),
+            agent_runtime_id: AgentRuntimeId::initial(desk.clone()),
+            generation: Generation::INITIAL,
+            role: ProfileName::from("worker"),
+            releasing: None,
+            session_id: Some(session.clone()),
+            retiring_peer_endpoint: None,
+            preserve_machine_topology: false,
+            rotation: None,
+            cause: None,
+        };
+        let journal = |kinds: Vec<MobEventKind>| -> Vec<MobEvent> {
+            kinds
+                .into_iter()
+                .zip(1..)
+                .map(|(kind, cursor)| make_event(cursor, kind))
+                .collect()
+        };
+        let marks = |events: &[MobEvent]| -> Vec<(Generation, bool)> {
+            Roster::stored_members(events, &[])
+                .iter()
+                .map(|row| (row.generation, row.retirement_started))
+                .collect()
+        };
+
+        let after_a_reset = journal(vec![seat(), started(), MobEventKind::MobReset, seat()]);
+        println!(
+            "ROW a retirement started before the last reset: {:?}",
+            marks(&after_a_reset)
+        );
+        assert_eq!(marks(&after_a_reset), vec![(Generation::INITIAL, false)]);
+
+        let ended_and_seated_again = journal(vec![
+            seat(),
+            started(),
+            retired_kind("desk", "worker"),
+            seat(),
+        ]);
+        println!(
+            "ROW a retirement that ended, the pair seated again: {:?}",
+            marks(&ended_and_seated_again)
+        );
+        assert_eq!(
+            marks(&ended_and_seated_again),
+            vec![(Generation::INITIAL, false)]
+        );
+        assert!(pending_retirement_starts(&ended_and_seated_again).is_empty());
+
+        let ended_and_seated_at_the_next_generation = journal(vec![
+            seat(),
+            started(),
+            retired_kind("desk", "worker"),
+            seat_at_the_next_generation(),
+        ]);
+        assert_eq!(
+            marks(&ended_and_seated_at_the_next_generation),
+            vec![(second, false)]
+        );
+
+        let seated_again_at_the_same_generation = journal(vec![seat(), started(), seat()]);
+        println!(
+            "ROW a seat row of the same generation after a started retirement: {:?}",
+            marks(&seated_again_at_the_same_generation)
+        );
+        assert_eq!(
+            marks(&seated_again_at_the_same_generation),
+            vec![(Generation::INITIAL, true)],
+            "a start recovers this retirement as pending, so the cold row is marked"
+        );
+        assert_eq!(
+            pending_retirement_starts(&seated_again_at_the_same_generation),
+            BTreeSet::from([1])
+        );
+    }
+
+    /// One journal for the two phase gates of a cold read: `desk` seated
+    /// with the label `team = blue`, its retirement started, then `tail`;
+    /// and `desk`'s identity row, which holds `team = green` and records a
+    /// label restamp as owed. Answers the cold row's `team` label and
+    /// whether the row is marked as retiring.
+    fn cold_reading_after(tail: Vec<MobEventKind>) -> (String, bool) {
+        let session = session_id();
+        let desk = AgentIdentity::from("desk");
+        let row_labels = BTreeMap::from([("team".to_string(), "green".to_string())]);
+        let seat = spawned_kind(
+            "desk",
+            "worker",
+            MobRuntimeMode::TurnDriven,
+            MemberRef::from_bridge_session_id(session.clone()),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        let started = MobEventKind::MemberRetirementStarted {
+            agent_identity: desk.clone(),
+            agent_runtime_id: AgentRuntimeId::initial(desk.clone()),
+            generation: Generation::INITIAL,
+            role: ProfileName::from("worker"),
+            releasing: None,
+            session_id: Some(session),
+            retiring_peer_endpoint: None,
+            preserve_machine_topology: false,
+            rotation: None,
+            cause: None,
+        };
+        let events: Vec<MobEvent> = [seat, started]
+            .into_iter()
+            .chain(tail)
+            .zip(1..)
+            .map(|(kind, cursor)| make_event(cursor, kind))
+            .collect();
+        let label_rows = [(
+            desk,
+            crate::identity::SeatLabelRow {
+                labels: &row_labels,
+                label_restamp_owed: true,
+                adopted_from_roster: false,
+            },
+        )];
+        let rows = Roster::stored_members(&events, &label_rows);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        (
+            rows[0].labels.get("team").cloned().unwrap_or_default(),
+            rows[0].retirement_started,
+        )
+    }
+
+    /// THE LABEL GATE OF A COLD READ, the start's own. A start lets a seat
+    /// read its identity row's labels only in a running or stopped mob
+    /// whose storage is not being finalized for a destroy. So a seat owed
+    /// its restamp reads the identity row's label in a running and in a
+    /// stopped mob, and the journal's in a completed mob and in a mob whose
+    /// storage is being finalized, also where a later row moved the phase
+    /// on: the gate reads the finalizing row itself.
+    #[test]
+    fn a_cold_read_follows_an_identity_rows_labels_only_where_a_start_does() {
+        let labels = |tail: Vec<MobEventKind>| cold_reading_after(tail).0;
+        let readings = [
+            ("running", labels(vec![])),
+            ("stopped", labels(vec![MobEventKind::MobStopped])),
+            ("completed", labels(vec![MobEventKind::MobCompleted])),
+            (
+                "storage finalizing",
+                labels(vec![MobEventKind::MobDestroyStorageFinalizing]),
+            ),
+            (
+                "stopped after the finalizing row",
+                labels(vec![
+                    MobEventKind::MobDestroyStorageFinalizing,
+                    MobEventKind::MobStopped,
+                ]),
+            ),
+        ];
+        println!("ROW the cold row's team label by phase: {readings:?}");
+        let expected = ["green", "green", "blue", "blue", "blue"];
+        for ((phase, label), expected) in readings.iter().zip(expected) {
+            assert_eq!(label, expected, "{phase}: {readings:?}");
+        }
+    }
+
+    /// THE RETIREMENT GATE OF A COLD READ, the start's own. A start
+    /// recovers pending retirements in a running, stopped or completed
+    /// mob, and recovers nothing for a mob whose storage is being finalized
+    /// for a destroy. So a started retirement with no retired row marks its
+    /// cold row in the first three and not in the last.
+    #[test]
+    fn a_cold_read_marks_a_pending_retirement_only_where_a_start_recovers_it() {
+        let mark = |tail: Vec<MobEventKind>| cold_reading_after(tail).1;
+        let readings = [
+            ("running", mark(vec![])),
+            ("stopped", mark(vec![MobEventKind::MobStopped])),
+            ("completed", mark(vec![MobEventKind::MobCompleted])),
+            (
+                "storage finalizing",
+                mark(vec![MobEventKind::MobDestroyStorageFinalizing]),
+            ),
+        ];
+        println!("ROW the cold row's retirement mark by phase: {readings:?}");
+        let expected = [true, true, true, false];
+        for ((phase, marked), expected) in readings.iter().zip(expected) {
+            assert_eq!(*marked, expected, "{phase}: {readings:?}");
+        }
+    }
+
+    /// THE KICKOFF MARK OF A COLD ROW. The row says a kickoff is owed while
+    /// the journal's last kickoff row of the seated incarnation is at
+    /// pending or starting, and no longer once a later row records its
+    /// outcome. A seat row of a later incarnation starts with none: the
+    /// earlier incarnation's kickoff is not the later one's, and a kickoff
+    /// row written after the later seat row is. A reset row (an older
+    /// store's; no path writes it now) carries the member on under the next
+    /// generation and leaves none either, as a start's replay of it does.
+    #[test]
+    fn a_cold_read_marks_a_kickoff_owed_until_a_row_records_its_outcome() {
+        use MobMemberKickoffPhase as Phase;
+        let desk = AgentIdentity::from("desk");
+        let session = session_id();
+        let kickoff = |phase: Phase| MobEventKind::MemberKickoffUpdated {
+            member: desk.clone(),
+            kickoff: MobMemberKickoffSnapshot {
+                objective_id: None,
+                phase,
+                error: None,
+                updated_at: std::time::UNIX_EPOCH,
+            },
+        };
+        let first = |fence: u64| seat_row(&desk, Generation::INITIAL, fence, &session);
+        let second = |fence: u64| seat_row(&desk, Generation::new(1), fence, &session);
+        let reset = |fence: u64| MobEventKind::MemberReset {
+            agent_identity: desk.clone(),
+            previous_generation: Generation::INITIAL,
+            new_generation: Generation::new(1),
+            fence_token: FenceToken::new(fence),
+            agent_runtime_id: AgentRuntimeId::new(desk.clone(), Generation::new(1)),
+        };
+        let mark = |kinds: Vec<MobEventKind>| {
+            let events: Vec<MobEvent> = kinds
+                .into_iter()
+                .zip(1..)
+                .map(|(kind, cursor)| make_event(cursor, kind))
+                .collect();
+            let rows = Roster::stored_members(&events, &[]);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            (rows[0].generation, rows[0].kickoff_owed)
+        };
+        let readings = [
+            ("no kickoff row", mark(vec![first(1)])),
+            ("pending", mark(vec![first(1), kickoff(Phase::Pending)])),
+            (
+                "starting",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                ]),
+            ),
+            (
+                "started",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                ]),
+            ),
+            (
+                "callback pending",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::CallbackPending),
+                ]),
+            ),
+            (
+                "failed",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Failed),
+                ]),
+            ),
+            (
+                "cancelled",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Cancelled),
+                ]),
+            ),
+            (
+                "pending, then a later incarnation's seat row",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    retired_kind("desk", "worker"),
+                    second(2),
+                ]),
+            ),
+            (
+                "a later incarnation's seat row, then pending",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                    retired_kind("desk", "worker"),
+                    second(2),
+                    kickoff(Phase::Pending),
+                ]),
+            ),
+            // A reset row of an older store: a start's replay of it clears
+            // every kickoff it held for the member, and the row carries the
+            // member on under the next generation.
+            (
+                "pending, then a reset",
+                mark(vec![first(1), kickoff(Phase::Pending), reset(2)]),
+            ),
+            (
+                "starting, then a reset",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    reset(2),
+                ]),
+            ),
+            (
+                "a reset, then pending",
+                mark(vec![first(1), reset(2), kickoff(Phase::Pending)]),
+            ),
+        ];
+        println!("ROW the cold row's kickoff mark by journal: {readings:?}");
+        let expected = [
+            false, true, true, false, false, false, false, false, true, false, false, true,
+        ];
+        for ((journal, (_, owed)), expected) in readings.iter().zip(expected) {
+            assert_eq!(*owed, expected, "{journal}: {readings:?}");
+        }
+        for after_a_later_seat_or_reset in 7..12 {
+            assert_eq!(
+                readings[after_a_later_seat_or_reset].1.0,
+                Generation::new(1),
+                "{readings:?}"
+            );
+        }
     }
 
     #[test]

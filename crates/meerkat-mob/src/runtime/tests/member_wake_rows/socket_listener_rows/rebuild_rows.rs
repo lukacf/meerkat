@@ -15,7 +15,10 @@ use crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore;
 /// Wait for an explicit Resume to answer. A resume held longer than its
 /// inactivity window answers that it stalled and stays joinable; the row
 /// joins it once.
-async fn lifted(fixture: &WakeFixture, lift: tokio::task::JoinHandle<Result<(), MobError>>) {
+pub(super) async fn lifted(
+    fixture: &WakeFixture,
+    lift: tokio::task::JoinHandle<Result<(), MobError>>,
+) {
     let first = tokio::time::timeout(WAIT, lift)
         .await
         .expect("the resume answers")

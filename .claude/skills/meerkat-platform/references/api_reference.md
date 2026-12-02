@@ -1278,7 +1278,7 @@ request `{"all_pass": boolean}` output; see the complete
 
 ### Agent-facing delegation tools
 
-With generated authority, `AgentMobToolSurface` exposes fifteen base
+With generated authority, `AgentMobToolSurface` exposes sixteen base
 agent-internal tool definitions; visibility does not bypass per-call scope or
 objective/durable-fork prerequisites:
 
@@ -1294,6 +1294,7 @@ objective/durable-fork prerequisites:
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
 | `mob_member_inbox` | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. A caller the host does not entitle to see every member is answered `may_be_incomplete` and is not shown the hand-off history or the ended inputs; manage scope, or the caller owns the member |
+| `mob_member_input_cause` | Read, for one input of a member (the `input_id` of a `mob_member_inbox` row), the delivery its message says it answers, the inputs that ended superseded by it and the input that took its place, by ids; no content is read. An input the caller is not shown answers `not_shown`, as an id the member does not hold does; a caller the host does not entitle to see every member is not told what an input replaced; manage scope, or the caller owns the member |
 | `mob_member_load` | Read how loaded a member is: its work in flight, the deliveries parked behind its admission and its health class, each as an observed value or as not observed (never a zero for a fact that was not read), beside the limit that bounds the parked deliveries; manage scope, or the caller owns the member |
 | `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |

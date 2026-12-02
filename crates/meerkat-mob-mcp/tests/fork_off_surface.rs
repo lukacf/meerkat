@@ -46,6 +46,26 @@ const CHILD_REPLY: &str = "FORKED-RESULT-7Q";
 const FOLLOW_UP_REPLY: &str = "FOLLOW-UP-ACK";
 const COUNCIL_SUMMARY: &str = "COUNCIL-SUMMARY-9Z the council agreed";
 
+/// The agent mob tools that take one member of a mob and answer for it.
+const MEMBER_ADDRESSED_TOOLS: [&str; 5] = [
+    "mob_check_member",
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+    "mob_retire_member",
+];
+
+/// The arguments of the member-addressed tool `tool` for member `member_id`
+/// of `mob_id`. `mob_member_input_cause` also names an input: an id no
+/// member's session holds.
+fn member_tool_args(tool: &str, mob_id: &str, member_id: &str) -> Value {
+    let mut args = json!({"mob_id": mob_id, "member_id": member_id});
+    if tool == "mob_member_input_cause" {
+        args["input_id"] = json!("7b1f3c52-6f0e-4c3e-9d2a-0c9f6a1d4e55");
+    }
+    args
+}
+
 // ===========================================================================
 // Request log + script
 // ===========================================================================
@@ -2041,20 +2061,10 @@ async fn forker_checks_lists_and_retires_only_its_own_children() {
         (&forker.surface, "bystander"),
         (&bystander.surface, "owned-child"),
     ] {
-        for tool in [
-            "mob_check_member",
-            "mob_member_inbox",
-            "mob_member_load",
-            "mob_retire_member",
-        ] {
+        for tool in MEMBER_ADDRESSED_TOOLS {
             assert!(
                 matches!(
-                    call(
-                        surface,
-                        tool,
-                        json!({"mob_id": mob_id, "member_id": target})
-                    )
-                    .await,
+                    call(surface, tool, member_tool_args(tool, &mob_id, target)).await,
                     Err(ToolError::AccessDenied { .. })
                 ),
                 "{tool} on {target} must be denied to a non-owner without manage scope"
@@ -2186,20 +2196,10 @@ async fn a_member_whose_authority_names_no_mob_keeps_its_owner_view_and_its_chil
         (&forker.surface, "bystander"),
         (&bystander.surface, "kept-child"),
     ] {
-        for tool in [
-            "mob_check_member",
-            "mob_member_inbox",
-            "mob_member_load",
-            "mob_retire_member",
-        ] {
+        for tool in MEMBER_ADDRESSED_TOOLS {
             assert!(
                 matches!(
-                    call(
-                        surface,
-                        tool,
-                        json!({"mob_id": mob_id, "member_id": target})
-                    )
-                    .await,
+                    call(surface, tool, member_tool_args(tool, &mob_id, target)).await,
                     Err(ToolError::AccessDenied { .. })
                 ),
                 "{tool} on {target} is denied to a member that does not own it"
@@ -2274,24 +2274,14 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
         .expect("retire the child");
     assert_not_seated(&handle, "gone-child").await;
 
-    for tool in [
-        "mob_check_member",
-        "mob_member_inbox",
-        "mob_member_load",
-        "mob_retire_member",
-    ] {
+    for tool in MEMBER_ADDRESSED_TOOLS {
         for (surface, who) in [
             (&forker.surface, "its spawner"),
             (&bystander.surface, "a non-owner"),
             (&manager.surface, "a manage-scope caller"),
         ] {
             assert_member_absence(
-                call(
-                    surface,
-                    tool,
-                    json!({"mob_id": mob_id, "member_id": "gone-child"}),
-                )
-                .await,
+                call(surface, tool, member_tool_args(tool, &mob_id, "gone-child")).await,
                 "member_retired",
                 "gone-child",
                 &format!("{tool} on a retired child by {who}"),
@@ -2305,7 +2295,7 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
                 call(
                     surface,
                     tool,
-                    json!({"mob_id": mob_id, "member_id": "never-seated"}),
+                    member_tool_args(tool, &mob_id, "never-seated"),
                 )
                 .await,
                 "member_not_found",
@@ -2318,7 +2308,7 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
                 call(
                     &forker.surface,
                     tool,
-                    json!({"mob_id": mob_id, "member_id": "bystander"}),
+                    member_tool_args(tool, &mob_id, "bystander"),
                 )
                 .await,
                 Err(ToolError::AccessDenied { .. })

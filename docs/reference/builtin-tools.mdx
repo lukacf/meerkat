@@ -60,6 +60,7 @@ may apply explicit presets of their own.
 | `mob_retire_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Retire a member and archive its session |
 | `mob_check_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read member execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle |
 | `mob_member_inbox` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. See [What a member was sent](#what-a-member-was-sent) |
+| `mob_member_input_cause` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read, for one input of a member, the delivery its message says it answers, the inputs it replaced and the input that took its place, by ids; no content is read. See [What an input answers and what it replaced](#what-an-input-answers-and-what-it-replaced) |
 | `mob_member_load` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read how loaded a member is: its work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries. See [How loaded a member is](#how-loaded-a-member-is) |
 | `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`). For a mob whose members own or created mobs it is the answer `mob/standing` composes over those mobs, with `composed` holding the mob's own answer, as far as the caller's own view goes: a mob below that the caller does not manage, whose host keeps a member from the caller's member tools, or that is not loaded, is left out as if it were absent. Every `standing` carries `covers`, which says so in the same words whatever was read |
 | `mob_list` | Mob | Yes | `mob` + generated authority | List the managed mobs the caller may manage |
@@ -1061,6 +1062,65 @@ it, so add it once every host that builds the profile's members runs this
 release. Where a host names the native tools a construction keeps (a host
 that records the tool surface of what it builds), a member whose recorded
 set does not name `mob_member_inbox` is built without it.
+
+### What an input answers and what it replaced
+
+`mob_member_input_cause` takes a `mob_id`, a `member_id` and an `input_id`,
+the `input_id` of a row that `mob_member_inbox` returned for that member, and
+reads what that input answers and what it replaced. Its admission is that of
+`mob_member_inbox`. No content of a message is read or returned: the answer
+holds ids only.
+
+A sender can mark a message as its latest word on a topic (`brief` of
+`send_message`). While the member has not read that sender's earlier message
+on the topic, the later one takes its place and the earlier one ends
+superseded. This tool says so for one input.
+
+| Field | What it holds |
+|-------|---------------|
+| `member_id`, `input_id` | The member and the input asked about |
+| `cause` | `{"state": "observed", "value": ...}` for an input the caller is shown; `{"state": "not_shown"}` when no input the caller is shown has that id; `{"state": "not_observed", "cause": ...}` when the member's inputs could not be read (`member_not_built`, `no_runtime_adapter`, `runtime_read_failed`, `not_read`) |
+| `completeness` | `complete` or `may_be_incomplete` |
+| `note` | The sentence for that word |
+
+The `value` of an observed `cause`:
+
+| Field | What it holds |
+|-------|---------------|
+| `answers` | The id of the delivery the input's message says it answers (the `in_reply_to` its sender signed). Left out for an input that names none, and once the member's ledger no longer holds the input itself |
+| `replaced_by` | The input that took this one's place, when this one ended superseded. Left out otherwise |
+| `replaces` | `{"state": "observed", "value": {"inputs": [...], "complete": true}}`: the inputs that ended superseded by this one, oldest end first. `complete` is `false` when the member holds ended inputs beyond the ones that were read (the read takes the most recently ended ones): an empty `inputs` then means "not known", not "none". `{"state": "hidden"}` for a caller that is not told |
+
+The read is made for the member the host bound to the calling session, never
+for a name the call carries, with the sight `mob_member_inbox` reads with,
+and it is computed over the rows that tool shows the same caller:
+
+- a member the audience hides from the caller is answered exactly as a
+  member the mob does not hold;
+- an input of a sender the caller is not shown, an input the caller's inbox
+  answer leaves out and an id the member does not hold all answer
+  `not_shown`. Nothing tells them apart, and no count is given;
+- what an input replaced is named only among the inputs the caller is shown;
+- a caller the audience does not entitle to see every member is answered
+  `may_be_incomplete` on every read. It can ask about an input that waits or
+  runs of a sender it is shown; `replaces` is `hidden` on every such answer,
+  and an input that has ended answers `not_shown`, because the ended inputs
+  are read as one list over all senders. What it is told of an input it is
+  shown does not change with what a sender it is not shown, or anybody who
+  is no member, sends, or with what has ended.
+
+Two limits: the tool reads the inputs of a mob member only, so a session that
+is no member of a mob has no tool for this read; and no RPC method or SDK
+method exposes it.
+
+`mob_member_input_cause` is mounted with the other agent mob tools wherever a
+profile has `tools.mob` on. A profile's `tools.deny` that lists the earlier
+mob tool names does not deny it: add `mob_member_input_cause` to the list to
+keep a member from this read. An earlier release does not know the name and
+can refuse to build a member whose deny list holds it, so add it once every
+host that builds the profile's members runs this release. Where a host names
+the native tools a construction keeps, a member whose recorded set does not
+name `mob_member_input_cause` is built without it.
 
 ### How loaded a member is
 

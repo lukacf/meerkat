@@ -1188,9 +1188,9 @@ pub(super) fn compose_external_tools_for_profile(
 /// `force_cancel_member`, `wire_members`, `unwire_members`,
 /// `list_members`, `spawn_member` and `spawn_many_members` (the source of
 /// a fork launch, and the member a resumed session is bound to), and the
-/// mob tools' `mob_check_member`, `mob_member_inbox`, `mob_member_load`,
-/// `mob_retire_member`, `mob_wire`, `mob_unwire`, `mob_list_members`,
-/// `council` and `mob_destroy`
+/// mob tools' `mob_check_member`, `mob_member_inbox`,
+/// `mob_member_input_cause`, `mob_member_load`, `mob_retire_member`,
+/// `mob_wire`, `mob_unwire`, `mob_list_members`, `council` and `mob_destroy`
 /// (the members its report names). A member the audience hides from the
 /// calling member is
 /// answered exactly as a member the mob does not hold, before any check
@@ -1944,6 +1944,7 @@ pub const AGENT_MOB_TOOL_NAMES: &[&str] = &[
     "mob_retire_member",
     "mob_check_member",
     "mob_member_inbox",
+    "mob_member_input_cause",
     "mob_member_load",
     "mob_list_members",
     "mob_list",

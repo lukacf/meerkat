@@ -1978,6 +1978,16 @@ own sight with the `mob_member_inbox` tool; see
 [What a member was sent](/reference/builtin-tools#what-a-member-was-sent) for
 its answer.
 
+For one input of a member, `MobHandle::member_input_cause(caller, member,
+input_id)` (and `member_input_cause_seen_by` for a viewer whose sight the host
+states) reads the delivery its message says it answers, the inputs that ended
+superseded by it and the input that took its own place, by ids, with the same
+sight and over the rows the inbox read shows that viewer: an input the viewer
+is not shown reads exactly as an id the member does not hold, and what an
+input replaced is hidden from a viewer who is not shown every member. An
+agent reads it with the `mob_member_input_cause` tool; see
+[What an input answers and what it replaced](/reference/builtin-tools#what-an-input-answers-and-what-it-replaced).
+
 How loaded a member is can be read without entering the mob's work loop:
 `MobHandle::member_recorded_progress` (the member's work in flight and its
 health class, as the mob recorded them at the member's last status read),

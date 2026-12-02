@@ -4410,10 +4410,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                     cursor,
                     first_told_after,
                 } if answer.is_none() => {
-                    answer = Some(meerkat_core::ops_lifecycle::CompletionToldThrough {
+                    answer = Some(meerkat_core::ops_lifecycle::CompletionToldThrough::new(
                         cursor,
                         first_told_after,
-                    });
+                    ));
                 }
                 other => {
                     return Err(OpsLifecycleError::Internal(format!(

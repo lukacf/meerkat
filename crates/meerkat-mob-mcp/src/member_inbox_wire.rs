@@ -37,41 +37,49 @@ pub fn member_inbox_result(
     mob_id: &MobId,
     read: &MemberInboxRead,
 ) -> Result<MobMemberInboxResult, String> {
-    Ok(MobMemberInboxResult {
-        mob_id: mob_id.as_str().to_owned(),
-        agent_identity: read.member.as_str().to_owned(),
-        completeness: match read.completeness {
-            MemberInboxCompleteness::Complete => WireMemberInboxCompleteness::Complete,
-            // Any other word of the read, one this build does not name
-            // included, is not "complete".
-            _ => WireMemberInboxCompleteness::MayBeIncomplete,
+    // The parts are written in the answer's own order, so the first word
+    // that has no wire form is the one the refusal names.
+    let completeness = match read.completeness {
+        MemberInboxCompleteness::Complete => WireMemberInboxCompleteness::Complete,
+        // Any other word of the read, one this build does not name
+        // included, is not "complete".
+        _ => WireMemberInboxCompleteness::MayBeIncomplete,
+    };
+    let queued = match &read.arriving {
+        Observed::Observed { value } => WireMemberInboxQueuedPart::Observed {
+            value: value.iter().map(queued_row).collect(),
         },
-        queued: match &read.arriving {
-            Observed::Observed { value } => WireMemberInboxQueuedPart::Observed {
-                value: value.iter().map(queued_row).collect(),
-            },
-            Observed::NotObserved { cause } => WireMemberInboxQueuedPart::NotObserved {
-                cause: unread_cause(*cause),
-            },
-            Observed::Hidden => WireMemberInboxQueuedPart::Hidden,
+        Observed::NotObserved { cause } => WireMemberInboxQueuedPart::NotObserved {
+            cause: unread_cause(*cause),
         },
-        waiting: inputs_part(&read.waiting)?,
-        running: inputs_part(&read.running)?,
-        delivered: match &read.delivered {
-            Observed::Observed { value } => WireMemberInboxDeliveredPart::Observed {
-                value: value
-                    .iter()
-                    .map(delivered_row)
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            Observed::NotObserved { cause } => WireMemberInboxDeliveredPart::NotObserved {
-                cause: unread_cause(*cause),
-            },
-            Observed::Hidden => WireMemberInboxDeliveredPart::Hidden,
+        Observed::Hidden => WireMemberInboxQueuedPart::Hidden,
+    };
+    let waiting = inputs_part(&read.waiting)?;
+    let running = inputs_part(&read.running)?;
+    let delivered = match &read.delivered {
+        Observed::Observed { value } => WireMemberInboxDeliveredPart::Observed {
+            value: value
+                .iter()
+                .map(delivered_row)
+                .collect::<Result<Vec<_>, _>>()?,
         },
-        ended: inputs_part(&read.ended_tail)?,
-        senders: senders(read),
-    })
+        Observed::NotObserved { cause } => WireMemberInboxDeliveredPart::NotObserved {
+            cause: unread_cause(*cause),
+        },
+        Observed::Hidden => WireMemberInboxDeliveredPart::Hidden,
+    };
+    let ended = inputs_part(&read.ended_tail)?;
+    Ok(MobMemberInboxResult::new(
+        mob_id.as_str().to_owned(),
+        read.member.as_str().to_owned(),
+        completeness,
+        queued,
+        waiting,
+        running,
+        delivered,
+        ended,
+        senders(read),
+    ))
 }
 
 /// The senders of `read` with their counts, or `None` when neither the
@@ -90,12 +98,18 @@ fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
     Some(
         read.senders
             .iter()
-            .map(|counts| WireMemberInboxSenderCounts {
-                from: sender(Some(&counts.sender)),
-                queued: count_part(&counts.arriving),
-                waiting: count_part(&counts.waiting),
-                running: count_part(&counts.running),
-                delivered_kept: count_part(&counts.delivered_kept),
+            .map(|counts| {
+                let queued = count_part(&counts.arriving);
+                let waiting = count_part(&counts.waiting);
+                let running = count_part(&counts.running);
+                let delivered_kept = count_part(&counts.delivered_kept);
+                WireMemberInboxSenderCounts::new(
+                    sender(Some(&counts.sender)),
+                    queued,
+                    waiting,
+                    running,
+                    delivered_kept,
+                )
             })
             .collect(),
     )
@@ -180,12 +194,14 @@ fn own_word<T: serde::Serialize>(value: &T, what: &str) -> Result<String, String
 }
 
 fn queued_row(row: &MemberInboxArriving) -> WireMemberInboxQueuedRow {
-    WireMemberInboxQueuedRow {
-        from: sender(Some(&row.sender)),
-        kind: item_kind(row.kind),
-        interaction_id: row.interaction_id.map(|id| id.0.to_string()),
-        queued_at: row.enqueued_at.and_then(queue_clock),
-    }
+    let interaction_id = row.interaction_id.map(|id| id.0.to_string());
+    let queued_at = row.enqueued_at.and_then(queue_clock);
+    WireMemberInboxQueuedRow::new(
+        sender(Some(&row.sender)),
+        item_kind(row.kind),
+        interaction_id,
+        queued_at,
+    )
 }
 
 fn input_row(row: &MemberInboxInput) -> Result<WireMemberInboxInputRow, String> {
@@ -193,27 +209,27 @@ fn input_row(row: &MemberInboxInput) -> Result<WireMemberInboxInputRow, String> 
         None => None,
         Some(outcome) => match serde_json::to_value(outcome) {
             Ok(serde_json::Value::Object(mut members)) => match members.remove("outcome_type") {
-                Some(serde_json::Value::String(outcome_type)) => {
-                    Some(WireMemberInboxInputOutcome {
-                        outcome_type,
-                        detail: members.into_iter().collect(),
-                    })
-                }
+                Some(serde_json::Value::String(outcome_type)) => Some(
+                    WireMemberInboxInputOutcome::new(outcome_type, members.into_iter().collect()),
+                ),
                 _ => return Err("an input's outcome names no outcome type".to_owned()),
             },
             Ok(other) => return Err(format!("an input's outcome is not an object: {other}")),
             Err(error) => return Err(format!("an input's outcome could not be written: {error}")),
         },
     };
-    Ok(WireMemberInboxInputRow {
-        input_id: row.input_id.to_string(),
-        from: sender(row.sender.as_ref()),
-        phase: own_word(&row.phase, "an input's phase")?,
-        admitted_at: ledger_clock(row.created_at),
-        updated_at: ledger_clock(row.updated_at),
-        admission_sequence: row.admission_sequence,
+    let phase = own_word(&row.phase, "an input's phase")?;
+    let admitted_at = ledger_clock(row.created_at);
+    let updated_at = ledger_clock(row.updated_at);
+    Ok(WireMemberInboxInputRow::new(
+        row.input_id.to_string(),
+        sender(row.sender.as_ref()),
+        phase,
+        admitted_at,
+        updated_at,
+        row.admission_sequence,
         outcome,
-    })
+    ))
 }
 
 fn inputs_part(
@@ -231,26 +247,27 @@ fn inputs_part(
 }
 
 fn delivered_row(row: &MemberInboxDelivered) -> Result<WireMemberInboxDeliveredRow, String> {
-    Ok(WireMemberInboxDeliveredRow {
-        from: sender(Some(&row.sender)),
-        kind: item_kind(row.kind),
-        interaction_id: row.interaction_id.map(|id| id.0.to_string()),
-        queued_at: queue_clock(row.enqueued_at),
-        delivered_at: queue_clock(row.delivered_at),
-        outcome: match &row.outcome {
-            PeerIngressDeliveredOutcome::Runtime(answer) => {
-                WireMemberInboxDeliveredOutcome::Runtime {
-                    answer: own_word(answer, "the runtime's answer to a hand-off")?,
-                }
-            }
-            PeerIngressDeliveredOutcome::VolatileHandedOff => {
-                WireMemberInboxDeliveredOutcome::Control
-            }
-            // An outcome this build does not name.
-            _ => WireMemberInboxDeliveredOutcome::NotKnown,
+    let interaction_id = row.interaction_id.map(|id| id.0.to_string());
+    let queued_at = queue_clock(row.enqueued_at);
+    let delivered_at = queue_clock(row.delivered_at);
+    let outcome = match &row.outcome {
+        PeerIngressDeliveredOutcome::Runtime(answer) => WireMemberInboxDeliveredOutcome::Runtime {
+            answer: own_word(answer, "the runtime's answer to a hand-off")?,
         },
-        input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
-    })
+        PeerIngressDeliveredOutcome::VolatileHandedOff => WireMemberInboxDeliveredOutcome::Control,
+        // An outcome this build does not name.
+        _ => WireMemberInboxDeliveredOutcome::NotKnown,
+    };
+    let input_id = row.runtime_input_id.as_ref().map(ToString::to_string);
+    Ok(WireMemberInboxDeliveredRow::new(
+        sender(Some(&row.sender)),
+        item_kind(row.kind),
+        interaction_id,
+        queued_at,
+        delivered_at,
+        outcome,
+        input_id,
+    ))
 }
 
 #[cfg(test)]

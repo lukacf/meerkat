@@ -113,6 +113,10 @@ use crate::types::{
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
 type WeighingRefusal = attention_dsl::WorkAttentionLifecycleMachineTransitionError;
 
+/// The read of one binding's ledger row for an authorized reader. It writes
+/// nothing and nothing here calls it.
+mod read;
+
 /// One binding's weighing record: the ten machine members that are not
 /// part of the stored binding, and after them the two members of the
 /// exchange, which the store keeps beside them. The default is the

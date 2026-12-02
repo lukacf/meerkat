@@ -526,6 +526,115 @@ them.
 - `workgraph_get` answers an item with its links in one read, and so a parent with its checklist. Until now what an item is part of, what it blocks and what blocks it could only be read from a snapshot of the namespace. The new optional argument `include_links` (`true` or `false`) adds `links` to the answer: every edge that starts or ends at the item, each with its `kind`, its `direction` from the item (`outgoing` when the item is the edge's `from_id`, `incoming` when it is its `to_id`) and the item at the other end in short: `id`, `title` (its first 120 characters), `status`, `owner`, `due_at`, `evidence_count` and `ready`, whether `workgraph_ready` would list it now. `links_total` counts the item's links; at most 100 are answered and `links_truncated: true` says more exist. A closed item answers its links the same way. A checklist is a parent item with a child item for each entry (a `parent` edge from the child to the parent): the parent's children are its `parent` links with direction `incoming`, so one read of the parent answers each entry's owner, due time, evidence count and readiness. No new type is stored. The read asks the store for the item's edges and reads the linked items by their ids (and, for their readiness, their own children and blockers): it reads no list of the namespace's items and none of its history. Its cost follows the links and, in the SQLite store, the number of edges in the namespace, whose rows are passed over by their two id columns to find the item's. An entry with a due time is not ready and cannot be claimed before that time: a due time is a "not before", not a deadline. A session confined to one work item (an attention-scoped session) may read no other item, and its read with `include_links` answers nothing of one: of the item's links it is answered only those to the items its attention context names (its parents), each as `kind`, `direction` and `id`, and a link to any other item is neither answered nor counted. Without the argument the answer is what it was. The MCP server serves the same handler.
 
 - `meerkat-schedule` (Rust): `ScheduleService::update_and_resume(schedule_id, request)` updates a schedule and resumes it in one write. The update is applied to the schedule as it is read, the resume to the schedule the update leaves, the occurrences are planned for the schedule both leave, and the store commits once: the update and the resume are both written or neither is, so a caller that reads a refusal reads a schedule the call did not change. The request is judged as `update` judges it (`expected_revision` included), and a commit another writer overtook is applied again from a new read, the same bounded number of times as an update's. A caller that made the two calls one after the other could be left with the update written and the resume refused. A `ScheduleStore` implemented outside this repository receives a write of a new shape for this call (the `ScheduleStore` entry under Changed). Nothing on a wire, no store method, no machine input and no error member is new, and no CLI, REST, JSON-RPC or MCP surface or schedule tool calls it; Meta's Console schedule door does (Meta's changelog has that).
+- **The goal status read says where an attention turn start stands.**
+  `workgraph/goal/status` (JSON-RPC) and `POST /workgraph/goal/status` (REST)
+  answer four more members for the binding, and in Rust the new
+  `WorkGraphService::goal_attention_status` answers them as a
+  `GoalAttentionStatus`. The released `WorkGraphService::goal_status` and its
+  `GoalStatusResult` do not change.
+  Each is a typed answer of its own where there is nothing to show, never an
+  absent member: `attention_turn_starts` (the lifecycle machine's answer to
+  the host's opt-in: `opted_out`, `opted_in`, `not_active`, or
+  `unanswered`);
+  `attention_weighing` (what the weighing ledger holds: the record, the count
+  of turn starts, the item revision and the claim of the latest start, and
+  the receipts of its reconciliations; or `no_ledger`, `no_row`,
+  `unreadable_row`, `unknown_ledger_version`, `earlier_ledger_version`,
+  `unreadable_ledger`, `unanswered`);
+  `attention_continuity` (the ledger's and the continuity witness's epoch and
+  counts, and the machine's `carried` or `not_carried`, or the witness's own
+  `announcement_outstanding` while a resolution it was told of is not
+  counted yet: not settled, ask again; or `no_head`, `unanswered`); and
+  `attention_start_pass` (the host's newest start-time pass by its identity:
+  `not_run` with its reason, `in_progress`, `complete` with that pass's
+  decision for the binding, such as `opted_out`, or `unanswered`). The read
+  has the goal status
+  read's authorization and no other, writes nothing and never fails the goal
+  status. A host that has not opted in, whose store has no ledger and that
+  reports no pass is answered `opted_out`, `no_ledger`, `no_head` and
+  `unanswered`: all four present, none a number or an empty value. The read
+  hands the lifecycle machine the opt-in the host put on its service; a
+  service whose host put nothing there answers as a host that has not opted
+  in.
+  - The host's statement on the attention ledger is one value on the
+    service: `AttentionLedgerHost` (the opt-in, an `AttentionLedgerOptIn`,
+    and the place of the continuity witness when the host named one), put
+    there with `WorkGraphService::with_attention_ledger_host` and read with
+    `attention_ledger_host` and `attention_ledger_opt_in`. A copy of the
+    service carries it. The default is a host that stated nothing: opted
+    out.
+  - What a host answers: no host puts an opt-in or a source of
+    start-time passes on its service yet, and a mob's own copy of the
+    host's service carries neither. So `attention_turn_starts` is
+    `opted_out` (or `not_active`) and `attention_start_pass` is
+    `unanswered` on every surface. A Rust host that puts both on a service
+    reads them through `WorkGraphService::goal_attention_status` of that
+    service. No wire method reads a mob realm's work graph: no Core host
+    wire method does, and Meta's `meta/workgraph/goal/status` answers the
+    goal status without the four attention members.
+  - Rust: `GoalAttentionStatus`, `AttentionWeighingView`,
+    `AttentionTurnStarts`, `AttentionContinuityView`, `AttentionStartPass` and
+    `AttentionStartPassDecision`. The new types are non-exhaustive: a match
+    on one of the enums takes a wildcard arm, the views are built by the
+    crate, and a store outside the crate builds its answer with
+    `AttentionWeighingReading::new`. A host that runs start-time passes installs
+    an `AttentionStartPassSource` with
+    `WorkGraphService::with_attention_start_pass_source`, and
+    `WorkGraphService::attention_start_pass_source` gives the installed source
+    back, so a host that makes a copy of a service for another realm can
+    carry it over.
+    `WorkGraphStore::read_attention_weighing` is a provided method and answers
+    `unanswered` for a store that does not offer it.
+  - Rust: `WorkGraphService::attention_incomplete_ends` lists the records of
+    the service's realm and namespace that still carry an unacknowledged
+    incomplete end (`AttentionIncompleteEndsView`, one
+    `AttentionIncompleteEndRecordView` per record), so an operator finds
+    them without knowing a binding. A record stays listed after a later
+    start, its completion or an ordinary reconciliation moved it on, and
+    leaves the list only by the acknowledging act. A store without a
+    ledger, a ledger this binary cannot read (of a later or an earlier
+    version, or with an unreadable head) and a row it cannot read are
+    said as such, never as an empty list. It is a Rust read: no JSON-RPC or
+    REST method carries it.
+    `WorkGraphStore::read_attention_incomplete_ends` is a provided method
+    and answers `unanswered` for a store that does not offer it.
+  - SDKs: the generated `GoalStatusResult` types of the Python and TypeScript
+    SDKs carry the four members. Their vocabularies may grow: a word or a
+    tag a later host adds to one of them is kept as it came by an SDK
+    generated before it (a word as the string it was, an object with a tag
+    the SDK does not know whole) and does not fail the answer, the
+    continuity verdict included. A variant the SDK knows is still parsed
+    strictly. The schema of each word vocabulary lists the known words and
+    accepts any other string. The SDKs of
+    0.9.19 and earlier do not read the four members and ignore them. The Web
+    SDK has no work graph goal status read.
+  - A start that ended incomplete is readable. The row's `record` and
+    `verdict` say `ended_incomplete` (a started turn's run ended without
+    completing after a model request was staged: what it did is not known,
+    and its request is never sent again); `incomplete_end_starts` is the
+    marker of unknown effects and `marked_item_revision` the revision of a
+    write by another than the pursuer (`0`: none, so a moved item reads
+    "moved since, writer not known"), with `marked_by` naming who made it (a
+    member's owner key or the host operator's principal; kept through the
+    start made for it, with `started_over_record` and
+    `started_over_item_revision` saying what that start was made over); a
+    receipt's
+    `at` says when its act was made, its `kept_marked_item_revision` which
+    named writer's marked write an acknowledgment kept owed, and its
+    `acknowledged_incomplete_end_starts` says which incomplete end an
+    operator acknowledged, which means seen and never that the effects are
+    known or safe; a completed pass can decide `ended_incomplete`. The cost
+    is availability: after a host is stopped or killed in the middle of a
+    model request the goal waits for a write by another or for an operator.
+  - A completed pass can decide `commit_not_known`: the start's commit call
+    failed, and whether the start is recorded is not known. It is a kind of
+    its own, apart from `store_error`; the `attention_weighing` row of the
+    same answer says what the ledger holds now.
+  - What to do on `announcement_outstanding`: read again. Nothing is closed
+    and no restore is owed; the store's next attention decision (the host's
+    next start pass, or the next offered turn start) counts the resolution,
+    and the read then says `carried`, or `not_carried` where the counts do
+    not agree.
 - `meerkat-contracts` (Rust): four functions under `meerkat_contracts::wire` hold what a door checks before it types a caller's JSON as a config or applies it as a patch of one, so the doors answer in one wording. `require_config_object(value)` answers the members of a config stated as JSON, and refuses a value that is no JSON object (`invalid type: sequence, expected a config object`). `check_config_member_names(names)` refuses a top-level member name the typed config does not hold, by the names the config type's own `Deserialize` states (`agnt: unknown member: the config holds no top-level member of this name`); it takes the names, so a TOML table's keys can be checked too. `check_config_patch(patch)` refuses a merge patch that is no JSON object or that names such a member with a value other than `null`. `read_config_patch_body(body)` reads a patch body by its form (a direct patch, or `{patch, expected_generation}`) from a JSON deserializer over its text (one that hands out a raw JSON value, as `serde_json` does) into the patch and the generation it expects, with those checks, and refuses an object that names a member twice. The three checks are called, each where its body needs it, by the readers of the set and patch bodies of REST and JSON-RPC, by the MCP `meerkat_config` tool and by `rkat config set` and `config patch`; `read_config_patch_body` is called by the JSON-RPC `config/patch` handler, and the REST patch type reads its body the same way.
 
 - **An agent can end its turn by declaring that it takes no action.** A woken agent that looked at what woke it (a peer's message, a schedule, a work item) and rightly did nothing had two ways to end the turn: answer in prose, which every reader sees as an ordinary completion, or reply with nothing, which fails the turn. The new builtin tool `no_action` takes one `reason`: `nothing_to_do`, `already_done`, `not_addressed_to_me`, `waiting_on_another` or `superseded`. The call ends the turn at the end of its tool batch, the model is not asked again, and the run completes. The run's result and its terminal events are those of any completed run and carry nothing of the declaration, so every existing reader, a flow step, a watcher and a journal row included, reads a completed turn. The declaration is kept in one place: the session keeps a record of a run that ended this way (the run and the reason), and a caller asks for it: `session/no_action_record` over JSON-RPC and `GET /sessions/{id}/no_action_record` over REST (each takes an optional `run_id`), and in Rust `Session::no_action_record()`, `Session::no_action_record_for_run(run_id)` and the provided `SessionService::read_no_action_record`. The answer is the record (the run's id and the reason), or `record: null` when nothing is on record: that run did not declare, something was stored after it, or the stored member is not consistent with the session. The reason is typed from end to end: the tool's arguments, a typed member of the tool dispatch's outcome, a field of the runtime machine, which refuses to continue a turn that declared, and the session's record. Nothing is read from the agent's prose: a reply that only says there is nothing to do is an ordinary completion with nothing on record, and a reply with no text and no call still fails. What the record says and does not say:
@@ -591,6 +700,14 @@ them.
 - `meerkat-schedule`, for a `ScheduleStore` implemented outside this repository: `commit_schedule_refill` can now be handed one schedule write whose effects hold two schedule notices (`ScheduleLifecycleEffect::EmitScheduleNotice`). The new `ScheduleService::update_and_resume` (under Added) writes an update and a resume as one write. Its first notice is the update's: it describes the schedule as the update leaves it, still `Paused` at the update's revision, a schedule the store never sees committed in that form. Its second is the resume's and describes the schedule the write commits. The store must take the write as it takes any other: the write's precondition is the schedule as stored when the write was built (the service builds it again from a new read when another writer overtook an attempt), its successor is the resumed schedule, and the commit it builds from the write (`AuthorizedScheduleWrite::into_transition_commit_after_store_commit`) carries both notices. A store that judged every notice of a write (`AuthorizedScheduleWrite::effects`) against the schedule it commits would refuse this one; it must accept the first notice without having seen that schedule committed. Every other write of the service still carries notices of the committed schedule only. The in-memory store and the SQLite store needed no change: neither reads the notice.
 - `memory_search`: each result also carries `indexed_at`, the time of the compaction that indexed the entry (RFC 3339, UTC, as the store holds it), and the tool's description says what `source_range` counts in. A source range is an offset in the transcript as it was at that compaction; the next compaction replaces that transcript, so after two compactions the same range was answered for two different messages and nothing in the answer told them apart. The range together with `indexed_at` names one message: every entry of one compaction carries one time. Nothing stored changes and no entry is rewritten: the time is the `indexed_at` member the store has kept with every entry, so entries a released build indexed answer it too. A result whose stored time is before the epoch carries no `indexed_at`. Rust: the documentation of `MemorySource::Compaction` and of `MemoryEnumerationRequest::source_overlap` says the same (a range filter alone admits the records of every compaction whose range overlaps; `indexed_after` selects one compaction's).
 - Docs and tests: a run that a stop or the end of its process meets before its first model answer. Two rows hold behaviour that was already so and stays as it is: a prompt whose run waits for the model's first answer, with no round committed, when a graceful stop that requeues suspends it, or when its process is gone with no stop at all, leaves nothing of that run in the store (no tail, an empty committed transcript) and its one input staged under the id its admission answered; at the restart the input runs again with no caller asking, as a new run under the same input id, the model receives the request again (the same request in everything it serializes but the prompt's time and the run id in the prompt's identity), and the input is consumed once. The rows compare the requests as the client receives them, not as a provider's wire carries them, and end the process by shutting its runtime down, not by an operating system's kill. `docs/guides/durable-runs.mdx` says so under "Graceful stops and deploys". No product, wire, schema or SDK change.
+- `workgraph/goal/status` (JSON-RPC) and `POST /workgraph/goal/status` (REST):
+  the answer gains four optional members, `attention_weighing`,
+  `attention_turn_starts`, `attention_continuity` and `attention_start_pass`.
+  What each says is in the Added entry on where an attention turn start
+  stands. A reader of an earlier release reads past them. The Rust type of
+  the released read does not change: `WorkGraphService::goal_status` answers
+  `GoalStatusResult` with its two members. Meta's `meta/workgraph/goal/status`
+  answers as before, without the four.
 - Behaviour change, config set on REST `PUT /config`, JSON-RPC `config/set` and `rkat config set`: **a top-level member that the config does not hold is refused.** A config set states a full config. A top-level member of it that the typed config does not hold (a misspelled section name such as `agnt`, a key of another release, a key a client adds for itself) was skipped, and the section the caller meant was written as its default with every other key left out. Such a request is now refused and nothing is written, on REST and JSON-RPC in a direct body and in the `config` member of a wrapped body, and on the CLI in `--json`, in `--toml` (a table or a key) and in a file of either kind. REST answers `422`, JSON-RPC `-32602`, and the CLI fails with `Failed to parse JSON config: ...` or `Failed to parse TOML config: ...`; the text names the member (`agnt: unknown member: the config holds no top-level member of this name`, or `config.agnt: ...` in a wrapped body). The names accepted are the ones the config type itself reads. On REST and JSON-RPC an `expected_generation` beside a direct config is such a member and is refused: it asked for no check there, since only the wrapped form states one. What a client of 0.9.19 is newly refused: a set whose config holds a top-level member that the config does not hold. The limit: only the top level is checked. A misspelled key inside a section (`{"retry": {"max_retrys": 9}}`) is still skipped, and the key the caller meant is written as its default. On REST and JSON-RPC a wrapped body's other top-level members (the members beside `config` and `expected_generation`) are still ignored, so a read envelope sent back (`config` beside `generation` and `realm_id`) is still written, with no generation check unless it names `expected_generation`. The MCP `meerkat_config` tool refuses such a member by its own stricter rule, in its released words (`unknown field ...`; it refuses a member at any depth that the typed config does not write back, and a config that leaves a member out), and is unchanged in this. Rust: the check is `meerkat_contracts::wire::check_config_member_names` (under Added). No wire type, schema or SDK file changes.
 - Behaviour change, config patch (REST `PATCH /config`, JSON-RPC `config/patch`, the MCP `meerkat_config` tool's patch, `rkat config patch`): **a patch that is not a patch of a config is refused.** A config document is a JSON object, and so is a patch of one. Three patches were accepted and are now refused, with nothing written.
 

@@ -168,6 +168,7 @@ from .generated.types import (
     MetaJobProgressParams,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -4494,6 +4495,30 @@ class MeerkatClient:
         )
         result = await self._request("mob/member_history", _wire_params(params))
         return self._parse_mob_member_history_result(result)
+
+    async def mob_member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> JobsGetResult:
+        """Read one durable job of a mob member by member.
+
+        ``member_ref`` is the opaque handle returned by spawn and member-list
+        responses. A mob member's background shell jobs are recorded under
+        its mob's realm tag, which :meth:`jobs_get` does not read; this call
+        reads one such job, also after the member is retired. It answers
+        only a job whose origin session the mob's own records hold for that
+        member. Every other case (an unknown job, a job of another member or
+        another mob, a member or a mob that does not exist, a caller the mob
+        does not let read the member's history) raises the same
+        ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
+        The caller's principal must hold the mob's ``ReadHistory`` and
+        ``SubscribeEvents`` scopes.
+        A server of an earlier release answers it as an unknown method.
+        """
+        params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
+        return self._parse_job_get_result(
+            await self._request("mob/member_job", _wire_params(params)),
+            "Invalid mob/member_job response",
+        )
 
     async def mob_hosts(self, mob_id: str) -> list[MobHostStatus]:
         """List tracked member hosts with committed authority facts."""

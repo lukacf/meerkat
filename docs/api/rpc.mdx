@@ -264,6 +264,7 @@ of this full catalog.
 | `mob/revoke_scopes` | Mob | `MobRevokeScopesParams` | `MobRevokeScopesResult` | Revoke control scopes from a principal's grant; omit scopes to revoke the entire grant (mob feature) |
 | `mob/grants` | Mob | `MobIdParams` | `MobGrantsResult` | List raw control-scope grant records; expired rows appear verbatim (mob feature) |
 | `mob/member_history` | Mob | `MobMemberHistoryParams` | `MobMemberHistoryResult` | Read a mob member transcript page by identity; one shape local and remote (mob feature) |
+| `mob/member_job` | Mob | `MobMemberJobParams` | `JobsGetResult` | Read one durable job of a mob member by member; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
 | `mob/hosts` | Mob | `MobIdParams` | `MobHostsResult` | List tracked member hosts with bind phase and declared capabilities (mob feature) |
 | `mob/route_installs` | Mob | `MobIdParams` | `MobRouteInstallsResult` | Outstanding cross-host route-install obligations (mob feature) |
 | `mob/bind_host` | Mob | `MobBindHostParams` | `MobBindHostResult` | Bind a member-host daemon to a mob from its binding descriptor (mob feature) |
@@ -2561,6 +2562,27 @@ terminal results, artifact references, and health. `jobs/cancel` commits a
 cancellation request, `jobs/retry` asks the generated job machine to schedule a
 retry at `retry_due_at_ms`, and subscribe/unsubscribe manage durable
 record/notification/event delivery.
+
+A mob member's background shell jobs are recorded under its mob's realm tag,
+which `jobs/get` does not read. `mob/member_job` reads one such job by member:
+it takes the member's `member_ref` and the `job_id`, returns the same
+`JobsGetResult` as `jobs/get`, and still answers after the member is retired.
+It answers only a job whose origin session the mob's own records hold for that
+member. Every other case (an unknown job, a job of another member or another
+mob, a member or a mob that does not exist, a caller the mob does not let read
+the member's history) is answered exactly as `jobs/get` answers an unknown job
+id. The caller must hold the mob's `ReadHistory` and `SubscribeEvents` scopes;
+both are asked before any store is read. Limits: the sessions of members
+before a mob reset are not answered; a member placed on another host (its
+jobs are in its member host's store) and a member carried over by a legacy
+reset (no journal row names its session after the reset) read as misses; on a
+host with no realm of its own, where `jobs/get` refuses every id, a miss here
+still answers the not-found text; the method judges the mob's scopes only, so
+a host that hides a member from some of its people owes that check at its own
+door before it offers this read.
+A member's detached callback jobs are recorded under the host's own realm tag
+and are read by `jobs/get` as before. A server of an earlier release answers
+`mob/member_job` as an unknown method.
 
 `monitors/start` is the host's script-monitor entry point. It
 requires `session_id`, a caller-stable `submission_key`, `command`, positive

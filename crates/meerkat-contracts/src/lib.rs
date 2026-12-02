@@ -301,6 +301,7 @@ pub use wire::{
     MobMemberFilterWire,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberListEntryWire,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,

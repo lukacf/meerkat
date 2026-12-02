@@ -81,6 +81,7 @@ impl PeerSendState {
 /// peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct ReceivedPeerInputStatus {
     /// The input's state at the time of the answer.
     pub state: PeerSendState,
@@ -90,6 +91,17 @@ pub struct ReceivedPeerInputStatus {
     /// enters it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_for_ms: Option<u64>,
+}
+
+impl ReceivedPeerInputStatus {
+    /// An answer for one admitted input: its state, and while it is queued
+    /// how long it has waited.
+    pub const fn new(state: PeerSendState, queued_for_ms: Option<u64>) -> Self {
+        Self {
+            state,
+            queued_for_ms,
+        }
+    }
 }
 
 /// The receiving side of the read: answers from the runtime's input rows.
@@ -112,6 +124,7 @@ pub trait ReceivedPeerInputStatusSource: Send + Sync {
 
 /// What a session's machine keeps for one of its own last sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerSendRecord {
     /// The peer the send was routed to.
     pub addressee: PeerId,
@@ -123,6 +136,22 @@ pub struct PeerSendRecord {
     /// one: in its answer to an earlier read, or in the one answer it gives
     /// when an input it accepted ended there before a run finished with it.
     pub last_state: Option<PeerSendState>,
+}
+
+impl PeerSendRecord {
+    /// The record of one send: who it was routed to, when it returned, and
+    /// the last state its addressee reported, if any.
+    pub const fn new(
+        addressee: PeerId,
+        sent_at_ms: u64,
+        last_state: Option<PeerSendState>,
+    ) -> Self {
+        Self {
+            addressee,
+            sent_at_ms,
+            last_state,
+        }
+    }
 }
 
 /// Why the addressee did not answer a read.
@@ -156,6 +185,7 @@ impl PeerSendUnanswered {
 
 /// Where the state of a read comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerSendAnswer {
     /// The addressee answered now. `None` state: it holds no input of this
     /// session under that id (it never received it, or keeps it no more).
@@ -170,6 +200,7 @@ pub enum PeerSendAnswer {
 
 /// One read of a send this session made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerSendReading {
     /// The id the send returned.
     pub envelope_id: Uuid,
@@ -187,6 +218,25 @@ pub struct PeerSendReading {
 }
 
 impl PeerSendReading {
+    /// One read of the send `envelope_id`: its record (`addressee`,
+    /// `sent_at_ms`, `last_recorded`) and where the state of this read comes
+    /// from.
+    pub const fn new(
+        envelope_id: Uuid,
+        addressee: PeerId,
+        sent_at_ms: u64,
+        last_recorded: Option<PeerSendState>,
+        answer: PeerSendAnswer,
+    ) -> Self {
+        Self {
+            envelope_id,
+            addressee,
+            sent_at_ms,
+            last_recorded,
+            answer,
+        }
+    }
+
     /// When the send returned, as an RFC 3339 timestamp in UTC with
     /// millisecond precision. `None` for a clock reading no calendar date
     /// expresses.
@@ -200,6 +250,7 @@ impl PeerSendReading {
 
 /// The result of asking for a send by its id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerSendRead {
     /// This session has no record of a send under that id: it made none, or
     /// the send is older than the record keeps, or it was made before the

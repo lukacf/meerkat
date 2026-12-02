@@ -3481,7 +3481,7 @@ pub trait PeerInteractionHandle: Send + Sync {
         None
     }
 
-    /// Fire `PeerSendStatusObserved { corr_id, responder, state }`: the peer
+    /// Fire `PeerSendStateObserved { corr_id, responder, state }`: the peer
     /// `responder` reported `state` for the input this session sent it as
     /// `corr_id`. `responder` is the verified signer of the report, never a
     /// field of it.

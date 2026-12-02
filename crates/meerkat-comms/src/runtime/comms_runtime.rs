@@ -3516,13 +3516,13 @@ impl CommsRuntime {
                 unanswered,
             },
         };
-        PeerSendRead::Recorded(PeerSendReading {
+        PeerSendRead::Recorded(PeerSendReading::new(
             envelope_id,
-            addressee: record.addressee,
-            sent_at_ms: record.sent_at_ms,
-            last_recorded: record.last_state,
+            record.addressee,
+            record.sent_at_ms,
+            record.last_state,
             answer,
-        })
+        ))
     }
 
     /// Canonical send path: destination is a typed [`PeerRoute`] whose

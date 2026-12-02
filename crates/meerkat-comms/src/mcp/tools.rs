@@ -941,6 +941,8 @@ fn send_status_json(read: &meerkat_core::PeerSendRead) -> Value {
     let reading = match read {
         PeerSendRead::NotRecorded => return json!({ "state": "not_recorded" }),
         PeerSendRead::Recorded(reading) => reading,
+        // A result this build has no words for says nothing about the send.
+        _ => return json!({ "state": "unknown" }),
     };
     let mut answer = serde_json::Map::new();
     answer.insert(
@@ -976,6 +978,11 @@ fn send_status_json(read: &meerkat_core::PeerSendRead) -> Value {
             );
             answer.insert("answered_by".to_string(), json!("last_recorded"));
             answer.insert("unanswered".to_string(), json!(unanswered.as_str()));
+        }
+        // A source of the state this build has no words for: the record is
+        // told, the state is not guessed.
+        _ => {
+            answer.insert("state".to_string(), json!("unknown"));
         }
     }
     Value::Object(answer)

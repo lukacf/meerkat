@@ -134,10 +134,7 @@ fn received_peer_input_status(
         )
         .unwrap_or(0)
     });
-    ReceivedPeerInputStatus {
-        state,
-        queued_for_ms,
-    }
+    ReceivedPeerInputStatus::new(state, queued_for_ms)
 }
 
 /// The sending session's own record of a send takes the end its addressee
@@ -424,10 +421,10 @@ mod tests {
         assert_eq!(report.inputs_abandoned, 1);
         assert_eq!(
             source.received_peer_input_status(sender, envelope_id).await,
-            Some(ReceivedPeerInputStatus {
-                state: PeerSendState::EndedWithoutRun,
-                queued_for_ms: None,
-            }),
+            Some(ReceivedPeerInputStatus::new(
+                PeerSendState::EndedWithoutRun,
+                None
+            )),
             "an input that ended before any run took it says so, and has no age"
         );
 
@@ -452,11 +449,7 @@ mod tests {
         handle
             .record_peer_send(send, addressee, 1_700_000_000_123)
             .expect("the send is recorded");
-        let recorded = PeerSendRecord {
-            addressee,
-            sent_at_ms: 1_700_000_000_123,
-            last_state: None,
-        };
+        let recorded = PeerSendRecord::new(addressee, 1_700_000_000_123, None);
         assert_eq!(handle.peer_send_record(send), Some(recorded));
 
         assert!(
@@ -485,10 +478,11 @@ mod tests {
             .expect("a later report replaces the earlier one");
         assert_eq!(
             handle.peer_send_record(send),
-            Some(PeerSendRecord {
-                last_state: Some(PeerSendState::RunFailed),
-                ..recorded
-            })
+            Some(PeerSendRecord::new(
+                recorded.addressee,
+                recorded.sent_at_ms,
+                Some(PeerSendState::RunFailed),
+            ))
         );
 
         let never_sent = PeerCorrelationId::from_uuid(uuid::Uuid::new_v4());

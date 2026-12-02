@@ -88,10 +88,7 @@ impl ReceivedPeerInputStatusSource for Rows {
 }
 
 fn queued(for_ms: u64) -> ReceivedPeerInputStatus {
-    ReceivedPeerInputStatus {
-        state: PeerSendState::Queued,
-        queued_for_ms: Some(for_ms),
-    }
+    ReceivedPeerInputStatus::new(PeerSendState::Queued, Some(for_ms))
 }
 
 fn trust_entry(name: &str, pubkey: PubKey, address: &str) -> TrustEntry {
@@ -335,10 +332,7 @@ async fn a_status_question_over_a_socket_is_answered_on_its_connection_and_queue
     );
 
     // A state that is not queued carries no age over the wire.
-    let finished = ReceivedPeerInputStatus {
-        state: PeerSendState::Finished,
-        queued_for_ms: None,
-    };
+    let finished = ReceivedPeerInputStatus::new(PeerSendState::Finished, None);
     receiver.rows.admit(asker_id, envelope_id, finished);
     let (served, answer) = tokio::join!(
         receiver.serve_one(),
@@ -786,6 +780,247 @@ async fn a_receiver_that_reads_only_envelopes_fails_the_question_and_the_asker_r
     assert_eq!(answer, Err(PeerSendUnanswered::PeerCannotAnswer));
 }
 
+/// What a peer that reads only envelopes did with one connection.
+#[cfg(feature = "workspace-tests")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvelopeOnlyPeerSaw {
+    /// It decoded an envelope and acknowledged it: the envelope's id.
+    Envelope(Uuid),
+    /// Its envelope codec did not decode the first frame: it closed the
+    /// connection without writing anything.
+    ClosedAtDecode,
+}
+
+/// One connection at a peer that reads only envelopes, as far as the wire
+/// shows such a peer: the first frame goes through the envelope codec; an
+/// envelope is acknowledged with the plain signed acknowledgement, and a
+/// frame that does not decode ends the connection.
+#[cfg(feature = "workspace-tests")]
+async fn envelope_only_peer_serves_one(
+    listener: &TcpListener,
+    peer: &Keypair,
+) -> EnvelopeOnlyPeerSaw {
+    let (stream, _) = tokio::time::timeout(STEP, listener.accept())
+        .await
+        .expect("a connection arrives")
+        .expect("accept");
+    let mut framed = Framed::new(stream, TransportCodec::new(MAX_FRAME));
+    match framed.next().await.expect("one frame") {
+        Ok(frame) => {
+            let envelope = frame.envelope;
+            framed
+                .send(EnvelopeFrame::from_envelope(signed(
+                    peer,
+                    envelope.from,
+                    MessageKind::Ack {
+                        in_reply_to: envelope.id,
+                    },
+                )))
+                .await
+                .expect("the acknowledgement is written");
+            EnvelopeOnlyPeerSaw::Envelope(envelope.id)
+        }
+        Err(_) => EnvelopeOnlyPeerSaw::ClosedAtDecode,
+    }
+}
+
+#[cfg(feature = "workspace-tests")]
+fn plain_message(body: &str) -> MessageKind {
+    MessageKind::Message {
+        body: body.to_string(),
+        blocks: None,
+        content_taint: None,
+        handling_mode: None,
+        objective_id: None,
+        in_reply_to: None,
+    }
+}
+
+/// MESSAGES BEFORE AND AFTER THE QUESTION, WITH A PEER THAT READS ONLY
+/// ENVELOPES. Hosts are upgraded one at a time, so a session of this build
+/// meets such a peer. The question travels on a connection of its own: the
+/// peer fails its frame and closes that connection, and the asker reads the
+/// typed "cannot answer". No message shares that connection. A message the
+/// asker sends before the question and one it sends after are each handed
+/// over once on a dial of their own and acknowledged; a message the peer
+/// sends before the question and one it sends after are each admitted once
+/// by the asker's own listener and acknowledged. The question is not sent
+/// again, and nothing reaches the peer a second time.
+#[cfg(feature = "workspace-tests")]
+#[tokio::test]
+async fn messages_to_and_from_a_peer_that_reads_only_envelopes_arrive_once_before_and_after_the_question()
+ {
+    // The peer: a key and a listener served one connection at a time.
+    let peer = Keypair::generate();
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let peer_address = format!("tcp://{}", peer_listener.local_addr().expect("address"));
+    let peer_id = peer.public_key().to_peer_id();
+
+    // The asker: one identity with a router for what it sends and asks, and
+    // a listener of this build, with a runtime behind its inbox, for what
+    // the peer sends it.
+    let asker_keypair = Keypair::generate();
+    let asker_pubkey = asker_keypair.public_key();
+    let (_router_inbox, router_inbox_sender) = Inbox::new_transport_only();
+    let asker = Router::new(
+        asker_keypair.clone(),
+        CommsConfig {
+            ack_timeout_secs: 5,
+            ..CommsConfig::default()
+        },
+        router_inbox_sender,
+        true,
+    );
+    asker
+        .add_trusted_peer_for_source(
+            trust_entry("peer", peer.public_key(), &peer_address),
+            GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+            false,
+        )
+        .expect("the asker trusts the peer");
+    let trusted = Arc::new(RwLock::new(TrustStore::new()));
+    trusted
+        .write()
+        .insert(trust_entry("peer", peer.public_key(), &peer_address))
+        .expect("the asker's listener trusts the peer");
+    let (peer_comms_handle, finalizer) =
+        meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer();
+    let (asker_inbox, asker_inbox_sender) =
+        Inbox::new_classified(Arc::new(IngressClassificationContext {
+            require_peer_auth: true,
+            trusted_peers: trusted,
+            peer_comms_handle: Arc::new(RwLock::new(Some(peer_comms_handle))),
+            inproc_namespace: None,
+            durable_runtime_consumer: true,
+        }));
+    let asker_inbox = Arc::new(asker_inbox);
+    let asker_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let asker_socket = asker_listener.local_addr().expect("address");
+
+    // The asker's runtime takes what its inbox admits: two messages.
+    let admitted = tokio::spawn({
+        let inbox = Arc::clone(&asker_inbox);
+        async move {
+            let mut admitted = 0usize;
+            while admitted < 2 {
+                if let Some(claimed) = inbox.try_claim_one_classified() {
+                    let claim =
+                        crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+                    finalizer
+                        .finalize(claim)
+                        .await
+                        .expect("the runtime admits the exact claim");
+                    admitted += 1;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+            admitted
+        }
+    });
+
+    // One message from the peer to the asker's listener: the frame a writer
+    // that knows only envelopes sends, and the acknowledgement it reads.
+    let peer_sends = |body: &'static str| {
+        let peer = peer.clone();
+        let asker_keypair = asker_keypair.clone();
+        let asker_inbox_sender = asker_inbox_sender.clone();
+        let asker_listener = &asker_listener;
+        async move {
+            let envelope = signed(&peer, asker_pubkey, plain_message(body));
+            let sent = envelope.id;
+            let writes = async {
+                let stream = TcpStream::connect(asker_socket)
+                    .await
+                    .expect("the asker's listener is reachable");
+                let mut framed = Framed::new(stream, TransportCodec::new(MAX_FRAME));
+                framed
+                    .send(EnvelopeFrame::from_envelope(envelope))
+                    .await
+                    .expect("the message is written");
+                tokio::time::timeout(STEP, framed.next())
+                    .await
+                    .expect("an acknowledgement arrives in time")
+                    .expect("one frame")
+                    .expect("the acknowledgement decodes")
+            };
+            let serves = async {
+                let (stream, source) = tokio::time::timeout(STEP, asker_listener.accept())
+                    .await
+                    .expect("the peer's connection arrives")
+                    .expect("accept");
+                handle_tcp_connection(stream, source, true, &asker_keypair, &asker_inbox_sender)
+                    .await
+            };
+            let (ack, served) = tokio::join!(writes, serves);
+            served.expect("the asker's listener handles the peer's message");
+            assert!(
+                ack.verify_signature(),
+                "{body}: the acknowledgement is signed"
+            );
+            assert_eq!(ack.envelope.from, asker_pubkey, "{body}");
+            assert!(
+                matches!(ack.envelope.kind, MessageKind::Ack { in_reply_to } if in_reply_to == sent),
+                "{body}: the asker acknowledges this message"
+            );
+        }
+    };
+
+    // Before the question, both ways.
+    let (saw_before, sent_before) = tokio::join!(
+        envelope_only_peer_serves_one(&peer_listener, &peer),
+        asker.send(peer_id, plain_message("before the question"))
+    );
+    let sent_before = sent_before.expect("the message before the question is handed over");
+    assert_eq!(
+        sent_before.delivery,
+        meerkat_core::comms::PeerDeliveryOutcome::Acked
+    );
+    assert_eq!(
+        saw_before,
+        EnvelopeOnlyPeerSaw::Envelope(sent_before.envelope_id)
+    );
+    peer_sends("from the peer, before the question").await;
+
+    // The question about the message just sent.
+    let (saw_question, answer) = tokio::join!(
+        envelope_only_peer_serves_one(&peer_listener, &peer),
+        asker.ask_send_status(peer_id, sent_before.envelope_id)
+    );
+    assert_eq!(saw_question, EnvelopeOnlyPeerSaw::ClosedAtDecode);
+    assert_eq!(answer, Err(PeerSendUnanswered::PeerCannotAnswer));
+
+    // After the question, both ways: each on a new connection.
+    let (saw_after, sent_after) = tokio::join!(
+        envelope_only_peer_serves_one(&peer_listener, &peer),
+        asker.send(peer_id, plain_message("after the question"))
+    );
+    let sent_after = sent_after.expect("the message after the question is handed over");
+    assert_eq!(
+        sent_after.delivery,
+        meerkat_core::comms::PeerDeliveryOutcome::Acked
+    );
+    assert_eq!(
+        saw_after,
+        EnvelopeOnlyPeerSaw::Envelope(sent_after.envelope_id)
+    );
+    assert_ne!(sent_before.envelope_id, sent_after.envelope_id);
+    peer_sends("from the peer, after the question").await;
+
+    // Nothing more reaches the peer: the question is not asked again and no
+    // message is handed over twice. The asker's runtime took exactly the two
+    // messages the peer sent, and its inbox holds nothing else.
+    assert!(nobody_connects(&peer_listener).await);
+    assert_eq!(
+        tokio::time::timeout(STEP, admitted)
+            .await
+            .expect("both messages of the peer are admitted")
+            .expect("the admitting task ends"),
+        2
+    );
+    assert!(asker_inbox.try_claim_one_classified().is_none());
+}
+
 /// NOT REACHABLE. A peer the session does not trust now is not asked at all,
 /// and a trusted peer with no live route or no listener is not reachable:
 /// one typed reason, and no state guessed.
@@ -1042,6 +1277,7 @@ async fn a_session_reads_an_ambiguous_send_and_an_id_it_did_not_send_contacts_no
     let reading = match read.expect("the read answers") {
         PeerSendRead::Recorded(reading) => Some(reading),
         PeerSendRead::NotRecorded => None,
+        _ => None,
     }
     .expect("a send with an ambiguous delivery is on record");
     assert_eq!(reading.envelope_id, envelope_id);
@@ -1065,6 +1301,7 @@ async fn a_session_reads_an_ambiguous_send_and_an_id_it_did_not_send_contacts_no
     let reading = match read.expect("the read answers") {
         PeerSendRead::Recorded(reading) => Some(reading),
         PeerSendRead::NotRecorded => None,
+        _ => None,
     }
     .expect("the send stays on record");
     assert_eq!(reading.answer, PeerSendAnswer::Peer(None));
@@ -1135,6 +1372,7 @@ async fn a_session_reads_an_ambiguous_send_and_an_id_it_did_not_send_contacts_no
     let reading = match read.expect("the read answers") {
         PeerSendRead::Recorded(reading) => Some(reading),
         PeerSendRead::NotRecorded => None,
+        _ => None,
     }
     .expect("a request with an ambiguous delivery is on record");
     assert_eq!(reading.addressee, receiver.peer_id());
@@ -1235,6 +1473,7 @@ async fn the_read_asks_the_receiver_and_answers_from_its_row(
     let reading = match read.expect("the read answers") {
         PeerSendRead::Recorded(reading) => Some(reading),
         PeerSendRead::NotRecorded => None,
+        _ => None,
     }
     .expect("the send is on record");
     assert_eq!(reading.envelope_id, envelope_id);

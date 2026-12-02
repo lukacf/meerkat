@@ -1004,6 +1004,9 @@ whether it saw a message.
 | `not_known_at_peer` | The peer answered and holds no input of this session under that id: it never received it, or keeps no record of it any more. `last_recorded_state` is added when an earlier answer of that peer is on record |
 | `unknown` | The peer did not answer and no earlier state is on record for the send |
 
+A state word a later release adds is none of these to this release: an asker
+cannot decode an answer that carries it and reads `peer_cannot_answer`.
+
 When the peer does not answer, nothing is guessed: `state` is the last state
 this session recorded for the send, `answered_by` is `last_recorded` and
 `unanswered` says why. A state is recorded from the peer's answer to an

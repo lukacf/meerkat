@@ -250,10 +250,10 @@ mod tests {
 
         for answer in [
             SendStatusAnswer::Known {
-                status: meerkat_core::ReceivedPeerInputStatus {
-                    state: meerkat_core::PeerSendState::Queued,
-                    queued_for_ms: Some(1_500),
-                },
+                status: meerkat_core::ReceivedPeerInputStatus::new(
+                    meerkat_core::PeerSendState::Queued,
+                    Some(1_500),
+                ),
             },
             SendStatusAnswer::NotKnown,
             SendStatusAnswer::CannotAnswer,
@@ -533,10 +533,10 @@ mod tests {
         };
         assert_eq!(
             answer(SendStatusAnswer::Known {
-                status: meerkat_core::ReceivedPeerInputStatus {
-                    state: meerkat_core::PeerSendState::Queued,
-                    queued_for_ms: Some(1_500),
-                },
+                status: meerkat_core::ReceivedPeerInputStatus::new(
+                    meerkat_core::PeerSendState::Queued,
+                    Some(1_500),
+                ),
             }),
             serde_json::json!({
                 "type": "answer",
@@ -549,10 +549,10 @@ mod tests {
         );
         assert_eq!(
             answer(SendStatusAnswer::Known {
-                status: meerkat_core::ReceivedPeerInputStatus {
-                    state: meerkat_core::PeerSendState::RunFailed,
-                    queued_for_ms: None,
-                },
+                status: meerkat_core::ReceivedPeerInputStatus::new(
+                    meerkat_core::PeerSendState::RunFailed,
+                    None,
+                ),
             })["answer"],
             serde_json::json!({ "kind": "known", "status": { "state": "run_failed" } })
         );

@@ -621,11 +621,11 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         // (`dsl_peer_id`). One that does not parse back is a broken
         // invariant: nobody is asked about a send whose peer cannot be named.
         match meerkat_core::comms::PeerId::parse(&addressee.0) {
-            Ok(addressee) => Some(meerkat_core::PeerSendRecord {
+            Ok(addressee) => Some(meerkat_core::PeerSendRecord::new(
                 addressee,
                 sent_at_ms,
-                last_state: last_state.map(Into::into),
-            }),
+                last_state.map(Into::into),
+            )),
             Err(error) => {
                 tracing::error!(
                     corr_id = %corr_id,

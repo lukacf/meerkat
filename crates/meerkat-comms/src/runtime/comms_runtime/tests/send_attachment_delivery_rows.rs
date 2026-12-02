@@ -204,3 +204,34 @@ async fn the_sender_is_told_what_the_acknowledgement_says_of_its_attachments() {
         "the result names no blob: {sent}"
     );
 }
+
+/// A reply is a marked message too: its result says what the receiver took
+/// of its attachments, as a send's does.
+#[tokio::test]
+async fn a_reply_that_carries_attachments_is_told_what_its_receiver_took() {
+    let pair = sender_and_listening_receiver(Some(senders_store())).await;
+
+    let received = receive(&pair);
+    let sent = reply(
+        &pair,
+        json!({
+            "body": "the report you asked for",
+            "handling_mode": "queue",
+            "attachments": [{ "blob_id": DOCUMENT, "name": "report.pdf" }],
+        }),
+    )
+    .await
+    .expect("the reply is sent");
+    let (marks, ..) = taken(received).await;
+
+    assert!(
+        marks.attachments.is_some(),
+        "the receiver took the reference"
+    );
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(
+        sent["marks_delivery"],
+        json!({ "taken": ["attachments"] }),
+        "{sent}"
+    );
+}

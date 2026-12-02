@@ -6718,10 +6718,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::WorkGoalView>, ApiError> {
+) -> Result<Json<meerkat::GoalAttentionStatus>, ApiError> {
     state
         .workgraph_service
-        .goal_status_view(request)
+        .goal_attention_status(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)

@@ -193,7 +193,8 @@ impl MobCommand {
             | Self::WireMembersBatch { .. }
             | Self::Unwire { .. }
             | Self::DriveRouteInstalls { .. }
-            | Self::DeclareMemberOutboundTaint { .. } => Some(ControlScope::WireTopology),
+            | Self::DeclareMemberOutboundTaint { .. }
+            | Self::RecordExternalPeerWakeContact { .. } => Some(ControlScope::WireTopology),
 
             // ── AdminHost: host-plane administration (A9: bind/revoke
             //    hosts; supervisor authority is host-plane) and the host's
@@ -656,6 +657,7 @@ impl MobCommand {
             | Self::PreviewMachineInput { .. }
             | Self::QueryMachineState { .. }
             | Self::ApplyExternalPeerReciprocalTrust { .. }
+            | Self::RecordExternalPeerWakeContact { .. }
             | Self::ProjectMachineSignal { .. }
             | Self::RecordMissingMemberBridgeSession { .. }
             | Self::FlowFinished { .. }
@@ -1051,6 +1053,7 @@ impl MobCommand {
             | Self::AcknowledgePlacedKickoffOutcome { reply_tx, .. }
             | Self::RejectPlacedKickoffBeforeAdmission { reply_tx, .. }
             | Self::ApplyExternalPeerReciprocalTrust { reply_tx, .. }
+            | Self::RecordExternalPeerWakeContact { reply_tx, .. }
             | Self::EnsureMemberEventPump { reply_tx, .. }
             | Self::HostRuntimeIncarnationObserved { reply_tx, .. }
             | Self::RecordOperatorActionProvenance { reply_tx, .. }

@@ -12,6 +12,7 @@ use rusqlite::{
 };
 
 use crate::WorkGraphError;
+use crate::attention_weighing_view::{AttentionIncompleteEndsView, AttentionWeighingReading};
 use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
@@ -107,6 +108,7 @@ pub struct WorkGraphNamespaceRead {
 /// configured one. The default is a host that stated nothing: opted out, no
 /// place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionLedgerHostStart {
     /// `true` when the host opted in to starting attention turns. The store
     /// hands the fact on; whether anything starts is the machine's to say.
@@ -119,10 +121,28 @@ pub struct AttentionLedgerHostStart {
 /// witness's own directory (outside the data a restore puts back) and the
 /// label the host gives this store there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionWitnessPlace {
     pub state_root: std::path::PathBuf,
     pub directory: std::path::PathBuf,
     pub store_label: String,
+}
+
+impl AttentionWitnessPlace {
+    /// The place, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        state_root: std::path::PathBuf,
+        directory: std::path::PathBuf,
+        store_label: String,
+    ) -> Self {
+        Self {
+            state_root,
+            directory,
+            store_label,
+        }
+    }
 }
 
 /// Who made a new attention binding, as the authenticated operation that
@@ -133,6 +153,7 @@ pub struct AttentionWitnessPlace {
 /// that pursues its item and was made by another than its target owes its
 /// first turn at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionBindingCreator {
     /// The creating act did not say. Nothing is owed by the creation. A
     /// replacement made so, in place of a binding that was owed a turn
@@ -150,6 +171,7 @@ pub enum AttentionBindingCreator {
 /// its ledger, not a failure of its start. Nothing starts until a declared
 /// restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionTurnsClosed {
     /// The ledger exists and no continuity witness is enrolled for it.
     LedgerExistsClosed,
@@ -165,6 +187,7 @@ pub enum AttentionTurnsClosed {
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionLedgerHostStartOutcome {
     /// The store keeps no attention weighing ledger of its own and took
     /// nothing: the host's opt-in was not read and no witness is held. A
@@ -801,6 +824,40 @@ pub trait WorkGraphStore: Send + Sync {
         _filter: AttentionPruneRequest,
     ) -> Result<u64, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// One reading of a binding's attention weighing, for a reader: the
+    /// machine's answer to the host's switch (`turn_starts_enabled`, the
+    /// host's statement as the raw value the machine takes), and what the
+    /// ledger holds for the binding: its record, its counts, and whether
+    /// the ledger's evidence carries it. It writes nothing and creates no
+    /// ledger. A store without a ledger, a ledger this binary cannot read,
+    /// a binding without a row and a row that cannot be read are answers,
+    /// not errors. A store that does not offer the read answers
+    /// `unanswered`, which says nothing about a ledger or the switch.
+    async fn read_attention_weighing(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _binding_id: &WorkAttentionBindingId,
+        _turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        Ok(AttentionWeighingReading::unanswered())
+    }
+
+    /// The records of one realm and namespace whose weighing record still
+    /// carries the marker of an incomplete end nobody acknowledged, read
+    /// in one snapshot. It writes nothing and creates no ledger. A store
+    /// without a ledger and a ledger this binary cannot read are answers,
+    /// not errors, and a row that cannot be read is named. A store that
+    /// does not offer the read answers `unanswered`, which says nothing
+    /// about any record.
+    async fn read_attention_incomplete_ends(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        Ok(AttentionIncompleteEndsView::Unanswered)
     }
 
     async fn insert_edge(
@@ -3152,6 +3209,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             !(in_scope && binding.status.is_terminal() && !kept_for_its_record)
         });
         Ok((before - guard.attention.len()) as u64)
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading(realm_id, namespace, binding_id, turn_starts_enabled)
+            .await
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace).await
     }
 
     async fn insert_edge(
@@ -6027,6 +6103,30 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(pruned)
         })
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading_at(
+            realm_id,
+            namespace,
+            binding_id,
+            turn_starts_enabled,
+            Utc::now(),
+        )
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace)
     }
 
     async fn insert_edge(

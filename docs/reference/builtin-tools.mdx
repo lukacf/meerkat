@@ -2562,12 +2562,27 @@ Send a fire-and-forget collaboration message to a trusted peer.
   Optional files of the sender's own blob store, at most 16, with a queued message only. Each entry has `blob_id`, an optional `name` and an optional `inline` (an image only). The media type and the size are read from the store. See [Attachments](/guides/comms#attachments).
 </ParamField>
 
+<ParamField body="brief" type="Object">
+  Optional: `{"topic": "<text>"}`. Marks the message as your latest word on that topic for this peer; while the peer has not read your earlier brief on the same topic, this one takes its place. The topic is at most 128 bytes, with no control character and no white space at either end. See [Briefs](/reference/comms-reference#briefs-the-latest-word-on-a-topic).
+</ParamField>
+
 ```json
 { "status": "sent", "kind": "peer_message", "receipt": { ... } }
 ```
 
 When an inline image was left out as too large, the result also lists it under
 `attachments_left_out`.
+
+A send that carries a delivery mark answers one more key, `marks_delivery`: what the receiver said it took. The marks are `brief` and `attachments` (an attachment that travels as a reference or as the too-large fact; an inline image that fits is part of the message and no mark). Under `taken` it names the marks the receiver said it took, in the fixed order `brief`, `attachments`; a mark that was sent and is not listed was not taken. Taken attachments are attachment facts the receiver read (name, media type, size); whether the file is readable at the receiver is a separate matter. A message without a mark answers no such key, so a message without a brief whose only attachment is an inline image carried in the message itself answers none, and `reply_to_peer` answers the same key for a reply that carries a mark.
+
+| `marks_delivery` | What the sender knows |
+| --- | --- |
+| `{"taken": ["brief"]}` | The receiver took the brief |
+| `{"taken": ["attachments"]}` | The receiver took the attachments |
+| `{"taken": ["brief", "attachments"]}` | A message with both marks: the receiver took both |
+| `{"taken": []}` | The receiver named marks, and none that this message carried: the brief or the attachments it carried were not taken |
+| `{"taken": ["brief"]}` for a message with both marks | The receiver took the brief and not the attachments |
+| `{}` | The receiver named nothing and the sender cannot tell. A receiver that reads no delivery marks answers so, and so does one that does not authenticate its peers |
 
 **Source:** `crates/meerkat-comms/src/mcp/tools.rs`
 </Accordion>

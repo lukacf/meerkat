@@ -12364,6 +12364,11 @@ struct MobRuntimeProcessPart {
     member_model_config: Option<Arc<meerkat::Config>>,
     agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
+    /// The gateway's record of its members' links to members of other
+    /// gateways: one slot for every mob of the process, filled once where
+    /// the runtime is composed (see
+    /// [`crate::unified_runtime::cross_mob::CrossGatewayLinkRecords`]).
+    cross_gateway_links: crate::unified_runtime::cross_mob::CrossGatewayLinkRecords,
     binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
     /// The host's blob stores by mob (see [`MobBootstrapSpec`]'s field of
     /// the same name): what the wrapper of a mob the host created takes its
@@ -14006,6 +14011,7 @@ impl MobRuntime {
                 member_model_config,
                 agent_mob_mcp_state,
                 implicit_delegate_retirement_overrides,
+                cross_gateway_links: Default::default(),
                 binary_blob_store,
                 host_blob_stores,
                 console_spawn_sink_slot,
@@ -14105,6 +14111,7 @@ impl MobRuntime {
                 member_model_config: None,
                 agent_mob_mcp_state: None,
                 implicit_delegate_retirement_overrides: None,
+                cross_gateway_links: Default::default(),
                 binary_blob_store: None,
                 host_blob_stores: None,
                 console_spawn_sink_slot: None,
@@ -14378,9 +14385,15 @@ impl MobRuntime {
         deadline: std::time::Instant,
     ) -> crate::child_mob_storage::ChildMobStandDownOutcome {
         let outcome = self.stand_down_child_mob_root(deadline).await;
-        // A clean stand-down with its delivery owner retired leaves nothing of
-        // this runtime using the state directory. Retiring again only reads
-        // the owner the stand-down already stopped.
+        // A clean stand-down with its delivery owner retired has ended this
+        // runtime's own use of the state directory. The mob-tool state's
+        // stand-down waits, inside the deadline, for the blocking work of
+        // the mob crate's stores that a task it aborted was awaiting, and
+        // for the file work it runs under its persistent root. Not counted
+        // there: blocking work behind the session service, the runtime
+        // machine and the continuation owner that such a task had called
+        // into. Retiring again only reads the owner the stand-down already
+        // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();
         }
@@ -15003,6 +15016,15 @@ impl MobRuntime {
         &self,
     ) -> Option<ImplicitDelegateRetirementOverrides> {
         self.process.implicit_delegate_retirement_overrides.clone()
+    }
+
+    /// The gateway's record of cross-gateway links: the process's one slot,
+    /// shared by every clone of this runtime and by the runtime of every
+    /// mob the process hosts.
+    pub(crate) fn cross_gateway_links(
+        &self,
+    ) -> &crate::unified_runtime::cross_mob::CrossGatewayLinkRecords {
+        &self.process.cross_gateway_links
     }
 
     pub async fn set_baseline_member_specs(&self, specs: Vec<SpawnMemberSpec>) {

@@ -100,7 +100,7 @@ pub async fn handle_goal_status(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.goal_status_view(request).await {
+    match service.goal_attention_status(request).await {
         Ok(result) => RpcResponse::success(id, result),
         Err(error) => map_workgraph_error(id, error),
     }
@@ -310,7 +310,10 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{handle_events, handle_get, handle_list, handle_snapshot, work_items_response};
+    use super::{
+        handle_events, handle_get, handle_goal_status, handle_list, handle_snapshot,
+        work_items_response,
+    };
     use crate::protocol::{RpcId, RpcResponse};
     use crate::session_runtime::SessionRuntime;
 
@@ -412,6 +415,93 @@ mod tests {
         ] {
             assert!(!keys.contains_key(absent), "{absent}: {result}");
         }
+    }
+
+    /// `workgraph/goal/status` answers the service's goal status whole: the
+    /// item, the binding, what the attention weighing ledger holds for the
+    /// binding and the machine's answer to the host's switch, each a typed
+    /// member of the answer. This runtime's store has no weighing ledger
+    /// and its host has not opted in, and the answer says both; neither
+    /// member is left out. A binding the caller cannot read is refused as
+    /// before and carries nothing of the ledger.
+    #[tokio::test]
+    async fn goal_status_answers_the_attention_weighing_ledger_read() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("realm-scoped WorkGraph");
+        let request: meerkat::GoalCreateRequest = serde_json::from_value(json!({
+            "title": "keep the release notes current",
+            "target": { "kind": "session", "session_id": meerkat_core::SessionId::new() },
+        }))
+        .expect("goal request");
+        let goal = service.create_goal(request).await.expect("create goal");
+        let binding_id = goal.attention.binding_id.to_string();
+
+        let params = raw_params(json!({ "binding_id": binding_id }));
+        let response = handle_goal_status(
+            Some(RpcId::Num(1)),
+            Some(params.as_ref()),
+            Arc::clone(&runtime),
+        )
+        .await;
+        let result = result_json(&response);
+        assert_eq!(result["item"]["id"], json!(goal.item.id), "{result}");
+        assert_eq!(
+            result["attention"]["binding_id"],
+            json!(binding_id),
+            "{result}"
+        );
+        assert_eq!(
+            result["attention_weighing"],
+            json!({ "ledger": "no_ledger" }),
+            "{result}"
+        );
+        // This host has not opted in to starting attention turns, and the
+        // answer says so as a member of its own.
+        assert_eq!(
+            result["attention_turn_starts"],
+            json!("opted_out"),
+            "{result}"
+        );
+        // With no ledger there is no head whose continuity could be read.
+        assert_eq!(
+            result["attention_continuity"],
+            json!({ "continuity": "no_head" }),
+            "{result}"
+        );
+        // And this host reports no start-time pass: that is said too, not
+        // left out and not called a pass that did not run.
+        assert_eq!(
+            result["attention_start_pass"],
+            json!({ "pass": "unanswered" }),
+            "{result}"
+        );
+
+        // The surface adds nothing and drops nothing: its answer is the
+        // service's.
+        let status = service
+            .goal_attention_status(meerkat::GoalStatusRequest {
+                binding_id: goal.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("goal status");
+        assert_eq!(
+            status.attention_weighing,
+            Some(meerkat::AttentionWeighingView::NoLedger)
+        );
+        assert_eq!(
+            result,
+            serde_json::to_value(&status).expect("the service's answer")
+        );
+
+        // An unknown binding: the read's own refusal, with no result.
+        let params = raw_params(json!({ "binding_id": "attn_unknown" }));
+        let refused = handle_goal_status(Some(RpcId::Num(2)), Some(params.as_ref()), runtime).await;
+        assert!(refused.result.is_none(), "an unknown binding has no answer");
+        let error = refused.error.as_ref().expect("the refusal");
+        assert_eq!(error.code, crate::error::INVALID_PARAMS);
     }
 
     /// `workgraph/events` answers each event with what its store recorded

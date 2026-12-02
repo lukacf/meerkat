@@ -55,6 +55,7 @@ fn known_words() -> String {
 
 /// Ends the agent's turn with a typed declaration that it takes no action.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct NoActionTool;
 
 impl NoActionTool {

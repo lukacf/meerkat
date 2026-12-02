@@ -1903,6 +1903,7 @@ const METHODS_OF_ONE_MEMBER: &[(&str, Takes)] = &[
     ("meta/get_member", Takes::TheOwnMobAlone),
     ("meta/member_status", Takes::TheOwnMobAlone),
     ("meta/member_health", Takes::Nothing),
+    ("meta/member_inbox", Takes::TheTwoValues),
     ("meta/status_identity", Takes::TheTwoValues),
     ("meta/inspect_identity", Takes::TheTwoValues),
     ("meta/console/inspect_identity", Takes::TheTwoValues),
@@ -4344,4 +4345,1687 @@ fn the_listing_decides_a_record_in_a_nested_mobs_view_only_without_a_namespace()
         "the nested mob in whose view the listing decides a record:\n{}",
         wrong.join("\n")
     );
+}
+
+/// Rows for `meta/member_inbox`, a method of one member that takes the two
+/// values. The module has a fixture of its own and uses none of this
+/// file's.
+mod member_inbox_rows {
+    //! Rows for `meta/member_inbox` on the console's request door.
+    //!
+    //! The method reads what one member of the door's own mob was sent and has
+    //! not finished: what its queue holds, what waits for a run and what a run
+    //! has taken, by sender. It answers a person as that person is entitled to
+    //! see the mob's members, stated from the caller the door bound to the
+    //! request and from nothing the request carries.
+    //!
+    //! The fixture is a launch mob with the member `alpha` on a console with
+    //! sign-in. A row can let the first signed-in person fork the side chat
+    //! `alpha-side`: a member of the launch mob that is that person's own, which
+    //! another signed-in person is not answered for. A row can give the console
+    //! access records of its own: rules, or a named administrator.
+    #![allow(clippy::expect_used, clippy::panic)]
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use meerkat_mob::{AgentIdentity, MemberInboxSight};
+    use serde_json::{Value, json};
+
+    use super::super::console_private_side_chat_tests::{
+        alice_claims, bearer, bob_claims, enforced_console, fork_on_console, send_on_console,
+    };
+    use super::super::console_side_chat_tests::{persistent_gateway_runtime_in, seeded_member};
+    use super::super::member_inbox::ViewerSight;
+    use super::super::*;
+    use crate::access::{AccessControlConfig, AccessEffect, AccessRule, AgentResourceAttributes};
+    use crate::console_aggregator::HideImplicitDelegateMembersConsoleVisibilityPolicy;
+    use crate::mob_handle_runtime::MobRuntime;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// The member of the launch mob, and the side chat its first person forks.
+    const MEMBER: &str = "alpha";
+    const SIDE_CHAT: &str = "alpha-side";
+    /// A name no member holds.
+    const NOBODY: &str = "nobody";
+
+    /// The two signed-in people of the fixture, as the console names them to
+    /// its access records: read from the console itself, never assumed.
+    struct People {
+        owner: String,
+        other: String,
+    }
+
+    const INBOX: &str = "meta/member_inbox";
+    const STATUS: &str = "meta/member_status";
+
+    /// The five parts of an inbox answer.
+    const PARTS: [&str; 5] = ["queued", "waiting", "running", "delivered", "ended"];
+
+    /// A console over the fixture's launch mob.
+    struct Door {
+        app: Router,
+        /// The bearer of the person who owns the side chat.
+        owner: String,
+        /// The bearer of another signed-in person.
+        other: String,
+        launch_mob: String,
+        runtime: MobRuntime,
+        _state: tempfile::TempDir,
+    }
+
+    impl Door {
+        /// The fixture over a launch mob named `tag`, with its one member, on a
+        /// console with sign-in and no access records of its own.
+        async fn start(tag: &str) -> TestResult<Self> {
+            Self::start_with(tag, None).await
+        }
+
+        /// [`Self::start`] on a console that holds the access records `records`
+        /// makes for the fixture's two people.
+        async fn start_with(
+            tag: &str,
+            records: Option<fn(&People) -> AccessControlConfig>,
+        ) -> TestResult<Self> {
+            let state = tempfile::tempdir()?;
+            let runtime = persistent_gateway_runtime_in(state.path(), tag, "", "").await?;
+            seeded_member(&runtime, "worker", MEMBER, &[]).await?;
+            // The console holds the records before its door is built; the row's
+            // own records replace them once the door has said who its two
+            // people are.
+            let access = match records {
+                Some(_) => Some(
+                    AccessController::new(AccessControlConfig::default())
+                        .map_err(|error| format!("the first records: {error:?}"))?,
+                ),
+                None => None,
+            };
+            let door = Self::over(runtime, access.clone(), state);
+            if let (Some(access), Some(records)) = (access, records) {
+                let people = People {
+                    owner: door.principal_of(&door.owner).await?,
+                    other: door.principal_of(&door.other).await?,
+                };
+                if people.owner == people.other {
+                    return Err("the fixture's two people are one to the console".into());
+                }
+                access
+                    .replace_config(records(&people))
+                    .map_err(|error| format!("the row's records: {error:?}"))?;
+            }
+            Ok(door)
+        }
+
+        /// The door of a console with sign-in over `runtime`, a gateway's
+        /// runtime whose state `state` keeps, with the access records `access`
+        /// where the console holds records of its own.
+        fn over(
+            runtime: MobRuntime,
+            access: Option<AccessController>,
+            state: tempfile::TempDir,
+        ) -> Self {
+            let mut console = enforced_console(&runtime, None);
+            if let Some(access) = access {
+                console.access = Some(access);
+            }
+            console.visibility_policy =
+                Arc::new(HideImplicitDelegateMembersConsoleVisibilityPolicy);
+            let aggregator = crate::console_aggregator::MetaConsoleAggregator::in_memory();
+            aggregator
+                .tell_default_mob(crate::member_key::DefaultMob::new(runtime.mob_id().clone()));
+            aggregator.register_runtime_handles_with_policy(
+                "default",
+                "",
+                runtime.clone(),
+                None,
+                ConsoleEventStore::new(),
+                Arc::new(HideImplicitDelegateMembersConsoleVisibilityPolicy),
+            );
+            console.console_aggregator = Some(aggregator);
+            Self {
+                app: console_json_router_with_state(console),
+                owner: bearer(alice_claims()),
+                other: bearer(bob_claims()),
+                launch_mob: runtime.mob_id().to_string(),
+                runtime,
+                _state: state,
+            }
+        }
+
+        /// The name the console gives the holder of `bearer` to its access
+        /// records.
+        async fn principal_of(&self, bearer: &str) -> TestResult<String> {
+            let whoami = self.whoami(bearer).await;
+            whoami["result"]["actor"]["principal"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("the console names no principal: {whoami}").into())
+        }
+
+        /// Who the console says the holder of `bearer` is.
+        async fn whoami(&self, bearer: &str) -> Value {
+            self.ask_with(bearer, "meta/console/whoami", json!({}))
+                .await
+        }
+
+        /// A row's premise: the console's records name the owner their
+        /// administrator, and not the other person.
+        async fn the_owner_is_the_administrator(&self) -> TestResult {
+            let owner = self.whoami(&self.owner).await;
+            let other = self.whoami(&self.other).await;
+            if owner["result"]["can_administer"] != json!(true)
+                || other["result"]["can_administer"] != json!(false)
+            {
+                return Err(format!(
+                    "the row's premise: the owner alone administers the records: {owner} {other}"
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        /// The owner forks the side chat: a member of the launch mob that is
+        /// the owner's own.
+        async fn fork_the_side_chat(&self) -> TestResult {
+            let forked = fork_on_console(&self.app, Some(&self.owner), MEMBER, SIDE_CHAT).await;
+            if !forked["error"].is_null() {
+                return Err(format!("the side chat is not forked: {forked}").into());
+            }
+            Ok(())
+        }
+
+        /// The owner sends the launch mob's member one message from the
+        /// console: an input no peer sent.
+        async fn owner_sends_the_member_a_message(&self) -> TestResult {
+            let (status, sent) = send_on_console(&self.app, &self.owner, MEMBER).await;
+            if !status.is_success() {
+                return Err(format!("the owner's send to the member: {status} {sent}").into());
+            }
+            Ok(())
+        }
+
+        /// The side chat makes the mob `mob_id`, as a member makes one with the
+        /// agent mob tools: a mob nested under the launch mob, which is the side
+        /// chat owner's own as the side chat is. Each of `members` is seated in
+        /// it for the side chat's session, turn-driven, so no model runs.
+        async fn the_side_chat_makes_a_mob(
+            &self,
+            mob_id: &str,
+            members: &[&str],
+        ) -> TestResult<meerkat_mob::MobHandle> {
+            let side_chat = AgentIdentity::from(SIDE_CHAT);
+            let launch = self.runtime.handle();
+            launch.ensure_member_live(&side_chat).await?;
+            let session = launch
+                .get_member(&side_chat)
+                .await?
+                .and_then(|entry| entry.bridge_session_id().cloned())
+                .ok_or("the side chat has a session")?;
+            let mobs = self
+                .runtime
+                .agent_mob_mcp_state()
+                .ok_or("the runtime carries agent mob tools")?;
+            let definition: meerkat_mob::MobDefinition = serde_json::from_value(json!({
+                "id": mob_id,
+                "profiles": {
+                    "worker": {
+                        "model": "gpt-5.5",
+                        "runtime_mode": "turn_driven",
+                        "tools": { "comms": true }
+                    }
+                }
+            }))?;
+            let created = Box::pin(mobs.mob_create_definition_with_owner_bridge_session(
+                definition,
+                session.clone(),
+                true,
+                false,
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+            let mob = Box::pin(mobs.handle_for(&created))
+                .await
+                .map_err(|error| error.to_string())?;
+            for member in members {
+                Box::pin(
+                    mob.spawn_spec_with_generated_owner_context(
+                        meerkat_mob::SpawnMemberSpec::new("worker", AgentIdentity::from(*member))
+                            .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven),
+                        session.clone(),
+                    ),
+                )
+                .await?;
+            }
+            Ok(mob)
+        }
+
+        /// The answer of the console RPC `method` with `params` for the holder
+        /// of `bearer`.
+        async fn ask_with(&self, bearer: &str, method: &str, params: Value) -> Value {
+            use tower::ServiceExt;
+            let response = self
+            .app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/console/rpc")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(axum::body::Body::from(
+                        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+                            .to_string(),
+                    ))
+                    .expect("rpc request"),
+            )
+            .await
+            .expect("rpc response");
+            let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+                .await
+                .expect("rpc body");
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        }
+
+        /// The answer of `method` about the member `name` for the holder of
+        /// `bearer`. The inbox names its member by `identity`, the status by
+        /// `member_id`.
+        async fn ask_as(&self, bearer: &str, method: &str, name: &str) -> Value {
+            let word = if method == STATUS {
+                "member_id"
+            } else {
+                "identity"
+            };
+            self.ask_with(bearer, method, json!({ (word): name })).await
+        }
+    }
+
+    /// `answer` with each of the names a row asks about replaced by one word,
+    /// so that two answers that differ only in the name their request gave
+    /// compare equal. The longest name first: one of them begins another.
+    fn apart_from_the_name(answer: &Value) -> String {
+        answer
+            .to_string()
+            .replace(SIDE_CHAT, "<member>")
+            .replace(NOBODY, "<member>")
+            .replace(MEMBER, "<member>")
+    }
+
+    /// Whether `answer` is the door's answer for the name `name` when no member
+    /// its caller is answered for holds it: an unknown identity, by that name
+    /// alone, with no data and no result.
+    fn is_the_unknown_identity(answer: &Value, name: &str) -> bool {
+        answer["error"]["code"] == json!(-32001)
+            && answer["error"]["message"] == json!(format!("unknown identity: {name}"))
+            && answer["error"].get("data").is_none_or(Value::is_null)
+            && answer["result"].is_null()
+    }
+
+    /// The state word of the part `part` of an inbox answer.
+    fn state_of<'a>(answer: &'a Value, part: &str) -> &'a str {
+        answer["result"][part]["state"].as_str().unwrap_or("")
+    }
+
+    /// Access records that name the owner an administrator and enforce no rule:
+    /// the owner can be kept out of no member; the other person can.
+    fn records_with_the_owner_as_administrator(people: &People) -> AccessControlConfig {
+        AccessControlConfig {
+            enabled: false,
+            admins: vec![people.owner.clone()],
+            ..AccessControlConfig::default()
+        }
+    }
+
+    /// Enforced records with the owner as their administrator and no rule: the
+    /// owner may do everything with every agent and the other person nothing.
+    fn enforced_records_that_allow_the_owner_alone(people: &People) -> AccessControlConfig {
+        AccessControlConfig {
+            enabled: true,
+            admins: vec![people.owner.clone()],
+            ..AccessControlConfig::default()
+        }
+    }
+
+    /// A person who is not answered for a member is told nothing of its inbox:
+    /// a member that is another person's own and a name no member holds are
+    /// both answered as an unknown identity, in the same words apart from the
+    /// name the request gave. No count, no name and no state of the inbox is in
+    /// the answer. The member's owner is answered its inbox, so the first of
+    /// the two names is a member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_person_not_answered_for_a_member_is_told_nothing_of_its_inbox() -> TestResult {
+        let door = Door::start("member-inbox-not-answered").await?;
+        door.fork_the_side_chat().await?;
+        let owners = door.ask_as(&door.owner, INBOX, SIDE_CHAT).await;
+        assert!(
+            owners["error"].is_null() && owners["result"]["completeness"].is_string(),
+            "the row's premise: the owner of the side chat is answered its inbox: {owners}"
+        );
+        let hidden = door.ask_as(&door.other, INBOX, SIDE_CHAT).await;
+        let absent = door.ask_as(&door.other, INBOX, NOBODY).await;
+        assert!(
+            is_the_unknown_identity(&hidden, SIDE_CHAT),
+            "a member that is another person's own is not answered as an unknown identity: {hidden}"
+        );
+        assert!(
+            is_the_unknown_identity(&absent, NOBODY),
+            "a name no member holds is not answered as an unknown identity: {absent}"
+        );
+        assert_eq!(
+            apart_from_the_name(&hidden),
+            apart_from_the_name(&absent),
+            "a member that is another person's own and a name no member holds are answered apart"
+        );
+        Ok(())
+    }
+
+    /// Under enforced records a person without the view of a member is refused
+    /// its inbox exactly as its status: the same bytes, for a member the records
+    /// keep from that person, for a member that is another person's own and for
+    /// a name no member holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn under_rules_the_inbox_is_refused_exactly_as_the_status() -> TestResult {
+        let door = Door::start_with(
+            "member-inbox-rules",
+            Some(enforced_records_that_allow_the_owner_alone),
+        )
+        .await?;
+        door.fork_the_side_chat().await?;
+        let owners = door.ask_as(&door.owner, INBOX, MEMBER).await;
+        assert!(
+            owners["error"].is_null() && owners["result"]["completeness"].is_string(),
+            "the row's premise: the rules answer the owner the member's inbox: {owners}"
+        );
+        let mut refusals = Vec::new();
+        for name in [MEMBER, SIDE_CHAT, NOBODY] {
+            let status = door.ask_as(&door.other, STATUS, name).await;
+            let inbox = door.ask_as(&door.other, INBOX, name).await;
+            assert_eq!(
+                status["error"]["data"]["kind"],
+                json!("access_denied"),
+                "the row's premise: the rules refuse the other person the status of {name}: {status}"
+            );
+            assert_eq!(
+                inbox.to_string(),
+                status.to_string(),
+                "the inbox of {name} is not refused as its status is"
+            );
+            refusals.push(inbox);
+        }
+        assert!(
+            refusals
+                .iter()
+                .all(|refusal| apart_from_the_name(refusal) == apart_from_the_name(&refusals[0])),
+            "the three names are refused apart: {refusals:?}"
+        );
+        Ok(())
+    }
+
+    /// A person who can be kept out of some member reads an answer that does
+    /// not move with a sender that person is not shown. The other person reads
+    /// the member's inbox, the owner sends the member a message from the
+    /// console (an input no peer sent, which only a caller shown every member
+    /// is shown), and the other person reads the same bytes again. The answer
+    /// says it may be incomplete, and says the delivered and the ended parts
+    /// are hidden. The administrator's answer did move: the message is there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restricted_callers_answer_does_not_move_with_a_sender_it_is_not_shown() -> TestResult
+    {
+        let door = Door::start_with(
+            "member-inbox-restricted",
+            Some(records_with_the_owner_as_administrator),
+        )
+        .await?;
+        door.the_owner_is_the_administrator().await?;
+        let before = door.ask_as(&door.other, INBOX, MEMBER).await;
+        let administrators_before = door.ask_as(&door.owner, INBOX, MEMBER).await;
+        assert!(
+            before["error"].is_null(),
+            "the row's premise: the other person is answered the member's inbox: {before}"
+        );
+        door.owner_sends_the_member_a_message().await?;
+        // The administrator's answer shows the message once the runtime has
+        // admitted it: asked for up to five seconds.
+        let mut administrators_after = Value::Null;
+        for _ in 0..50 {
+            administrators_after = door.ask_as(&door.owner, INBOX, MEMBER).await;
+            if administrators_after
+                .to_string()
+                .contains(r#""kind":"no_peer""#)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            administrators_after
+                .to_string()
+                .contains(r#""kind":"no_peer""#)
+                && administrators_after != administrators_before,
+            "the row's premise: the administrator's answer shows the message the owner sent: \
+         {administrators_after}"
+        );
+        let after = door.ask_as(&door.other, INBOX, MEMBER).await;
+        assert_eq!(
+            after.to_string(),
+            before.to_string(),
+            "the restricted caller's answer moved with a sender it is not shown"
+        );
+        assert_eq!(after["result"]["completeness"], json!("may_be_incomplete"));
+        assert_eq!(state_of(&after, "delivered"), "hidden", "{after}");
+        assert_eq!(state_of(&after, "ended"), "hidden", "{after}");
+        assert!(
+            !after.to_string().contains("no_peer"),
+            "the restricted caller is shown an input no peer sent: {after}"
+        );
+        Ok(())
+    }
+
+    /// An administrator, who can be kept out of no member, reads a complete
+    /// answer: it says so, no part of it is hidden, a part that was not read
+    /// says so with its cause and is never an empty list, and an input row
+    /// carries its number in the session's admission order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_administrator_reads_a_complete_inbox() -> TestResult {
+        let door = Door::start_with(
+            "member-inbox-administrator",
+            Some(records_with_the_owner_as_administrator),
+        )
+        .await?;
+        door.the_owner_is_the_administrator().await?;
+        door.owner_sends_the_member_a_message().await?;
+        let mut answer = Value::Null;
+        for _ in 0..50 {
+            answer = door.ask_as(&door.owner, INBOX, MEMBER).await;
+            if answer.to_string().contains(r#""kind":"no_peer""#) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(answer["error"].is_null(), "{answer}");
+        let result = &answer["result"];
+        assert_eq!(result["completeness"], json!("complete"), "{answer}");
+        assert_eq!(result["agent_identity"], json!(MEMBER), "{answer}");
+        assert_eq!(result["mob_id"], json!(door.launch_mob), "{answer}");
+        for part in PARTS {
+            match state_of(&answer, part) {
+                "observed" => assert!(result[part]["value"].is_array(), "{part}: {answer}"),
+                "not_observed" => {
+                    assert!(result[part]["cause"].is_string(), "{part}: {answer}");
+                    assert!(result[part].get("value").is_none(), "{part}: {answer}");
+                }
+                state => panic!("the part {part} of a complete answer reads {state:?}: {answer}"),
+            }
+        }
+        let inputs = ["waiting", "running", "ended"]
+            .iter()
+            .flat_map(|part| {
+                result[*part]["value"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        let sent = inputs
+            .iter()
+            .find(|row| row["from"]["kind"] == json!("no_peer"))
+            .unwrap_or_else(|| panic!("the message the owner sent is in no part: {answer}"));
+        assert!(sent["admission_sequence"].is_u64(), "{sent}");
+        assert!(
+            sent["input_id"].is_string() && sent["admitted_at"].is_string(),
+            "{sent}"
+        );
+        assert!(
+            answer.to_string().find("content").is_none(),
+            "the answer holds a field of content: {answer}"
+        );
+        // The senders are listed once a part was read, and every count of a
+        // sender is a part: read with its number, or not read with its cause.
+        // No count is a bare number, so none can say zero for what was not read.
+        let senders = result["senders"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a part was read and the senders are left out: {answer}"));
+        for sender in senders {
+            for count in ["queued", "waiting", "running", "delivered_kept"] {
+                let said = match sender[count]["state"].as_str() {
+                    Some("observed") => sender[count]["value"].is_u64(),
+                    Some("not_observed") => sender[count]["cause"].is_string(),
+                    _ => false,
+                };
+                assert!(said, "{count} of a sender: {sender}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The door's tables hold the method beside the member's status: the same
+    /// member fields, the same access requirement (the view of the member it
+    /// names), no change of anything, and a place in the capabilities a caller
+    /// is told. Unlike the status it is served per mob, it names its member by
+    /// `identity`, and it takes `member_mob_id` without being a read of the
+    /// roster alone: with the request's own mob in that field it answers that
+    /// mob's member, and with a mob the door has none of it answers as for a
+    /// name no member holds, in the caller's own spelling of the name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_doors_tables_hold_the_method_beside_the_members_status() -> TestResult {
+        let params = json!({ "identity": MEMBER });
+        assert_eq!(
+            console_rpc_access_requirements(INBOX, &params),
+            Some(vec![(ACTION_AGENT_VIEW, Some(MEMBER.to_string()))])
+        );
+        assert_eq!(
+            console_rpc_access_requirements(INBOX, &params),
+            console_rpc_access_requirements(STATUS, &json!({ "member_id": MEMBER }))
+        );
+        let fields = |method: &str| {
+            console_method_member_fields(method)
+                .map(|fields| fields.iter().map(|field| field.path).collect::<Vec<_>>())
+        };
+        assert!(fields(INBOX).is_some());
+        assert_eq!(fields(INBOX), fields(STATUS));
+        assert!(CONSOLE_METHODS_TAKING_MEMBER_MOB_ID.contains(&INBOX));
+        assert!(!CONSOLE_ROSTER_READS.contains(&INBOX));
+        assert!(CONSOLE_METHODS_SERVED_PER_MOB.contains(&INBOX));
+        assert!(!CONSOLE_METHODS_SERVED_PER_MOB.contains(&STATUS));
+        assert!(!is_console_mutating_rpc_method(INBOX));
+
+        let door = Door::start("member-inbox-tables").await?;
+        let capabilities = door
+            .ask_with(&door.other, "meta/capabilities", json!({}))
+            .await;
+        let listed = capabilities["result"]["methods"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            listed.contains(&json!(INBOX)) && listed.contains(&json!(STATUS)),
+            "the capabilities do not list the method: {capabilities}"
+        );
+        let in_its_own_mob = door
+            .ask_with(
+                &door.owner,
+                INBOX,
+                json!({ "identity": MEMBER, "member_mob_id": door.launch_mob }),
+            )
+            .await;
+        assert!(in_its_own_mob["error"].is_null(), "{in_its_own_mob}");
+        assert_eq!(
+            (
+                &in_its_own_mob["result"]["mob_id"],
+                &in_its_own_mob["result"]["agent_identity"]
+            ),
+            (&json!(door.launch_mob), &json!(MEMBER)),
+            "{in_its_own_mob}"
+        );
+        let in_no_mob = door
+        .ask_with(
+            &door.owner,
+            INBOX,
+            json!({ "identity": MEMBER, "member_mob_id": format!("{}-nowhere", door.launch_mob) }),
+        )
+        .await;
+        assert!(
+            is_the_unknown_identity(&in_no_mob, MEMBER),
+            "a mob the door has none of: {in_no_mob}"
+        );
+        let unnamed = door.ask_with(&door.owner, INBOX, json!({})).await;
+        assert_eq!(
+            unnamed["error"]["message"],
+            json!("identity required"),
+            "{unnamed}"
+        );
+        Ok(())
+    }
+
+    /// A runtime over one mob of its own, with no identity plane and with the
+    /// one member `member`. The member's profile has comms, as every member of
+    /// a mob must, and is turn-driven, so no model runs.
+    async fn a_mob_with_the_member(tag: &str, member: &str) -> TestResult<crate::UnifiedRuntime> {
+        let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+            "[mob]\nid = \"member-inbox-{tag}-{}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\
+         runtime_mode = \"turn_driven\"\n\n[profiles.worker.tools]\ncomms = true\n",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .map_err(|error| format!("the definition of {tag}: {error:?}"))?;
+        let runtime = crate::UnifiedRuntime::builder()
+            .definition(definition)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build()
+            .await
+            .map_err(|error| format!("the runtime of {tag} is not built: {error:?}"))?;
+        Box::pin(runtime.spawn(meerkat_mob::SpawnMemberSpec::from_wire(
+            "worker".to_string(),
+            member.to_string(),
+            None,
+            None,
+            None,
+        )))
+        .await
+        .map_err(|error| format!("the member {member} of {tag} is not spawned: {error:?}"))?;
+        Ok(runtime)
+    }
+
+    /// The answer of `meta/member_inbox` with `params` on an open console.
+    async fn ask_an_open_console(app: &Router, params: Value) -> Value {
+        use tower::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/console/rpc")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "jsonrpc": "2.0", "id": 1, "method": INBOX, "params": params })
+                            .to_string(),
+                    ))
+                    .expect("rpc request"),
+            )
+            .await
+            .expect("rpc response");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+            .await
+            .expect("rpc body");
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    }
+
+    /// The door serves the read for the mob a request names. A host serves its
+    /// launch mob and a second mob beside it, each with one member of its own.
+    /// Each member's inbox is answered from its own mob, and the answer names
+    /// that mob. A member of one mob is no member of the other: asked for
+    /// there, it is answered as a name no member holds, in the same words as a
+    /// name neither mob has. A mob the host does not have is refused as on
+    /// every method the door serves per mob.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hosted_mobs_member_is_answered_from_its_own_mob() -> TestResult {
+        const HOSTED_MEMBER: &str = "beta";
+        let host = a_mob_with_the_member("launch", MEMBER).await?;
+        let hosted =
+            host.serve_a_second_mob_in_tests(a_mob_with_the_member("hosted", HOSTED_MEMBER).await?);
+        let launch_mob = host.mob_id();
+        let hosted_mob = hosted.mob_id();
+        let app =
+            host.build_reference_app_router(crate::runtime::RuntimeDecisionState::local_console(
+                crate::ConsolePolicy {
+                    require_app_auth: false,
+                    ..Default::default()
+                },
+                None,
+            ));
+
+        let of_the_launch = ask_an_open_console(&app, json!({ "identity": MEMBER })).await;
+        let of_the_hosted = ask_an_open_console(
+            &app,
+            json!({ "identity": HOSTED_MEMBER, "mob_id": hosted_mob }),
+        )
+        .await;
+        assert!(of_the_launch["error"].is_null(), "{of_the_launch}");
+        assert!(of_the_hosted["error"].is_null(), "{of_the_hosted}");
+        assert_eq!(
+            (
+                &of_the_launch["result"]["mob_id"],
+                &of_the_launch["result"]["agent_identity"]
+            ),
+            (&json!(launch_mob), &json!(MEMBER)),
+            "{of_the_launch}"
+        );
+        assert_eq!(
+            (
+                &of_the_hosted["result"]["mob_id"],
+                &of_the_hosted["result"]["agent_identity"]
+            ),
+            (&json!(hosted_mob), &json!(HOSTED_MEMBER)),
+            "{of_the_hosted}"
+        );
+
+        // Each mob's member is asked for in the other mob.
+        let hosted_member_in_the_launch =
+            ask_an_open_console(&app, json!({ "identity": HOSTED_MEMBER })).await;
+        assert!(
+            is_the_unknown_identity(&hosted_member_in_the_launch, HOSTED_MEMBER),
+            "the hosted mob's member is answered in the launch mob: {hosted_member_in_the_launch}"
+        );
+        let launch_member_in_the_hosted =
+            ask_an_open_console(&app, json!({ "identity": MEMBER, "mob_id": hosted_mob })).await;
+        let nobody_in_the_hosted =
+            ask_an_open_console(&app, json!({ "identity": NOBODY, "mob_id": hosted_mob })).await;
+        assert!(
+            is_the_unknown_identity(&launch_member_in_the_hosted, MEMBER),
+            "the launch mob's member is answered in the hosted mob: {launch_member_in_the_hosted}"
+        );
+        assert_eq!(
+            apart_from_the_name(&launch_member_in_the_hosted),
+            apart_from_the_name(&nobody_in_the_hosted),
+            "another mob's member and a name no mob has are answered apart"
+        );
+
+        let nowhere = ask_an_open_console(
+            &app,
+            json!({ "identity": MEMBER, "mob_id": "member-inbox-no-such-mob" }),
+        )
+        .await;
+        assert_eq!(nowhere["error"]["code"], json!(-32602), "{nowhere}");
+        assert_eq!(
+            nowhere["error"]["data"]["kind"],
+            json!("foreign_mob_target"),
+            "{nowhere}"
+        );
+
+        host.shutdown().await;
+        hosted.shutdown().await;
+        Ok(())
+    }
+
+    /// The door's sight never says it shows every member while it hides one.
+    /// Over records that hold a member private to a person and a member of
+    /// nobody's own: a named administrator is shown every member and is hidden
+    /// neither; a person who holds the runtime's administration by a rule, a
+    /// person with no grant, the caller of records that enforce nothing, and a
+    /// request with no caller are not said to be shown every member.
+    #[test]
+    fn the_doors_sight_never_shows_every_member_while_it_hides_one() {
+        let members = [
+            AgentIdentity::from("kept"),
+            AgentIdentity::from("open"),
+            AgentIdentity::from("unrecorded"),
+        ];
+        let record = |access: &AccessController| {
+            access.record_agent_attributes(AgentResourceAttributes {
+                identity: "kept".to_string(),
+                agent_id: None,
+                role: Some("worker".to_string()),
+                labels: BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "somebody-else".to_string(),
+                )]),
+            });
+            access.record_agent_attributes(AgentResourceAttributes {
+                identity: "open".to_string(),
+                agent_id: None,
+                role: Some("worker".to_string()),
+                labels: BTreeMap::new(),
+            });
+        };
+        let ruled = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![AccessRule {
+                id: "operations".to_string(),
+                subjects: vec!["ops@example.test".to_string()],
+                actions: vec!["runtime.admin".to_string(), "agent.*".to_string()],
+                agents: vec!["*".to_string()],
+                ..AccessRule::default()
+            }],
+            ..AccessControlConfig::default()
+        })
+        .expect("the rules are valid");
+        record(&ruled);
+        let unruled = AccessController::disabled();
+        record(&unruled);
+        let no_labels = BTreeMap::new();
+        let views = [
+            (
+                "the named administrator",
+                ruled.view_for_caller(Some("root@example.test"), Some("root-key")),
+            ),
+            (
+                "the runtime's administrator by a rule",
+                ruled.view_for_caller(Some("ops@example.test"), Some("ops-key")),
+            ),
+            (
+                "a person with no grant",
+                ruled.view_for_caller(Some("other@example.test"), Some("other-key")),
+            ),
+            (
+                "the caller of records that enforce nothing",
+                unruled.view_for_subject(None),
+            ),
+            (
+                "a signed-in person of such records",
+                unruled.view_for_caller(Some("other@example.test"), Some("other-key")),
+            ),
+        ];
+        for (who, view) in &views {
+            let sight = ViewerSight::of(Some(view));
+            let hidden = members
+                .iter()
+                .filter(|member| sight.hides(member, &no_labels))
+                .map(AgentIdentity::as_str)
+                .collect::<Vec<_>>();
+            assert!(
+                !sight.shows_every_member() || hidden.is_empty(),
+                "{who} is said to be shown every member and is hidden {hidden:?}"
+            );
+        }
+        let administrator = ViewerSight::of(Some(&views[0].1));
+        assert!(administrator.shows_every_member());
+        assert!(
+            members
+                .iter()
+                .all(|member| !administrator.hides(member, &no_labels))
+        );
+        let by_rule = ViewerSight::of(Some(&views[1].1));
+        assert!(
+            by_rule.hides(&members[0], &no_labels) && !by_rule.shows_every_member(),
+            "the runtime's administrator by a rule is kept out of a member private to another \
+         person, and so is not shown every member"
+        );
+        let nobody = ViewerSight::of(None);
+        assert!(!nobody.shows_every_member());
+        assert!(
+            members
+                .iter()
+                .all(|member| nobody.hides(member, &no_labels))
+        );
+    }
+
+    /// A member the view's records do not hold is shown to no person the
+    /// console keeps apart from other people, in both forms of the sight: a
+    /// member seated since the records were read may be a person's own, and
+    /// the records cannot say so yet. A member they hold and that is nobody's
+    /// own is shown to that person. A named administrator is kept from no
+    /// member, held by the records or not.
+    #[test]
+    fn a_member_the_records_do_not_hold_is_kept_from_a_person_kept_apart() {
+        let held = AgentIdentity::from("open");
+        let unrecorded = AgentIdentity::from("unrecorded");
+        let nested_mob = meerkat_mob::MobId::from("member-inbox-sight-team");
+        let no_labels = BTreeMap::new();
+        let record = |access: &AccessController| {
+            access.record_agent_attributes(AgentResourceAttributes {
+                identity: "open".to_string(),
+                agent_id: None,
+                role: Some("worker".to_string()),
+                labels: BTreeMap::new(),
+            });
+        };
+
+        let unruled = AccessController::disabled();
+        record(&unruled);
+        let person = unruled
+            .view_for_caller(Some("other@example.test"), Some("other-key"))
+            .on_console(true);
+        assert!(
+            person.kept_apart_from_other_people(),
+            "the row's premise: the console keeps a signed-in person apart from other people"
+        );
+        let sight = ViewerSight::of(Some(&person));
+        assert!(
+            !sight.hides(&held, &no_labels),
+            "the row's premise: a member the records hold, and nobody's own, is shown to the person"
+        );
+        assert!(
+            sight.hides(&unrecorded, &no_labels),
+            "a member the records do not hold is shown to a person kept apart from other people"
+        );
+        let nested_person = person.in_nested_mob(&nested_mob);
+        assert!(
+            ViewerSight::of_a_nested_mob(Some(&nested_person)).hides(&unrecorded, &no_labels),
+            "a nested mob's member the records do not hold is shown to such a person"
+        );
+
+        let named = AccessController::new(AccessControlConfig {
+            enabled: false,
+            admins: vec!["root@example.test".to_string()],
+            ..AccessControlConfig::default()
+        })
+        .expect("records that name an administrator");
+        record(&named);
+        let administrator = named
+            .view_for_caller(Some("root@example.test"), Some("root-key"))
+            .on_console(true);
+        assert!(
+            administrator.is_admin(),
+            "the row's premise: the records name the administrator"
+        );
+        assert!(
+            !ViewerSight::of(Some(&administrator)).hides(&unrecorded, &no_labels),
+            "a named administrator is kept from a member the records do not hold"
+        );
+        let nested_administrator = administrator.in_nested_mob(&nested_mob);
+        assert!(
+            !ViewerSight::of_a_nested_mob(Some(&nested_administrator))
+                .hides(&unrecorded, &no_labels),
+            "a named administrator is kept from a nested mob's member the records do not hold"
+        );
+        // A member the door can give no name (a nested mob's member whose name
+        // is empty has no console identity) is kept from no administrator
+        // either: the sight never hides a member while it says it shows every
+        // one.
+        let nameless = AgentIdentity::from("");
+        let nested_sight = ViewerSight::of_a_nested_mob(Some(&nested_administrator));
+        assert!(
+            nested_administrator
+                .nested_member(nameless.as_str())
+                .is_none(),
+            "the row's premise: the door can give the member no name"
+        );
+        assert!(
+            nested_sight.shows_every_member(),
+            "the row's premise: the administrator is said to be shown every member"
+        );
+        assert!(
+            !nested_sight.hides(&nameless, &no_labels),
+            "the sight hides a member the door can give no name from a caller it says is shown \
+         every member"
+        );
+    }
+
+    /// Under enforced rules a named administrator is refused `agent.view` of no
+    /// member, and the sight hides it none, whatever the rules deny. The rules
+    /// allow every caller every agent action and then deny: one member by its
+    /// name, one by its role, one by a label, and the administrator, by its
+    /// subject, every member. Beside those three members stand one that is
+    /// private to another person, one the records do not hold and one no deny
+    /// selects.
+    ///
+    /// Another person is the row's measure that each rule is in force: it may
+    /// view the member no deny selects, and is refused each of the others for
+    /// that member's own reason, the deny by name, by role and by label each by
+    /// its id, the private member by the rule that keeps a member private to a
+    /// person (which answers before any access rule and names no rule), and the
+    /// member the records do not hold by a deny that cannot be ruled out for
+    /// it. The deny that names the administrator applies to nobody else, so no
+    /// other caller can show it: it stands in the rules for the administrator
+    /// alone.
+    #[test]
+    fn under_enforced_rules_an_administrator_is_refused_no_member_and_hidden_none() {
+        let no_labels = BTreeMap::new();
+        let nested_mob = meerkat_mob::MobId::from("member-inbox-sight-team");
+        let deny = |id: &str, selects: AccessRule| AccessRule {
+            id: id.to_string(),
+            effect: AccessEffect::Deny,
+            actions: vec!["agent.*".to_string()],
+            ..selects
+        };
+        let enforced = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![
+                AccessRule {
+                    id: "every-caller-may".to_string(),
+                    actions: vec!["agent.*".to_string()],
+                    agents: vec!["*".to_string()],
+                    ..AccessRule::default()
+                },
+                deny(
+                    "by-name",
+                    AccessRule {
+                        agents: vec!["denied-by-name".to_string()],
+                        ..AccessRule::default()
+                    },
+                ),
+                deny(
+                    "by-role",
+                    AccessRule {
+                        roles: vec!["reviewer".to_string()],
+                        ..AccessRule::default()
+                    },
+                ),
+                deny(
+                    "by-label",
+                    AccessRule {
+                        match_labels: BTreeMap::from([("tier".to_string(), "kept".to_string())]),
+                        ..AccessRule::default()
+                    },
+                ),
+                deny(
+                    "the-administrator-by-name",
+                    AccessRule {
+                        subjects: vec!["root@example.test".to_string()],
+                        agents: vec!["*".to_string()],
+                        ..AccessRule::default()
+                    },
+                ),
+            ],
+            ..AccessControlConfig::default()
+        })
+        .expect("the rules are valid");
+        let record = |identity: &str, role: &str, labels: BTreeMap<String, String>| {
+            enforced.record_agent_attributes(AgentResourceAttributes {
+                identity: identity.to_string(),
+                agent_id: None,
+                role: Some(role.to_string()),
+                labels,
+            });
+        };
+        record("open", "worker", BTreeMap::new());
+        record("denied-by-name", "worker", BTreeMap::new());
+        record("denied-by-role", "reviewer", BTreeMap::new());
+        record(
+            "denied-by-label",
+            "worker",
+            BTreeMap::from([("tier".to_string(), "kept".to_string())]),
+        );
+        record(
+            "kept",
+            "worker",
+            BTreeMap::from([(
+                crate::access::PRIVATE_TO_LABEL.to_string(),
+                "somebody-else".to_string(),
+            )]),
+        );
+        // Each member with the reason another person is refused it; none for
+        // the member that person may view.
+        let members: [(AgentIdentity, Option<&str>); 6] = [
+            (AgentIdentity::from("open"), None),
+            (
+                AgentIdentity::from("denied-by-name"),
+                Some("denied by rule by-name"),
+            ),
+            (
+                AgentIdentity::from("denied-by-role"),
+                Some("denied by rule by-role"),
+            ),
+            (
+                AgentIdentity::from("denied-by-label"),
+                Some("denied by rule by-label"),
+            ),
+            (AgentIdentity::from("kept"), Some("unknown identity: kept")),
+            (
+                AgentIdentity::from("unrecorded"),
+                Some("unrecorded is not known, and the rule cannot be ruled out for it"),
+            ),
+        ];
+
+        let administrator = enforced
+            .view_for_caller(Some("root@example.test"), Some("root-key"))
+            .on_console(true);
+        let person = enforced
+            .view_for_caller(Some("other@example.test"), Some("other-key"))
+            .on_console(true);
+        assert!(
+            administrator.enforced() && administrator.is_admin(),
+            "the row's premise: the rules are enforced and the records name the administrator"
+        );
+        for (member, refused_for) in &members {
+            let name = member.as_str();
+            let answer = person.decide_agent(ACTION_AGENT_VIEW, name);
+            let answered = answer.reason();
+            let as_the_rules_say = match (refused_for, answered) {
+                (None, None) => true,
+                (Some(wanted), Some(reason)) => reason.contains(wanted),
+                _ => false,
+            };
+            assert!(
+                as_the_rules_say,
+                "the row's premise: another person's agent.view of {name} is answered \
+             {answered:?}, where the row's rules answer {refused_for:?}"
+            );
+        }
+        let refused: Vec<&str> = members
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .filter(|name| !administrator.can_view_agent(name))
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "under enforced rules the administrator is refused agent.view of {refused:?}"
+        );
+
+        let nested_administrator = administrator.in_nested_mob(&nested_mob);
+        for (form, sight) in [
+            ("own", ViewerSight::of(Some(&administrator))),
+            (
+                "nested",
+                ViewerSight::of_a_nested_mob(Some(&nested_administrator)),
+            ),
+        ] {
+            assert!(
+                sight.shows_every_member(),
+                "under enforced rules the sight ({form} form) does not say the administrator is \
+             shown every member"
+            );
+            let hidden: Vec<&str> = members
+                .iter()
+                .filter(|(member, _)| sight.hides(member, &no_labels))
+                .map(|(member, _)| member.as_str())
+                .collect();
+            assert!(
+                hidden.is_empty(),
+                "under enforced rules the sight ({form} form) hides {hidden:?} from the \
+             administrator"
+            );
+        }
+    }
+
+    /// What the rows capture of the log: every line any thread of the row's
+    /// runtime writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn len(&self) -> usize {
+            self.0.lock().expect("the capture").len()
+        }
+
+        /// The lines written since the capture held `mark` bytes.
+        fn since(&self, mark: usize) -> Vec<String> {
+            let bytes = self.0.lock().expect("the capture");
+            String::from_utf8_lossy(&bytes[mark..])
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the capture").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Run `row` on a runtime of its own, with every line any of its threads
+    /// writes to the log, at every level, captured.
+    fn with_the_log_captured<Row>(row: impl FnOnce(Captured) -> Row) -> TestResult
+    where
+        Row: std::future::Future<Output = TestResult>,
+    {
+        let captured = Captured::default();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        let for_threads = dispatch.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .on_thread_start(move || {
+                // Each thread of the runtime writes to the capture for as long
+                // as it lives.
+                std::mem::forget(tracing::dispatcher::set_default(&for_threads));
+            })
+            .build()?;
+        let _here = tracing::dispatcher::set_default(&dispatch);
+        runtime.block_on(row(captured))
+    }
+
+    /// The person who is not the owner asks the door twice: for a member that
+    /// person is not shown (`asked[0]`) and for a name no member holds
+    /// (`asked[1]`), each by its params and with the spelling its answer names.
+    /// Every line the process writes while the door answers each is captured:
+    /// no line of either holds one of `names`, the names the requests gave, and
+    /// the lines of the console's own target are the same in both, and are
+    /// there.
+    async fn the_logs_of_the_two_do_not_differ(
+        door: &Door,
+        captured: &Captured,
+        asked: [(Value, &str); 2],
+        names: &[&str],
+    ) -> TestResult {
+        // Neither request is the door's first of its kind.
+        for (params, _) in &asked {
+            door.ask_with(&door.other, INBOX, params.clone()).await;
+        }
+        let mut lines = Vec::new();
+        for (params, spelled) in &asked {
+            let mark = captured.len();
+            let answer = door.ask_with(&door.other, INBOX, params.clone()).await;
+            assert!(is_the_unknown_identity(&answer, spelled), "{answer}");
+            lines.push(captured.since(mark));
+        }
+        for ((params, _), lines) in asked.iter().zip(&lines) {
+            let naming = lines
+                .iter()
+                .filter(|line| names.iter().any(|name| line.contains(*name)))
+                .collect::<Vec<_>>();
+            assert!(
+                naming.is_empty(),
+                "the log of the request {params} holds a name a request gave: {naming:?}"
+            );
+        }
+        let of_the_console = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains("meta::console"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let hidden = of_the_console(&lines[0]);
+        let absent = of_the_console(&lines[1]);
+        assert!(
+            !hidden.is_empty(),
+            "the console wrote no line for a member not shown: the row compares nothing"
+        );
+        assert_eq!(
+            hidden, absent,
+            "the console's log lines for a member not shown and for a name no member holds differ"
+        );
+        Ok(())
+    }
+
+    /// The log tells a member that is another person's own from a name no
+    /// member holds no more than the answer does. Every line the process writes
+    /// while the door answers each of the two requests is captured, at every
+    /// level: no line of either holds a name the requests gave, and the lines
+    /// of the console's own target are the same in both, and are there.
+    #[test]
+    fn the_log_of_a_member_not_shown_is_the_log_of_a_name_no_member_holds() -> TestResult {
+        with_the_log_captured(|captured| async move {
+            let door = Door::start("member-inbox-log").await?;
+            door.fork_the_side_chat().await?;
+            the_logs_of_the_two_do_not_differ(
+                &door,
+                &captured,
+                [
+                    (json!({ "identity": SIDE_CHAT }), SIDE_CHAT),
+                    (json!({ "identity": NOBODY }), NOBODY),
+                ],
+                &[SIDE_CHAT, NOBODY],
+            )
+            .await
+        })
+    }
+
+    /// The mob the side chat makes in the rows of nested mobs, a member of it,
+    /// and a mob the door has none of.
+    const TEAM: &str = "member-inbox-team";
+    const HELPER: &str = "sub-helper";
+    const NO_MOB: &str = "member-inbox-no-such-team";
+
+    /// A member of a mob a member made is read in its own mob for a person who
+    /// is answered for it, named by one string or by its mob and its name, and
+    /// is told to nobody else: another person is answered as for a name no
+    /// member holds, in the same words apart from that person's own spelling of
+    /// the name, whether the request names the member, a name its mob does not
+    /// have, or a mob the door has none of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_nested_mobs_member_is_told_to_no_person_who_is_not_shown_it() -> TestResult {
+        let door = Door::start("member-inbox-nested").await?;
+        door.fork_the_side_chat().await?;
+        door.the_side_chat_makes_a_mob(TEAM, &[HELPER]).await?;
+        let one_string = format!("{TEAM}/{HELPER}");
+        let no_member = format!("{NO_MOB}/{NOBODY}");
+
+        for params in [
+            json!({ "identity": one_string }),
+            json!({ "identity": HELPER, "member_mob_id": TEAM }),
+        ] {
+            let owners = door.ask_with(&door.owner, INBOX, params.clone()).await;
+            assert!(
+                owners["error"].is_null(),
+                "the row's premise: the owner is answered the member's inbox ({params}): {owners}"
+            );
+            assert_eq!(
+                (
+                    &owners["result"]["mob_id"],
+                    &owners["result"]["agent_identity"]
+                ),
+                (&json!(TEAM), &json!(HELPER)),
+                "the member is not read in its own mob ({params}): {owners}"
+            );
+            assert!(
+                PARTS.iter().all(|part| !state_of(&owners, part).is_empty()),
+                "{owners}"
+            );
+        }
+
+        // By one string.
+        let hidden = door.ask_as(&door.other, INBOX, &one_string).await;
+        let absent = door.ask_as(&door.other, INBOX, &no_member).await;
+        assert!(
+            is_the_unknown_identity(&hidden, &one_string),
+            "a nested member that is another person's own: {hidden}"
+        );
+        assert!(
+            is_the_unknown_identity(&absent, &no_member),
+            "a name no mob has: {absent}"
+        );
+        assert_eq!(
+            hidden.to_string().replace(&one_string, "<member>"),
+            absent.to_string().replace(&no_member, "<member>"),
+            "a nested member not shown and a name no member holds are answered apart"
+        );
+
+        // By the mob and the name.
+        let mut answers = Vec::new();
+        for (name, mob) in [(HELPER, TEAM), (NOBODY, TEAM), (HELPER, NO_MOB)] {
+            let answer = door
+                .ask_with(
+                    &door.other,
+                    INBOX,
+                    json!({ "identity": name, "member_mob_id": mob }),
+                )
+                .await;
+            assert!(
+                is_the_unknown_identity(&answer, name),
+                "{name} of {mob}: {answer}"
+            );
+            answers.push(answer.to_string().replace(name, "<member>"));
+        }
+        assert!(
+            answers.iter().all(|answer| answer == &answers[0]),
+            "the member, a name its mob does not have and a mob the door has none of are answered \
+         apart: {answers:?}"
+        );
+        Ok(())
+    }
+
+    /// One string that two members spell, a member of the launch mob by its
+    /// whole name and a member of a nested mob by its mob and its name, is
+    /// refused to a person who is answered for both, as the other methods that
+    /// take `member_mob_id` refuse it; with the mob named, each is read in its
+    /// own mob. A person answered for one of the two is answered that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_string_two_members_spell_is_read_once_the_mob_is_named() -> TestResult {
+        const REVIEWER: &str = "reviewer";
+        let door = Door::start("member-inbox-pair").await?;
+        door.fork_the_side_chat().await?;
+        door.the_side_chat_makes_a_mob(TEAM, &[REVIEWER]).await?;
+        let one_string = format!("{TEAM}/{REVIEWER}");
+        // A member of the launch mob whose whole name is that string.
+        let mut spec = meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            crate::member_comms_id::mob_member_id(&one_string),
+        );
+        spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+        door.runtime.handle().ensure_member(spec).await?;
+
+        let by_one_string = json!({ "identity": one_string });
+        let premise = door
+            .ask_with(&door.owner, "meta/status_identity", by_one_string.clone())
+            .await;
+        assert_eq!(
+            premise["error"]["data"]["kind"],
+            json!("member_mob_id_required"),
+            "the row's premise: the owner is answered for both members the string spells: {premise}"
+        );
+        let refused = door
+            .ask_with(&door.owner, INBOX, by_one_string.clone())
+            .await;
+        assert_eq!(
+            (&refused["error"]["code"], &refused["error"]["data"]),
+            (&premise["error"]["code"], &premise["error"]["data"]),
+            "the inbox does not refuse the string as the identity's status does: {refused}"
+        );
+        assert!(refused["result"].is_null(), "{refused}");
+
+        let nested = door
+            .ask_with(
+                &door.owner,
+                INBOX,
+                json!({ "identity": REVIEWER, "member_mob_id": TEAM }),
+            )
+            .await;
+        assert!(nested["error"].is_null(), "{nested}");
+        assert_eq!(
+            (
+                &nested["result"]["mob_id"],
+                &nested["result"]["agent_identity"]
+            ),
+            (&json!(TEAM), &json!(REVIEWER)),
+            "{nested}"
+        );
+        let own = door
+            .ask_with(
+                &door.owner,
+                INBOX,
+                json!({ "identity": one_string, "member_mob_id": door.launch_mob }),
+            )
+            .await;
+        assert!(own["error"].is_null(), "{own}");
+        assert_eq!(own["result"]["mob_id"], json!(door.launch_mob), "{own}");
+
+        // The other person is answered for the launch mob's member alone.
+        let others = door.ask_with(&door.other, INBOX, by_one_string).await;
+        assert!(others["error"].is_null(), "{others}");
+        assert_eq!(
+            others["result"]["mob_id"],
+            json!(door.launch_mob),
+            "{others}"
+        );
+        Ok(())
+    }
+
+    /// A nested mob that is not loaded is not loaded for the read. The launch
+    /// of this row declares its mob to its mob set over a store in a state
+    /// directory, as the gateways do, so the set unloads a mob that stays idle.
+    /// A member of the launch mob makes a mob with one member. While that mob
+    /// is loaded the member's inbox is read. Once the set has put the mob to
+    /// sleep the member is answered, to both people, as a name no member
+    /// holds, in the same words as a name no mob has, and the mob is still
+    /// asleep after the reads. The method's own read of a nested member, asked
+    /// directly with the mob asleep, finds no member in the caller's spelling
+    /// and leaves the mob asleep too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_nested_mob_that_is_asleep_stays_asleep() -> TestResult {
+        use crate::unified_runtime::{StoredHost, asleep, known};
+
+        let stored = StoredHost::new();
+        let host = stored.launch().await;
+        Box::pin(host.spawn(meerkat_mob::SpawnMemberSpec::new("worker", "owner")))
+            .await
+            .map_err(|error| format!("the owner is not seated in the launch mob: {error:?}"))?;
+        let owner = host
+            .mob_handle()
+            .resolve_bridge_session_id(&crate::member_comms_id::mob_member_id("owner"))
+            .await
+            .ok_or("the owner has a session")?;
+        let mobs = host
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .ok_or("the launch has a mob set")?;
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(json!({
+            "id": TEAM,
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.5",
+                    "runtime_mode": "turn_driven",
+                    "tools": { "comms": true }
+                }
+            }
+        }))?;
+        let team = Box::pin(
+            mobs.mob_create_definition_with_owner_bridge_session(definition, owner, true, false),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Box::pin(mobs.mob_spawn(
+            &team,
+            meerkat_mob::ProfileName::from("worker"),
+            AgentIdentity::from(HELPER),
+            Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+            None,
+            None,
+        ))
+        .await
+        .map_err(|error| format!("the nested mob does not seat its member: {error:?}"))?;
+        drop(mobs);
+
+        let door = Door::over(host.mob_runtime().clone(), None, tempfile::tempdir()?);
+        let one_string = format!("{TEAM}/{HELPER}");
+        let no_member = format!("{NO_MOB}/{NOBODY}");
+        // The console's records of the nested member are made on the mob set's
+        // own tasks: the premise is asked until it holds, for a bounded time.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let awake = loop {
+            let awake = door.ask_as(&door.owner, INBOX, &one_string).await;
+            if awake["error"].is_null() || tokio::time::Instant::now() >= deadline {
+                break awake;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(
+            awake["error"].is_null() && awake["result"]["mob_id"] == json!(TEAM),
+            "the row's premise: while its mob is loaded the member's inbox is read: {awake}"
+        );
+
+        // The row's premise: the idle unload puts the nested mob to sleep.
+        asleep(&host, &[&team]).await;
+
+        let absent = door.ask_as(&door.owner, INBOX, &no_member).await;
+        assert!(is_the_unknown_identity(&absent, &no_member), "{absent}");
+        for bearer in [&door.owner, &door.other] {
+            let by_one_string = door.ask_as(bearer, INBOX, &one_string).await;
+            assert!(
+                is_the_unknown_identity(&by_one_string, &one_string),
+                "a member of a mob that is not loaded, by one string: {by_one_string}"
+            );
+            assert_eq!(
+                by_one_string.to_string().replace(&one_string, "<member>"),
+                absent.to_string().replace(&no_member, "<member>"),
+                "a member of a mob that is not loaded and a name no mob has are answered apart"
+            );
+            let by_two_values = door
+                .ask_with(
+                    bearer,
+                    INBOX,
+                    json!({ "identity": HELPER, "member_mob_id": TEAM }),
+                )
+                .await;
+            assert!(
+                is_the_unknown_identity(&by_two_values, HELPER),
+                "a member of a mob that is not loaded, by its mob and name: {by_two_values}"
+            );
+        }
+        // Those reads are answered by the door's reading of the request: its
+        // listing names no member of a mob that is not loaded, so the method
+        // reads nothing of the mob. The method's own read of a nested member
+        // runs when the mob stops being loaded between that reading and the
+        // read. It is asked here as the method asks it, with the mob asleep, for
+        // a caller who named the member by one string and for one who gave the
+        // name alone: it finds no member and spells it as the caller did. The
+        // check that follows holds for it too: it loaded nothing.
+        let mobs = host
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .ok_or("the launch has a mob set")?;
+        let set: &meerkat_mob_mcp::MobMcpState = &mobs;
+        for (named_by_two_values, spelled) in [(false, one_string.as_str()), (true, HELPER)] {
+            let read = Box::pin(super::super::member_inbox::of_a_nested_member(
+                Some(set),
+                None,
+                TEAM,
+                &one_string,
+                named_by_two_values,
+            ))
+            .await;
+            assert!(
+                matches!(
+                    &read,
+                    Err(super::super::member_inbox::NestedMemberUnread::NoMember { spelled: answered })
+                        if *answered == spelled
+                ),
+                "the method's read of a member of a mob that is not loaded (named by two values: \
+             {named_by_two_values}) is no member spelled {spelled}: {read:?}"
+            );
+        }
+        drop(mobs);
+        let after = known(&host).await;
+        assert!(
+            after.not_loaded.contains(&team) && !after.loaded.contains(&team),
+            "a read of the inbox loaded the nested mob: the set manages {:?} and knows as not \
+         loaded {:?}",
+            after.loaded,
+            after.not_loaded
+        );
+        host.shutdown().await;
+        Ok(())
+    }
+
+    /// Members of one name in two nested mobs are each read in their own mob,
+    /// by one string and by the mob and the name. A member one of the two mobs
+    /// alone has is read there and is a name no member holds in the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn members_of_one_name_in_two_mobs_are_each_read_in_their_own_mob() -> TestResult {
+        const OTHER_TEAM: &str = "member-inbox-second-team";
+        const ONLY_THERE: &str = "only-there";
+        let door = Door::start("member-inbox-two-teams").await?;
+        door.fork_the_side_chat().await?;
+        door.the_side_chat_makes_a_mob(TEAM, &[HELPER]).await?;
+        door.the_side_chat_makes_a_mob(OTHER_TEAM, &[HELPER, ONLY_THERE])
+            .await?;
+
+        for (mob, name) in [
+            (TEAM, HELPER),
+            (OTHER_TEAM, HELPER),
+            (OTHER_TEAM, ONLY_THERE),
+        ] {
+            for params in [
+                json!({ "identity": format!("{mob}/{name}") }),
+                json!({ "identity": name, "member_mob_id": mob }),
+            ] {
+                let answer = door.ask_with(&door.owner, INBOX, params.clone()).await;
+                assert!(answer["error"].is_null(), "{params}: {answer}");
+                assert_eq!(
+                    (
+                        &answer["result"]["mob_id"],
+                        &answer["result"]["agent_identity"]
+                    ),
+                    (&json!(mob), &json!(name)),
+                    "{params}: {answer}"
+                );
+            }
+        }
+        let one_string = format!("{TEAM}/{ONLY_THERE}");
+        let by_one_string = door.ask_as(&door.owner, INBOX, &one_string).await;
+        assert!(
+            is_the_unknown_identity(&by_one_string, &one_string),
+            "the other mob's member, asked for in this mob by one string: {by_one_string}"
+        );
+        let by_two_values = door
+            .ask_with(
+                &door.owner,
+                INBOX,
+                json!({ "identity": ONLY_THERE, "member_mob_id": TEAM }),
+            )
+            .await;
+        assert!(
+            is_the_unknown_identity(&by_two_values, ONLY_THERE),
+            "the other mob's member, asked for in this mob by its mob and name: {by_two_values}"
+        );
+        Ok(())
+    }
+
+    /// The log tells a nested member that is another person's own from a name
+    /// no member holds no more than the answer does, by one string and by the
+    /// mob and the name.
+    #[test]
+    fn the_log_of_a_nested_member_not_shown_is_the_log_of_a_name_no_member_holds() -> TestResult {
+        with_the_log_captured(|captured| async move {
+            let door = Door::start("member-inbox-nested-log").await?;
+            door.fork_the_side_chat().await?;
+            door.the_side_chat_makes_a_mob(TEAM, &[HELPER]).await?;
+            let one_string = format!("{TEAM}/{HELPER}");
+            let no_member = format!("{NO_MOB}/{NOBODY}");
+            let names = [one_string.as_str(), HELPER, no_member.as_str(), NOBODY];
+            the_logs_of_the_two_do_not_differ(
+                &door,
+                &captured,
+                [
+                    (json!({ "identity": one_string }), one_string.as_str()),
+                    (json!({ "identity": no_member }), no_member.as_str()),
+                ],
+                &names,
+            )
+            .await?;
+            the_logs_of_the_two_do_not_differ(
+                &door,
+                &captured,
+                [
+                    (json!({ "identity": HELPER, "member_mob_id": TEAM }), HELPER),
+                    (json!({ "identity": NOBODY, "member_mob_id": TEAM }), NOBODY),
+                ],
+                &names,
+            )
+            .await
+        })
+    }
 }

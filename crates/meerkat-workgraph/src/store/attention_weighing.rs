@@ -113,6 +113,10 @@ use crate::types::{
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
 type WeighingRefusal = attention_dsl::WorkAttentionLifecycleMachineTransitionError;
 
+/// The read of one binding's ledger row for an authorized reader. It writes
+/// nothing and nothing here calls it.
+mod read;
+
 /// One binding's weighing record: the ten machine members that are not
 /// part of the stored binding, and after them the two members of the
 /// exchange, which the store keeps beside them. The default is the
@@ -26126,10 +26130,11 @@ pub(super) mod tests {
                     kept.name()
                 );
 
-                // The same caller's update that KEEPS the targets is the
-                // released update, which names its writer as every verb of
-                // the service does: the started record is marked at the
-                // revision that write made, beside the same name.
+                // The same caller's update that KEEPS the targets reaches the
+                // store through the same write as a set, which names its
+                // writer as every verb of the service does: the started
+                // record is marked at the revision that write made, beside
+                // the same name.
                 let (kept_as_they_were, targets) = callers
                     .update_with_targets(
                         rename_request(&again),

@@ -948,6 +948,15 @@ impl MobEntries {
                 // process are read from its rows, once, into its own part.
                 entry.restore_cross_mob_wake_routes().await;
             }
+            // The wake contacts the gateway recorded for the mob's members'
+            // links to other gateways are handed to it, once, whether it
+            // runs or not: the mob's record of a contact asks for the edge
+            // and no lifecycle phase, and a mob that is started later sets
+            // the contacts it holds where it installs its members' trust
+            // rows. No start hands them again.
+            entry
+                .supply_recorded_wake_contacts(&host.persistent_metadata)
+                .await;
             // The mob's attention bindings onto a member of it private to a
             // person are held paused, before the entry answers a request.
             entry.hold_bindings_onto_private_members(host).await;
@@ -2168,6 +2177,27 @@ impl HostMobEntryWiring for MobEntries {
                 )));
             }
         }
+        // The cross-gateway links the gateway recorded for an earlier mob of
+        // the id are kept as realm documents, not among the mob's own rows:
+        // they go by their own key prefix, which carries the id's length, so
+        // no other mob's links go with them.
+        if let Err(error) = super::cross_mob::forget_cross_gateway_links_of(
+            &host.persistent_metadata,
+            mob_id.as_str(),
+        )
+        .await
+        {
+            tracing::warn!(
+                mob_id = %mob_id,
+                error = %error,
+                "the cross-gateway links an earlier mob of this id left with the host could not \
+                 be released; the create is refused"
+            );
+            return Err(MobError::WiringError(format!(
+                "the mob '{mob_id}' cannot be created: the cross-gateway links an earlier mob of \
+                 that id left with the host could not be released"
+            )));
+        }
         // The console frames kept under the id are an earlier mob's too.
         Self::release_console_records(host, mob_id).await?;
         // The memory the launch keeps for the mob of this id. The mob set
@@ -2474,6 +2504,7 @@ fn entry_of_hosted_mob(
         edge_discovery,
         managed_dynamic_edges: Arc::new(tokio::sync::RwLock::new(BTreeSet::new())),
         cross_mob_routes: OnceLock::new(),
+        recorded_wake_contacts_supplied: std::sync::atomic::AtomicBool::new(false),
         mob_events_subscriber_task: tokio::sync::Mutex::new(mob_events_task),
         actor_loop_probe_task: tokio::sync::Mutex::new(actor_loop_probe_task),
         actor_loop_health,

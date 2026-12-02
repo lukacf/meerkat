@@ -1005,6 +1005,12 @@ impl UnifiedRuntime {
         // The given runtime is the mob's public owner and stays with the
         // returned value; everything built below holds the observer side.
         let public_owner = mob_runtime.clone();
+        // The gateway's link records are kept in its metadata store: the
+        // process's one slot is filled here, for this mob and every mob the
+        // process hosts beside it.
+        public_owner
+            .cross_gateway_links()
+            .attach(Arc::clone(&persistent_metadata));
         let mob_runtime = mob_runtime.observer();
         // Construct the metadata table first so the structural-events store
         // can be wired with it — every projected envelope picks up the
@@ -1123,6 +1129,7 @@ impl UnifiedRuntime {
                     edge_discovery: definition_edge_discovery,
                     managed_dynamic_edges: Arc::new(tokio::sync::RwLock::new(BTreeSet::new())),
                     cross_mob_routes: std::sync::OnceLock::new(),
+                    recorded_wake_contacts_supplied: std::sync::atomic::AtomicBool::new(false),
                     mob_events_subscriber_task: tokio::sync::Mutex::new(mob_events_task),
                     actor_loop_probe_task: tokio::sync::Mutex::new(actor_loop_probe_task),
                     actor_loop_health,
@@ -1527,6 +1534,9 @@ impl UnifiedRuntime {
                     // The mob runs: its links to members of other mobs of
                     // this process are read from its rows, once.
                     crate::boxed_future::boxed(|| runtime.restore_cross_mob_wake_routes()).await;
+                    // And the wake contacts the gateway recorded for its
+                    // members' links to other gateways are handed to it.
+                    crate::boxed_future::boxed(|| runtime.supply_recorded_wake_contacts()).await;
                 }
                 Ok(runtime)
             }
@@ -1643,6 +1653,7 @@ impl UnifiedRuntime {
             }
         }
         self.restore_cross_mob_wake_routes().await;
+        self.supply_recorded_wake_contacts().await;
         self.mint_bootstrap_completion();
         Ok(())
     }
@@ -2124,6 +2135,7 @@ impl UnifiedRuntime {
                 // effects run before it answers.
                 context.runtime.settle_lifecycle_projection().await;
                 self.restore_cross_mob_wake_routes().await;
+                self.supply_recorded_wake_contacts().await;
                 self.mint_bootstrap_completion();
                 Ok(HeldBootstrapStart::Activated(result))
             }
@@ -2214,6 +2226,7 @@ impl UnifiedRuntime {
                 // bootstrap answers.
                 context.runtime.settle_lifecycle_projection().await;
                 self.restore_cross_mob_wake_routes().await;
+                self.supply_recorded_wake_contacts().await;
                 self.mint_bootstrap_completion();
                 Ok(result)
             }

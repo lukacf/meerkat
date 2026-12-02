@@ -694,6 +694,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- The Console's member lists (`meta/list_members`, `meta/find_members`,
+  `meta/console/list_identities` and `GET /console/identities`) decide a
+  member whose spawn facts cannot be told for the request as the access
+  records decide such an agent. A request cannot tell them for the members
+  of a mob whose member lifecycle journal it could not read to its head.
+  Such a member was decided as a member no spawn registered anything for: by
+  its own row alone. It is now decided by its own row with every rule keyed
+  on a label the row does not carry, or on another agent, decided closed:
+  such a deny applies and such an allow does not reach it. An administrator,
+  and a caller no such rule concerns, see the member as before. The lists of
+  a mob whose journal is read are unchanged.
 
 ### Security
 

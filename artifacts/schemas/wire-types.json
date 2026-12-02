@@ -6321,8 +6321,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -6355,6 +6362,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -35501,8 +35516,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -35535,6 +35557,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -53676,8 +53706,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -53710,6 +53747,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -75641,8 +75686,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -75675,6 +75727,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -97487,8 +97547,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -97521,6 +97588,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -114113,8 +114188,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -114147,6 +114229,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -192109,8 +192199,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -192143,6 +192240,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",

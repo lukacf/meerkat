@@ -275,6 +275,62 @@ fn apply_restore_input(
     ))
 }
 
+/// Ask the AuthMachine whether the lease takes a stored publication of its
+/// credential published at `stored_published_at_millis`
+/// (`ResolveStoredPublicationAdoption`). Read-only: the verdict is taken on
+/// a transient authority recovered from the live state, so the registry is
+/// never changed and no lifecycle audit fires. A lease the registry never
+/// held requires no new sign-in and answers Keep: the caller's own rule for
+/// an absent lease decides.
+fn classify_stored_publication(
+    registry: &AuthLeaseRegistry,
+    lease_key: &LeaseKey,
+    stored_published_at_millis: u64,
+    context: &'static str,
+) -> Result<meerkat_core::handles::StoredPublicationAdoption, DslTransitionError> {
+    let Some(authority) = registry.authorities.get(lease_key) else {
+        return Ok(meerkat_core::handles::StoredPublicationAdoption::Keep);
+    };
+    let mut transient =
+        auth_dsl::AuthMachineAuthority::recover_from_state(authority.state().clone())
+            .map_err(|err| map_auth_machine_error(err, context))?;
+    let transition = auth_dsl::AuthMachineMutator::apply(
+        &mut transient,
+        auth_dsl::AuthMachineInput::ResolveStoredPublicationAdoption {
+            stored_published_at_millis,
+        },
+    )
+    .map_err(|err| map_auth_machine_error(err, context))?;
+
+    let mut resolved = None;
+    for effect in transition.effects() {
+        if let auth_dsl::AuthMachineEffect::StoredPublicationAdoptionResolved { disposition } =
+            effect
+            && resolved.replace(*disposition).is_some()
+        {
+            return Err(DslTransitionError::no_matching(
+                context,
+                format!(
+                    "AuthMachine emitted multiple stored-publication verdicts for `{lease_key}`"
+                ),
+            ));
+        }
+    }
+
+    match resolved {
+        Some(auth_dsl::StoredPublicationAdoptionDisposition::Take) => {
+            Ok(meerkat_core::handles::StoredPublicationAdoption::Take)
+        }
+        Some(auth_dsl::StoredPublicationAdoptionDisposition::Keep) => {
+            Ok(meerkat_core::handles::StoredPublicationAdoption::Keep)
+        }
+        None => Err(DslTransitionError::no_matching(
+            context,
+            format!("AuthMachine emitted no stored-publication verdict for `{lease_key}`"),
+        )),
+    }
+}
+
 fn apply_restore_input_to_registry(
     registry: &mut AuthLeaseRegistry,
     lease_key: &LeaseKey,
@@ -1261,6 +1317,9 @@ impl RuntimeAuthLeaseHandle {
             auth_dsl::AuthMachineInput::ResolveSourceCredentialPublication { .. } => {
                 "resolve_source_credential_publication"
             }
+            auth_dsl::AuthMachineInput::ResolveStoredPublicationAdoption { .. } => {
+                "resolve_stored_publication_adoption"
+            }
             auth_dsl::AuthMachineInput::MarkPublicationRefused { .. } => "mark_publication_refused",
         }
     }
@@ -1783,6 +1842,71 @@ impl AuthLeaseHandle for RuntimeAuthLeaseHandle {
             })
     }
 
+    fn resolve_stored_publication_adoption(
+        &self,
+        lease_key: &LeaseKey,
+        stored_published_at_millis: u64,
+    ) -> Result<meerkat_core::handles::StoredPublicationAdoption, DslTransitionError> {
+        const CONTEXT: &str = "AuthLeaseHandle::resolve_stored_publication_adoption";
+        let guard = self
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        classify_stored_publication(&guard, lease_key, stored_published_at_millis, CONTEXT)
+    }
+
+    fn take_stored_publication(
+        &self,
+        lease_key: &LeaseKey,
+        publication: &AuthLeaseDurableRestorePublication,
+    ) -> Result<meerkat_core::handles::StoredPublicationAdoption, DslTransitionError> {
+        const CONTEXT: &str = "AuthLeaseHandle::take_stored_publication";
+        if publication.token_key() != &lease_key.to_token_key() {
+            return Err(DslTransitionError::no_matching(
+                CONTEXT,
+                "durable auth lifecycle marker identity does not match the lease key",
+            ));
+        }
+        let mut guard = self
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The verdict on the record's publication time and the restore it
+        // asks for run under this one registry lock: the lease cannot change
+        // between them, and the record restored is the record classified.
+        let verdict = classify_stored_publication(
+            &guard,
+            lease_key,
+            publication.credential_published_at_millis(),
+            CONTEXT,
+        )?;
+        if verdict != meerkat_core::handles::StoredPublicationAdoption::Take {
+            return Ok(verdict);
+        }
+        let from_phase = guard
+            .authorities
+            .get(lease_key)
+            .map(|authority| map_phase(authority.state().lifecycle_phase))
+            .unwrap_or(AuthLeasePhase::Released);
+        let (to_phase, _) = apply_restore_input_to_registry(
+            &mut guard,
+            lease_key,
+            restore_input_from_lifecycle(
+                restore_phase_to_dsl(publication.phase()),
+                (publication.expires_at() != u64::MAX).then_some(publication.expires_at()),
+                None,
+                0,
+                publication.phase() != AuthLeasePhase::Released,
+                publication.generation(),
+                Some(publication.credential_published_at_millis()),
+            ),
+            CONTEXT,
+        )?;
+        drop(guard);
+        emit_audit(lease_key, "take_stored_publication", from_phase, to_phase);
+        Ok(verdict)
+    }
+
     fn resolve_oauth_login_credential_disposition(
         &self,
         lease_key: &LeaseKey,
@@ -2247,6 +2371,629 @@ mod tests {
         h.acquire_lease(&window, u64::MAX).unwrap();
         assert_eq!(publish(&window, &first, u64::MAX), Publication::Published);
         assert_eq!(h.snapshot(&window).generation, 4);
+    }
+
+    /// The stored-publication verdict in every phase, from the machine: a
+    /// lease takes a stored record of its credential only when it requires
+    /// a new sign-in for a credential it holds and the record was published
+    /// strictly after that credential. A record published at the lease's
+    /// own time or before it is kept out, and so is every record in every
+    /// other phase, for a lease that holds no credential, and for a lease
+    /// that was never registered. Classifying changes no state.
+    ///
+    /// One take per record: the restore that takes a record makes its time
+    /// the lease's own, so once that credential is refused in turn the same
+    /// record is no longer later, and only a still later record is taken.
+    #[test]
+    fn stored_publication_adoption_is_decided_by_authmachine() {
+        use meerkat_core::handles::StoredPublicationAdoption::{Keep, Take};
+
+        fn lease_in_phase(
+            phase: AuthLeasePhase,
+            binding: &str,
+        ) -> (RuntimeAuthLeaseHandle, LeaseKey) {
+            let h = RuntimeAuthLeaseHandle::new();
+            let k = lease("dev", binding);
+            h.acquire_lease(&k, 1_800_000_000).unwrap();
+            match phase {
+                AuthLeasePhase::Valid => {}
+                AuthLeasePhase::Expiring => h.mark_expiring(&k).unwrap(),
+                AuthLeasePhase::Expired => {
+                    h.observe_credential_freshness(&k, 1_800_000_001, 60)
+                        .unwrap();
+                }
+                AuthLeasePhase::Refreshing => h.begin_refresh(&k).unwrap(),
+                AuthLeasePhase::ReauthRequired => h.mark_reauth_required(&k).unwrap(),
+                AuthLeasePhase::Released => h.release_lease(&k).unwrap(),
+            }
+            (h, k)
+        }
+
+        for (index, phase) in [
+            AuthLeasePhase::Valid,
+            AuthLeasePhase::Expiring,
+            AuthLeasePhase::Expired,
+            AuthLeasePhase::Refreshing,
+            AuthLeasePhase::ReauthRequired,
+            AuthLeasePhase::Released,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (handle, key) = lease_in_phase(phase, &format!("stored_adoption_{index}"));
+            let before = handle.snapshot(&key);
+            // A released lease keeps no publication time of its own; every
+            // other phase here holds the credential it acquired.
+            let own = before.credential_published_at_millis;
+            let times = match own {
+                Some(own) => vec![own.saturating_sub(1), own, own + 1, u64::MAX],
+                None => vec![0, 1, u64::MAX],
+            };
+            for stored in times {
+                let expected = if phase == AuthLeasePhase::ReauthRequired
+                    && own.is_some_and(|own| own < stored)
+                {
+                    Take
+                } else {
+                    Keep
+                };
+                assert_eq!(
+                    handle
+                        .resolve_stored_publication_adoption(&key, stored)
+                        .expect("the machine answers"),
+                    expected,
+                    "{phase:?}: own publication {own:?}, stored record at {stored}"
+                );
+            }
+            assert_eq!(
+                handle.snapshot(&key),
+                before,
+                "{phase:?}: classifying changes no state"
+            );
+        }
+
+        // A lease this registry never held: nothing to take over.
+        let handle = RuntimeAuthLeaseHandle::new();
+        assert_eq!(
+            handle
+                .resolve_stored_publication_adoption(&lease("dev", "stored_adoption_absent"), 7)
+                .expect("an absent lease is answered"),
+            Keep
+        );
+
+        // One take per record. The lease is restored from the record it
+        // took (its time becomes the lease's own), then that credential is
+        // refused in turn.
+        let (handle, key) = lease_in_phase(AuthLeasePhase::ReauthRequired, "stored_adoption_once");
+        let own = handle
+            .snapshot(&key)
+            .credential_published_at_millis
+            .expect("the refused credential's publication time");
+        let record_at = own + 10;
+        assert_eq!(
+            handle
+                .resolve_stored_publication_adoption(&key, record_at)
+                .unwrap(),
+            Take
+        );
+        let mut machines = handle
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apply_restore_input_to_registry(
+            &mut machines,
+            &key,
+            restore_input_from_lifecycle(
+                auth_dsl::AuthLifecyclePhase::Valid,
+                Some(1_800_000_000),
+                None,
+                0,
+                true,
+                1,
+                Some(record_at),
+            ),
+            "stored_publication_adoption_is_decided_by_authmachine",
+        )
+        .expect("the lease is restored from the record it took");
+        drop(machines);
+        let taken = handle.snapshot(&key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(taken.credential_published_at_millis, Some(record_at));
+        assert_eq!(
+            handle
+                .resolve_stored_publication_adoption(&key, record_at)
+                .unwrap(),
+            Keep,
+            "a valid lease takes no record"
+        );
+        handle.mark_reauth_required(&key).unwrap();
+        assert_eq!(
+            handle.snapshot(&key).credential_published_at_millis,
+            Some(record_at),
+            "a refusal keeps the publication time"
+        );
+        assert_eq!(
+            handle
+                .resolve_stored_publication_adoption(&key, record_at)
+                .unwrap(),
+            Keep,
+            "the record whose credential was refused is not taken again"
+        );
+        assert_eq!(
+            handle
+                .resolve_stored_publication_adoption(&key, record_at + 1)
+                .unwrap(),
+            Take,
+            "a still later record is taken in its turn"
+        );
+    }
+
+    /// A stored record of `key`'s credential as another process publishes
+    /// it after `after_millis`: marked by that process's own lease, at its
+    /// own generation one. Waits until the clock has passed `after_millis`
+    /// (a wait on that fact), so the record's publication is strictly later.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_another_process_stores(
+        key: &LeaseKey,
+        after_millis: u64,
+    ) -> meerkat_core::auth::PersistedTokens {
+        while current_time_millis() <= after_millis {
+            std::thread::yield_now();
+        }
+        let other = RuntimeAuthLeaseHandle::new();
+        let transition = other.acquire_lease(key, 1_800_000_000).unwrap();
+        let tokens = meerkat_core::auth::PersistedTokens {
+            auth_mode: meerkat_core::auth::PersistedAuthMode::ChatgptOauth,
+            primary_secret: Some("another-process-access".into()),
+            refresh_token: Some("another-process-refresh".into()),
+            id_token: None,
+            expires_at: Some(
+                chrono::DateTime::from_timestamp(transition.expires_at() as i64, 0)
+                    .expect("fixture expiry is representable"),
+            ),
+            last_refresh: None,
+            scopes: Vec::new(),
+            account_id: None,
+            metadata: serde_json::Value::Null,
+        };
+        meerkat_core::mark_tokens_lifecycle_published_for_transition(
+            &key.to_token_key(),
+            &tokens,
+            &transition,
+        )
+        .expect("the other process's transition marks its record")
+    }
+
+    /// A refusal that names the EARLIER publication and arrives after the
+    /// lease took a later stored sign-in does not withdraw the sign-in just
+    /// taken. The take advances the lease's generation by one, as a sign-in
+    /// made in this process does, and the record keeps the generation its
+    /// own process marked it with; so the late refusal names a superseded
+    /// publication and changes nothing, the taken sign-in is admitted for
+    /// use, and a refusal that names the taken publication withdraws it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_late_refusal_of_the_earlier_publication_leaves_the_sign_in_just_taken() {
+        let host = Arc::new(RuntimeAuthLeaseHandle::new());
+        let generated =
+            crate::protocol_auth_lease_lifecycle_publication::generated_auth_lease_handle(
+                Arc::clone(&host),
+            )
+            .expect("test AuthLeaseHandle must be generated-authority certified");
+        let key = lease("dev", "stored_take_late_refusal");
+        let earlier = host.acquire_lease(&key, 1_800_000_000).unwrap();
+        // Two requests are in flight on this publication; the first one's
+        // refusal arrives.
+        host.mark_publication_refused(&key, earlier.generation(), None)
+            .unwrap();
+        let refused = host.snapshot(&key);
+        assert_eq!(refused.phase, Some(AuthLeasePhase::ReauthRequired));
+
+        // Another process signs in; the host takes its record.
+        let record = record_another_process_stores(
+            &key,
+            refused
+                .credential_published_at_millis
+                .expect("the refused publication's time"),
+        );
+        assert!(
+            meerkat_core::take_marked_tokens_over_refused_credential_for_identity(
+                &generated,
+                key.credential_identity(),
+                &record,
+            )
+            .expect("the machine answers"),
+            "a later record over a refused credential is taken"
+        );
+        let taken = host.snapshot(&key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(
+            taken.generation,
+            earlier.generation() + 1,
+            "the take advances the generation, as a sign-in made in this process does"
+        );
+        assert_eq!(
+            taken.adopted_marker_generation,
+            Some(1),
+            "the record keeps its own process's marker generation"
+        );
+        assert!(taken.credential_published_at_millis > refused.credential_published_at_millis);
+
+        // The second request's refusal of the earlier publication arrives
+        // late.
+        host.mark_publication_refused(&key, earlier.generation(), None)
+            .unwrap();
+        assert_eq!(
+            host.snapshot(&key),
+            taken,
+            "a refusal of the earlier publication does not withdraw the sign-in just taken"
+        );
+        assert_eq!(
+            host.resolve_credential_use_admission(
+                &key,
+                meerkat_core::handles::CredentialUseIntent::UseCredential,
+            )
+            .unwrap(),
+            meerkat_core::handles::CredentialUseDisposition::Authorized,
+            "the taken sign-in is tried"
+        );
+
+        // Taking the same record again changes nothing: it is not later.
+        assert!(
+            !meerkat_core::take_marked_tokens_over_refused_credential_for_identity(
+                &generated,
+                key.credential_identity(),
+                &record,
+            )
+            .expect("the machine answers")
+        );
+        assert_eq!(host.snapshot(&key), taken);
+
+        // A refusal that names the taken publication withdraws it.
+        host.mark_publication_refused(&key, taken.generation, None)
+            .unwrap();
+        assert_eq!(
+            host.snapshot(&key).phase,
+            Some(AuthLeasePhase::ReauthRequired)
+        );
+    }
+
+    /// One restore of a valid credential record into `key`'s lease, asked
+    /// of the restore arm directly; answers the lease's generation and the
+    /// marker generation it adopted.
+    fn restore_valid_record(
+        handle: &RuntimeAuthLeaseHandle,
+        key: &LeaseKey,
+        record_generation: u64,
+        record_published_at_millis: u64,
+    ) -> (u64, Option<u64>) {
+        let mut machines = handle
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apply_restore_input_to_registry(
+            &mut machines,
+            key,
+            restore_input_from_lifecycle(
+                auth_dsl::AuthLifecyclePhase::Valid,
+                Some(1_800_000_000),
+                None,
+                0,
+                true,
+                record_generation,
+                Some(record_published_at_millis),
+            ),
+            "restore_valid_record",
+        )
+        .expect("the restore is accepted");
+        drop(machines);
+        let snapshot = handle.snapshot(key);
+        (snapshot.generation, snapshot.adopted_marker_generation)
+    }
+
+    /// The restore advances the lease's generation by one exactly when the
+    /// record gives the lease another publication than the last one it
+    /// carried (the credential it holds, or the one it withdrew) and the
+    /// record's generation is not higher than the lease's. The record keeps
+    /// its own marker generation whenever the lease ends above it. A restore
+    /// of the publication the lease carries or withdrew, a record of a
+    /// higher generation, and a restore into a lease that never carried a
+    /// publication advance nothing.
+    #[test]
+    fn a_restore_advances_the_generation_only_for_another_publication() {
+        let handle = RuntimeAuthLeaseHandle::new();
+        let key = lease("dev", "restore_generation_rule");
+        let first = handle.acquire_lease(&key, 1_800_000_000).unwrap();
+        assert_eq!(first.generation(), 1);
+        let own = handle
+            .snapshot(&key)
+            .credential_published_at_millis
+            .expect("the lease records its publication time");
+
+        assert_eq!(
+            restore_valid_record(&handle, &key, 1, own),
+            (1, None),
+            "the publication the lease holds"
+        );
+        assert_eq!(
+            restore_valid_record(&handle, &key, 1, own + 1),
+            (2, Some(1)),
+            "another publication at the lease's generation"
+        );
+        assert_eq!(
+            restore_valid_record(&handle, &key, 5, own + 2),
+            (5, None),
+            "a record of a higher generation gives the lease that generation"
+        );
+        assert_eq!(
+            restore_valid_record(&handle, &key, 2, own + 3),
+            (6, Some(2)),
+            "another publication at a lower generation"
+        );
+        assert_eq!(
+            restore_valid_record(&handle, &key, 2, own + 3),
+            (6, Some(2)),
+            "the same publication again"
+        );
+
+        handle.release_lease(&key).unwrap();
+        assert!(!handle.snapshot(&key).credential_present);
+        assert_eq!(
+            restore_valid_record(&handle, &key, 2, own + 3),
+            (6, Some(2)),
+            "the publication the lease withdrew"
+        );
+        handle.release_lease(&key).unwrap();
+        assert_eq!(
+            restore_valid_record(&handle, &key, 6, own + 4),
+            (7, Some(6)),
+            "another publication than the withdrawn one"
+        );
+
+        let fresh = lease("dev", "restore_generation_rule_fresh");
+        assert_eq!(
+            restore_valid_record(&handle, &fresh, 3, own),
+            (3, None),
+            "a lease that never carried a publication"
+        );
+    }
+
+    /// One status read of `key`'s credential that found `record` in the
+    /// store, at a time well before the record's expiry.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn status_read_finds(
+        generated: &meerkat_core::handles::GeneratedAuthLeaseHandle,
+        key: &LeaseKey,
+        record: &meerkat_core::auth::PersistedTokens,
+    ) -> Option<meerkat_core::auth::PersistedTokens> {
+        let guard = meerkat_core::acquire_auth_login_lifecycle_guard(key).await;
+        meerkat_core::rehydrate_loaded_marked_tokens_with_guard(
+            Some(record.clone()),
+            generated,
+            key.credential_identity(),
+            meerkat_core::auth::PersistedAuthMode::ChatgptOauth,
+            chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("a representable time"),
+            &guard,
+        )
+        .expect("the status read answers")
+    }
+
+    /// A refusal that names a publication the lease WITHDREW and arrives
+    /// after the lease restored another process's later sign-in does not
+    /// withdraw that sign-in. The restore gives the lease another
+    /// publication than the one it withdrew, so its generation advances by
+    /// one; the late refusal then names a superseded publication and
+    /// changes nothing, and a refusal that names the restored publication
+    /// withdraws it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_late_refusal_of_a_withdrawn_publication_leaves_the_sign_in_restored_after_it() {
+        let host = Arc::new(RuntimeAuthLeaseHandle::new());
+        let generated =
+            crate::protocol_auth_lease_lifecycle_publication::generated_auth_lease_handle(
+                Arc::clone(&host),
+            )
+            .expect("test AuthLeaseHandle must be generated-authority certified");
+        let key = lease("dev", "withdrawn_late_refusal");
+        let earlier = host.acquire_lease(&key, 1_800_000_000).unwrap();
+        let held_at = host
+            .snapshot(&key)
+            .credential_published_at_millis
+            .expect("the held publication's time");
+        // A request is in flight on this publication when the lease
+        // withdraws its credential.
+        host.release_lease(&key).unwrap();
+        let withdrawn = host.snapshot(&key);
+        assert!(!withdrawn.credential_present);
+        assert_eq!(withdrawn.generation, earlier.generation());
+
+        // Another process signs in; a read of the store restores the lease
+        // from its record.
+        let record = record_another_process_stores(&key, held_at);
+        assert!(
+            status_read_finds(&generated, &key, &record).await.is_some(),
+            "a record published after the withdrawn publication is restored"
+        );
+        let restored = host.snapshot(&key);
+        assert_eq!(restored.phase, Some(AuthLeasePhase::Valid));
+        assert!(restored.credential_present);
+        assert_eq!(
+            restored.generation,
+            earlier.generation() + 1,
+            "the restore of another publication advances the generation"
+        );
+        assert_eq!(
+            restored.adopted_marker_generation,
+            Some(1),
+            "the record keeps its own process's marker generation"
+        );
+
+        // The in-flight request's refusal of the withdrawn publication
+        // arrives late.
+        host.mark_publication_refused(&key, earlier.generation(), None)
+            .unwrap();
+        assert_eq!(
+            host.snapshot(&key),
+            restored,
+            "a refusal of the withdrawn publication does not withdraw the sign-in restored after it"
+        );
+
+        // A refusal that names the restored publication withdraws it.
+        host.mark_publication_refused(&key, restored.generation, None)
+            .unwrap();
+        assert_eq!(
+            host.snapshot(&key).phase,
+            Some(AuthLeasePhase::ReauthRequired)
+        );
+    }
+
+    /// A status read keeps the verdict of a lease that requires a new
+    /// sign-in over the credential it holds, as a use does: a stored record
+    /// published BEFORE that credential is not given to the lease (the read
+    /// still answers the record), and a record published after it, another
+    /// process's later sign-in, is taken.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_status_read_gives_a_refused_lease_no_older_record() {
+        let host = Arc::new(RuntimeAuthLeaseHandle::new());
+        let generated =
+            crate::protocol_auth_lease_lifecycle_publication::generated_auth_lease_handle(
+                Arc::clone(&host),
+            )
+            .expect("test AuthLeaseHandle must be generated-authority certified");
+        let key = lease("dev", "status_read_refused_lease");
+
+        // Another process stored a record; this host signs in after it and
+        // its credential is refused.
+        let older = record_another_process_stores(&key, 0);
+        let older_at = meerkat_core::tokens_lifecycle_publication(&older)
+            .and_then(|publication| publication.credential_published_at_millis)
+            .expect("the record carries its publication time");
+        while current_time_millis() <= older_at {
+            std::thread::yield_now();
+        }
+        let held = host.acquire_lease(&key, 1_800_000_000).unwrap();
+        host.mark_publication_refused(&key, held.generation(), None)
+            .unwrap();
+        let refused = host.snapshot(&key);
+        assert_eq!(refused.phase, Some(AuthLeasePhase::ReauthRequired));
+        assert!(refused.credential_published_at_millis > Some(older_at));
+
+        assert_eq!(
+            status_read_finds(&generated, &key, &older).await,
+            Some(older.clone()),
+            "the read answers the stored record"
+        );
+        assert_eq!(
+            host.snapshot(&key),
+            refused,
+            "a record published before the refused credential is not given to the lease"
+        );
+
+        let later = record_another_process_stores(
+            &key,
+            refused
+                .credential_published_at_millis
+                .expect("the refused publication's time"),
+        );
+        assert!(status_read_finds(&generated, &key, &later).await.is_some());
+        let taken = host.snapshot(&key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(taken.generation, held.generation() + 1);
+        assert!(taken.credential_published_at_millis > refused.credential_published_at_millis);
+    }
+
+    /// The two other ways a lease that requires a new sign-in keeps a
+    /// stored record out, whatever the record's time: it holds no
+    /// credential (the durable marker relation decides for a lease that
+    /// withdrew its credential), or it records no publication time of its
+    /// own. The second state is not one the handle's own acts reach (every
+    /// publication records its time); it is recovered here from a state
+    /// with the time removed, so the arm is asked directly.
+    #[test]
+    fn a_refused_lease_without_a_credential_or_an_own_time_takes_no_record() {
+        use meerkat_core::handles::StoredPublicationAdoption::Keep;
+
+        // No credential: a lease restored as requiring a new sign-in with
+        // its credential withdrawn.
+        let handle = RuntimeAuthLeaseHandle::new();
+        let key = lease("dev", "stored_adoption_no_credential");
+        let mut machines = handle
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apply_restore_input_to_registry(
+            &mut machines,
+            &key,
+            restore_input_from_lifecycle(
+                auth_dsl::AuthLifecyclePhase::ReauthRequired,
+                None,
+                None,
+                0,
+                false,
+                1,
+                None,
+            ),
+            "a_refused_lease_without_a_credential_or_an_own_time_takes_no_record",
+        )
+        .expect("a refused lease without a credential is restored");
+        drop(machines);
+        let before = handle.snapshot(&key);
+        assert_eq!(before.phase, Some(AuthLeasePhase::ReauthRequired));
+        assert!(!before.credential_present);
+        for stored in [0, 1, u64::MAX] {
+            assert_eq!(
+                handle
+                    .resolve_stored_publication_adoption(&key, stored)
+                    .expect("the machine answers"),
+                Keep,
+                "no credential, stored record at {stored}"
+            );
+        }
+        assert_eq!(handle.snapshot(&key), before);
+
+        // No own publication time: the refused lease holds a credential
+        // whose publication time is not recorded.
+        let handle = RuntimeAuthLeaseHandle::new();
+        let key = lease("dev", "stored_adoption_no_own_time");
+        handle.acquire_lease(&key, 1_800_000_000).unwrap();
+        handle.mark_reauth_required(&key).unwrap();
+        let mut state = handle
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .authorities
+            .get(&key)
+            .expect("the lease is registered")
+            .state()
+            .clone();
+        state.credential_published_at_millis = None;
+        let mut authority = auth_dsl::AuthMachineAuthority::recover_from_state(state)
+            .expect("the state without a publication time is a machine state");
+        for stored in [0, 1, u64::MAX] {
+            let transition = auth_dsl::AuthMachineMutator::apply(
+                &mut authority,
+                auth_dsl::AuthMachineInput::ResolveStoredPublicationAdoption {
+                    stored_published_at_millis: stored,
+                },
+            )
+            .expect("the machine answers");
+            let verdicts: Vec<_> = transition
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    auth_dsl::AuthMachineEffect::StoredPublicationAdoptionResolved {
+                        disposition,
+                    } => Some(*disposition),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                verdicts,
+                vec![auth_dsl::StoredPublicationAdoptionDisposition::Keep],
+                "no own time, stored record at {stored}"
+            );
+        }
     }
 
     /// The publication verdict is the Acquire arms read ahead: in every
@@ -3270,21 +4017,25 @@ mod tests {
         apply(&mut lease, acquire(2)).unwrap();
         assert_eq!(recorded(&lease), (2, None));
 
-        // A record another process published at its generation 1: the lease
-        // keeps 2 and records the record's 1.
+        // A record another process published at its generation 1 is another
+        // publication than the one the lease holds: the lease advances to 3
+        // and records the record's 1.
         apply(&mut lease, adopt(1, 3)).unwrap();
-        assert_eq!(recorded(&lease), (2, Some(1)));
+        assert_eq!(recorded(&lease), (3, Some(1)));
         let adopted = lease.state().clone();
 
-        // A record at the lease's generation or above records none.
+        // A record at the lease's generation is another publication too:
+        // the lease advances past it and records the record's generation.
+        // A record above the lease's gives the lease that generation and
+        // records none.
         let mut equal =
             auth_dsl::AuthMachineAuthority::recover_from_state(adopted.clone()).unwrap();
-        apply(&mut equal, adopt(2, 4)).unwrap();
-        assert_eq!(recorded(&equal), (2, None));
-        apply(&mut equal, adopt(5, 5)).unwrap();
-        assert_eq!(recorded(&equal), (5, None));
+        apply(&mut equal, adopt(3, 4)).unwrap();
+        assert_eq!(recorded(&equal), (4, Some(3)));
+        apply(&mut equal, adopt(6, 5)).unwrap();
+        assert_eq!(recorded(&equal), (6, None));
 
-        // A refresh of the adopted publication is the lease's own (3, none);
+        // A refresh of the adopted publication is the lease's own (4, none);
         // its rollback restores the adopted one under the lease's generation.
         apply(&mut lease, auth_dsl::AuthMachineInput::BeginRefresh).unwrap();
         apply(
@@ -3296,9 +4047,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(recorded(&lease), (3, None));
+        assert_eq!(recorded(&lease), (4, None));
         apply(&mut lease, roll_back_to(&adopted, Some(1))).unwrap();
-        assert_eq!(recorded(&lease), (3, Some(1)));
+        assert_eq!(recorded(&lease), (4, Some(1)));
         assert_eq!(lease.state().credential_published_at_millis, Some(3));
 
         // A rollback of a publication the lease made at a generation it has
@@ -3313,21 +4064,21 @@ mod tests {
         // A captured marker generation must be below the captured generation.
         let mut refused =
             auth_dsl::AuthMachineAuthority::recover_from_state(adopted.clone()).unwrap();
-        assert!(apply(&mut refused, roll_back_to(&adopted, Some(2))).is_err());
-        assert_eq!(recorded(&refused), (2, Some(1)));
+        assert!(apply(&mut refused, roll_back_to(&adopted, Some(3))).is_err());
+        assert_eq!(recorded(&refused), (3, Some(1)));
 
         // A publication of its own, and a release, record none.
         let mut published =
             auth_dsl::AuthMachineAuthority::recover_from_state(adopted.clone()).unwrap();
         apply(&mut published, acquire(7)).unwrap();
-        assert_eq!(recorded(&published), (3, None));
+        assert_eq!(recorded(&published), (4, None));
         let mut released = auth_dsl::AuthMachineAuthority::recover_from_state(adopted).unwrap();
         apply(
             &mut released,
             auth_dsl::AuthMachineInput::ReleaseCredentialLifecycle,
         )
         .unwrap();
-        assert_eq!(recorded(&released), (2, None));
+        assert_eq!(recorded(&released), (3, None));
     }
 
     /// The publication time a lease keeps after withdrawing its credential:

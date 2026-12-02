@@ -3051,6 +3051,11 @@ pub enum MemberBuildRejection {
 
 impl MemberBuildRejection {
     /// Project the canonical session auth failure onto the bridge wire type.
+    ///
+    /// The failure's `detail` does not cross: this wire type refuses unknown
+    /// fields, so a host of an earlier release could not read a payload that
+    /// carried it. The kind, which decides what the supervisor does, crosses
+    /// as before.
     #[must_use]
     pub fn from_provider_auth_failure(
         failure: &meerkat_core::service::SessionProviderAuthFailure,
@@ -3065,6 +3070,8 @@ impl MemberBuildRejection {
 
     /// Recover the canonical session auth failure when the sender supplied
     /// the provider routing identity. Legacy kind-only payloads return `None`.
+    /// The recovered failure has no `detail` (see
+    /// [`Self::from_provider_auth_failure`]).
     #[must_use]
     pub fn provider_auth_failure(
         &self,

@@ -4347,11 +4347,10 @@ fn the_listing_decides_a_record_in_a_nested_mobs_view_only_without_a_namespace()
     );
 }
 
-/// Rows for `meta/member_inbox`, a method of one member that takes the two
-/// values. The module has a fixture of its own and uses none of this
-/// file's.
 mod member_inbox_rows {
-    //! Rows for `meta/member_inbox` on the console's request door.
+    //! Rows for `meta/member_inbox` on the console's request door, a method
+    //! of one member that takes the two values. The module has a fixture of
+    //! its own and uses none of this file's.
     //!
     //! The method reads what one member of the door's own mob was sent and has
     //! not finished: what its queue holds, what waits for a run and what a run

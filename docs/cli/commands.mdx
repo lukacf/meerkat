@@ -305,9 +305,10 @@ Three stated limits of what `rkat` says about a stored session it never
 makes live:
 
 - on a realm whose hosting locks cannot be trusted (its files are on a
-  network or userspace filesystem), `rkat` cannot tell whether another
-  process serves a stored session, and makes none live. Every stored session
-  that is not live in the process is then one it never delivers a wake to;
+  network or userspace filesystem, or the filesystem could not be asked),
+  `rkat` cannot tell whether another process serves a stored session, and
+  makes none live. Every stored session that is not live in the process is
+  then one it never delivers a wake to;
 - a record `rkat` cannot decode counts as one the store cannot read. An older
   `rkat` on a realm that a newer release writes says so of such a record: the
   wake keeps its seven days, a host of the newer release delivers it at its

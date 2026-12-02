@@ -57,6 +57,9 @@ fn runtime_driver_error_to_session_error(err: meerkat_runtime::RuntimeDriverErro
     if let Some(refused) = err.reasoning_effort_refused_session_error() {
         return refused;
     }
+    if let Some(auth) = err.provider_auth_session_error() {
+        return auth;
+    }
     SessionError::Agent(meerkat_core::error::AgentError::InternalError(
         err.to_string(),
     ))
@@ -3018,6 +3021,59 @@ fn reasoning_effort_refused_tool_error(error: &SessionError) -> Option<ToolCallE
     ))
 }
 
+/// A build, or the client build of a reconfiguration, that provider
+/// authentication prevented (a sign-in that requires a new sign-in, for
+/// one), as a tool error with the typed data JSON-RPC answers it with:
+/// `{"cause": "provider_auth", "kind": <auth kind>, "provider": ...}`, and
+/// `realm_id` and `binding_id` when the session names a binding. The code
+/// (the session transport's internal error, -32603) and the message are the
+/// ones this failure always had here. A host reads what to do from the data
+/// and never from the text. `None` for any other error.
+fn provider_auth_tool_error(error: &SessionError) -> Option<ToolCallError> {
+    error.provider_auth_failure_data()?;
+    Some(ToolCallError::new(
+        meerkat_contracts::error::session_transport_error_code(error).jsonrpc_code(),
+        format!("Agent error: {error}"),
+        meerkat_contracts::error::session_error_details(error),
+    ))
+}
+
+/// The tool error of a failure this server answers with typed data: a
+/// refused `reasoning_effort` level, or a build that provider authentication
+/// prevented. `None` for any other error.
+fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
+    reasoning_effort_refused_tool_error(error).or_else(|| provider_auth_tool_error(error))
+}
+
+/// The typed answer of a live turn whose run ended in a machine-owned
+/// terminal failure, read from the run's typed turn error. `error` is the
+/// turn's error as the session service hands it on: a terminal failure
+/// whose message is the failure's text.
+///
+/// - A level refused inside the turn (at the run's start, or between two
+///   of its requests): the typed refusal, as a build answers it
+///   ([`reasoning_effort_refused_tool_error`]).
+///
+/// `None` for a turn error with any other reason, or none: the turn is
+/// answered from `error` alone, as before. That includes a turn whose build
+/// provider authentication prevented: its turn error holds the failure's
+/// sentence and no typed reason, so this server answers it as text, as it
+/// did (the builds this server answers before a turn stay typed, see
+/// [`provider_auth_tool_error`]).
+fn failed_live_turn_tool_error(
+    _error: &SessionError,
+    turn_error: &meerkat_core::TurnErrorMetadata,
+) -> Option<ToolCallError> {
+    match turn_error.reason.as_ref()? {
+        meerkat_core::event::AgentErrorReason::ReasoningEffortRefused { refusal } => {
+            reasoning_effort_refused_tool_error(&SessionError::Agent(
+                meerkat::AgentError::ReasoningEffortRefused(refusal.clone()),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn format_agent_result_tool(
     result: Result<meerkat_core::types::RunResult, SessionError>,
     session_id: &meerkat::SessionId,
@@ -3026,8 +3082,8 @@ fn format_agent_result_tool(
         Err(SessionError::Agent(meerkat::AgentError::Cancelled)) => {
             Err(request_cancelled_tool_error())
         }
-        Err(error) => match reasoning_effort_refused_tool_error(&error) {
-            Some(refused) => Err(refused),
+        Err(error) => match typed_session_tool_error(&error) {
+            Some(typed) => Err(typed),
             None => format_agent_result(Err(error), session_id).map_err(ToolCallError::internal),
         },
         result => format_agent_result(result, session_id).map_err(ToolCallError::internal),
@@ -3088,16 +3144,17 @@ fn post_commit_session_created_error(
         );
     }
 
-    // A refused reasoning effort level keeps its typed form; the data also
-    // names the session this call created, as its other failures do.
-    if let Some(mut refused) = reasoning_effort_refused_tool_error(err) {
-        if let Some(Value::Object(data)) = refused.data.as_mut() {
+    // A refused reasoning effort level, and a build that provider
+    // authentication prevented, keep their typed form; the data also names
+    // the session this call created, as its other failures do.
+    if let Some(mut typed) = typed_session_tool_error(err) {
+        if let Some(Value::Object(data)) = typed.data.as_mut() {
             data.insert("session_id".to_string(), json!(session_id.to_string()));
             data.insert("session_ref".to_string(), json!(session_id.to_string()));
             data.insert("session_created".to_string(), json!(true));
             data.insert("resumable".to_string(), json!(true));
         }
-        return refused;
+        return typed;
     }
 
     ToolCallError::internal_with_data(
@@ -6892,6 +6949,10 @@ async fn handle_meerkat_resume(
     };
 
     let mut runtime_materialization_committed = false;
+    // The typed answer of a live turn whose run ended in a machine-owned
+    // terminal failure with a typed reason. It replaces only this call's
+    // final answer: the turn's error goes on below as it always did.
+    let mut live_turn_typed_answer = None;
     let result = if create_requires_materialization {
         let outcome = materialize_resume(resume_admission.take()).await?;
         runtime_materialization_committed = outcome.committed;
@@ -6974,7 +7035,7 @@ async fn handle_meerkat_resume(
         };
         let turn_result = state
             .service
-            .run_machine_committed_live_turn(
+            .run_machine_committed_live_turn_reporting_terminal(
                 MachineServiceTurnCommitProtocol::from_machine(state.runtime_adapter.as_ref()),
                 &session_id,
                 turn_req,
@@ -6983,7 +7044,9 @@ async fn handle_meerkat_resume(
             .await;
         match turn_result {
             Ok(run_result) => Ok(run_result),
-            Err((error, returned_admission)) => {
+            Err(failure) => {
+                let (error, returned_admission, terminal) =
+                    (failure.error, failure.admission, failure.terminal);
                 // The live session ended under the turn: a help session is
                 // not rebuilt.
                 if matches!(error, SessionError::NotFound { .. })
@@ -6997,7 +7060,12 @@ async fn handle_meerkat_resume(
                         runtime_materialization_committed = outcome.committed;
                         outcome.result
                     }
-                    LiveTurnFailure::Surface(error) => Err(error),
+                    LiveTurnFailure::Surface(error) => {
+                        live_turn_typed_answer = terminal
+                            .as_ref()
+                            .and_then(|turn_error| failed_live_turn_tool_error(&error, turn_error));
+                        Err(error)
+                    }
                 }
             }
         }
@@ -7110,6 +7178,11 @@ async fn handle_meerkat_resume(
             })?;
     }
 
+    if result.is_err()
+        && let Some(typed) = live_turn_typed_answer
+    {
+        return Err(typed);
+    }
     format_agent_result_tool(result, &session_id)
 }
 
@@ -7277,6 +7350,7 @@ mod tests {
     use meerkat::Session;
 
     pub(crate) mod committed_reads_tests;
+    mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;
     use meerkat::surface::{

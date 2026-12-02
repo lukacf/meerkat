@@ -2775,8 +2775,11 @@ async fn a_deadline_before_the_drain_reports_final_evidence_only_and_the_task_fi
 
 /// The task's publication waits in the publisher (an event store held by
 /// someone else) past the caller's deadline. The receipts were finalized
-/// before the publication, so the call's progress lists the nondirected
-/// input converged and the directed one owed, by id only, with no sequence.
+/// before the publication, so the evidence at the held publication lists the
+/// nondirected input converged and the directed one owed, by id only, with
+/// no sequence. The call's own progress is the evidence final when its
+/// deadline passed, which the task may reach its publication after, so the
+/// row reads that evidence once the task is known to be at the publication.
 /// While the publication waits, the task holds no gate: the internal
 /// registration's driver lock and mutation gate are free, a registration
 /// takes the registration transaction and is refused at the entry, and a
@@ -2808,6 +2811,8 @@ async fn a_held_publication_holds_no_gate_and_finishes_once_released() {
         .expect("the internal registration published");
     let driver = Arc::clone(&internal.driver);
     let mutation_gate = internal.mutation_gate.clone();
+    let census = lease.census.clone();
+    let runtime_id = lease.runtime_id.clone();
 
     let refused = host
         .machine
@@ -2831,15 +2836,38 @@ async fn a_held_publication_holds_no_gate_and_finishes_once_released() {
         "{:?}",
         refused.refusal
     );
-    let [converged] = refused.progress.converged.as_slice() else {
+    // The refusal carries the evidence final at the moment its deadline
+    // passed, and the task may reach its publication only after that moment.
+    // Until the release a row whose receipt is not final reads owed and one
+    // whose receipt is final reads converged, and the directed input's
+    // terminal is not appended, so the refusal's progress is one of exactly
+    // two values: nothing converged yet and both inputs owed, or the
+    // nondirected input converged and the directed one alone owed.
+    match refused.progress.converged.as_slice() {
+        [] => assert_eq!(
+            sorted(refused.progress.owed.clone()),
+            sorted_ids(&[&q1, &d2]),
+            "with no receipt final yet both inputs are owed"
+        ),
+        [settled] => {
+            assert_eq!(&settled.input_id, q1.id());
+            assert_eq!(settled.settled_by, SettledBy::Ended);
+            assert_eq!(refused.progress.owed, vec![d2.id().clone()]);
+        }
+        more => panic!("only the nondirected input can converge before the release: {more:?}"),
+    }
+    // The evidence at the held publication is read once the task is known to
+    // be there, the way a refusal reads it.
+    let progress = finish_progress(host.store.as_ref(), &runtime_id, Some(&census)).await;
+    let [converged] = progress.converged.as_slice() else {
         panic!(
             "only the nondirected input converged: {:?}",
-            refused.progress.converged
+            progress.converged
         );
     };
     assert_eq!(&converged.input_id, q1.id());
     assert_eq!(converged.settled_by, SettledBy::Ended);
-    assert_eq!(refused.progress.owed, vec![d2.id().clone()]);
+    assert_eq!(progress.owed, vec![d2.id().clone()]);
 
     drop(
         driver

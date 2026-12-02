@@ -967,12 +967,6 @@
       "result_type": "MobRestoreRetryResult"
     },
     {
-      "description": "Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle",
-      "name": "mob/standing",
-      "params_type": "MobIdParams",
-      "result_type": "MobStandingResult"
-    },
-    {
       "description": "Bind a mob's member callback route to this connection with the mob's claim token",
       "name": "mob/claim_callback_route",
       "params_type": "MobClaimCallbackRouteParams",
@@ -1080,12 +1074,6 @@
       "result_type": "MobMemberHistoryResult"
     },
     {
-      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
-      "name": "mob/member_job",
-      "params_type": "MobMemberJobParams",
-      "result_type": "JobsGetResult"
-    },
-    {
       "description": "List tracked member hosts with bind phase and declared capabilities",
       "name": "mob/hosts",
       "params_type": "MobIdParams",
@@ -1186,6 +1174,18 @@
       "name": "mob/member_inbox",
       "params_type": "MobMemberInboxParams",
       "result_type": "MobMemberInboxResult"
+    },
+    {
+      "description": "Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle",
+      "name": "mob/standing",
+      "params_type": "MobIdParams",
+      "result_type": "MobStandingResult"
+    },
+    {
+      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
+      "name": "mob/member_job",
+      "params_type": "MobMemberJobParams",
+      "result_type": "JobsGetResult"
     }
   ],
   "notifications": [

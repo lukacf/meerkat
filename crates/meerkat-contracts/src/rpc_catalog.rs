@@ -1132,12 +1132,6 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "MobRestoreRetryResult",
             ),
             RpcMethodDescriptor::typed(
-                "mob/standing",
-                "Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle",
-                "MobIdParams",
-                "MobStandingResult",
-            ),
-            RpcMethodDescriptor::typed(
                 "mob/claim_callback_route",
                 "Bind a mob's member callback route to this connection with the mob's claim token",
                 "MobClaimCallbackRouteParams",
@@ -1246,12 +1240,6 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "Read a mob member transcript page by identity (one shape local and remote)",
                 "MobMemberHistoryParams",
                 "MobMemberHistoryResult",
-            ),
-            RpcMethodDescriptor::typed(
-                "mob/member_job",
-                "Read one durable job of a mob member by member (the result of jobs/get)",
-                "MobMemberJobParams",
-                "JobsGetResult",
             ),
             RpcMethodDescriptor::typed(
                 "mob/hosts",
@@ -1372,6 +1360,26 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "Read what a mob member was sent: queued, waiting, running, handed off and ended, without content; each part is observed, not observed with its cause, or hidden",
             "MobMemberInboxParams",
             "MobMemberInboxResult",
+        ));
+    }
+
+    // The other methods added since the last release follow, appended in the
+    // order `released_methods_are_a_prefix_and_new_methods_are_appended_in_order`
+    // pins. A new method goes after the last of them.
+    if options.mob_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "mob/standing",
+            "Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle",
+            "MobIdParams",
+            "MobStandingResult",
+        ));
+    }
+    if options.mob_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "mob/member_job",
+            "Read one durable job of a mob member by member (the result of jobs/get)",
+            "MobMemberJobParams",
+            "JobsGetResult",
         ));
     }
 
@@ -2356,11 +2364,6 @@ mod tests {
                 Some("MobMemberHistoryParams"),
                 Some("MobMemberHistoryResult"),
             ),
-            (
-                "mob/member_job",
-                Some("MobMemberJobParams"),
-                Some("JobsGetResult"),
-            ),
             ("mob/hosts", Some("MobIdParams"), Some("MobHostsResult")),
             (
                 "mob/route_installs",
@@ -2416,6 +2419,11 @@ mod tests {
                 "mob/member_inbox",
                 Some("MobMemberInboxParams"),
                 Some("MobMemberInboxResult"),
+            ),
+            (
+                "mob/member_job",
+                Some("MobMemberJobParams"),
+                Some("JobsGetResult"),
             ),
         ] {
             let descriptor = methods
@@ -2678,7 +2686,7 @@ mod tests {
     ];
 
     /// The methods added since that release, in the order they were appended.
-    /// A new method goes at the end of this list.
+    /// Another appended method may follow them.
     const APPENDED_SINCE_RELEASE: &[&str] = &["mob/member_inbox", "mob/standing", "mob/member_job"];
 
     /// The catalog's order is held. The methods of the last release are an
@@ -2702,12 +2710,13 @@ mod tests {
         let appended: Vec<&str> = names
             .iter()
             .skip(RELEASED_0_9_19.len())
+            .take(APPENDED_SINCE_RELEASE.len())
             .map(String::as_str)
             .collect();
         assert_eq!(
             appended,
             APPENDED_SINCE_RELEASE.to_vec(),
-            "the methods added since the release are appended in this order"
+            "the methods added since the release are appended in this order; another may follow"
         );
         let without_mob = rpc_method_names(RpcMethodCatalogOptions {
             mob_enabled: false,

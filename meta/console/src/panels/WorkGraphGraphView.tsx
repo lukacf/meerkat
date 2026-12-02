@@ -21,7 +21,9 @@ import {
   StatusPill,
   TechnicalDetails,
   formatAbsoluteTime,
+  formatLocalDay,
   humanizeEnum,
+  isPastTime,
   joinMeta,
   plural,
   priorityTone,
@@ -385,11 +387,28 @@ function linkMeta(entry: WorkGraphModelItem, directory: ReturnType<typeof useAge
 function timing(item: WorkGraphWireItem): Array<{ key: string; label: string; value: React.ReactNode } | null> {
   const at = (value: string | undefined, label: string, key: string) =>
     value ? { key, label, value: <RelativeTime value={value} title={formatAbsoluteTime(value)} /> } : null;
+  // The target is said as a day, the same day the work item card names (the
+  // viewer's own), and as passed on work that is not finished; then how far
+  // off it is. Nothing is held back when it passes.
+  const finishDay = formatLocalDay(item.finish_by);
+  const finishBy = finishDay
+    ? {
+        key: "finish-by",
+        label: "Finish by",
+        value: (
+          <>
+            {`${finishDay}${!isWorkGraphTerminal(item.status) && isPastTime(item.finish_by) ? " (passed)" : ""}, `}
+            <RelativeTime value={item.finish_by} title={formatAbsoluteTime(item.finish_by)} />
+          </>
+        ),
+      }
+    : null;
   return [
     at(item.created_at, "Created", "created"),
     at(item.claim?.claimed_at, "Claimed", "claimed"),
     at(item.claim?.lease_expires_at, "Lease ends", "lease"),
     at(item.due_at, "Available from", "due"),
+    finishBy,
     at(item.not_before, "Not before", "not-before"),
     at(item.snoozed_until, "Snoozed until", "snoozed"),
     at(item.terminal_at, "Done", "done"),

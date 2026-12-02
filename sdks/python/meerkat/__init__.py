@@ -440,6 +440,7 @@ from .types import (
     WorkItemExternalRef,
     WorkItemFilter,
     WorkItemOwner,
+    WorkItemView,
 )
 
 # Error hierarchy

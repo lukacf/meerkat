@@ -17261,6 +17261,73 @@ mod tests {
         );
     }
 
+    /// A member retired through the router has a journal row that holds what
+    /// its archived session left not ended: this host's wrapper of the
+    /// persistent service hands the retirement's read on to it. The session
+    /// ran no background job, so the read behind the wrapper answers that
+    /// none was left: an empty list. A wrapper that kept the trait default
+    /// answered that it is not known, whatever the session left.
+    ///
+    /// RED (before the forward): the row says it is not known.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn a_member_retired_through_the_router_records_what_its_session_left() {
+        let mob_id = "mob-retired-member-journal-jobs";
+        let (router, _notif_rx, _session_id, _mob_realm) =
+            a_member_whose_status_counts_its_jobs(mob_id, Some("realm-a")).await;
+        let retired = router
+            .dispatch(make_request(
+                "mob/retire",
+                serde_json::json!({"mob_id": mob_id, "agent_identity": "worker-1"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            retired.error.is_none(),
+            "the member retires: {:?}",
+            retired.error
+        );
+        let handle = router
+            .runtime
+            .mob_state()
+            .expect("the mob surface")
+            .handle_for(&meerkat_mob::MobId::from(mob_id))
+            .await
+            .expect("the mob runs");
+        // The retirement records its row when the session's archive is done:
+        // wait for that fact, bounded.
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let page = handle
+                    .member_lifecycle_events(
+                        meerkat_mob::MobJournalCursor::START,
+                        meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+                    )
+                    .await
+                    .expect("the member lifecycle journal");
+                let row = page.records.iter().find_map(|record| match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        jobs_not_ended,
+                        ..
+                    } if agent_identity.as_str() == "worker-1" => Some(jobs_not_ended.clone()),
+                    _ => None,
+                });
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind the wrapper: none was left"
+        );
+    }
+
     /// On a host with no realm of its own the member status read still
     /// counts the member's jobs under its mob's realm tag. Before, such a
     /// host's answer left the summary out.

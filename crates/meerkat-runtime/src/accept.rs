@@ -240,6 +240,9 @@ impl RuntimeIngressExecutionCapability {
 pub struct ResolvedAdmission {
     replay_policy: InputReplayPolicy,
     admission_requirement: AdmissionRequirement,
+    /// The delivery marks the claim of a peer message held. They ride with
+    /// the admission to the row the accept writes and decide nothing of it.
+    peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     policy: PolicyDecision,
     handling_mode: HandlingMode,
     runtime_semantics: crate::ingress_types::RuntimeInputSemantics,
@@ -267,6 +270,7 @@ impl ResolvedAdmission {
         Self {
             replay_policy: InputReplayPolicy::KeyOnly,
             admission_requirement: AdmissionRequirement::Any,
+            peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             policy,
             handling_mode,
             runtime_semantics,
@@ -302,6 +306,20 @@ impl ResolvedAdmission {
 
     pub(crate) fn admission_requirement(&self) -> AdmissionRequirement {
         self.admission_requirement
+    }
+
+    /// The same admission with the delivery marks the claim of the peer
+    /// message held. The accept keeps them on the input's row.
+    pub(crate) fn with_peer_message_marks(
+        mut self,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+    ) -> Self {
+        self.peer_message_marks = peer_message_marks;
+        self
+    }
+
+    pub(crate) fn peer_message_marks(&self) -> &meerkat_core::comms::PeerMessageMarks {
+        &self.peer_message_marks
     }
 
     pub(crate) fn coarse_flags(&self) -> CoarseAdmissionFlags {

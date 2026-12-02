@@ -5120,7 +5120,7 @@ impl AgentFactory {
         Ok(auth_binding)
     }
 
-    /// Materialize the public Live (`gpt-live-1`) realtime target for the
+    /// Materialize the public Live (`gpt-live-1.1`) realtime target for the
     /// host identity, honoring the exact authorized binding-use witness and
     /// the generated AuthMachine lease for the same durable session.
     ///
@@ -8648,6 +8648,21 @@ impl AgentFactory {
         build_config: AgentBuildConfig,
         config: &Config,
     ) -> Result<PreparedAgent, BuildAgentError> {
+        self.prepare_agent_keeping(build_config, config, None).await
+    }
+
+    /// [`Self::prepare_agent`] for a construction whose host named the
+    /// native tools it keeps (`kept_native_tools`, see
+    /// [`meerkat_core::ToolSurfaceGate::mounted_native_tools`]): a tool of
+    /// one of the runtime's own families that the host did not name is left
+    /// out of the composed dispatcher. `None` composes what the
+    /// configuration mounts.
+    async fn prepare_agent_keeping(
+        &self,
+        build_config: AgentBuildConfig,
+        config: &Config,
+        kept_native_tools: Option<meerkat_core::ToolNameSet>,
+    ) -> Result<PreparedAgent, BuildAgentError> {
         // Built in its own frame: boxed here, the assembly future was first
         // materialized at its full size in this poll frame.
         meerkat_runtime::stack_relief::box_in_own_frame(|| {
@@ -8656,6 +8671,7 @@ impl AgentFactory {
                 config,
                 ControllerClientRequirement::NotRequested,
                 AgentBuildPhase::Prepare,
+                kept_native_tools,
             )
         })
         .await
@@ -8676,6 +8692,7 @@ impl AgentFactory {
                 config,
                 ControllerClientRequirement::Required,
                 AgentBuildPhase::Prepare,
+                None,
             )
         })
         .await
@@ -8746,17 +8763,32 @@ impl AgentFactory {
     /// actual surface, then finish that same construction under it. A
     /// refusal abandons the construction, awaiting the shutdown of what it
     /// started, and fails the build; nothing is built twice.
+    ///
+    /// Before anything is composed the gate is asked once which native tools
+    /// its host keeps
+    /// ([`meerkat_core::ToolSurfaceGate::mounted_native_tools`]). A gate that
+    /// names them gets a construction without the runtime's other native
+    /// tools: they are absent from its dispatcher, its catalog and its
+    /// surface, so the surface the gate then decides holds, of the runtime's
+    /// own tools, exactly what the host kept. Tools the host itself supplies
+    /// are not touched. A gate that names none (the default) gets the
+    /// construction every other build gets. A refusal of that question fails
+    /// the build before anything is started.
     pub async fn build_agent_through_surface_gate(
         &self,
         build_config: AgentBuildConfig,
         config: &Config,
         gate: &dyn meerkat_core::ToolSurfaceGate,
     ) -> Result<DynAgent, BuildAgentError> {
+        let kept_native_tools = gate
+            .mounted_native_tools()
+            .await
+            .map_err(|refusal| BuildAgentError::Config(refusal.to_string()))?;
         // The preparation and the finish are built in their own frames: at
         // opt-level 0 each awaited future reserved twice its size in this
         // poll frame, beneath the whole construction.
         let prepared = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-            self.prepare_agent(build_config, config)
+            self.prepare_agent_keeping(build_config, config, kept_native_tools)
         })
         .await?;
         let selection = match gate.decide(prepared.tool_surface()).await {
@@ -8787,6 +8819,7 @@ impl AgentFactory {
                 config,
                 controller_requirement,
                 AgentBuildPhase::Complete,
+                None,
             )
         })
         .await?;
@@ -9046,6 +9079,10 @@ impl AgentFactory {
         config: &Config,
         controller_requirement: ControllerClientRequirement,
         phase: AgentBuildPhase,
+        // The native tools the construction's host keeps, where it named
+        // them: the composed dispatcher is finished without the runtime's
+        // other native tools. `None` composes what the configuration mounts.
+        kept_native_tools: Option<meerkat_core::ToolNameSet>,
     ) -> Result<AgentAssembly, BuildAgentError> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.command_hook_confinement.is_some() && build_config.hook_engine_override.is_some() {
@@ -11067,7 +11104,11 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        // The guidance is for the tools the finished construction shows: a
+        // host that named the native tools it keeps is read through that set.
+        if CatalogControlDispatcher::should_compose_for(
+            crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref()).as_ref(),
+        ) {
             if !tool_usage_instructions.is_empty() {
                 tool_usage_instructions.push_str("\n\n");
             }
@@ -11330,7 +11371,9 @@ impl AgentFactory {
         {
             extra_sections.push(inventory_section.as_str());
             #[cfg(feature = "skills")]
-            if meerkat_tools::builtin::skills::skill_discovery_tools_composed(&tools.tools()) {
+            if meerkat_tools::builtin::skills::skill_discovery_tools_composed(
+                &crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref()).tools(),
+            ) {
                 extra_sections.push(meerkat_tools::builtin::skills::SKILL_DISCOVERY_TOOL_GUIDANCE);
             }
         }
@@ -11969,6 +12012,29 @@ impl AgentFactory {
         // has a shell job manager, it implements CompletionEnrichmentProvider).
         if let Some(enrichment) = tools.completion_enrichment() {
             builder = builder.with_completion_enrichment(enrichment);
+        }
+
+        // 12h-kept. A host that named the native tools it keeps gets the
+        // composed dispatcher without the runtime's other native tools. This
+        // is the one place: every native family is composed above it (the
+        // builtins, comms, the scheduler, WorkGraph, the mob surface, memory),
+        // and everything below reads the dispatcher as it is left here: the
+        // deferred catalog's control tools, the declared deny list's check,
+        // the grant gate, the prepared surface the host decides and the
+        // finished agent. A build narrower than its configuration is said in
+        // the log, once, with the names left out.
+        if let Some(kept) = kept_native_tools {
+            let left_out = crate::kept_native_tools::names_left_out(tools.as_ref(), &kept);
+            if !left_out.is_empty() {
+                tracing::warn!(
+                    target: crate::kept_native_tools::LEFT_OUT_LOG_TARGET,
+                    session_id = %session_id,
+                    left_out = %left_out.join(", "),
+                    "this build is composed without native tools its configuration mounts: \
+                     its host's recorded tool surface does not name them"
+                );
+            }
+            tools = Arc::new(crate::kept_native_tools::KeptNativeTools::new(tools, kept));
         }
 
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
@@ -30048,6 +30114,7 @@ mod memory_vocabulary_tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_agent_tests {
     use super::*;
+    use meerkat_core::ToolDef;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NeverLlm;
@@ -30490,6 +30557,332 @@ mod prepared_agent_tests {
             Err(other) => panic!("unexpected refusal: {other}"),
         }
         assert_eq!(refusing.decided.lock().unwrap().len(), 1);
+    }
+
+    /// A gate whose host names the native tools it keeps (`None`: it names
+    /// none, as a gate without the method does). It records the surfaces it
+    /// decided.
+    struct KeepingGate {
+        keeps: Option<meerkat_core::ToolNameSet>,
+        decided: std::sync::Mutex<Vec<PreparedToolSurface>>,
+    }
+
+    impl KeepingGate {
+        fn keeping(keeps: Option<meerkat_core::ToolNameSet>) -> Self {
+            Self {
+                keeps,
+                decided: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ToolSurfaceGate for KeepingGate {
+        async fn decide(
+            &self,
+            surface: &PreparedToolSurface,
+        ) -> Result<ToolSurfaceSelection, meerkat_core::ToolSurfaceRefusal> {
+            self.decided.lock().unwrap().push(surface.clone());
+            Ok(selection("host", surface))
+        }
+
+        async fn mounted_native_tools(
+            &self,
+        ) -> Result<Option<meerkat_core::ToolNameSet>, meerkat_core::ToolSurfaceRefusal> {
+            Ok(self.keeps.clone())
+        }
+    }
+
+    /// Four tools a host supplies: a callback tool, a registered bundle's
+    /// tool, an MCP server's tool and a tool that states no provenance.
+    struct HostSupplied(Arc<[Arc<ToolDef>]>);
+
+    const HOST_SUPPLIED: [&str; 4] = [
+        "host_callback_tool",
+        "host_bundle_tool",
+        "host_mcp_tool",
+        "host_unowned_tool",
+    ];
+
+    impl HostSupplied {
+        fn dispatcher() -> Arc<dyn AgentToolDispatcher> {
+            let schema = || serde_json::json!({"type": "object", "properties": {}});
+            let owned = |name: &str, kind: meerkat_core::ToolSourceKind| {
+                Arc::new(
+                    ToolDef::new(name, "a tool its host supplies", schema())
+                        .with_provenance(meerkat_core::ToolProvenance::new(kind, "host")),
+                )
+            };
+            Arc::new(Self(Arc::from(vec![
+                owned(HOST_SUPPLIED[0], meerkat_core::ToolSourceKind::Callback),
+                owned(HOST_SUPPLIED[1], meerkat_core::ToolSourceKind::RustBundle),
+                owned(HOST_SUPPLIED[2], meerkat_core::ToolSourceKind::Mcp),
+                Arc::new(ToolDef::new(
+                    HOST_SUPPLIED[3],
+                    "a tool its host supplies",
+                    schema(),
+                )),
+            ])))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentToolDispatcher for HostSupplied {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.0)
+        }
+
+        async fn dispatch(
+            &self,
+            call: meerkat_core::ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Err(meerkat_core::ToolError::not_found(call.name))
+        }
+    }
+
+    /// The names anywhere in a prepared surface: its upper bound, its
+    /// projection and its catalog.
+    fn names_in(surface: &PreparedToolSurface) -> std::collections::BTreeSet<String> {
+        let catalog: Vec<&meerkat_core::ToolIdentity> = match &surface.catalog {
+            meerkat_core::PreparedToolCatalog::Complete(entries) => {
+                entries.iter().map(|entry| &entry.identity).collect()
+            }
+            meerkat_core::PreparedToolCatalog::VisibleOnly => Vec::new(),
+        };
+        surface
+            .tools
+            .iter()
+            .chain(&surface.projected)
+            .chain(catalog)
+            .map(|identity| identity.name.to_string())
+            .collect()
+    }
+
+    /// The surface a gate decided for a gated build that mounts the
+    /// builtins and four tools its host supplies, and what the finished
+    /// agent shows.
+    async fn gated_surface(
+        keeps: Option<meerkat_core::ToolNameSet>,
+    ) -> (PreparedToolSurface, Vec<String>) {
+        let mut build = governed("host", &Arc::new(AtomicUsize::new(0)));
+        build.external_tools = Some(HostSupplied::dispatcher());
+        let gate = KeepingGate::keeping(keeps);
+        let agent = AgentFactory::minimal()
+            .builtins(true)
+            .build_agent_through_surface_gate(build, &Config::default(), &gate)
+            .await
+            .expect("the gated build is finished under its selection");
+        let decided = gate.decided.lock().unwrap().clone();
+        assert_eq!(decided.len(), 1, "decided once");
+        let mut visible: Vec<String> = agent
+            .visible_tool_defs()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        visible.sort_unstable();
+        (decided.into_iter().next().unwrap(), visible)
+    }
+
+    /// A gate that names no native tools (every gate before the method
+    /// existed) gets the surface a preparation has that no gate was asked
+    /// about.
+    #[tokio::test]
+    async fn a_gated_build_whose_gate_names_no_native_tools_is_composed_as_an_ungated_one() {
+        let (unnamed, _) = gated_surface(None).await;
+        let mut build = governed("host", &Arc::new(AtomicUsize::new(0)));
+        build.external_tools = Some(HostSupplied::dispatcher());
+        let ungated = AgentFactory::minimal()
+            .builtins(true)
+            .prepare_agent(build, &Config::default())
+            .await
+            .expect("prepared");
+        assert_eq!(
+            &unnamed,
+            ungated.tool_surface(),
+            "a gate that names no native tools changes nothing"
+        );
+        ungated.abort().await;
+    }
+
+    /// A gated build leaves out the native tools its gate does not name:
+    /// they are absent from the surface the gate decides (its upper bound,
+    /// its projection and its catalog) and from what the finished agent
+    /// shows, and every other tool is as in a build whose gate names none.
+    /// A name that is no tool of the build adds nothing.
+    #[tokio::test]
+    async fn a_gated_build_leaves_out_the_native_tools_its_gate_does_not_name() {
+        let (unnamed, visible_unnamed) = gated_surface(None).await;
+        let every = names_in(&unnamed);
+        let native: Vec<String> = unnamed
+            .tools
+            .iter()
+            .filter(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            })
+            .map(|identity| identity.name.to_string())
+            .collect();
+        assert!(
+            native.len() >= 2,
+            "the build mounts builtin tools to leave out: {native:?}"
+        );
+        let left_out: std::collections::BTreeSet<String> = native.iter().take(2).cloned().collect();
+
+        let mut keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .map(String::as_str)
+            .collect();
+        keeps.insert("not_a_tool_of_this_build");
+        let (narrowed, visible_narrowed) = gated_surface(Some(keeps)).await;
+
+        let expected: std::collections::BTreeSet<String> =
+            every.difference(&left_out).cloned().collect();
+        assert_eq!(names_in(&narrowed), expected);
+        for name in &left_out {
+            assert!(visible_unnamed.contains(name), "{name} is shown ungated");
+            assert!(!visible_narrowed.contains(name), "{name} is left out");
+        }
+        let expected_visible: Vec<String> = visible_unnamed
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .cloned()
+            .collect();
+        assert_eq!(visible_narrowed, expected_visible);
+
+        // A gate that names every tool of the build leaves nothing out.
+        let all: meerkat_core::ToolNameSet = every.iter().map(String::as_str).collect();
+        let (named_all, _) = gated_surface(Some(all)).await;
+        assert_eq!(named_all, unnamed);
+    }
+
+    /// The gate's set narrows the runtime's own tools only. A gate that
+    /// names nothing at all gets a build without any builtin, and with
+    /// every tool its host supplies: the callback tool, the bundle's tool,
+    /// the MCP server's tool and the tool that states no provenance.
+    #[tokio::test]
+    async fn a_gated_build_keeps_the_tools_its_host_supplies_whatever_its_gate_names() {
+        let (unnamed, _) = gated_surface(None).await;
+        let (narrowed, visible) = gated_surface(Some(meerkat_core::ToolNameSet::new())).await;
+        let names = names_in(&narrowed);
+        for name in HOST_SUPPLIED {
+            assert!(
+                names_in(&unnamed).contains(name),
+                "{name} is composed ungated"
+            );
+            assert!(names.contains(name), "{name} is kept");
+            assert!(visible.iter().any(|shown| shown == name), "{name} is shown");
+        }
+        assert!(
+            !narrowed.tools.iter().any(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            }),
+            "no builtin is kept by a gate that names none: {narrowed:?}"
+        );
+    }
+
+    /// One warning a gated build logged for the native tools it left out.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct LeftOutWarning {
+        session_id: String,
+        left_out: String,
+    }
+
+    impl tracing::field::Visit for LeftOutWarning {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "session_id" => self.session_id = format!("{value:?}"),
+                "left_out" => self.left_out = format!("{value:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps every left-out warning logged while it is the subscriber.
+    #[derive(Clone, Default)]
+    struct LeftOutWarnings(Arc<std::sync::Mutex<Vec<LeftOutWarning>>>);
+
+    impl tracing::Subscriber for LeftOutWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == crate::kept_native_tools::LEFT_OUT_LOG_TARGET
+                && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut warning = LeftOutWarning::default();
+            event.record(&mut warning);
+            self.0.lock().unwrap().push(warning);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A build composed narrower than its configuration says so: one
+    /// warning for the build, naming its session and the native tools left
+    /// out. A build that leaves nothing out, and a build whose gate names
+    /// no set, log nothing.
+    #[tokio::test]
+    async fn a_gated_build_says_once_which_native_tools_it_left_out() {
+        let warnings = LeftOutWarnings::default();
+        let capture = tracing::Dispatch::new(warnings.clone());
+        // A second registered dispatcher makes callsite interest come from
+        // every dispatcher, so a callsite another thread reached first under
+        // no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(LeftOutWarnings::default());
+        let _guard = tracing::dispatcher::set_default(&capture);
+
+        let (unnamed, _) = gated_surface(None).await;
+        assert!(
+            warnings.0.lock().unwrap().is_empty(),
+            "a gate that names no set leaves nothing out"
+        );
+        let every = names_in(&unnamed);
+        let all: meerkat_core::ToolNameSet = every.iter().map(String::as_str).collect();
+        gated_surface(Some(all)).await;
+        assert!(
+            warnings.0.lock().unwrap().is_empty(),
+            "a gate that names every tool leaves nothing out"
+        );
+
+        let mut native: Vec<String> = unnamed
+            .tools
+            .iter()
+            .filter(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            })
+            .map(|identity| identity.name.to_string())
+            .collect();
+        native.sort_unstable();
+        let left_out: Vec<String> = native.into_iter().take(2).collect();
+        let keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .map(String::as_str)
+            .collect();
+        gated_surface(Some(keeps)).await;
+
+        let seen = warnings.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one warning for the one build: {seen:?}");
+        assert_eq!(seen[0].left_out, left_out.join(", "));
+        assert!(
+            meerkat_core::SessionId::parse(&seen[0].session_id).is_ok(),
+            "the warning names the build's session: {seen:?}"
+        );
     }
 
     #[tokio::test]

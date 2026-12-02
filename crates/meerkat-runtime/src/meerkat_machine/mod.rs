@@ -14481,6 +14481,15 @@ impl MeerkatMachine {
         Self::persistent_with_mode(store, None, false)
     }
 
+    /// The blob store this machine's persistent drivers read and write, if
+    /// it has one: the store a receiving host checks the blob references of
+    /// a peer message's attachments against. An ephemeral machine has none,
+    /// and a persistent one built without blobs has a store that reads
+    /// nothing.
+    pub(crate) fn peer_attachment_blob_store(&self) -> Option<&Arc<dyn BlobStore>> {
+        self.blob_store.as_ref()
+    }
+
     fn persistent_with_mode(
         store: Arc<dyn RuntimeStore>,
         blob_store: Option<Arc<dyn BlobStore>>,

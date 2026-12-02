@@ -21,6 +21,8 @@ use super::*;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod rebuild_rows;
+
 /// The socket every member session of a row's fixture listens on. A row
 /// spawns one member, so one path serves.
 fn member_socket(sockets: &Path) -> PathBuf {
@@ -38,15 +40,29 @@ async fn socket_member_fixture_over(
     label: &str,
     storage: MobStorage,
 ) -> (WakeFixture, tempfile::TempDir) {
+    socket_member_fixture_wrapping(label, storage, |store| store).await
+}
+
+/// [`socket_member_fixture_over`], with the realm's runtime store passed
+/// through `wrap` (a row that degrades a member's registration wraps the
+/// store with its fault and keeps the wrapper).
+async fn socket_member_fixture_wrapping(
+    label: &str,
+    storage: MobStorage,
+    wrap: impl FnOnce(Arc<dyn meerkat_runtime::RuntimeStore>) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+) -> (WakeFixture, tempfile::TempDir) {
     let sockets = tempfile::Builder::new()
         .prefix("mk-sock-")
-        .tempdir()
+        // Under /tmp, whatever the process's temp directory is: a Unix
+        // socket path is short (107 bytes on Linux, 103 on macOS), and a
+        // long temp directory plus a relay's socket name passes it.
+        .tempdir_in("/tmp")
         .expect("a directory for the row's sockets");
     let address = member_socket(sockets.path())
         .to_str()
         .expect("a UTF-8 socket path")
         .to_string();
-    let fixture = WakeFixture::build_with_storage(
+    let fixture = WakeFixture::build_with_runtime_store(
         label,
         move |config| {
             config.comms.mode = meerkat_core::CommsRuntimeMode::Uds;
@@ -56,6 +72,7 @@ async fn socket_member_fixture_over(
         false,
         None,
         storage,
+        wrap,
     )
     .await;
     (fixture, sockets)
@@ -740,8 +757,10 @@ async fn a_dropped_cold_resume_guard_releases_the_listeners_it_took() {
 /// leave the session standing release its listeners too (a wake step that
 /// ended without its own result, a wake rollback that did not settle, a cold
 /// resume that fails or is dropped after its first restore, through its
-/// guard). The request to hold them is made in one place, for a cold restore
-/// only.
+/// guard). The request to hold them is made in one place, for the provisions
+/// whose caller restores the member's trust rows afterwards: a cold restore,
+/// the rebuild of an explicit Resume or a registration reload, and the
+/// successor of a respawn, whose release sites the row's second half holds.
 #[test]
 fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
     use super::super::fail_stop_cause::{function_body, shipped_code};
@@ -793,8 +812,19 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         vec![
             ("actor/member_wake_turn.rs".to_string(), 1),
             ("builder.rs".to_string(), 1),
+            ("provision_guard.rs".to_string(), 1),
         ],
         "the shipped calls of {RELEASE}"
+    );
+    // A rollback of any provision that does not settle releases the
+    // listeners of the session it may leave, once.
+    let guard = shipped("provision_guard.rs");
+    let rollback = function_body(&guard, "async fn attempt_rollback(")
+        .expect("provision_guard.rs rolls a provision back");
+    assert!(
+        guard[rollback].contains("if !self.rollback_attempted")
+            && guard.matches(RELEASE).count() == 1,
+        "a rollback that does not settle releases the listeners it leaves, at its first failure"
     );
     assert_eq!(
         calls(REQUEST),
@@ -907,5 +937,240 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
             .count(),
         2,
         "both restore provisions hand the guard the member's comms runtime"
+    );
+
+    // The actor's rebuilds whose trust rows return in a later step of their
+    // own: an explicit Resume's rebuild and a registration reload's revival.
+    // The hold is asked for both, and for nothing with no revival intent.
+    let provisioner = shipped("provisioner.rs");
+    let asked = function_body(&provisioner, "fn restores_trust_rows_after_the_build(")
+        .expect("provisioner.rs says which provisions hold their listeners");
+    assert!(
+        provisioner[asked.clone()].contains("Self::None => false")
+            && provisioner[asked].contains(
+                "Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true"
+            ),
+        "the hold is asked for a cold restore, a missing-live rebuild and a respawn's successor, \
+         and for no other spawn"
+    );
+    let body_in = |source: &str, file: &str, signature: &str| {
+        let body = function_body(source, signature)
+            .unwrap_or_else(|| panic!("{file} has no shipped `{signature}`"));
+        source[body].to_string()
+    };
+    const RESUME_GUARD: &str = "explicit_resume_held_listeners";
+    const RESUME_RELEASE: &str = "self.explicit_resume_held_listeners.release()";
+    let resume = shipped("actor/explicit_resume.rs");
+    assert!(
+        body_in(
+            &resume,
+            "explicit_resume.rs",
+            "async fn accept_explicit_resume_member("
+        )
+        .contains(RESUME_GUARD),
+        "an accepted rebuild hands the Resume's guard its member's comms runtime"
+    );
+    assert_eq!(
+        resume.matches(RESUME_GUARD).count(),
+        1,
+        "the Resume's guard takes a member at its acceptance only"
+    );
+    for signature in [
+        "async fn explicit_resume_member_unproven(",
+        "async fn explicit_resume_member_cleanup_held(",
+    ] {
+        assert_eq!(
+            body_in(&resume, "explicit_resume.rs", signature)
+                .matches(RELEASE_OF)
+                .count(),
+            1,
+            "`{signature}`: a rebuild whose cleanup did not settle releases the listeners it leaves"
+        );
+    }
+    assert!(
+        body_in(
+            &resume,
+            "explicit_resume.rs",
+            "async fn explicit_resume_member_cleanup_held(",
+        )
+        .contains("if attempts == 1 {"),
+        "a retained cleanup releases at its first notice only: a later notice must not release \
+         a hold a newer rebuild of the member asked for"
+    );
+    // The Resume releases when its topology step ended, before it reads the
+    // outcome, at every end of its attempt, and when the next one begins.
+    let control = shipped("actor/resume_topology_control.rs");
+    let completed = body_in(
+        &control,
+        "resume_topology_control.rs",
+        "async fn resume_topology_completed(",
+    );
+    let released = completed
+        .find(RESUME_RELEASE)
+        .expect("the Resume's topology completion releases the rebuilt members' listeners");
+    let read = completed
+        .find("match outcome")
+        .expect("the Resume's topology completion reads its outcome");
+    assert!(
+        released < read,
+        "the listeners are released whatever the topology step's outcome"
+    );
+    let actor = shipped("actor.rs");
+    for signature in [
+        "fn finish_explicit_resume_attempt(",
+        "async fn begin_resume_lifecycle(",
+    ] {
+        assert_eq!(
+            body_in(&actor, "actor.rs", signature)
+                .matches(RESUME_RELEASE)
+                .count(),
+            1,
+            "`{signature}` releases the listeners the Resume's guard holds"
+        );
+    }
+
+    // A reload's revival takes the rebuilt session's listeners when its
+    // build returns, releases them once its topology step has drained,
+    // before the Ready step, and releases by the member's ref where a step
+    // ended without its own result.
+    let reload = shipped("actor/reload_revival.rs");
+    let committed = body_in(
+        &reload,
+        "reload_revival.rs",
+        "async fn commit_warm_revival(",
+    );
+    let taken = committed
+        .find("work.held_listeners")
+        .expect("the revival takes the listeners of the session it built");
+    let built = committed
+        .find("RevivalStep::Built(Ok(built)) =>")
+        .expect("the revival has a Built step");
+    let judged = committed
+        .find("let matches_session")
+        .expect("the Built step judges its build");
+    assert!(
+        built < taken && taken < judged,
+        "the Built step takes the listeners before it judges the build"
+    );
+    assert_eq!(
+        committed.matches(RELEASE_OF).count(),
+        1,
+        "a revival step that ended without its own result releases the member's listeners"
+    );
+    let topology = body_in(
+        &reload,
+        "reload_revival.rs",
+        "async fn advance_warm_topology(",
+    );
+    let released = topology
+        .find("work.held_listeners.release()")
+        .expect("the revival releases the listeners once its topology has drained");
+    let ready = topology
+        .find("ResolveMemberRevivalSucceeded")
+        .expect("the revival has a Ready step");
+    assert!(
+        released < ready,
+        "the listeners are released before the member is resolved Live"
+    );
+    assert!(
+        reload.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
+        "the revival's work owns the guard, so its end releases what it took"
+    );
+}
+
+/// A respawn's successor, provisioned through a spawn, is released by its
+/// own activation and by nothing that names its member. The spawn says it is
+/// a respawn on both of its provision requests; the activation owns a guard
+/// over the listeners of the session that spawn built, taken when the
+/// activation is admitted, released once its wiring step has realized the
+/// restored wiring, before the kickoff, and dropped when the activation
+/// ends.
+///
+/// RED: let a spawn's settle release by its member's identity. An
+/// activation declined because a successor owns the identity by then
+/// releases the successor's listeners before the successor's trust rows.
+///
+/// This is a source row: it reads the shipped text of the activation and
+/// runs none of it. It holds that the guard is there and that nothing in
+/// the activation releases by a member's identity or ref, which is the form
+/// that cannot reach a successor. It does not show a declined stale
+/// activation leaving a successor's listeners held: no row drives one
+/// activation across a respawn of its own identity.
+#[test]
+fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
+    use super::super::fail_stop_cause::{function_body, shipped_code};
+
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
+    .join("runtime");
+    let shipped = |file: &str| {
+        let source = std::fs::read_to_string(runtime.join(file))
+            .unwrap_or_else(|error| panic!("read {file}: {error}"));
+        shipped_code(&source)
+    };
+    let activation = shipped("actor/spawn_activation.rs");
+    assert!(
+        !activation.contains("self.release_restored_member_listeners(")
+            && !activation.contains("release_listeners_of("),
+        "a spawn's activation releases nothing by its member's identity or ref: a successor may \
+         own the identity by then, and its listeners are its own rebuild's to release"
+    );
+    assert!(
+        activation.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
+        "the activation owns the guard, so its end releases what it took"
+    );
+    assert!(
+        activation.contains(".take(self.provisioner.as_ref(), &state.member_ref)"),
+        "the activation takes the listeners of the session its spawn built"
+    );
+    let taken = activation
+        .find(".take(self.provisioner.as_ref(), &state.member_ref)")
+        .expect("the take is there");
+    let respawn_only = activation[..taken]
+        .rfind("if receipt.respawn_origin.is_some() {")
+        .expect("the activation takes only for a respawn");
+    assert!(
+        !activation[respawn_only..taken].contains('}'),
+        "only a respawn's activation reads the comms runtime at its admission: a spawn that is \
+         no respawn reads nothing more than it did"
+    );
+    let body_of = |signature: &str| {
+        let body = function_body(&activation, signature)
+            .unwrap_or_else(|| panic!("spawn_activation.rs has no shipped `{signature}`"));
+        &activation[body]
+    };
+    let step = body_of("async fn advance_spawn_activation(");
+    let realized = step
+        .find("self.realize_spawn_wiring(")
+        .expect("the activation has a wiring step");
+    let released = step
+        .find("pending.held_listeners.release()")
+        .expect("the activation releases the successor's listeners");
+    let kickoff = step
+        .find("pending.phase = SpawnActivationPhase::Kickoff;")
+        .expect("the activation goes on to its kickoff");
+    assert!(
+        realized < released && released < kickoff,
+        "the listeners are released after the wiring step and before the kickoff"
+    );
+    assert!(
+        body_of("async fn settle_spawn_activation(").contains("drop(held_listeners);"),
+        "an activation that ends drops its guard"
+    );
+
+    let actor = shipped("actor.rs");
+    assert_eq!(
+        actor
+            .matches("runtime_revival_intent: spawn_revival_intent,")
+            .count(),
+        2,
+        "both provision requests of a spawn carry whether it is a respawn"
+    );
+    assert!(
+        actor.contains("super::provisioner::RuntimeRevivalIntent::RespawnRestore"),
+        "a spawn whose source is a respawn says so"
     );
 }

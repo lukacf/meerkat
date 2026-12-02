@@ -1114,11 +1114,20 @@ async fn ensure_rest_session_runtime_executor(
     state: &AppState,
     session_id: &SessionId,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    ensure_rest_session_runtime_executor_over(&state.runtime_executor_context(), session_id).await
+}
+
+/// [`ensure_rest_session_runtime_executor`] over the executor context alone,
+/// for a caller that holds no [`AppState`] (the schedule host).
+async fn ensure_rest_session_runtime_executor_over(
+    context: &RestRuntimeExecutorContext,
+    session_id: &SessionId,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
     let executor = Box::new(RestSessionRuntimeExecutor::new(
-        state.runtime_executor_context(),
+        context.clone(),
         session_id.clone(),
     ));
-    state
+    context
         .runtime_adapter
         .ensure_session_with_executor(session_id.clone(), executor)
         .await
@@ -1129,12 +1138,27 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot(
     session_id: &SessionId,
     actor_witness_slot: meerkat::LiveSessionActorWitnessSlot,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    ensure_rest_session_runtime_executor_for_actor_slot_over(
+        &state.runtime_executor_context(),
+        session_id,
+        actor_witness_slot,
+    )
+    .await
+}
+
+/// [`ensure_rest_session_runtime_executor_for_actor_slot`] over the executor
+/// context alone.
+async fn ensure_rest_session_runtime_executor_for_actor_slot_over(
+    context: &RestRuntimeExecutorContext,
+    session_id: &SessionId,
+    actor_witness_slot: meerkat::LiveSessionActorWitnessSlot,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
     let executor = Box::new(RestSessionRuntimeExecutor::new_exact(
-        state.runtime_executor_context(),
+        context.clone(),
         session_id.clone(),
         actor_witness_slot,
     ));
-    state
+    context
         .runtime_adapter
         .ensure_session_with_executor(session_id.clone(), executor)
         .await
@@ -1146,6 +1170,22 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot(
 /// never races an apply-time recovery path.
 async fn prepare_rest_session_runtime_executor_locked(
     state: &AppState,
+    session_id: &SessionId,
+    input_id: &meerkat_core::lifecycle::InputId,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    prepare_rest_session_runtime_executor_over_locked(
+        &state.runtime_executor_context(),
+        session_id,
+        input_id,
+    )
+    .await
+}
+
+/// [`prepare_rest_session_runtime_executor_locked`] over the executor context
+/// alone: the one preparation every door of this host goes through, the
+/// schedule host's included, which holds no [`AppState`].
+async fn prepare_rest_session_runtime_executor_over_locked(
+    state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
@@ -1260,14 +1300,14 @@ async fn prepare_rest_session_runtime_executor_locked(
     }
     match actor_witness_slot {
         Some(actor_witness_slot) => {
-            ensure_rest_session_runtime_executor_for_actor_slot(
+            ensure_rest_session_runtime_executor_for_actor_slot_over(
                 state,
                 session_id,
                 actor_witness_slot,
             )
             .await
         }
-        None => ensure_rest_session_runtime_executor(state, session_id).await,
+        None => ensure_rest_session_runtime_executor_over(state, session_id).await,
     }
 }
 
@@ -1433,9 +1473,17 @@ fn rest_runtime_registration_lock(
     state: &AppState,
     session_id: &SessionId,
 ) -> RestRuntimeRegistrationLockLease {
+    rest_runtime_registration_lock_over(&state.runtime_registration_locks, session_id)
+}
+
+/// [`rest_runtime_registration_lock`] over the host's lock map alone, for a
+/// caller that holds no [`AppState`] (the schedule host).
+fn rest_runtime_registration_lock_over(
+    registration_locks: &RestRuntimeRegistrationLocks,
+    session_id: &SessionId,
+) -> RestRuntimeRegistrationLockLease {
     let lock = {
-        let mut locks = state
-            .runtime_registration_locks
+        let mut locks = registration_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
@@ -1447,7 +1495,7 @@ fn rest_runtime_registration_lock(
         }
     };
     RestRuntimeRegistrationLockLease {
-        locks: Arc::clone(&state.runtime_registration_locks),
+        locks: Arc::clone(registration_locks),
         session_id: session_id.clone(),
         lock,
     }
@@ -1455,6 +1503,21 @@ fn rest_runtime_registration_lock(
 
 async fn unregister_rest_runtime_if_new_idle_locked(
     state: &AppState,
+    session_id: &SessionId,
+    runtime_was_registered: bool,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    unregister_rest_runtime_if_new_idle_over_locked(
+        &state.runtime_executor_context(),
+        session_id,
+        runtime_was_registered,
+    )
+    .await
+}
+
+/// [`unregister_rest_runtime_if_new_idle_locked`] over the executor context
+/// alone.
+async fn unregister_rest_runtime_if_new_idle_over_locked(
+    state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     runtime_was_registered: bool,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
@@ -5630,6 +5693,13 @@ fn schedule_error_to_api(error: meerkat::ScheduleDomainError) -> ApiError {
         meerkat::ScheduleDomainError::InvalidSchedule(_)
         | meerkat::ScheduleDomainError::InvalidTrigger(_)
         | meerkat::ScheduleDomainError::InvalidCron(_) => ApiError::BadRequest(error.to_string()),
+        // A schedule write that another writer overtook at every attempt
+        // the service makes: the store's refusal of a concurrent write is a
+        // conflict with the schedule's current state, not a server fault.
+        // The caller can make the request again.
+        meerkat::ScheduleDomainError::Store(meerkat::ScheduleStoreError::Concurrency(_)) => {
+            ApiError::Conflict(error.to_string())
+        }
         other => ApiError::Internal(other.to_string()),
     }
 }
@@ -6573,10 +6643,10 @@ async fn schedule_call(
 async fn workgraph_list_items(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .list_page(query.into())
+        .list_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6586,11 +6656,11 @@ async fn workgraph_get_item(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkItem>, ApiError> {
+) -> Result<Json<meerkat::WorkItemView>, ApiError> {
     let id = meerkat::WorkItemId::new(id).map_err(workgraph_error_to_api)?;
     state
         .workgraph_service
-        .get(query.realm_id, query.namespace, id)
+        .get_view(query.realm_id, query.namespace, id)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6599,10 +6669,10 @@ async fn workgraph_get_item(
 async fn workgraph_ready(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .ready_page(query.into())
+        .ready_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6611,10 +6681,10 @@ async fn workgraph_ready(
 async fn workgraph_snapshot(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphSnapshot>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphSnapshotView>, ApiError> {
     state
         .workgraph_service
-        .snapshot(query.into())
+        .snapshot_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6637,10 +6707,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::GoalStatusResult>, ApiError> {
+) -> Result<Json<meerkat::WorkGoalView>, ApiError> {
     state
         .workgraph_service
-        .goal_status(request)
+        .goal_status_view(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -14954,6 +15024,71 @@ auth_profile = "openai_key"
         assert_eq!(
             api_error.into_response().status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A schedule write the store still refuses as overtaken by another
+    /// writer, after the service applied the operation again as often as it
+    /// does, is a conflict and not an internal error: HTTP 409 with the
+    /// existing code `CONFLICT` and the store's own text. Any other store
+    /// failure keeps its 500.
+    #[tokio::test]
+    async fn a_schedule_write_still_overtaken_at_the_bound_answers_the_existing_409() {
+        let overtaken = meerkat::ScheduleDomainError::Store(
+            meerkat::ScheduleStoreError::Concurrency(
+                "generated schedule write precondition for the-schedule did not match durable machine authority state"
+                    .to_string(),
+            ),
+        );
+
+        let api_error = schedule_error_to_api(overtaken);
+
+        assert!(
+            matches!(api_error, ApiError::Conflict(_)),
+            "the store's concurrency refusal is the existing conflict answer, found {api_error:?}"
+        );
+        let response = api_error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body["code"], "CONFLICT", "{body}");
+        assert_eq!(
+            body["error"],
+            "concurrency error: generated schedule write precondition for the-schedule did not match durable machine authority state",
+            "{body}"
+        );
+
+        let another_store_failure = schedule_error_to_api(meerkat::ScheduleDomainError::Store(
+            meerkat::ScheduleStoreError::Internal("a store failure of another class".to_string()),
+        ));
+        assert_eq!(
+            another_store_failure.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // A store refusal that no other writer caused (one occurrence for
+        // one due time, for one) reaches REST as the service's internal
+        // error with its own wording. It stays a server error: a repeat of
+        // the request cannot cure it, so it is not answered as a conflict.
+        let no_writer_overtook = schedule_error_to_api(meerkat::ScheduleDomainError::Internal(
+            "the schedule store refused the write of this update although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: concurrency error: schedule the-schedule revision 1 already has an occurrence due at a due time"
+                .to_string(),
+        ));
+        let response = no_writer_overtook.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body["code"], "INTERNAL_ERROR", "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(|text| {
+                text.starts_with("internal error: the schedule store refused the write")
+                    && text.contains("no other writer changed the schedule")
+            }),
+            "{body}"
         );
     }
 

@@ -10536,6 +10536,7 @@ impl MeerkatMachine {
             session_id,
             &driver,
             BeginUnregisterYield::Nothing,
+            UnregisterDisposition::STOP,
             "QuiescentCloseBeginUnregisterSession",
             "quiescent close unregister prefix",
         )
@@ -11222,9 +11223,40 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
     ) -> Result<(), RuntimeDriverError> {
-        self.begin_unregister_from_runtime_loop_teardown_inner(session_id, driver, false)
-            .await
-            .map(|_| ())
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            false,
+            UnregisterDisposition::STOP,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// [`Self::begin_unregister_from_runtime_loop_teardown`] for a teardown
+    /// that keeps the session's work for its next start: the unregister
+    /// begins with the disposition a graceful shutdown uses when its host
+    /// names none ([`Self::graceful_shutdown_queued_inputs`]), so a runtime
+    /// with a persistence store requeues and one without stops, as before.
+    /// An unregister already in progress keeps the disposition it began
+    /// with.
+    pub(crate) async fn begin_unregister_from_runtime_loop_teardown_keeping_work(
+        &self,
+        session_id: &SessionId,
+        driver: &SharedDriver,
+    ) -> Result<(), RuntimeDriverError> {
+        let disposition = self
+            .graceful_shutdown_queued_inputs()
+            .recorded()
+            .unwrap_or(UnregisterDisposition::STOP);
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            false,
+            disposition,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Runtime-loop empty-resume teardown prefix: a resume batch ended with
@@ -11246,8 +11278,13 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
     ) -> Result<RuntimeLoopTeardownUnregisterAdmission, RuntimeDriverError> {
-        self.begin_unregister_from_runtime_loop_teardown_inner(session_id, driver, true)
-            .await
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            true,
+            UnregisterDisposition::STOP,
+        )
+        .await
     }
 
     async fn begin_unregister_from_runtime_loop_teardown_inner(
@@ -11255,6 +11292,7 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
         empty_resume: bool,
+        disposition: UnregisterDisposition,
     ) -> Result<RuntimeLoopTeardownUnregisterAdmission, RuntimeDriverError> {
         let gate_guard = self
             .lock_current_runtime_loop_driver_authority(session_id, driver)
@@ -11270,6 +11308,7 @@ impl MeerkatMachine {
                 session_id,
                 driver,
                 yield_to,
+                disposition,
                 "TeardownRequiredBeginUnregisterSession",
                 "teardown-required runtime-loop unregister prefix",
             )
@@ -11283,19 +11322,23 @@ impl MeerkatMachine {
     }
 
     /// The gated unregister prefix shared by the runtime loop's teardown and
-    /// the same-registration quiescent close.
+    /// the same-registration quiescent close. `disposition` is what the
+    /// unregister does with the session's queued inputs when this call
+    /// begins it.
     ///
     /// The caller holds the session's mutation gate (`_held_gate`) for the
     /// whole call. Ingress admission and runtime-loop queue admission take
     /// that same gate, so no input can be admitted between the yield check
     /// and `BeginUnregisterSession`; once the drain window is open, every
     /// later admission fails closed.
+    #[allow(clippy::too_many_arguments)]
     async fn begin_unregister_under_mutation_gate(
         &self,
         _held_gate: &crate::tokio::sync::OwnedMutexGuard<()>,
         session_id: &SessionId,
         driver: &SharedDriver,
         yield_to: BeginUnregisterYield,
+        disposition: UnregisterDisposition,
         transition_context: &str,
         persist_context: &'static str,
     ) -> Result<GatedBeginUnregister, RuntimeDriverError> {
@@ -11312,7 +11355,7 @@ impl MeerkatMachine {
             }
         }
         match self
-            .stage_begin_unregister_session_authority(session_id, UnregisterDisposition::STOP)
+            .stage_begin_unregister_session_authority(session_id, disposition)
             .await
         {
             Ok(staged) => {

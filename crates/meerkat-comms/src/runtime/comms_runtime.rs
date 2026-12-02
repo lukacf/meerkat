@@ -2585,7 +2585,13 @@ impl CommsRuntime {
     /// Set the blob store used to resolve blob-backed image blocks before
     /// transport send. Comms stays byte-oriented; refs never cross the peer
     /// boundary.
+    ///
+    /// It is also the store the agent's send tools read what a message
+    /// attaches from: the media type and the size of an attachment are this
+    /// store's, never the call's.
     pub fn set_blob_store(&mut self, blob_store: Arc<dyn BlobStore>) {
+        self.router
+            .set_attachment_blob_store(Arc::clone(&blob_store));
         self.blob_store = Some(blob_store);
     }
 
@@ -5026,6 +5032,11 @@ mod tests {
     #[path = "marks_receipt_rows.rs"]
     mod marks_receipt_rows;
 
+    // What a message attaches, through the agent's own send tools.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_attachment_tests.rs"]
+    mod send_attachment_tests;
+
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,
     ) -> Vec<meerkat_core::interaction::PeerInputCandidate> {
@@ -6088,6 +6099,21 @@ mod tests {
     ) -> Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer> {
         let (peer_comms_handle, finalizer) =
             meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer();
+        runtime.install_peer_comms_handle(peer_comms_handle);
+        Arc::new(finalizer)
+    }
+
+    /// [`install_test_peer_ingress_runtime`] whose machine has `blob_store`
+    /// as its own blob store.
+    #[cfg(feature = "workspace-tests")]
+    fn install_test_peer_ingress_runtime_with_blob_store(
+        runtime: &CommsRuntime,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer> {
+        let (peer_comms_handle, finalizer) =
+            meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer_with_blob_store(
+                blob_store,
+            );
         runtime.install_peer_comms_handle(peer_comms_handle);
         Arc::new(finalizer)
     }

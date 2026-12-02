@@ -233,6 +233,30 @@ JSON-RPC. Planning, labels, and created/updated timestamps are top-level;
 there is no nested `config` and persisted `machine_state` is not public.
 </Note>
 
+A schedule's fire for a session target (`exact_session`, `resumable_session`)
+is delivered into a session the server holds live, and into a session it only
+stores: one an earlier run of the server created, or one whose live session
+has ended. The server makes the stored session live first, as a
+`POST /sessions/{id}/messages` for it would, and then admits the scheduled
+prompt or event. Nothing is added to the session but that input, and the
+session stays live afterwards, as after such a request. A fire that is not
+delivered says why:
+
+- a session that another process serves on the realm (or another runtime of
+  this process) is never made live a second time. The fire fails with the
+  occurrence's failure class `target_materialization_failed` and a detail that
+  says another runtime owner on the realm serves the session; no input is
+  admitted;
+- a session whose durable run is withheld from resume fails the fire the same
+  way, with the hold in its detail;
+- a hosting claim that cannot be taken now, or a runtime of the session that
+  is still being torn down, is "not now", not a failure: the occurrence stays
+  owed and is driven again once its claim on it has lapsed.
+
+The check of the target before a fire reads the stored record only. It answers
+that a stored session is there even when the server then does not make it
+live; the delivery gives the answer above.
+
 WorkGraph goal and attention mutation routes require trusted in-process
 host/session authority and are not part of the public REST catalog.
 

@@ -41,8 +41,9 @@ pub use super::capabilities::{
 
 use super::records::{
     InjectionLogEntry, InjectionSurface, ManifestTier, MemoryAuthor, MemoryId, MemoryKind,
-    MemoryProvenance, MemoryScope, NewMemoryRecord, ProposalId, RecordMeta, RecordStatus,
-    TrustTier, UsageEvent, UsageStats, age_days, content_hash, validate_record_fields,
+    MemoryProvenance, MemoryRecordEdit, MemoryScope, NewMemoryRecord, ProposalId, RecordMeta,
+    RecordStatus, TrustTier, UsageEvent, UsageStats, WholeMemoryRecord, age_days, content_hash,
+    validate_record_fields,
 };
 use super::review::{
     QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRefusal,
@@ -2118,6 +2119,234 @@ impl SqliteAgentMemoryStore {
         })
     }
 
+    /// The active records of `scope` that `request` selects, each as a whole
+    /// and under its record id.
+    fn recall_whole_blocking(
+        &self,
+        scope: &MemoryScope,
+        request: &AgentMemoryRecallRequest,
+    ) -> Result<Vec<WholeMemoryRecord>, AgentMemoryError> {
+        self.with_realm_conn(scope.realm(), |conn| {
+            let records = active_scope_records(conn, scope)?;
+            let selected = select_recall_records(
+                records.iter().cloned().map(project_record).collect(),
+                request,
+            );
+            let mut by_revision: HashMap<MemoryId, super::records::MemoryRecord> = records
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            selected
+                .into_iter()
+                .filter_map(|selected| by_revision.remove(&selected.memory_id))
+                .map(|record| whole_record(conn, record))
+                .collect()
+        })
+    }
+
+    /// The record `memory_id` names in `scope`, as a whole and under its
+    /// record id.
+    fn read_whole_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+    ) -> Result<Option<WholeMemoryRecord>, AgentMemoryError> {
+        self.with_realm_conn(scope.realm(), |conn| {
+            active_revision_of(conn, scope, memory_id)?
+                .map(|record| whole_record(conn, record))
+                .transpose()
+        })
+    }
+
+    /// §8.2 Recorder field-level edit: the active revision of the record
+    /// `memory_id` names is read and superseded in one write transaction
+    /// (also across processes that share the realm file), so a field the
+    /// edit does not name is the field that revision holds. The write law
+    /// is the supersede's (tier ceiling, taint quarantine); the receipt
+    /// names the record's id, which the edit leaves as it was.
+    ///
+    /// Trust: an edit that keeps the body
+    /// ([`MemoryRecordEdit::keeps_body_of`]) never raises the record's
+    /// trust. The new revision holds the lower of the edited revision's
+    /// trust and the tier this store gives a recorder's write
+    /// (`agent_observed`); an edit that writes a new body is the editor's
+    /// own statement and holds that tier. An edit that is held for review
+    /// is held at the trust it would have been written with, and its
+    /// release keeps it (`quarantine_release_ops`).
+    fn edit_with_author_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        edit: MemoryRecordEdit,
+        author: MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        if edit.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "an edit names at least one field".to_string(),
+            ));
+        }
+        let gate = self.gate();
+        let events = self.events();
+        self.with_realm_conn(scope.realm(), |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let Some(active) = active_revision_of(&tx, scope, memory_id)? else {
+                let held = held_revision_of(&tx, scope, memory_id)?.is_some();
+                return Err(AgentMemoryError::InvalidRecord(if held {
+                    format!(
+                        "record '{memory_id}' is held for review: it can be edited once it is \
+                         released"
+                    )
+                } else {
+                    format!(
+                        "record '{memory_id}' is not a record of the requested scope, or was \
+                         forgotten"
+                    )
+                }));
+            };
+            let record_id = first_revision_id(&tx, &active.id)?;
+            let keeps_body = edit.keeps_body_of(&active);
+            let record = edit.applied_to(&active);
+            let title = compact_whitespace(&record.title);
+            let body = record.body.trim().to_string();
+            validate_record_fields(&title, &record.description, &body)
+                .map_err(AgentMemoryError::InvalidRecord)?;
+            let tags = normalize_tags(record.tags)?;
+            // An edit that changes nothing stores no revision.
+            if record.kind == active.kind
+                && title == active.title
+                && record.description == active.description
+                && body == active.body
+                && tags == active.tags
+                && record.verification == active.provenance.verification
+            {
+                return Ok(AuthoredWriteReceipt {
+                    memory_id: record_id,
+                    status: active.status,
+                });
+            }
+            let recorder_tier = TrustTier::AgentObserved;
+            let trust = if keeps_body {
+                active.trust.min(recorder_tier)
+            } else {
+                recorder_tier
+            };
+            let batch = StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: scope.realm().to_string(),
+                author,
+                ops: vec![StagedOp::Supersede {
+                    id: None,
+                    prior: active.id,
+                    record: NewMemoryRecord {
+                        title,
+                        body,
+                        tags,
+                        ..record
+                    },
+                    trust,
+                    derived_from: Vec::new(),
+                    rationale: None,
+                }],
+            };
+            let quarantine = batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+            let receipt = apply_batch_in_tx(
+                &tx,
+                &batch,
+                quarantine.as_deref(),
+                &mint_token("direct"),
+                now_ms(),
+                None,
+            )?;
+            let revision_id = receipt.memory_ids.first().cloned().ok_or_else(|| {
+                AgentMemoryError::Io("edit commit returned no revision id".to_string())
+            })?;
+            let revision = load_record(&tx, scope.realm(), &revision_id)?.ok_or_else(|| {
+                AgentMemoryError::Io("edited revision vanished mid-commit".to_string())
+            })?;
+            tx.commit().map_err(sql_err)?;
+            Ok(AuthoredWriteReceipt {
+                memory_id: record_id,
+                status: revision.status,
+            })
+        })
+    }
+
+    /// §8.2 Recorder tombstone by record id: the active revision of the
+    /// record `memory_id` names is found and tombstoned in one write
+    /// transaction, whichever revision's id was given. The transaction
+    /// covers the read (also across processes that share the realm file),
+    /// so the tombstone is never written on a revision another writer
+    /// superseded in between. A record that is still held for review has no
+    /// active revision: the id its writer was given names the held
+    /// revision, and that one is tombstoned, so a writer can take back a
+    /// write the store is holding.
+    fn forget_record_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        let gate = self.gate();
+        let events = self.events();
+        self.with_realm_conn(scope.realm(), |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let (forgotten_revision, record_id) = match active_revision_of(&tx, scope, memory_id)? {
+                Some(active) => {
+                    let record_id = first_revision_id(&tx, &active.id)?;
+                    (active.id, record_id)
+                }
+                None => match held_revision_of(&tx, scope, memory_id)? {
+                    Some(held) => (held.id.clone(), held.id),
+                    None => {
+                        return Ok(AgentMemoryForgetResult {
+                            memory_id: memory_id.to_string(),
+                            deleted: false,
+                        });
+                    }
+                },
+            };
+            let batch = StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: scope.realm().to_string(),
+                author,
+                ops: vec![StagedOp::Tombstone {
+                    id: forgotten_revision,
+                    rationale: None,
+                }],
+            };
+            let quarantine = batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+            apply_batch_in_tx(
+                &tx,
+                &batch,
+                quarantine.as_deref(),
+                &mint_token("direct"),
+                now_ms(),
+                None,
+            )?;
+            tx.commit().map_err(sql_err)?;
+            Ok(AgentMemoryForgetResult {
+                memory_id: record_id,
+                deleted: true,
+            })
+        })
+    }
+
+    /// The record id of each of the revisions `ids` of `realm`, in order; an
+    /// id that names no stored revision stands for itself.
+    fn record_ids_blocking(
+        &self,
+        realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        self.with_realm_conn(realm, |conn| {
+            ids.iter().map(|id| first_revision_id(conn, id)).collect()
+        })
+    }
+
     /// §8.2 Recorder create: agent-authored, gate-enforced, dedup-guarded.
     fn remember_authored_blocking(
         &self,
@@ -2806,6 +3035,73 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
     }
 
     fn supports_authored_writes(&self) -> bool {
+        true
+    }
+
+    async fn recall_whole(
+        &self,
+        scope: &MemoryScope,
+        request: AgentMemoryRecallRequest,
+    ) -> Result<Vec<WholeMemoryRecord>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.recall_whole_blocking(&scope, &request)).await
+    }
+
+    async fn read_whole(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+    ) -> Result<Option<WholeMemoryRecord>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let memory_id = memory_id.to_string();
+        run_blocking(move || store.read_whole_blocking(&scope, &memory_id)).await
+    }
+
+    async fn edit_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        edit: MemoryRecordEdit,
+        author: MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let memory_id = memory_id.to_string();
+        run_blocking(move || store.edit_with_author_blocking(&scope, &memory_id, edit, author))
+            .await
+    }
+
+    async fn forget_record_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "memory_id must not be empty".to_string(),
+            ));
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.forget_record_blocking(&scope, &memory_id, author)).await
+    }
+
+    async fn record_ids(
+        &self,
+        realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let ids = ids.to_vec();
+        run_blocking(move || store.record_ids_blocking(&realm, &ids)).await
+    }
+
+    fn supports_whole_records(&self) -> bool {
         true
     }
 
@@ -5249,6 +5545,200 @@ fn load_record(
         .optional()
         .map_err(sql_err)?;
     row.map(|row| row.into_record(realm)).transpose()
+}
+
+/// The id of the record the revision `revision_id` belongs to: the id of
+/// its first revision, the end of its steps back ([`prior_revision_id`]).
+/// Revisions are never removed, so the answer is the same after every later
+/// edit, and it does not depend on any revision's status: a revision that
+/// was withdrawn is still a step of its record. An id that names no stored
+/// revision stands for itself.
+fn first_revision_id(conn: &Connection, revision_id: &str) -> Result<MemoryId, AgentMemoryError> {
+    let mut first = revision_id.to_string();
+    let mut seen = std::collections::BTreeSet::from([first.clone()]);
+    loop {
+        match prior_revision_id(conn, &first)? {
+            Some(prior) if seen.insert(prior.clone()) => first = prior,
+            _ => return Ok(first),
+        }
+    }
+}
+
+/// The revision `revision_id` came after, when it has one: the stored
+/// revision it supersedes, or, for the successor a review released a held
+/// record as, that held record (it was copied to the successor and
+/// tombstoned, so the id its writer was given stays the record's id).
+///
+/// This one step is the whole rule of which revisions are one record. A
+/// record's id is the end of these steps ([`first_revision_id`]), and the
+/// revisions of a record are found by the same step taken the other way
+/// ([`later_revision_ids`]). So what a listing shows a record under and
+/// what that id resolves to cannot disagree.
+fn prior_revision_id(
+    conn: &Connection,
+    revision_id: &str,
+) -> Result<Option<MemoryId>, AgentMemoryError> {
+    // The join steps only to a prior revision that is stored.
+    let superseded: Option<String> = conn
+        .query_row(
+            "SELECT prior.memory_id FROM records AS revision \
+             JOIN records AS prior ON prior.memory_id = revision.supersedes \
+             WHERE revision.memory_id = ?1",
+            params![revision_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    match superseded {
+        Some(prior) => Ok(Some(prior)),
+        None => released_origin_of(conn, revision_id),
+    }
+}
+
+/// The revisions of `scope` that came directly after `revision_id`: every
+/// stored revision whose step back ([`prior_revision_id`]) is
+/// `revision_id`, oldest first. A revision keeps the scope of the one it
+/// came after, so the scope's own revisions are all there are.
+fn later_revision_ids(
+    conn: &Connection,
+    scope: &MemoryScope,
+    revision_id: &str,
+) -> Result<Vec<MemoryId>, AgentMemoryError> {
+    let mut candidates: Vec<MemoryId> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT memory_id FROM records \
+                 WHERE scope_kind = ?1 AND scope_key = ?2 AND supersedes = ?3 \
+                 ORDER BY created_at_ms ASC, memory_id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![scope.kind_str(), scope.key(), revision_id], |row| {
+                row.get(0)
+            })
+            .map_err(sql_err)?;
+        for row in rows {
+            candidates.push(row.map_err(sql_err)?);
+        }
+    }
+    candidates.push(release_successor_id(revision_id));
+    let mut later = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if prior_revision_id(conn, &candidate)?.as_deref() == Some(revision_id) {
+            later.push(candidate);
+        }
+    }
+    Ok(later)
+}
+
+/// The held record whose release `revision_id` is, when it is one: the
+/// stored record its id names it the successor of
+/// ([`release_successor_id`]) and its `derived_from` names.
+fn released_origin_of(
+    conn: &Connection,
+    revision_id: &str,
+) -> Result<Option<MemoryId>, AgentMemoryError> {
+    let Some(origin) = revision_id.strip_suffix(super::review::RELEASE_SUCCESSOR_SUFFIX) else {
+        return Ok(None);
+    };
+    let derived_from: Option<String> = conn
+        .query_row(
+            "SELECT successor.derived_from FROM records AS successor \
+             JOIN records AS origin ON origin.memory_id = ?2 \
+             WHERE successor.memory_id = ?1",
+            params![revision_id, origin],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let derives_from_origin = derived_from
+        .and_then(|derived_from| serde_json::from_str::<Vec<MemoryId>>(&derived_from).ok())
+        .is_some_and(|derived_from| derived_from.iter().any(|id| id == origin));
+    Ok(derives_from_origin.then(|| origin.to_string()))
+}
+
+/// The active revision of the record `memory_id` names in `scope`.
+///
+/// Any revision's id names its record: the record is found by the steps
+/// back from `memory_id` to the record's id ([`first_revision_id`]), and
+/// its active revision by the same steps taken forward from there
+/// ([`later_revision_ids`]). No revision's status decides the way, so a
+/// revision that was superseded and then withdrawn (a forget by that
+/// revision's own id) still leads to the record's active revision, and a
+/// record a listing shows under an id is the record that id resolves to.
+/// Every stored revision of the record's lineage names it, also one a
+/// review discarded or released: such an id is given to no agent (a held
+/// edit's receipt names the record), and it names the record it was an
+/// edit of.
+///
+/// `None` when `memory_id` names no revision of `scope`, when it names a
+/// revision that is held for review ([`held_revision_of`] reads that one),
+/// or when the record has no active revision (it was forgotten).
+fn active_revision_of(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
+    let Some(named) = load_record(conn, scope.realm(), memory_id.trim())? else {
+        return Ok(None);
+    };
+    if named.scope != *scope {
+        return Ok(None);
+    }
+    match named.status {
+        // A record has one active revision at most: a revision is
+        // superseded only while it is the active one.
+        RecordStatus::Active => return Ok(Some(named)),
+        RecordStatus::Quarantined { .. } => return Ok(None),
+        RecordStatus::Superseded { .. } | RecordStatus::Tombstoned => {}
+    }
+    let mut pending = vec![first_revision_id(conn, &named.id)?];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(revision) = load_record(conn, scope.realm(), &id)? else {
+            continue;
+        };
+        if revision.scope != *scope {
+            return Ok(None);
+        }
+        if revision.status == RecordStatus::Active {
+            return Ok(Some(revision));
+        }
+        // Oldest first: the stack takes the youngest last.
+        let mut later = later_revision_ids(conn, scope, &id)?;
+        later.reverse();
+        pending.extend(later);
+    }
+    Ok(None)
+}
+
+/// The revision `memory_id` itself names in `scope`, when it is held for
+/// review.
+fn held_revision_of(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
+    Ok(
+        load_record(conn, scope.realm(), memory_id.trim())?.filter(|revision| {
+            revision.scope == *scope && matches!(revision.status, RecordStatus::Quarantined { .. })
+        }),
+    )
+}
+
+/// `record`, an active revision, as a whole under its record id.
+fn whole_record(
+    conn: &Connection,
+    record: super::records::MemoryRecord,
+) -> Result<WholeMemoryRecord, AgentMemoryError> {
+    Ok(WholeMemoryRecord {
+        record_id: first_revision_id(conn, &record.id)?,
+        record,
+    })
 }
 
 /// Wire-compat projection: MemoryRecord → AgentMemoryRecord keeps
@@ -9015,6 +9505,515 @@ mod tests {
             .await?;
         assert_eq!(recalled.len(), 1);
         assert_eq!(recalled[0].memory_id, successor.memory_id);
+        Ok(())
+    }
+
+    /// A held edit leaves the record's content and its id as they were, and
+    /// its release makes the edit the record's content under the same id. A
+    /// held new record that is released keeps the id its writer was given.
+    /// A release does not raise the trust of a body the held edit kept.
+    #[tokio::test]
+    async fn a_record_keeps_its_id_through_a_held_edit_and_through_a_release()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let (store, _sink) = tainted_lead_store(dir.path())?;
+        let (title, first_body) = ("Reading pace", "One book a month.");
+        let edited_body = "Two books a month since the move.";
+        let record_id = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(title, first_body),
+            )
+            .await?
+            .memory_id;
+
+        // The edit is held: the receipt names the record, which reads as it
+        // did, under its id.
+        let held = store
+            .edit_authored(
+                &lead_scope(),
+                &record_id,
+                MemoryRecordEdit {
+                    body: Some(edited_body.to_string()),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert!(matches!(held.status, RecordStatus::Quarantined { .. }));
+        assert_eq!(held.memory_id, record_id);
+        let before_release = store
+            .read_whole(&lead_scope(), &record_id)
+            .await?
+            .ok_or("the record reads while its edit is held")?;
+        assert_eq!(before_release.record_id, record_id);
+        assert_eq!(before_release.record.body, first_body);
+        assert_eq!(before_release.record.title, title);
+
+        // The held revision is the record's trailing claimant.
+        let chain = store.supersede_chain(REVIEW_REALM, &record_id, 8).await?;
+        let held_revision = chain.last().ok_or("the held revision")?.id.clone();
+        assert_ne!(held_revision, record_id);
+        store
+            .review_quarantined(review(
+                &held_revision,
+                title,
+                edited_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let after_release = store
+            .read_whole(&lead_scope(), &record_id)
+            .await?
+            .ok_or("the record reads after the release")?;
+        assert_eq!(after_release.record_id, record_id);
+        assert_eq!(after_release.record.body, edited_body);
+        assert_eq!(after_release.record.title, title);
+        // Every id the record has had names it.
+        for id in [&record_id, &held_revision, &after_release.record.id] {
+            let named = store
+                .read_whole(&lead_scope(), id)
+                .await?
+                .ok_or("an id of the record names it")?;
+            assert_eq!(named.record_id, record_id, "{id}");
+            assert_eq!(named.record.id, after_release.record.id, "{id}");
+        }
+
+        // A held new record is read by nobody until it is released, and then
+        // under the id its writer was given.
+        let (new_title, new_body) = ("Morning drink", "Green tea, no sugar.");
+        let held_new = store
+            .remember_authored(&lead_scope(), payload(new_title, new_body), lead_author())
+            .await?;
+        assert!(matches!(held_new.status, RecordStatus::Quarantined { .. }));
+        assert!(
+            store
+                .read_whole(&lead_scope(), &held_new.memory_id)
+                .await?
+                .is_none(),
+            "a held record is not read"
+        );
+        store
+            .review_quarantined(review(
+                &held_new.memory_id,
+                new_title,
+                new_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let released = store
+            .read_whole(&lead_scope(), &held_new.memory_id)
+            .await?
+            .ok_or("the released record reads under the id its writer was given")?;
+        assert_eq!(released.record_id, held_new.memory_id);
+        assert_eq!(released.record.body, new_body);
+        assert_eq!(
+            store
+                .record_ids(REVIEW_REALM, std::slice::from_ref(&released.record.id))
+                .await?,
+            [held_new.memory_id.clone()],
+            "the released revision belongs to the record the held one began"
+        );
+
+        // A release does not raise the trust of a body the held edit kept:
+        // a record stored untrusted, a held edit of its tags alone, and the
+        // review that releases it.
+        let (web_title, web_body) = ("Web claim", "A page said the library closes at six.");
+        let web_claim = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(web_title, web_body),
+            )
+            .await?
+            .memory_id;
+        {
+            let conn = store.realm_connection(REVIEW_REALM)?;
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.execute(
+                "UPDATE records SET trust = 'untrusted' WHERE memory_id = ?1",
+                params![web_claim],
+            )?;
+        }
+        let held_tags = store
+            .edit_authored(
+                &lead_scope(),
+                &web_claim,
+                MemoryRecordEdit {
+                    tags: Some(vec!["library".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert!(matches!(held_tags.status, RecordStatus::Quarantined { .. }));
+        let chain = store.supersede_chain(REVIEW_REALM, &web_claim, 8).await?;
+        let held_tag_edit = chain.last().ok_or("the held tag edit")?;
+        assert_ne!(held_tag_edit.id, web_claim);
+        assert_eq!(
+            held_tag_edit.trust,
+            TrustTier::Untrusted,
+            "a held edit that keeps the body is held at the body's trust"
+        );
+        store
+            .review_quarantined(review(
+                &held_tag_edit.id,
+                web_title,
+                web_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let released_tag_edit = store
+            .read_whole(&lead_scope(), &web_claim)
+            .await?
+            .ok_or("the released tag edit reads")?;
+        assert!(
+            released_tag_edit
+                .record
+                .tags
+                .iter()
+                .any(|tag| tag == "library")
+        );
+        assert_eq!(released_tag_edit.record.body, web_body);
+        assert_eq!(
+            released_tag_edit.record.trust,
+            TrustTier::Untrusted,
+            "a release does not raise the trust of a body the held edit kept"
+        );
+        Ok(())
+    }
+
+    /// A store as a released build leaves it: a record was updated twice,
+    /// and then the id of its first revision, and later of its second, was
+    /// forgotten through the call that takes a revision's id. Each of those
+    /// withdrew that revision alone and the record stays recalled. The
+    /// record is shown under the id of its first revision, so that id, and
+    /// every other id it has had, still reads it, edits it and forgets it.
+    #[tokio::test]
+    async fn a_record_whose_earlier_revisions_were_withdrawn_is_still_named_by_its_ids()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let title = "Reading pace";
+        let record_id = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(title, "One book a month."),
+            )
+            .await?
+            .memory_id;
+        let second = store
+            .supersede(
+                &lead_scope(),
+                &record_id,
+                payload(title, "Two books a month."),
+            )
+            .await?;
+        let third = store
+            .supersede(&lead_scope(), &second, payload(title, "A book a week."))
+            .await?;
+        for withdrawn in [&record_id, &second] {
+            let forgotten = store
+                .forget(REVIEW_REALM, &lead_identity()?, withdrawn)
+                .await?;
+            assert!(forgotten.deleted, "{withdrawn}");
+            let revision = store
+                .record_by_id(REVIEW_REALM, withdrawn)
+                .await?
+                .ok_or("a withdrawn revision stays stored")?;
+            assert_eq!(revision.status, RecordStatus::Tombstoned, "{withdrawn}");
+        }
+
+        // The record is recalled, under the id of its first revision.
+        let recalled = store
+            .recall_whole(&lead_scope(), recall_all(lead_identity()?, REVIEW_REALM))
+            .await?;
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].record_id, record_id);
+        assert_eq!(recalled[0].record.id, third);
+
+        // Every id the record has had reads it.
+        for id in [&record_id, &second, &third] {
+            let named = store
+                .read_whole(&lead_scope(), id)
+                .await?
+                .ok_or_else(|| format!("the id {id} of a recalled record reads it"))?;
+            assert_eq!(named.record_id, record_id, "{id}");
+            assert_eq!(named.record.id, third, "{id}");
+        }
+
+        // The id it is shown under edits it.
+        let edited = store
+            .edit_authored(
+                &lead_scope(),
+                &record_id,
+                MemoryRecordEdit {
+                    tags: Some(vec!["reading".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(edited.memory_id, record_id);
+        assert_eq!(edited.status, RecordStatus::Active);
+        let after_edit = store
+            .read_whole(&lead_scope(), &second)
+            .await?
+            .ok_or("an earlier id reads the edited record")?;
+        assert_eq!(after_edit.record_id, record_id);
+        assert_eq!(after_edit.record.body, "A book a week.");
+        assert!(after_edit.record.tags.iter().any(|tag| tag == "reading"));
+
+        // And it forgets it: the record is recalled no more, and none of its
+        // ids reads it.
+        let forgotten = store
+            .forget_record_authored(&lead_scope(), &record_id, lead_author())
+            .await?;
+        assert!(forgotten.deleted);
+        assert_eq!(forgotten.memory_id, record_id);
+        assert!(
+            store
+                .recall_whole(&lead_scope(), recall_all(lead_identity()?, REVIEW_REALM))
+                .await?
+                .is_empty(),
+            "a forgotten record is not recalled"
+        );
+        for id in [&record_id, &second, &third, &after_edit.record.id] {
+            assert!(
+                store.read_whole(&lead_scope(), id).await?.is_none(),
+                "the id {id} of a forgotten record reads nothing"
+            );
+        }
+        let again = store
+            .forget_record_authored(&lead_scope(), &record_id, lead_author())
+            .await?;
+        assert!(!again.deleted, "a second forget withdraws nothing");
+        Ok(())
+    }
+
+    /// An edit that keeps a body its editor did not write does not raise
+    /// the trust that body was stored with: the new revision holds the lower
+    /// of the active revision's trust and the tier an agent's own write
+    /// gets. An edit that writes a new body is the agent's own write.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_body_does_not_raise_its_trust() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let seed = store
+            .stage(StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: REVIEW_REALM.to_string(),
+                author: MemoryAuthor::Steward {
+                    run_id: "dream-1".to_string(),
+                },
+                ops: vec![StagedOp::Create {
+                    id: Some("mem-web-claim".to_string()),
+                    scope: lead_scope(),
+                    record: payload("Web claim", "A page said the library closes at six."),
+                    trust: TrustTier::Untrusted,
+                    derived_from: Vec::new(),
+                    rationale: None,
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                }],
+            })
+            .await?;
+        store.commit(seed).await?;
+        let trust_of = |id: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .read_whole(&lead_scope(), id)
+                    .await?
+                    .map(|whole| whole.record.trust)
+                    .ok_or_else(|| AgentMemoryError::Io(format!("the record {id} reads")))
+            }
+        };
+        assert_eq!(trust_of("mem-web-claim").await?, TrustTier::Untrusted);
+
+        // A tag alone: the body is the one that was stored untrusted.
+        let tagged = store
+            .edit_authored(
+                &lead_scope(),
+                "mem-web-claim",
+                MemoryRecordEdit {
+                    tags: Some(vec!["library".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(tagged.status, RecordStatus::Active);
+        assert_eq!(
+            trust_of("mem-web-claim").await?,
+            TrustTier::Untrusted,
+            "an edit that keeps an untrusted body keeps its trust"
+        );
+
+        // A new body is what the agent itself says.
+        store
+            .edit_authored(
+                &lead_scope(),
+                "mem-web-claim",
+                MemoryRecordEdit {
+                    body: Some("I checked: the library closes at eight.".to_string()),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(trust_of("mem-web-claim").await?, TrustTier::AgentObserved);
+
+        // A body an application wrote, kept by an agent's edit: the agent's
+        // tier, as before; an agent's write never holds a higher one.
+        let application = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory("Reading pace", "One book a month."),
+            )
+            .await?
+            .memory_id;
+        store
+            .edit_authored(
+                &lead_scope(),
+                &application,
+                MemoryRecordEdit {
+                    tags: Some(vec!["reading".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        let kept = store
+            .read_whole(&lead_scope(), &application)
+            .await?
+            .ok_or("the application's record reads")?;
+        assert_eq!(kept.record.trust, TrustTier::AgentObserved);
+
+        // "The body is kept" is one test. A stored body with white space
+        // around it is kept by an edit that does not name the body, though
+        // the new revision stores it trimmed: its trust stays.
+        let padded = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory("Opening hours", "The pool opens at seven."),
+            )
+            .await?
+            .memory_id;
+        {
+            let conn = store.realm_connection(REVIEW_REALM)?;
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.execute(
+                "UPDATE records SET body = '  The pool opens at seven.  ', trust = 'untrusted' \
+                 WHERE memory_id = ?1",
+                params![padded],
+            )?;
+        }
+        store
+            .edit_authored(
+                &lead_scope(),
+                &padded,
+                MemoryRecordEdit {
+                    tags: Some(vec!["pool".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        let kept_padded = store
+            .read_whole(&lead_scope(), &padded)
+            .await?
+            .ok_or("the padded record reads")?;
+        assert_eq!(kept_padded.record.body, "The pool opens at seven.");
+        assert!(kept_padded.record.tags.iter().any(|tag| tag == "pool"));
+        assert_eq!(
+            kept_padded.record.trust,
+            TrustTier::Untrusted,
+            "a body kept but for the white space around it keeps its trust"
+        );
+        Ok(())
+    }
+
+    /// The same at every trust a stored revision can hold: an edit that
+    /// keeps the body writes the lower of that trust and the tier a
+    /// recorder's write gets. The store's own writers put three of the five
+    /// in an agent's scope: `untrusted` and `agent_verified` by a steward's
+    /// retier, `agent_observed` by every recorder write. No writer puts
+    /// `application` or `operator` there today, so the row sets each tier
+    /// in the stored row itself.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_body_holds_the_lower_trust_at_every_tier()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        for (stored, kept) in [
+            (TrustTier::Untrusted, TrustTier::Untrusted),
+            (TrustTier::AgentObserved, TrustTier::AgentObserved),
+            (TrustTier::AgentVerified, TrustTier::AgentObserved),
+            (TrustTier::Application, TrustTier::AgentObserved),
+            (TrustTier::Operator, TrustTier::AgentObserved),
+        ] {
+            let tier = stored.as_str();
+            let record_id = store
+                .remember(
+                    REVIEW_REALM,
+                    &lead_identity()?,
+                    new_memory(
+                        &format!("A fact stored at {tier}"),
+                        &format!("The body stored at {tier}."),
+                    ),
+                )
+                .await?
+                .memory_id;
+            {
+                let conn = store.realm_connection(REVIEW_REALM)?;
+                let guard = conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.execute(
+                    "UPDATE records SET trust = ?1 WHERE memory_id = ?2",
+                    params![tier, record_id],
+                )?;
+            }
+            let seeded = store
+                .read_whole(&lead_scope(), &record_id)
+                .await?
+                .ok_or("the seeded record reads")?;
+            assert_eq!(seeded.record.trust, stored, "{tier}: as seeded");
+
+            store
+                .edit_authored(
+                    &lead_scope(),
+                    &record_id,
+                    MemoryRecordEdit {
+                        tags: Some(vec!["kept".to_string()]),
+                        ..MemoryRecordEdit::default()
+                    },
+                    lead_author(),
+                )
+                .await?;
+            let edited = store
+                .read_whole(&lead_scope(), &record_id)
+                .await?
+                .ok_or("the edited record reads")?;
+            assert_ne!(
+                edited.record.id, seeded.record.id,
+                "{tier}: the edit wrote a revision"
+            );
+            assert_eq!(edited.record.body, seeded.record.body, "{tier}");
+            assert_eq!(
+                edited.record.trust, kept,
+                "{tier}: an edit that keeps the body"
+            );
+        }
         Ok(())
     }
 

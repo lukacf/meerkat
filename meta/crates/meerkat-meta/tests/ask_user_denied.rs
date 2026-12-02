@@ -35,8 +35,10 @@ const ASK_USER_CALL_ID: &str = "call-ask-user";
 const CALL_NO_SUCH_TOOL: &str = "CALL-NONE-LIMA-4: call the missing tool.";
 const NO_SUCH_TOOL: &str = "no_such_tool_lima";
 const NO_SUCH_TOOL_CALL_ID: &str = "call-no-such-tool";
-/// The comms tools every member of these mobs has.
-const COMMS_TOOLS: [&str; 5] = [
+/// The tools every member of these mobs has: the handover tool of a member
+/// that can be compacted, and the comms tools.
+const OWN_TOOLS: [&str; 6] = [
+    meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
     "peers",
     "reply_to_peer",
     "send_message",
@@ -439,7 +441,7 @@ async fn a_member_whose_profile_denies_ask_user_is_not_offered_it() {
         spawn_denies: false,
     })
     .await;
-    assert_denied(&observed, &COMMS_TOOLS, "profile deny");
+    assert_denied(&observed, &OWN_TOOLS, "profile deny");
 }
 
 /// The same for a member whose profile also configures an MCP server that
@@ -456,7 +458,7 @@ async fn a_member_with_an_mcp_server_whose_profile_denies_ask_user_is_not_offere
         spawn_denies: false,
     })
     .await;
-    let mut offered = COMMS_TOOLS.to_vec();
+    let mut offered = OWN_TOOLS.to_vec();
     offered.extend([LOOKUP, "tool_catalog_load", "tool_catalog_search"]);
     assert_denied(&observed, &offered, "profile deny with an MCP server");
 }
@@ -473,7 +475,7 @@ async fn a_member_whose_spawn_denies_ask_user_is_not_offered_it() {
         spawn_denies: true,
     })
     .await;
-    assert_denied(&observed, &COMMS_TOOLS, "spawn deny");
+    assert_denied(&observed, &OWN_TOOLS, "spawn deny");
 }
 
 /// A member without a deny is offered `ask_user`, and the tool takes its
@@ -490,7 +492,7 @@ async fn a_member_without_a_deny_is_offered_ask_user() {
         spawn_denies: false,
     })
     .await;
-    let mut offered = COMMS_TOOLS.to_vec();
+    let mut offered = OWN_TOOLS.to_vec();
     offered.push("ask_user");
     assert_eq!(observed.offered, names(&offered));
     let (is_error, text) = &observed.ask_user;
@@ -525,7 +527,7 @@ async fn a_hosts_own_ask_user_that_the_profile_denies_is_hidden_and_refused() {
         spawn_denies: false,
     })
     .await;
-    assert_denied(&observed, &COMMS_TOOLS, "the host's own ask_user, denied");
+    assert_denied(&observed, &OWN_TOOLS, "the host's own ask_user, denied");
     assert!(
         observed.own_tool_calls.is_empty(),
         "the refused call never reaches the host's own tool: {:?}",
@@ -546,7 +548,7 @@ async fn a_hosts_own_ask_user_that_no_profile_denies_is_offered_and_takes_its_ca
         spawn_denies: false,
     })
     .await;
-    let mut offered = COMMS_TOOLS.to_vec();
+    let mut offered = OWN_TOOLS.to_vec();
     offered.push("ask_user");
     assert_eq!(observed.offered, names(&offered));
     assert_eq!(

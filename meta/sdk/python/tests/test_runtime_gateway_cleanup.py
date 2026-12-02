@@ -18,6 +18,7 @@ import signal
 import sys
 import textwrap
 import threading
+import time
 from typing import Callable
 
 import pytest
@@ -38,12 +39,15 @@ pytestmark = pytest.mark.skipif(
 
 # Answers every request with the configured result (``meta/shutdown`` with an
 # error when ``shutdown_error`` is set); a silent one answers nothing. A
-# stubborn one ignores stdin EOF and SIGTERM, so only SIGKILL ends it.
+# stubborn one ignores stdin EOF and SIGTERM, so only SIGKILL ends it. Once
+# it is up (a stubborn one ignores SIGTERM from then on) it writes
+# ``<name>.ready`` beside itself.
 _GATEWAY = """
 import json, pathlib, signal, sys, time
 config = json.loads(pathlib.Path(sys.argv[0]).with_suffix(".json").read_text())
 if config["stubborn"]:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(sys.argv[0]).with_suffix(".ready").touch()
 for line in sys.stdin:
     request = json.loads(line)
     if "method" not in request or config["silent"]:
@@ -87,7 +91,12 @@ def _write_gateway(
 
 class StubbornTransport(PersistentTransport):
     """Its gateway survives bounded cleanup while ``allow_kill`` is false: the
-    transport's kill attempts reach the real process only when allowed."""
+    transport's kill attempts reach the real process only when allowed.
+
+    The short bounds of ``quick_cleanup`` are for the stops that must not
+    settle. Once a SIGKILL has reached the real process its exit is certain
+    and only its time is the host's, so from then on the stop's wait is for
+    the exit itself."""
 
     def __init__(
         self, gateway_bin: str, *, fail_startup: BaseException | None = None
@@ -95,12 +104,36 @@ class StubbornTransport(PersistentTransport):
         super().__init__(gateway_bin)
         self.allow_kill = False
         self.fail_startup = fail_startup
+        self.stand_in_ready = Path(gateway_bin).with_suffix(".ready")
 
     def start(self) -> None:
+        self.stand_in_ready.unlink(missing_ok=True)
         super().start()
         process = self._process
         kill = process.kill
-        process.kill = lambda: kill() if self.allow_kill else None
+        wait = process.wait
+        killed = False
+
+        def kill_if_allowed() -> None:
+            nonlocal killed
+            if self.allow_kill:
+                kill()
+                killed = True
+
+        def wait_for_exit(timeout: float | None = None) -> int:
+            return wait() if killed else wait(timeout=timeout)
+
+        process.kill = kill_if_allowed
+        process.wait = wait_for_exit
+        # Before the stand-in is up it does not ignore SIGTERM yet, and a
+        # stop's SIGTERM would end a stubborn one.
+        deadline = time.monotonic() + 60
+        while not self.stand_in_ready.exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"the stand-in gateway {self.stand_in_ready.stem} did not come up"
+                )
+            time.sleep(0.005)
         if self.fail_startup is not None:
             raise self.fail_startup
 

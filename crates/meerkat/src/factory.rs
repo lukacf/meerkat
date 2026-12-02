@@ -1782,10 +1782,13 @@ fn metadata_memory_override_for_realm(
     }
 }
 
-/// Tool names of the memory family (`meerkat_memory::MemorySearchDispatcher`),
-/// known whatever the compiled features so a deny list means the same thing
-/// on every build; pinned by a drift test where the family is compiled.
-pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search"];
+/// Tool names of the memory family: `memory_search`
+/// (`meerkat_memory::MemorySearchDispatcher`, mounted with the memory store)
+/// and `memory_handover` (`meerkat_session::CompactionHandoverDispatcher`,
+/// mounted wherever a session can be compacted). Known whatever the compiled
+/// features so a deny list means the same thing on every build; pinned by a
+/// drift test where both are compiled.
+pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search", "memory_handover"];
 
 /// The mob operator authority facts a restored member's settled build holds
 /// that its persisted authority record does not: spawn profiles per mob,
@@ -11904,7 +11907,10 @@ impl AgentFactory {
             });
         }
 
-        // 12c. Wire compactor (when session-compaction is enabled)
+        // 12c. Wire compactor (when session-compaction is enabled), and with
+        // it the agent's handover tool, `memory_handover`, whether or not the
+        // build has a memory store. A build whose host names the native tools
+        // it keeps and does not name the tool leaves it out after this step.
         #[cfg(feature = "session-compaction")]
         {
             let compactor = Arc::new(meerkat_session::DefaultCompactor::new(
@@ -11918,6 +11924,16 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            let handover_dispatcher =
+                meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(tools)
+                .add_dispatcher(Arc::new(handover_dispatcher))
+                .build()
+                .map_err(|e| {
+                    BuildAgentError::Config(format!("Failed to compose the handover tool: {e}"))
+                })?;
+            tools = Arc::new(gateway);
         }
         // Host-supplied summary curator: substitutes summary content
         // production only; the trigger/rebuild stay with the compactor above.
@@ -17287,21 +17303,31 @@ mod tests {
             tools
         }
 
+        /// `tools` and the handover tool, sorted: a build that can be
+        /// compacted offers `memory_handover` beside whatever else it
+        /// offers, so the lists below hold it where the facade is built
+        /// with compaction.
+        fn with_the_handover_tool(tools: &[&str]) -> Vec<String> {
+            let mut tools: Vec<String> = tools.iter().map(|tool| (*tool).to_string()).collect();
+            if cfg!(feature = "session-compaction") {
+                tools.push(meerkat_core::COMPACTION_HANDOVER_TOOL_NAME.to_string());
+            }
+            tools.sort();
+            tools
+        }
+
         /// A build whose base is its own MCP adapter keeps its first-turn
         /// tool list with a host tool in the slot, the catalog's two control
         /// tools included, and gains the one tool. Without the slot the
         /// build is the build it was before the slot existed: the control
-        /// tools and nothing of the server inline (its tools are deferred
-        /// catalog entries).
+        /// tools, the handover tool and nothing of the server inline (its
+        /// tools are deferred catalog entries).
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_its_mcp_adapter() {
             let without = first_turn(vec![fixture_server()], None, None).await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ],
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(without.catalog_guidance);
@@ -17321,20 +17347,21 @@ mod tests {
         }
 
         /// A build whose base is the empty dispatcher is not exact with or
-        /// without a host tool: it offers the host's tool alone, and the
-        /// catalog's control tools are not composed for it.
+        /// without a host tool: beside the handover tool it offers the
+        /// host's tool alone, and the catalog's control tools are not
+        /// composed for it.
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_empty() {
             let without = first_turn(Vec::new(), None, None).await;
             assert_eq!(
                 without.tools,
-                Vec::<String>::new(),
+                with_the_handover_tool(&[]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(!without.catalog_guidance);
 
             let with = first_turn(Vec::new(), None, Some(HostTool::dispatcher(true))).await;
-            assert_eq!(with.tools, vec![HOST_TOOL.to_string()]);
+            assert_eq!(with.tools, with_the_handover_tool(&[HOST_TOOL]));
             assert!(!with.catalog_guidance);
         }
 
@@ -17387,10 +17414,7 @@ mod tests {
             .await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ]
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"])
             );
             assert_eq!(with.tools, with_host_tool(&without.tools));
             assert_eq!(
@@ -30099,14 +30123,16 @@ mod host_prompt_sections_tests {
     }
 }
 
-#[cfg(all(test, feature = "memory-store-session"))]
+#[cfg(all(test, feature = "memory-store-session", feature = "session-compaction"))]
 mod memory_vocabulary_tests {
     #[test]
     fn memory_tool_names_match_the_memory_family() {
-        assert_eq!(
-            super::MEMORY_TOOL_NAMES,
-            meerkat_memory::MemorySearchDispatcher::tool_names()
-        );
+        let family: Vec<&str> = meerkat_memory::MemorySearchDispatcher::tool_names()
+            .iter()
+            .chain(meerkat_session::CompactionHandoverDispatcher::tool_names())
+            .copied()
+            .collect();
+        assert_eq!(super::MEMORY_TOOL_NAMES, family);
     }
 }
 
@@ -30882,6 +30908,51 @@ mod prepared_agent_tests {
         assert!(
             meerkat_core::SessionId::parse(&seen[0].session_id).is_ok(),
             "the warning names the build's session: {seen:?}"
+        );
+    }
+
+    /// A member whose host names the native tools it keeps, and does not
+    /// name the handover tool (a record made on a runtime that had none),
+    /// is built without it and shows the list it showed before: the surface
+    /// its gate decides and the finished agent's tools are those of the same
+    /// build under a gate that names no set, less that one name. The build
+    /// whose gate names no set has the tool.
+    #[cfg(feature = "session-compaction")]
+    #[tokio::test]
+    async fn a_gated_build_whose_gate_does_not_name_the_handover_tool_shows_its_old_list() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let (unnamed, visible_unnamed) = gated_surface(None).await;
+        let every = names_in(&unnamed);
+        assert!(
+            every.contains(handover) && visible_unnamed.iter().any(|name| name == handover),
+            "a build whose gate names no set has the handover tool: {visible_unnamed:?}"
+        );
+
+        let keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .map(String::as_str)
+            .collect();
+        let (narrowed, visible) = gated_surface(Some(keeps)).await;
+
+        let old_names: std::collections::BTreeSet<String> = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            names_in(&narrowed),
+            old_names,
+            "the surface the gate decides is the one without the handover tool"
+        );
+        let old_visible: Vec<String> = visible_unnamed
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            visible, old_visible,
+            "the agent shows the list it showed before the tool existed"
         );
     }
 

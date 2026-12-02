@@ -20453,6 +20453,10 @@ ORDER BY runtime_id";
         /// is a local of its closure: bound by a plain `let` whose value is
         /// an opener's answer (or an `if` or a `match` over openers), and
         /// used afterwards only through a borrow, a method call or `drop`.
+        /// Not seen by it: a function that answers a connection inside
+        /// another type is no opener here (an opener is known by the two
+        /// spellings of its answer type), and a method that takes the handle
+        /// by value reads as a method call.
         fn answered_handles(code: &[u8]) -> Vec<String> {
             let openers = handle_openers(code);
             let mut findings = Vec::new();

@@ -8952,8 +8952,9 @@ impl MobMcpState {
     }
 
     /// Stand this state down: close its admission and wait for the work it
-    /// owns, so a host can release what that work writes to (a durable
-    /// child-mob root) in this process.
+    /// owns. A host stands the state down before it releases what that work
+    /// writes to (a durable child-mob root) in this process; what a clean
+    /// answer does not cover is said below ("Not counted").
     ///
     /// The state stops admitting mob creates, inserts, restores, council
     /// runs and new periodic or convergent work, aborts its periodic and
@@ -8968,7 +8969,11 @@ impl MobMcpState {
     /// work it was awaiting (a store operation of the mob crate's SQLite
     /// stores, a file call under the persistent root): that work is counted
     /// and waited for too, and work still out at `deadline` is reported as
-    /// "store work of an aborted task".
+    /// "store work of an aborted task". Not counted: the SQLite runtime
+    /// store's operations other than its delivery operations, the SQLite
+    /// session store's reads and writes, and blocking work of its own that
+    /// a store a host supplies runs. Such work of an aborted task can still
+    /// read or write under the state directory after a clean answer.
     /// [`MobStateStandDown::Clean`] then seals the state: it admits nothing
     /// more. The task set stays in the state, so a concurrent or cancelled
     /// call never reports clean while work runs, and a later call waits for

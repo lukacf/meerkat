@@ -136,8 +136,9 @@ async fn an_owner_change_begun_while_a_bind_waits_is_not_held_up() {
 /// The Find refused typed once its retention's bind ran out of its one
 /// budget, before the hold ended: tool_unavailable, nothing retained.
 ///
-/// The budget is armed at the bind's start, and the hold begins only after
-/// the bind's binding write; how long the bind takes to get there is the
+/// The budget is armed at the bind's start, and the hold begins only once
+/// the bind reaches the control's site (just before its first binding write,
+/// or just after it); how long the bind takes to get there is the
 /// host's, not a constant. So the lower limit is not measured from the hold:
 /// it is measured from the retention's lineage resolution, which comes
 /// before the budget is armed. The refusal comes no sooner than the whole
@@ -450,11 +451,48 @@ async fn issuance_writer_held_past_the_bound_is_refused_typed() {
     assert!(found.issued.is_empty(), "nothing was issued");
 }
 
+// The collection held from just before the first binding write past Core's
+// owner-change bound, with no owner change: the write tries the collection
+// inside its owner change, waits for it outside the change within the bind's
+// one budget, and is refused when that budget ran out. The budget is armed
+// before the bind reaches this site, so the lower limit is measured as the
+// retain rows measure it: from the retention's lineage resolution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_binding_write_held_past_the_bound_is_refused_typed() {
     let hold = held_past_the_bound();
     let found = finds_with_hold_at(Site::FirstWrite, 1, hold, 0, false).await;
-    assert_refused_at_the_bound(&found, hold.duration);
+    assert_retain_refused_once_its_budget_ran_out(&found, hold.duration);
+}
+
+// The same control with the bind slow to reach its write: the bind's thread
+// pauses 700 ms at the first binding check, which comes after the budget is
+// armed and just before this site. The hold then begins at least 700 ms into
+// the budget, and the refusal comes that much sooner after it: about 1.3 s.
+// Measured from the lineage resolution it is still the whole bound.
+//
+// RED with the lower limit measured from the hold and a fixed allowance
+// (`answered_after >= OWNER_CHANGE_WAIT_BOUND - 500 ms`), the form this row
+// had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_binding_write_held_past_the_bound_is_refused_typed_when_the_bind_is_slow_to_it() {
+    const PAUSE: Duration = Duration::from_millis(700);
+    let hold = held_past_the_bound();
+    let found = finds_with_hold_and_pause_at(
+        Site::FirstWrite,
+        1,
+        hold,
+        0,
+        false,
+        Some((Site::BindingCheck, PAUSE)),
+    )
+    .await;
+    let since_resolve = assert_retain_refused_once_its_budget_ran_out(&found, hold.duration);
+    assert!(
+        since_resolve.saturating_sub(found.answered_after) >= PAUSE,
+        "the bind reached its write no sooner than its pause after the lineage resolution: \
+         answered {since_resolve:?} after the resolution, {:?} after the hold began",
+        found.answered_after
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

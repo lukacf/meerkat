@@ -19739,6 +19739,8 @@ async fn answer_owed_peer_input_end(
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
+    #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+    crate::handles::end_answer_claim_hold::before_the_observer_looks(corr_id);
     if let Some(owed) = handle.end_answer_owed(corr_id) {
         match comms_runtime
             .send_peer_input_end_answer(interaction_id)

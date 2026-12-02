@@ -542,6 +542,28 @@ impl WorkGraphService {
         &self,
         request: GoalCreateRequest,
     ) -> Result<GoalCreateResult, WorkGraphError> {
+        self.create_goal_as(request, false).await
+    }
+
+    /// Create a goal that RE-CREATES an earlier one, such as the copy a realm
+    /// migration makes of a goal it then cancels. It is `create_goal` in
+    /// everything but one: where the store keeps an attention weighing
+    /// ledger, the new binding's first record is unresolved, whatever the
+    /// original's record was and whatever the new item's rows say. A copy
+    /// never clears an attempt nobody accounted for; an operator's
+    /// reconciliation opens it.
+    pub async fn recreate_goal(
+        &self,
+        request: GoalCreateRequest,
+    ) -> Result<GoalCreateResult, WorkGraphError> {
+        self.create_goal_as(request, true).await
+    }
+
+    async fn create_goal_as(
+        &self,
+        request: GoalCreateRequest,
+        recreated: bool,
+    ) -> Result<GoalCreateResult, WorkGraphError> {
         let now = self.store.get_store_time_utc().await?;
         validate_completion_policy(&request.completion_policy)?;
         let (realm_id, namespace) =
@@ -594,10 +616,15 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = self
-            .store
-            .insert_goal(item, item_event, attention, attention_event)
-            .await?;
+        let (item, attention) = if recreated {
+            self.store
+                .insert_goal_recreated(item, item_event, attention, attention_event)
+                .await?
+        } else {
+            self.store
+                .insert_goal(item, item_event, attention, attention_event)
+                .await?
+        };
         Ok(GoalCreateResult { item, attention })
     }
 

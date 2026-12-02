@@ -314,6 +314,8 @@ pub enum WorkGraphErrorKind {
     BackingStoreUnavailable,
     UnpairedAdmissionIdentity,
     SchemaMismatch,
+    AttentionMarkNotMade,
+    CommitNotKnown,
 }
 
 /// Machine-owned public error classification surfaced to REST/RPC callers. The
@@ -1999,6 +2001,8 @@ machine! {
                     || kind == WorkGraphErrorKind::BackingStoreUnavailable
                     || kind == WorkGraphErrorKind::NamespaceAssignmentRequired
                     || kind == WorkGraphErrorKind::SchemaMismatch
+                    || kind == WorkGraphErrorKind::AttentionMarkNotMade
+                    || kind == WorkGraphErrorKind::CommitNotKnown
             }
             update {}
             to Absent

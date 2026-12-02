@@ -12,7 +12,10 @@
 //! as it always did: the same stop restarted after its max age, a stop that
 //! keeps no work, and a cancel. And the orderly stop that meets the run in
 //! a model call, which keeps it as before, and the one that meets it in its
-//! closing save, after the model's last answer.
+//! closing save, after the model's last answer. And the run that waits for
+//! its first answer, with no round committed, when the orderly stop meets
+//! it, or when its process is gone with no stop at all: nothing of that run
+//! is stored, and the restart runs its input again, under the same input id.
 
 use super::unsettled_restart::{Durable, Process};
 use super::*;
@@ -21,8 +24,8 @@ use meerkat_core::lifecycle::{
     CommittedSessionBoundaryAuthority, CoreExecutor, CoreExecutorBoundaryHandle, CoreExecutorError,
     CoreExecutorInterruptHandle, CoreExecutorPostStopCleanupHandle, CoreExecutorPreDequeueHandle,
     CoreExecutorPublicationHandle, CoreExecutorTranscriptNoticeHandle,
-    CoreExecutorTurnFinalizationBoundaryHandle, CoreInteractionTerminalPublicationReceipt, RunId,
-    RunPrimitive,
+    CoreExecutorTurnFinalizationBoundaryHandle, CoreInteractionTerminalPublicationReceipt, InputId,
+    RunId, RunPrimitive,
 };
 
 /// The call id of the run's second round, whose first commit the stop meets.
@@ -313,6 +316,8 @@ enum Ending {
     StopKeepingNothing,
     /// A cancel of the run.
     Cancel,
+    /// No stop at all: the process is gone where the run stands.
+    ProcessGone,
 }
 
 /// Where the run is when the interrupt that ends it lands.
@@ -329,6 +334,9 @@ enum Meets {
     ItsClosingSave,
     /// In its second model call.
     AModelCall,
+    /// In its first model call, waiting for its first answer: no round is
+    /// committed and no call has run.
+    ItsFirstModelCall,
 }
 
 impl Meets {
@@ -341,23 +349,38 @@ impl Meets {
         )
     }
 
+    /// How many requests the first process's model has received when the
+    /// run is where the row's ending is to meet it.
+    fn model_calls_begun(self) -> usize {
+        match self {
+            Self::ItsFirstModelCall => 1,
+            Self::ARoundCommit
+            | Self::ARoundsSecondCommit
+            | Self::ItsClosingSave
+            | Self::AModelCall => 2,
+        }
+    }
+
     /// How many calls of `probe` the first process has begun when the
     /// interrupt lands.
     fn calls_begun(self) -> usize {
         match self {
             Self::ARoundsSecondCommit => 2,
             Self::ARoundCommit | Self::ItsClosingSave | Self::AModelCall => 1,
+            Self::ItsFirstModelCall => 0,
         }
     }
 
     /// What the model answers, request by request: one call of `probe`,
-    /// then, on the row's word, one more call or its last answer.
+    /// then, on the row's word, one more call or its last answer. Or, for a
+    /// run met in its first model call, no answer at all.
     fn script(self) -> Vec<ModelStep> {
         match self {
             Self::ARoundCommit | Self::ARoundsSecondCommit | Self::AModelCall => {
                 vec![ModelStep::Tools, ModelStep::HeldTools(SECOND_ROUND)]
             }
             Self::ItsClosingSave => vec![ModelStep::Tools, ModelStep::HeldText],
+            Self::ItsFirstModelCall => vec![ModelStep::Hold],
         }
     }
 }
@@ -396,6 +419,32 @@ async fn stored_inputs_in(
                         last_run: stored.seed.last_run_id.clone(),
                         ended: stored.seed.terminal_outcome.clone(),
                     }),
+                    _ => None,
+                })
+                .collect()
+        })
+}
+
+/// Each of the session's inputs as `store` holds them, by its id, with the
+/// max age of the mark an orderly stop left on it, when it holds one.
+async fn stored_input_ids_and_marks_in(
+    store: &dyn RuntimeStore,
+    session_id: &meerkat_core::SessionId,
+) -> Option<Vec<(InputId, Option<Duration>)>> {
+    store
+        .load_input_states(&LogicalRuntimeId::for_session(session_id))
+        .await
+        .ok()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| match row {
+                    InputStateRow::Decoded(stored) => Some((
+                        stored.state.input_id.clone(),
+                        stored
+                            .state
+                            .stop_requeue
+                            .map(|mark| Duration::from_millis(mark.max_age_ms)),
+                    )),
                     _ => None,
                 })
                 .collect()
@@ -442,9 +491,12 @@ impl NextPrompt {
 #[derive(Debug)]
 struct FirstProcess {
     session_id: meerkat_core::SessionId,
+    /// The id the admission gave the prompt's input.
+    input_id: Option<InputId>,
     /// Where the run was when the interrupt that ended it landed.
     meets: Meets,
-    /// The run of the store's tail after the first round.
+    /// The run of the store's tail once the run was where the row's ending
+    /// was to meet it: none before a first round commit.
     run: Option<RunId>,
     /// Every interrupt the run's handle was asked for, by kind, in order.
     interrupts: Vec<&'static str>,
@@ -547,9 +599,10 @@ async fn next_prompt(process: &Process, session_id: &meerkat_core::SessionId) ->
 }
 
 /// The first process, on a runtime of its own: it queues the prompt, lets
-/// the first round commit, ends the run as `ending` says while the run is
-/// where `meets` says, and reports. It then lives on, writing nothing more
-/// of its own accord, until its runtime is shut down.
+/// the run come to where `meets` says (past its first round's commit, or in
+/// its first model call), ends the run as `ending` says, and reports. It
+/// then lives on, writing nothing more of its own accord, until its runtime
+/// is shut down.
 async fn first_process(
     durable: Arc<Durable>,
     ending: Ending,
@@ -559,7 +612,7 @@ async fn first_process(
     let process = Process::open(&durable, AcquireMode::Exclusive, meets.script()).await;
     let gate = Arc::new(SuspensionGate::default());
     let session_id = materialize_gated(&process, Arc::clone(&gate)).await;
-    let (_, completion) = process
+    let (accepted, completion) = process
         .machine
         .accept_input_with_completion(
             &session_id,
@@ -567,9 +620,14 @@ async fn first_process(
         )
         .await
         .expect("the runtime accepts the prompt");
+    let input_id = match &accepted {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => Some(input_id.clone()),
+        _ => None,
+    };
     let completion = completion.expect("a completion waiter");
-    // The first round is committed and the second model call waits.
-    until(|| process.client.requests.load(Ordering::SeqCst) >= 2).await;
+    // The model call the row's ending is to meet waits: the run's second,
+    // after its first round's commit, or its first.
+    until(|| process.client.requests.load(Ordering::SeqCst) >= meets.model_calls_begun()).await;
     let runtime_id = LogicalRuntimeId::for_session(&session_id);
     let run = process
         .runtime_store
@@ -584,6 +642,8 @@ async fn first_process(
         let session_id = session_id.clone();
         tokio::spawn(async move {
             match ending {
+                // Nothing is asked of the run, and this answer is not read.
+                Ending::ProcessGone => String::new(),
                 Ending::Cancel => format!(
                     "{:?}",
                     machine
@@ -668,7 +728,10 @@ async fn first_process(
         // only: no interrupt reaches its caller.
         let watch = match meets {
             Meets::ItsClosingSave => CLOSING_SAVE_WATCH,
-            Meets::ARoundCommit | Meets::ARoundsSecondCommit | Meets::AModelCall => ANSWER_DEADLINE,
+            Meets::ARoundCommit
+            | Meets::ARoundsSecondCommit
+            | Meets::AModelCall
+            | Meets::ItsFirstModelCall => ANSWER_DEADLINE,
         };
         caller_gone = within(watch, || store.armed_callers_for_test().is_empty()).await;
         held_without_a_caller = store.parked_armed_calls_for_test();
@@ -677,18 +740,26 @@ async fn first_process(
     let ended = tokio::time::timeout(STOP_DEADLINE, ender)
         .await
         .ok()
-        .map(|joined| joined.unwrap_or_else(|error| format!("the ending's task failed: {error}")));
-    let answer = tokio::time::timeout(ANSWER_DEADLINE, completion.wait())
-        .await
-        .ok()
-        .map(|answer| format!("{answer:?}"));
+        .map(|joined| joined.unwrap_or_else(|error| format!("the ending's task failed: {error}")))
+        .filter(|_| !matches!(ending, Ending::ProcessGone));
+    // A process that is gone answers no waiter: none is waited for.
+    let answer = match ending {
+        Ending::ProcessGone => None,
+        Ending::Cancel | Ending::StopKeepingNothing | Ending::OrderlyStop { .. } => {
+            tokio::time::timeout(ANSWER_DEADLINE, completion.wait())
+                .await
+                .ok()
+                .map(|answer| format!("{answer:?}"))
+        }
+    };
     // A cancel leaves the session where it is: its next turn runs here.
     let next_turn = match ending {
         Ending::Cancel => Some(next_prompt(&process, &session_id).await),
-        Ending::StopKeepingNothing | Ending::OrderlyStop { .. } => None,
+        Ending::StopKeepingNothing | Ending::OrderlyStop { .. } | Ending::ProcessGone => None,
     };
     let _ = report.send(FirstProcess {
         session_id,
+        input_id,
         meets,
         run,
         interrupts: gate
@@ -725,7 +796,15 @@ struct Restarted {
     run_at_the_restart: Option<RunId>,
     /// The session's inputs at the restart, before the session opens.
     inputs_at_the_restart: Option<Vec<Option<StoredInput>>>,
-    _durable: Arc<Durable>,
+    /// The session's inputs at the restart, before the session opens, each
+    /// by its id with the max age of its stop's mark.
+    ids_and_marks_at_the_restart: Option<Vec<(InputId, Option<Duration>)>>,
+    /// The session's committed transcript at the restart, before the
+    /// session opens.
+    rows_at_the_restart: Vec<String>,
+    /// What outlives both processes; its control keeps every request their
+    /// models received.
+    durable: Arc<Durable>,
 }
 
 impl Restarted {
@@ -826,9 +905,13 @@ async fn ended_then_restarted(ending: Ending, meets: Meets, pause: Duration) -> 
         .map(|tail| tail.authority().run_id().clone());
     let inputs_at_the_restart =
         stored_inputs_in(second.runtime_store.as_ref(), &first.session_id).await;
+    let ids_and_marks_at_the_restart =
+        stored_input_ids_and_marks_in(second.runtime_store.as_ref(), &first.session_id).await;
+    let rows_at_the_restart = committed_rows_of(&second.service, &first.session_id).await;
     eprintln!(
         "the store at the restart: tail of run {run_at_the_restart:?}, inputs \
-         {inputs_at_the_restart:?}"
+         {inputs_at_the_restart:?}, by id with their marks {ids_and_marks_at_the_restart:?}, \
+         transcript {rows_at_the_restart:?}"
     );
     let session = second
         .service
@@ -842,7 +925,9 @@ async fn ended_then_restarted(ending: Ending, meets: Meets, pause: Duration) -> 
         second,
         run_at_the_restart,
         inputs_at_the_restart,
-        _durable: durable,
+        ids_and_marks_at_the_restart,
+        rows_at_the_restart,
+        durable,
     };
     restarted.report_what_it_did_of_its_own_accord().await;
     restarted
@@ -1003,6 +1088,181 @@ fn ended_as(
         ),
         _ => None,
     }
+}
+
+/// What a restart finds, before the session opens, of a run that was ended
+/// while it waited for its first answer. The store holds no tail. The
+/// committed transcript is empty: it holds neither the prompt nor an
+/// answer. The session's one input is the input the admission answered,
+/// under the same id, with the mark of a stop that keeps it for `kept_for`,
+/// or with no mark; it is staged for a run and not ended. Answers that run.
+fn assert_nothing_of_the_first_run_is_stored(
+    restarted: &Restarted,
+    kept_for: Option<Duration>,
+) -> Option<RunId> {
+    let first = &restarted.first;
+    assert_eq!(
+        (&first.run, &restarted.run_at_the_restart),
+        (&None, &None),
+        "a run with no round committed leaves no tail in the store: {first:#?}"
+    );
+    assert_eq!(
+        restarted.rows_at_the_restart,
+        Vec::<String>::new(),
+        "the committed transcript holds nothing of the run, neither its prompt nor an answer"
+    );
+    assert_eq!(
+        (
+            first.input_id.is_some(),
+            &restarted.ids_and_marks_at_the_restart
+        ),
+        (true, &first.input_id.clone().map(|id| vec![(id, kept_for)])),
+        "the store holds the one input the admission answered, under the same id, kept for \
+         {kept_for:?}: {first:#?}"
+    );
+    let staged_for = match restarted.inputs_at_the_restart.as_deref() {
+        Some(
+            [
+                Some(StoredInput {
+                    phase: InputLifecycleState::Staged,
+                    last_run: Some(run),
+                    ended: None,
+                }),
+            ],
+        ) => Some(run.clone()),
+        _ => None,
+    };
+    assert!(
+        staged_for.is_some(),
+        "the input is staged for the run that waited for its first answer, and not ended: {:?}",
+        restarted.inputs_at_the_restart
+    );
+    staged_for
+}
+
+/// Where two requests, as they serialize, differ: every member one holds
+/// and the other does not, by its path, and every value the two hold
+/// differently, by its path with both values.
+fn differences_between(one: &serde_json::Value, other: &serde_json::Value) -> Vec<String> {
+    fn note(at: &str, one: &serde_json::Value, other: &serde_json::Value, found: &mut Vec<String>) {
+        use serde_json::Value;
+        match (one, other) {
+            (Value::Object(one), Value::Object(other)) => {
+                let members: std::collections::BTreeSet<&String> =
+                    one.keys().chain(other.keys()).collect();
+                for member in members {
+                    let at = format!("{at}/{member}");
+                    match (one.get(member), other.get(member)) {
+                        (Some(one), Some(other)) => note(&at, one, other, found),
+                        _ => found.push(at),
+                    }
+                }
+            }
+            (Value::Array(one), Value::Array(other)) if one.len() == other.len() => {
+                for (index, (one, other)) in one.iter().zip(other).enumerate() {
+                    note(&format!("{at}/{index}"), one, other, found);
+                }
+            }
+            _ if one != other => found.push(format!("{at}: {one} is not {other}")),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    note("", one, other, &mut found);
+    found
+}
+
+/// `request`, as it serializes, without the two members of its last
+/// message, the prompt, that belong to the run it is asked in: the
+/// message's time and the run id of its identity. Beside it, that run id.
+fn apart_from_its_run(request: &serde_json::Value) -> (serde_json::Value, Option<String>) {
+    let mut request = request.clone();
+    let mut run = None;
+    if let Some(prompt) = request
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|messages| messages.last_mut())
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        prompt.remove("created_at");
+        run = prompt
+            .get_mut("identity")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|identity| identity.remove("run_id"))
+            .and_then(|run| run.as_str().map(str::to_string));
+    }
+    (request, run)
+}
+
+/// What the restarted process does, with no caller asking, with the input
+/// of a run that was ended while it waited for its first answer. It runs
+/// the input, under the id the admission answered, in a run that is not
+/// `first_run`, and the input is consumed. Its model receives one request,
+/// and no call runs. That request is the request the first process's model
+/// received in everything a request serializes, apart from the two members
+/// of the prompt's message that belong to the run: its time, and the run id
+/// of its identity, which names `first_run` in the first request and the
+/// new run in the second. The transcript holds the prompt once and the one
+/// answer, and the store holds no tail.
+async fn assert_run_again_under_the_same_input(restarted: &Restarted, first_run: Option<&RunId>) {
+    let first = &restarted.first;
+    let inputs = restarted.input_becomes(InputLifecycleState::Consumed).await;
+    let run_again_in = match inputs.as_deref() {
+        Some([Some(input)]) if input.consumed() => input.last_run.clone(),
+        _ => None,
+    };
+    assert!(
+        run_again_in.is_some() && run_again_in.as_ref() != first_run,
+        "the input is consumed once, in a new run after the restart (it was staged for \
+         {first_run:?}): {inputs:?}"
+    );
+    let ids =
+        stored_input_ids_and_marks_in(restarted.second.runtime_store.as_ref(), &first.session_id)
+            .await
+            .map(|inputs| inputs.into_iter().map(|(id, _)| id).collect::<Vec<_>>());
+    assert_eq!(
+        (first.input_id.is_some(), ids),
+        (true, first.input_id.clone().map(|id| vec![id])),
+        "the input that ran is the one input the admission answered, under the same id"
+    );
+    assert_eq!(
+        (restarted.rows().await, restarted.asked_and_ran()),
+        (
+            vec![
+                "user probe once".to_string(),
+                "assistant probed".to_string()
+            ],
+            (1, 0)
+        ),
+        "the transcript holds the prompt once and the one answer: the restarted process asks the \
+         model once and runs no call"
+    );
+    let requests = restarted.durable.control.model_requests();
+    let compared = match requests.as_slice() {
+        [before, after] => {
+            let (before, asked_in) = apart_from_its_run(before);
+            let (after, asked_again_in) = apart_from_its_run(after);
+            Some((
+                differences_between(&before, &after),
+                asked_in,
+                asked_again_in,
+            ))
+        }
+        _ => None,
+    };
+    assert_eq!(
+        compared,
+        Some((
+            Vec::new(),
+            first_run.map(ToString::to_string),
+            run_again_in.as_ref().map(ToString::to_string)
+        )),
+        "the restarted process's model receives the request the first process's model received, \
+         apart from the prompt's time and the run its identity names, which is each request's \
+         own run ({} requests in all)",
+        requests.len()
+    );
+    assert_no_tail_is_left(restarted).await;
 }
 
 /// The run continues after an orderly stop exactly as after a crash, also
@@ -1360,4 +1620,93 @@ async fn a_run_stopped_in_good_order_during_a_model_call_goes_on_at_the_restart(
         ),
         "the run goes on from its first round: the model is asked again, and no call runs twice"
     );
+}
+
+/// A run an orderly stop meets while it waits for its first answer runs
+/// again at the restart, under the same input. The prompt is admitted and
+/// its run is in its first model call, with no round committed and no call
+/// run, when the stop that keeps the queued work asks it to suspend. The
+/// stop completes and leaves no scope refusing, and the caller waiting on
+/// the input is told it stays queued. Nothing of that run is stored: a
+/// restart over the same store, inside the max age, finds no tail and an
+/// empty committed transcript, and the one input, under the id the
+/// admission gave it, staged for that run with the stop's mark and not
+/// ended. The session opens and, with no caller asking, the input runs in a
+/// new run and is consumed: the model receives one request, and the
+/// transcript holds the prompt once and the one answer. That request is the
+/// request the first process's model received in everything a request
+/// serializes (its model, its messages, the tools it offers and its
+/// settings), apart from the prompt's time and the run id in the prompt's
+/// identity, which is each request's own run. The row compares the requests
+/// as the client receives them, not as a provider's wire carries them. It
+/// does not show a run stopped after a round commit, which goes on as the
+/// same run, nor a restart later than the stop's max age.
+#[tokio::test]
+async fn a_run_stopped_in_good_order_before_its_first_model_answer_runs_again_at_the_restart() {
+    let restarted = ended_then_restarted(
+        Ending::OrderlyStop { max_age: MAX_AGE },
+        Meets::ItsFirstModelCall,
+        Duration::ZERO,
+    )
+    .await;
+    let first = &restarted.first;
+    assert_eq!(
+        (
+            first.ended.as_deref(),
+            first.poisoned_scopes.len(),
+            first.interrupts.first().copied(),
+            first.model_requests,
+            first.dispatched
+        ),
+        (Some("Ok(true)"), 0, Some(SUSPENSION), 1, 0),
+        "the stop asks the run for a suspension while the run waits for its first answer, \
+         completes and leaves no scope refusing: {first:#?}"
+    );
+    assert_the_waiter_is_told_its_input_stays_queued(first);
+    let first_run = assert_nothing_of_the_first_run_is_stored(&restarted, Some(MAX_AGE));
+    assert_run_again_under_the_same_input(&restarted, first_run.as_ref()).await;
+}
+
+/// A run whose process is gone, with no stop at all, while it waits for its
+/// first answer runs again at the restart, under the same input. The prompt
+/// is admitted and its run is in its first model call, with no round
+/// committed and no call run, when the process ends where it stands:
+/// nothing is asked of the run, and no waiter is answered. Nothing of that
+/// run is stored: a restart over the same store finds no tail and an empty
+/// committed transcript, and the one input, under the id the admission gave
+/// it, staged for that run, with no stop's mark, and not ended. The session
+/// opens and, with no caller asking, the input runs in a new run and is
+/// consumed: the model receives one request, and the transcript holds the
+/// prompt once and the one answer. That request is the request the first
+/// process's model received in everything a request serializes, apart from
+/// the prompt's time and the run id in the prompt's identity, which is each
+/// request's own run. The process ends as the rows of this module end one:
+/// its runtime is shut down, and nothing of it runs or writes again; the
+/// row does not show an operating system ending a process of its own. It
+/// compares the requests as the client receives them, not as a provider's
+/// wire carries them.
+#[tokio::test]
+async fn a_run_whose_process_is_gone_before_its_first_model_answer_runs_again_at_the_restart() {
+    let restarted = ended_then_restarted(
+        Ending::ProcessGone,
+        Meets::ItsFirstModelCall,
+        Duration::ZERO,
+    )
+    .await;
+    let first = &restarted.first;
+    assert_eq!(
+        (
+            first.ended.as_deref(),
+            first.answer.as_deref(),
+            first.interrupts.len(),
+            first.poisoned_scopes.len(),
+            first.model_requests,
+            first.dispatched
+        ),
+        (None, None, 0, 0, 1, 0),
+        "nothing is asked of the run, which waits for its first answer, before its process is \
+         gone, and no waiter is answered: {first:#?}"
+    );
+    let first_run = assert_nothing_of_the_first_run_is_stored(&restarted, None);
+    assert_run_again_under_the_same_input(&restarted, first_run.as_ref()).await;
 }

@@ -26,13 +26,17 @@ pub struct WorkGraphEventRecord {
     /// The event.
     #[serde(flatten)]
     pub event: WorkGraphEvent,
-    /// The host's key of the caller whose call wrote this event: a mob
-    /// member's key for a member's session, a session key for a session that
-    /// is no member's. It comes from the caller the host bound to the
-    /// writing service, never from a request. Absent on an event written
-    /// with no caller bound, on every event an earlier release wrote and on
-    /// every event of a store with no attributed face: such an event is
-    /// nobody's own.
+    /// The host's key of whoever wrote this event. For a write that
+    /// carries no mark it is the caller the host bound to the writing
+    /// service: a mob member's key for a member's session, a session key
+    /// for a session that is no member's. For an item write that carries a
+    /// mark for the attention weighing ledger it is the writer the host
+    /// named in the mark: a member's key, or the host operator's principal
+    /// as a key of the kind principal. It is never taken from a request.
+    /// Absent on an event written with no caller bound and no writer
+    /// named, on a marked write whose principal is no valid owner key, on
+    /// every event an earlier release wrote and on every event of a store
+    /// with no attributed face: such an event is nobody's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<WorkOwnerKey>,
     /// The labels the item carried before this event, on an event that

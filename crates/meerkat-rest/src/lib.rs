@@ -2892,6 +2892,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         .route("/sessions/{id}/runs/{run_id}/stop", post(stop_session_run))
         .route("/sessions/{id}/status", get(get_runtime_status))
+        .route(
+            "/sessions/{id}/no_action_record",
+            get(get_session_no_action_record),
+        )
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
@@ -6926,6 +6930,45 @@ async fn get_session_history(
     let mut wire: meerkat_contracts::WireSessionHistory = history.into();
     wire.session_ref = Some(format_session_ref(&state.realm, &session_id));
     Ok(Json(wire))
+}
+
+/// Query of `GET /sessions/{id}/no_action_record`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct NoActionRecordQuery {
+    /// The run the caller asks about: the record is answered only if it is
+    /// that run's.
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Get the session's no-action record: the id and the reason of a run that
+/// ended by declaring no action. `record` is `null` when nothing is on
+/// record; with `run_id`, only that run's record is answered.
+async fn get_session_no_action_record(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<NoActionRecordQuery>,
+) -> Result<Json<meerkat_contracts::SessionNoActionRecordResult>, ApiError> {
+    let session_id = resolve_session_id_for_state(&id, &state)?;
+    let asked_run = query
+        .run_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(format!("run_id is not a run id: {error}")))?
+        .map(meerkat_core::lifecycle::RunId);
+    let record = state
+        .session_service
+        .read_no_action_record(&session_id)
+        .await
+        .map_err(|e| match e {
+            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+            _ => ApiError::Internal(format!("{e}")),
+        })?;
+
+    Ok(Json(
+        meerkat_contracts::SessionNoActionRecordResult::from_record_for(record, asked_run.as_ref()),
+    ))
 }
 
 /// Interrupt an in-flight turn on a session.

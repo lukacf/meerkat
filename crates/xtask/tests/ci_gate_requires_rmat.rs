@@ -557,6 +557,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
             "ratchets",
             "sdk-host",
             "sdk-web",
+            "tlc-audits",
             "unit",
             "unit-archive",
             "wasm-check",
@@ -633,6 +634,169 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
             .iter()
             .any(|need| need.as_str() == Some("machine-verify")),
         "the required aggregate gate must bind bounded TLC verification"
+    );
+
+    // The job runs the lane's machine-verify part only, under nightly.yml's
+    // limit and per-run cap for the same step. The whole lane in one job
+    // (`make machine-verify` without a part) takes several hours, ran under
+    // no limit of its own and gave no shard a limit or a result of its own.
+    assert!(
+        machine_steps.iter().any(|step| {
+            step.get("run")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|run| {
+                    run.trim() == "make machine-verify MACHINE_VERIFY_PART=machine-verify"
+                })
+        }),
+        "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
+    );
+    assert_eq!(
+        machine_verify
+            .get("timeout-minutes")
+            .and_then(serde_json::Value::as_u64),
+        Some(90),
+        "cargo.yml's machine-verify job has nightly.yml's limit for the same step"
+    );
+    assert_eq!(
+        machine_verify
+            .get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "cargo.yml's machine-verify job has nightly.yml's per-run TLC cap for the same sweep"
+    );
+
+    // The lane's audit shards run one per job, as ci.yml's tlc-audits job
+    // runs them, from a matrix the changes job reads out of the lane script.
+    let tlc_audits = jobs
+        .get("tlc-audits")
+        .and_then(serde_json::Value::as_object)
+        .expect("cargo.yml runs the TLC audit shards in a tlc-audits job");
+    assert_eq!(
+        tlc_audits.get("if").and_then(serde_json::Value::as_str),
+        Some("${{ needs.changes.outputs.machine_authority_changed == 'true' }}"),
+        "the TLC audit shards run exactly on machine-authority changes"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("strategy")
+            .and_then(|strategy| strategy.get("matrix"))
+            .and_then(|matrix| matrix.get("part"))
+            .and_then(serde_json::Value::as_str),
+        Some("${{ fromJSON(needs.changes.outputs.tlc_audit_shards) }}"),
+        "the tlc-audits matrix is the shard list the changes job reads from the lane"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("timeout-minutes")
+            .and_then(serde_json::Value::as_u64),
+        Some(30),
+        "a TLC shard times out at 30 minutes, as in ci.yml"
+    );
+    let tlc_audits_text = job_step_text(tlc_audits);
+    for required in [
+        "crates/xtask/tests/machine_verify_all_tlc_test.sh --part",
+        "uses: ./.github/actions/setup-tlc-ci",
+    ] {
+        assert!(
+            tlc_audits_text.contains(required),
+            "cargo.yml's tlc-audits job must contain `{required}`; job:\n{tlc_audits_text}"
+        );
+    }
+    assert!(
+        gate_needs
+            .iter()
+            .any(|need| need.as_str() == Some("tlc-audits"))
+            && cargo.contains("${{ needs.tlc-audits.result }}"),
+        "the required aggregate gate must bind the TLC audit shards"
+    );
+
+    // The workflow names no audit shard, so its matrix cannot become a list
+    // kept by hand beside the lane's.
+    let named_shard = cargo.lines().enumerate().find(|(_, line)| {
+        line.match_indices("audits-").any(|(at, name)| {
+            line[at + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_lowercase())
+        })
+    });
+    assert!(
+        named_shard.is_none(),
+        "cargo.yml must name no audit shard (the lane script lists them); found one at {named_shard:?}"
+    );
+
+    // The changes job's listing step, run here on this tree's lane, prints
+    // exactly the shards ci.yml's matrix runs.
+    let changes = jobs
+        .get("changes")
+        .and_then(serde_json::Value::as_object)
+        .expect("changes job");
+    assert_eq!(
+        changes
+            .get("outputs")
+            .and_then(|outputs| outputs.get("tlc_audit_shards"))
+            .and_then(serde_json::Value::as_str),
+        Some("${{ steps.tlc-shards.outputs.shards }}"),
+        "the changes job publishes the lane's shard list"
+    );
+    let listing = changes
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|step| step.get("id").and_then(serde_json::Value::as_str) == Some("tlc-shards"))
+        .and_then(|step| step.get("run"))
+        .and_then(serde_json::Value::as_str)
+        .expect("the changes job's tlc-shards step has a run script");
+    let scratch = std::env::temp_dir().join(format!(
+        "cargo-yml-tlc-shards-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    std::fs::create_dir_all(&scratch).expect("create a scratch directory");
+    let script = scratch.join("list-shards.sh");
+    let output_file = scratch.join("github-output");
+    std::fs::write(&script, listing).expect("write the listing step's script");
+    std::fs::write(&output_file, "").expect("create the step's output file");
+    let listed = std::process::Command::new("bash")
+        .arg(&script)
+        .current_dir(repository_root())
+        .env("GITHUB_OUTPUT", &output_file)
+        .output()
+        .expect("run the listing step's script");
+    let published = std::fs::read_to_string(&output_file).expect("read the step's output file");
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        listed.status.success(),
+        "the tlc-shards step must succeed on this tree's lane: stdout={} stderr={}",
+        String::from_utf8_lossy(&listed.stdout),
+        String::from_utf8_lossy(&listed.stderr),
+    );
+    let published_shards: Vec<String> = published
+        .lines()
+        .find_map(|line| line.strip_prefix("shards="))
+        .map(|json| serde_json::from_str(json).expect("the shards output is a JSON list"))
+        .expect("the tlc-shards step writes a shards output");
+    let ci_yml = workflow_yml_path("ci.yml");
+    let ci_doc = read_workflow(&ci_yml);
+    let ci_shards: Vec<String> = ci_doc
+        .get("jobs")
+        .and_then(|jobs| jobs.get("tlc-audits"))
+        .and_then(|job| job.get("strategy"))
+        .and_then(|strategy| strategy.get("matrix"))
+        .and_then(|matrix| matrix.get("part"))
+        .and_then(serde_json::Value::as_array)
+        .expect("ci.yml's tlc-audits matrix parts")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        published_shards, ci_shards,
+        "cargo.yml's derived matrix is the shard list ci.yml runs"
     );
 
     // Full-workspace verification (the changed-crates-only gate missed
@@ -990,7 +1154,8 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-z",
             "audits-aa",
             "audits-ab",
-            "audits-at"
+            "audits-at",
+            "audits-av"
         ],
         "every audit shard runs"
     );

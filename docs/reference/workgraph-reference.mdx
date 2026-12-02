@@ -83,10 +83,10 @@ passing `null` in an update keeps its value; supplying a timestamp replaces
 it. The clear operation applies only to `finish_by`.
 
 The new field requires no store migration or ledger-version change because
-it is item data rather than a lifecycle fact. Older builds can read the item while ignoring
-`finish_by`, but an older build that rewrites the whole item or rebuilds it
-from events drops the field. A rollback therefore does not preserve this
-target through older writers. An older server can ignore the new field and
+it is item data rather than a lifecycle fact. A 0.9.19 build reads the item and reads
+past `finish_by`, but when it rewrites the item, or rebuilds the item rows from
+the events, it writes the item without the field. A rollback to 0.9.19 therefore
+does not preserve this target through that build's writes. An older server can ignore the new field and
 still report success, so a caller that needs the target compares the returned
 `finish_by` with what it asked for.
 

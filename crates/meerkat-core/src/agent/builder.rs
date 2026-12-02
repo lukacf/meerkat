@@ -811,6 +811,7 @@ impl AgentBuilder {
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
             pending_resumed_round: None,
+            pending_resumed_no_action: None,
             tool_application_observations: Default::default(),
             durable_row_floor,
             blob_store: self.blob_store,
@@ -870,6 +871,7 @@ impl AgentBuilder {
             noncommitting_live_bridge_run: false,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
             tools_config: self.tools_config,
             owned_releases: Vec::new(),
         };

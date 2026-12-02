@@ -131,6 +131,7 @@ pub mod model_defaults;
 pub mod model_fallback;
 pub mod model_profile;
 pub mod model_registry;
+pub mod no_action;
 pub mod oauth_identity;
 pub mod observed;
 pub mod operation_account;
@@ -491,6 +492,10 @@ pub use model_profile::{ModelCatalog, ModelProfile};
 pub use model_registry::{
     ModelCapability, ModelProfileWitness, ModelRegistry, ModelRegistryEntry, SelfHostedServerRef,
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
+};
+pub use no_action::{
+    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRecord,
+    NoActionRefusal,
 };
 pub use oauth_identity::OAuthProviderIdentity;
 pub use observed::Observed;

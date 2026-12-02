@@ -87,7 +87,7 @@ pub fn link_embedded_registrations() {}
 inventory::submit! {
     meerkat_capabilities::CapabilityRegistration {
         id: meerkat_capabilities::CapabilityId::Builtins,
-        description: "Built-in tools: task_list, task_create, task_get, task_update, datetime, apply_patch, view_image, generate_image, blob_save_file, blob_load_file, blob_inspect",
+        description: "Built-in tools: task_list, task_create, task_get, task_update, datetime, apply_patch, view_image, generate_image, blob_save_file, blob_load_file, blob_inspect, no_action",
         scope: meerkat_capabilities::CapabilityScope::Universal,
         requires_feature: None,
         prerequisites: &[],

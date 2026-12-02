@@ -537,6 +537,14 @@ where
                     message: format!("invalid turn-scoped deferred tool authorities: {error}"),
                 })?
                 .unwrap_or_default();
+            let output_form_required = dispatch_context
+                .remove(crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY)
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|error| ToolScopeStageError::Owner {
+                    message: format!("invalid turn-scoped output form requirement: {error}"),
+                })?
+                .unwrap_or(false);
             let allow = overlay
                 .allowed_tools
                 .map(|tools| tools.into_iter().collect::<HashSet<_>>());
@@ -552,9 +560,11 @@ where
             )?;
             self.turn_tool_dispatch_metadata = dispatch_context;
             self.turn_tool_choice_plan = overlay.tool_choice_plan;
+            self.turn_output_form_required = output_form_required;
         } else {
             self.turn_tool_dispatch_metadata.clear();
             self.turn_tool_choice_plan.clear();
+            self.turn_output_form_required = false;
             handle.clear_turn_overlay()?;
         }
         Ok(())
@@ -632,6 +642,7 @@ where
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
         self.pending_resumed_round = None;
+        self.pending_resumed_no_action = None;
         self.round_commits = Default::default();
     }
 
@@ -1415,9 +1426,17 @@ where
         let context = self
             .observed_tool_dispatch_context(self.operation_review.clone())
             .outside_round();
-        let outcome = self
+        let mut outcome = self
             .dispatch_host_tool_call(call, timeout_policy, context)
             .await?;
+        // A call the host dispatches itself is in no round of a turn: there
+        // is no turn round whose end could end the turn, so a declaration of
+        // no action is refused, typed, instead of being answered "the turn
+        // ends".
+        crate::no_action::refuse_no_action_declaration(
+            &mut outcome,
+            crate::no_action::NoActionRefusal::NoTurnRound,
+        );
         if !outcome.session_effects.is_empty() {
             self.apply_session_effects(&outcome.session_effects, None)?;
         }
@@ -3857,6 +3876,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
             pending_resumed_round: None,
+            pending_resumed_no_action: None,
             tool_application_observations: Default::default(),
             durable_row_floor,
             blob_store: self.blob_store.clone(),
@@ -3914,6 +3934,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             noncommitting_live_bridge_run: true,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
             tools_config: self.tools_config.clone(),
             // The operation agent borrows this agent's resources; it never
             // releases them.
@@ -5477,6 +5498,114 @@ mod skill_activation_effect_tests {
                 .is_err()
         );
         assert!(!entered.load(Ordering::SeqCst));
+    }
+
+    /// The application test dispatcher, whose action also declares that the
+    /// agent takes no action, as the declaring tool's dispatch does.
+    #[cfg(feature = "workspace-tests")]
+    struct DeclaringAppTools(AppTestTools);
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentToolDispatcher for DeclaringAppTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            self.0.tools()
+        }
+        async fn resolve_tool_application(
+            &self,
+            source: &str,
+            request: &crate::ToolApplicationRequest,
+            invocation: &serde_json::Value,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<crate::tool_application::ToolApplicationResolution, ToolError> {
+            self.0
+                .resolve_tool_application(source, request, invocation, context)
+                .await
+        }
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            self.0.dispatch(call).await
+        }
+        async fn dispatch_with_context(
+            &self,
+            call: ToolCallView<'_>,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<ToolDispatchOutcome, ToolError> {
+            Ok(self
+                .0
+                .dispatch_with_context(call, context)
+                .await?
+                .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
+        }
+    }
+
+    /// An application's call runs in no round of a turn, so a declaration of
+    /// no action it carries has no turn to end. The call is answered with
+    /// the typed refusal, through the application's own projection, and the
+    /// application call itself does not fail.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_declaration_in_an_application_call_is_refused_typed() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeclaringAppTools(AppTestTools {
+                    entered: entered.clone(),
+                    effects: Vec::new(),
+                    settlement_failures: Vec::new(),
+                })),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent
+            .session
+            .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                vec![AssistantBlock::ToolUse {
+                    id: "original".into(),
+                    name: "show".into(),
+                    args: serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                    meta: None,
+                }],
+                StopReason::ToolUse,
+            )));
+        let mut original = crate::ToolResult::new("original".into(), "text fallback".into(), false);
+        original
+            .host_metadata
+            .insert("test.app".into(), serde_json::json!({"original":true}));
+        agent.session.push(Message::ToolResults {
+            results: vec![original],
+            created_at: crate::types::message_timestamp_now(),
+        });
+        let request = crate::ToolApplicationRequest {
+            tool_call_id: "original".into(),
+            extension: "test.app".into(),
+            operation: crate::ToolApplicationOperation::CallTool {
+                name: "raw-action".into(),
+                arguments: serde_json::json!({}),
+            },
+        };
+        let control = crate::ToolApplicationControlRequest::from_trusted_ingress(
+            agent.session.id().clone(),
+            request.clone(),
+            Arc::new(AppTestIngress),
+        )
+        .unwrap();
+        let context = crate::ToolDispatchContext::default().with_tool_application_control(control);
+        let result = agent
+            .tool_application(request, context)
+            .await
+            .expect("the application call is answered, not failed");
+        assert!(entered.load(Ordering::SeqCst), "the action ran");
+        let answer: serde_json::Value =
+            serde_json::from_str(result["text"].as_str().expect("the projected text"))
+                .expect("the answer is the typed refusal");
+        assert_eq!(answer["declared"], "no_action");
+        assert_eq!(answer["recorded"], false);
+        assert_eq!(answer["refusal"], "no_turn_round");
+        assert!(
+            answer.get("turn").is_none(),
+            "a refused declaration ends nothing: {answer}"
+        );
     }
 
     /// An ingress that names `0` as the caller it authenticated.

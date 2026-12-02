@@ -307,15 +307,22 @@ pub enum InboundIdClaim {
 ///
 /// The exact cancel of a queued input sends what the session owes before it
 /// resolves the input's waiter, and a retire sends what it made owed before
-/// it answers. Both send in work the runtime owns, and their sends are not
+/// it answers. They and every other end of a session (a stop, an
+/// unregister, a destroy, the sweep of a retired runtime) send in work the
+/// runtime owns, and their sends are not
 /// cut: a pass waits for its sends for its bound and starts no further send
 /// after that, so an answer it had not claimed stays owed, while a send it
 /// has started stays with its transport until the transport answers: a
 /// send to a peer on a socket ends at the send budget of its route (none
 /// where the acknowledgement timeout is configured as zero), and a
 /// response handed to a peer in the same process waits for room in that
-/// peer's queue without a bound of its own. The exact cancel and the retire
-/// answer their callers at the bound of their pass, and a caller that is
+/// peer's queue without a bound of its own, so one waiting task per claimed
+/// answer stays while such a peer neither drains its queue nor goes. The
+/// bound of a pass is counted from where the pass starts to wait for the
+/// session's gate. Every one of these ends
+/// answers its caller at the bound of its pass (where the runtime's
+/// cleanup runtime could not be started at all, the sends run in the
+/// caller, to their end), and a caller that is
 /// about to take the wire to the session's peers away waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
 /// retirement of a member whose runtime the retiring process itself holds

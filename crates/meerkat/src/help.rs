@@ -366,7 +366,8 @@ mod tests {
     /// internal `workspace-tests` switch that only the workspace's own test
     /// builds turn on, and the deprecated private GPT Live path plus its
     /// non-shipping harness.
-    const NON_SHIPPING_FACADE_FEATURES: [&str; 7] = [
+    const NON_SHIPPING_FACADE_FEATURES: [&str; 8] = [
+        "__meerkat-test-scripted-copilot",
         "experimental-gpt-live",
         "experimental-gpt-live-gate0-harness",
         "integration-real-tests",

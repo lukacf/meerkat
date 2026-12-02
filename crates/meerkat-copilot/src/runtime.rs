@@ -22,7 +22,7 @@ use meerkat_core::handles::{
     CredentialUseIntent, DslTransitionError, GeneratedAuthLeaseHandle, LeaseKey,
 };
 use meerkat_core::{
-    AuthCredentialIdentity, AuthError, AuthMetadata, CredentialSourceSpec,
+    AuthCredentialIdentity, AuthError, AuthFailureDetail, AuthMetadata, CredentialSourceSpec,
     HttpAuthorizationReceipt, HttpAuthorizationRequest, HttpAuthorizationResponse,
     HttpAuthorizationResponseAction, HttpAuthorizer, Provider,
 };
@@ -243,13 +243,32 @@ impl From<ProviderAuthError> for CopilotTokenExchangeError {
 
 impl CopilotTokenExchangeError {
     /// A non-2xx answer that asks for no account action. HTTP 408, 429, a
-    /// 403 (a GitHub API rate limit) and a 5xx may pass; any other status
-    /// will not.
-    fn from_status(status: u16, retry_after: Option<StdDuration>, message: String) -> Self {
+    /// 403 GitHub marks as a rate limit (`rate_limited`: by a header or by
+    /// its message, [`github_rate_limited`], [`github_secondary_rate_limit`])
+    /// and a 5xx may pass. A 403 that names neither a rate limit nor an
+    /// account action states no reason: nothing says whether it passes, so
+    /// it is held as an exchange that may answer a later attempt, marked as
+    /// refused without a reason, and is not called a rate limit. Any other
+    /// status will not pass.
+    fn from_status(
+        status: u16,
+        retry_after: Option<StdDuration>,
+        rate_limited: bool,
+        message: String,
+    ) -> Self {
+        let rate_limit = || meerkat_llm_core::LlmError::RateLimited {
+            retry_after_ms: retry_after.map(|delay| delay.as_millis() as u64),
+        };
+        let mut refused_without_reason = false;
         let retryable = match status {
-            403 | 429 => meerkat_llm_core::LlmError::RateLimited {
-                retry_after_ms: retry_after.map(|delay| delay.as_millis() as u64),
-            },
+            429 => rate_limit(),
+            403 if rate_limited => rate_limit(),
+            403 => {
+                refused_without_reason = true;
+                meerkat_llm_core::LlmError::Unknown {
+                    message: message.clone(),
+                }
+            }
             408 => exchange_timeout(),
             500..=599 => meerkat_llm_core::LlmError::ServerError {
                 status,
@@ -261,6 +280,7 @@ impl CopilotTokenExchangeError {
             message,
             retry_after,
             retryable,
+            refused_without_reason,
             not_before: None,
         })
     }
@@ -297,6 +317,7 @@ impl CopilotTokenExchangeError {
             message,
             retry_after: None,
             retryable,
+            refused_without_reason: false,
             not_before: None,
         })
     }
@@ -334,8 +355,8 @@ fn exchange_timeout() -> meerkat_llm_core::LlmError {
 }
 
 /// A token exchange that may succeed on a later attempt: a network failure
-/// or timeout, HTTP 408 or 429, a 5xx, or a 403 that asks for no account
-/// action (a GitHub API rate limit).
+/// or timeout, HTTP 408 or 429, a 5xx, a 403 GitHub marks as a rate limit,
+/// or a 403 that names neither a rate limit nor an account action.
 #[derive(Debug, Clone)]
 struct CopilotExchangeUnavailable {
     /// The failure as the exchange reported it.
@@ -344,6 +365,9 @@ struct CopilotExchangeUnavailable {
     retry_after: Option<StdDuration>,
     /// The retryable class a turn fails with once no valid token is left.
     retryable: meerkat_llm_core::LlmError,
+    /// The exchange answered 403 and named neither a rate limit nor an
+    /// account action: nothing says whether a later attempt passes.
+    refused_without_reason: bool,
     /// Once recorded with no token left to serve: the instant before which
     /// the outage answers in place of the exchange, when the exchange sent
     /// `Retry-After` ([`exchange_not_before`]).
@@ -357,6 +381,20 @@ impl CopilotExchangeUnavailable {
         ProviderAuthError::Auth(AuthError::SourceUnavailable {
             reason: self.message.clone(),
         })
+    }
+
+    /// The one typed fact this outage holds beyond its kind. The released
+    /// error has no member for it; a resolution states it into its
+    /// environment's slot ([`ResolverEnvironment::state_auth_failure_detail`]).
+    fn failure_detail(&self) -> Option<AuthFailureDetail> {
+        self.refused_without_reason
+            .then_some(AuthFailureDetail::TokenExchangeRefused)
+    }
+
+    /// The outage as the account's token error: the resolution's error and
+    /// the detail beside it.
+    fn token_error(&self) -> CopilotTokenError {
+        CopilotTokenError::ExchangeUnavailable(self.source_unavailable(), self.failure_detail())
     }
 }
 
@@ -530,6 +568,24 @@ impl CopilotRuntime {
         }
     }
 
+    /// Test support; not part of the supported API. A runtime whose HTTP
+    /// transport is replaced by scripted answers: it answers `answers` in
+    /// order, one per request, whatever the request's URL. A request past
+    /// the end of the script is answered with status 599. The returned
+    /// counter reads how many requests the transport has answered.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_scripted_answers_for_tests(
+        answers: Vec<CopilotScriptedAnswer>,
+    ) -> (Self, CopilotScriptedRequests) {
+        let requests = CopilotScriptedRequests::default();
+        let transport = ScriptedAnswersTransport {
+            answers: Mutex::new(answers.into_iter().collect()),
+            requests: requests.clone(),
+        };
+        (Self::with_transport(Arc::new(transport)), requests)
+    }
+
     pub async fn resolve(
         &self,
         binding: &ValidatedBinding,
@@ -611,6 +667,9 @@ impl CopilotRuntime {
             &binding.auth_profile().source,
             binding.credential_identity(),
         )?;
+        // The lease this resolution publishes the account's token through,
+        // for the diagnostics of a refused reasoning level.
+        state.lease.lock().clone_from(&env.auth_lease_handle);
         let authorizer = Arc::new(CopilotAuthorizer {
             state,
             binding: binding.clone(),
@@ -627,12 +686,19 @@ impl CopilotRuntime {
         // included, fails it as before.
         let primed = match authorizer.ensure_token().await {
             Ok(primed) => Some(primed),
-            Err(CopilotTokenError::ExchangeUnavailable(_))
+            Err(CopilotTokenError::ExchangeUnavailable(..))
                 if env.admits_pending_account_limits() =>
             {
                 None
             }
-            Err(error) => return Err(error.into_provider()),
+            Err(error) => {
+                // The error type is released and closed; the detail goes to
+                // the slot of the caller that asked for one.
+                if let Some(detail) = error.failure_detail() {
+                    env.state_auth_failure_detail(detail);
+                }
+                return Err(error.into_provider());
+            }
         };
         // An operator token names its account: the login and plan GitHub
         // reported (none for an installation token). The device sign-in
@@ -776,6 +842,89 @@ impl CopilotRuntime {
             .map(|unavailable| unavailable.retryable.clone())
     }
 
+    /// What the AuthMachine lease of `connection`'s account holds for a
+    /// strict reasoning level that was refused because the account's model
+    /// list is not loaded
+    /// ([`meerkat_llm_core::LlmClient::on_reasoning_effort_unavailable`]):
+    /// for a device sign-in whose lease requires a new sign-in, that cause
+    /// ([`meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED`]), with no
+    /// time: a new sign-in has none. Otherwise, while the account's last
+    /// token exchange failed and left it no token to serve (the account
+    /// state's own record of that exchange): the outage
+    /// ([`meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE`]), or,
+    /// for a 403 that named neither a rate limit nor an account action,
+    /// the refusal without a reason
+    /// ([`meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED`]); with the
+    /// instant before which the exchange is not tried again when it sent
+    /// `Retry-After`. Otherwise nothing.
+    ///
+    /// The verdict is the machine's own read-only credential-use
+    /// classification of the lease as it stands. No clock is fed to the
+    /// machine, nothing is refreshed, read from a source or sent, and the
+    /// lease is not changed.
+    ///
+    /// An operator token's lease with the same verdict names no cause (the
+    /// operator replaces the token; nobody signs in). Neither does a lease
+    /// that is absent, a verdict the machine cannot give, an account state
+    /// no resolution built, or an account whose state is gone: a cause is
+    /// never inferred.
+    fn reasoning_effort_unavailable(
+        &self,
+        connection: &meerkat_llm_core::provider_runtime::ResolvedConnection,
+    ) -> meerkat_core::ReasoningEffortUnavailable {
+        let mut held = meerkat_core::ReasoningEffortUnavailable::default();
+        let Some(state) = self.connection_state(connection) else {
+            return held;
+        };
+        if state.mode != CopilotCredentialMode::DeviceSignIn {
+            return held;
+        }
+        let Some(auth_lease) = state.lease.lock().clone() else {
+            return held;
+        };
+        let lease_key = LeaseKey::from_credential_identity(&connection.credential_identity);
+        if lease_requires_new_sign_in(
+            &auth_lease
+                .resolve_credential_use_admission(&lease_key, CredentialUseIntent::UseCredential),
+        ) {
+            held.cause = Some(meerkat_core::ReasoningEffortCause::NewSignInRequired);
+            return held;
+        }
+        // The sign-in stands. What the account's own token exchange last
+        // answered, while that answer leaves no token to serve.
+        let cache = state.cache.read();
+        if let Some(unavailable) = cache
+            .as_ref()
+            .and_then(|cached| cached.exchange_unavailable.as_ref())
+        {
+            held.cause = Some(if unavailable.refused_without_reason {
+                meerkat_core::ReasoningEffortCause::TokenExchangeRefused
+            } else {
+                meerkat_core::ReasoningEffortCause::TokenExchangeUnavailable
+            });
+            held.not_before = unavailable.not_before;
+        }
+        held
+    }
+
+    /// Wait until no model discovery of `connection`'s account that a
+    /// request's preparation started off the request path is still running
+    /// ([`CopilotAuthorizer::refresh_models_off_the_request_path`]). Each is
+    /// bounded by the listing's own HTTP bound. An account whose state is
+    /// gone has none.
+    async fn model_discovery_settled(
+        &self,
+        connection: &meerkat_llm_core::provider_runtime::ResolvedConnection,
+    ) {
+        let Some(state) = self.connection_state(connection) else {
+            return;
+        };
+        let mut running = state.model_discoveries_in_flight.subscribe();
+        // The sender lives in the account state held above, so the wait
+        // ends on the count, not on a closed channel.
+        let _settled = running.wait_for(|running| *running == 0).await;
+    }
+
     /// What the model list of `connection`'s Copilot account states about
     /// `model`, which the model registry does not define
     /// ([`CopilotModelSnapshot::account_model`]). The list is the one the
@@ -859,6 +1008,73 @@ fn model_access(offering: &CopilotModelOffering, provider: Provider) -> CopilotM
 impl Default for CopilotRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One scripted answer of
+/// [`CopilotRuntime::with_scripted_answers_for_tests`]: an HTTP status and a
+/// JSON body. Test support; not part of the supported API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CopilotScriptedAnswer {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
+/// The number of requests the transport of a runtime made by
+/// [`CopilotRuntime::with_scripted_answers_for_tests`] has answered. Test
+/// support; not part of the supported API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct CopilotScriptedRequests(Arc<AtomicU64>);
+
+#[cfg(feature = "test-support")]
+impl CopilotScriptedRequests {
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The transport behind
+/// [`CopilotRuntime::with_scripted_answers_for_tests`].
+#[cfg(feature = "test-support")]
+struct ScriptedAnswersTransport {
+    answers: Mutex<std::collections::VecDeque<CopilotScriptedAnswer>>,
+    requests: CopilotScriptedRequests,
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl CopilotHttpTransport for ScriptedAnswersTransport {
+    async fn get(
+        &self,
+        _url: &str,
+        _headers: HeaderMap,
+    ) -> Result<CopilotHttpResponse, CopilotHttpTransportError> {
+        self.requests.0.fetch_add(1, Ordering::SeqCst);
+        let answer = self
+            .answers
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| CopilotScriptedAnswer {
+                status: 599,
+                body: serde_json::json!({"message": "the script holds no answer for this request"}),
+            });
+        Ok(CopilotHttpResponse {
+            status: answer.status,
+            // A JSON null scripts an answer with an empty body.
+            body: if answer.body.is_null() {
+                Vec::new()
+            } else {
+                answer.body.to_string().into_bytes()
+            },
+            retry_after: None,
+            rate_limited: false,
+            rate_limit_reset: None,
+        })
     }
 }
 
@@ -1489,6 +1705,39 @@ impl meerkat_llm_core::LlmClient for CopilotRoutedClient {
         reasoning_route_observation(self.provider, &prepared.fingerprint)
     }
 
+    /// What the account's AuthMachine lease holds for a strict level
+    /// refused because the account's model list is not loaded
+    /// ([`CopilotRuntime::reasoning_effort_unavailable`]). This client
+    /// answers for the account: the adapter it wraps signs requests and
+    /// knows nothing of the lease. No I/O, no credential preparation.
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.runtime.reasoning_effort_unavailable(&self.connection)
+    }
+
+    /// Bring the account up to date as the preparation of a request does:
+    /// read the stored sign-in, exchange it when it changed since the
+    /// account's token was minted or when the token is due, and load the
+    /// account's model list (with a new token at once; for the token the
+    /// account holds, when its next listing is due). A level that is refused
+    /// prepares no request, so this is the only read that lets a session
+    /// whose account has no list take its request again once the list can
+    /// be loaded or the sign-in was renewed. Called at a run's start only,
+    /// never between two requests of a run. No inference request is sent.
+    ///
+    /// A request's preparation starts a due listing off the request path
+    /// and goes on; here the listing is waited for, because the level is
+    /// judged on its answer. The outcome is not reported: a sign-in that
+    /// still requires a new one fails here as it fails a request, with
+    /// nothing sent; the level is judged again on what the account then
+    /// holds, and [`Self::on_reasoning_effort_unavailable`] names the cause.
+    async fn refresh_reasoning_effort_source(&self) {
+        if let Some(authorizer) = self.connection.resolved_authorizer() {
+            // Not an answer: see above.
+            let _prepared = authorizer.prepare_request().await;
+        }
+        self.runtime.model_discovery_settled(&self.connection).await;
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), AuthError> {
         self.connection
             .resolved_authorizer()
@@ -1836,6 +2085,16 @@ impl meerkat_llm_core::LlmClient for CopilotCapabilityGatedClient {
         self.inner.reasoning_route_of(projection)
     }
 
+    /// What the client behind this gate holds for a refused strict level.
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.inner.on_reasoning_effort_unavailable()
+    }
+
+    /// The client behind this gate brings its account up to date.
+    async fn refresh_reasoning_effort_source(&self) {
+        self.inner.refresh_reasoning_effort_source().await;
+    }
+
     /// The account model's own output limit, the one the gate enforces.
     fn output_token_limit(&self) -> Option<u32> {
         self.capabilities
@@ -1971,6 +2230,71 @@ struct CopilotAccountState {
     /// The credential source the account's routes read the token from: the
     /// first route's, which every later route of the account must name too.
     source: Mutex<Option<CredentialSourceSpec>>,
+    /// The AuthMachine lease handle the account's last resolution published
+    /// its token through ([`CopilotRuntime::resolve`]). Kept only to read
+    /// what that lease holds when a strict reasoning level is refused for an
+    /// account without a model list
+    /// ([`CopilotRuntime::reasoning_effort_unavailable`]). `None` for an
+    /// account state no resolution built. Every resolution of one runtime
+    /// machine carries the same lease owner, so the handle is then the asked
+    /// client's own; an account state that two machines resolve answers from
+    /// the lease of the later one.
+    lease: Mutex<Option<GeneratedAuthLeaseHandle>>,
+    /// How many model discoveries started off the request path are running
+    /// ([`ModelDiscoveryInFlight`]). Read only by a client that brings its
+    /// level source up to date before a run is refused for a list that is
+    /// not loaded: it waits for the listing its own preparation started.
+    model_discoveries_in_flight: tokio::sync::watch::Sender<usize>,
+}
+
+/// Whether the AuthMachine's verdict on the use of a device sign-in's
+/// credential says that the sign-in requires a new one: the one verdict for
+/// which a refused reasoning level names a cause
+/// ([`CopilotRuntime::reasoning_effort_unavailable`]). Every verdict is
+/// decided here by name, with no catch-all arm, so a verdict added to the
+/// machine does not compile until it is decided too. A verdict the machine
+/// could not give names no cause: a cause is never inferred.
+fn lease_requires_new_sign_in(
+    verdict: &Result<CredentialUseDisposition, meerkat_core::handles::DslTransitionError>,
+) -> bool {
+    match verdict {
+        Ok(CredentialUseDisposition::ReauthRequired) => true,
+        // The credential may be used, or a refresh settles it: no person
+        // has to act.
+        Ok(
+            CredentialUseDisposition::Authorized
+            | CredentialUseDisposition::RefreshRequired
+            | CredentialUseDisposition::RefreshDisallowed
+            | CredentialUseDisposition::AlreadyRefreshing,
+        ) => false,
+        // No lease: nothing says a sign-in is required (a logout released
+        // it, or none was published).
+        Ok(CredentialUseDisposition::LeaseAbsent) => false,
+        Err(_) => false,
+    }
+}
+
+/// One model discovery that runs off the request path, counted on its
+/// account state from the moment it is claimed until it ends or is dropped,
+/// so that a reader can wait for it
+/// ([`CopilotRuntime::model_discovery_settled`]).
+struct ModelDiscoveryInFlight(Arc<CopilotAccountState>);
+
+impl ModelDiscoveryInFlight {
+    fn begin(state: Arc<CopilotAccountState>) -> Self {
+        state
+            .model_discoveries_in_flight
+            .send_modify(|running| *running += 1);
+        Self(state)
+    }
+}
+
+impl Drop for ModelDiscoveryInFlight {
+    fn drop(&mut self) {
+        self.0
+            .model_discoveries_in_flight
+            .send_modify(|running| *running = running.saturating_sub(1));
+    }
 }
 
 /// Pacing of an operator-token account: GitHub's rate limits on its identity
@@ -2070,6 +2394,8 @@ impl CopilotAccountState {
             pacing,
             signed_bearers: Mutex::new(std::collections::VecDeque::new()),
             source: Mutex::new(None),
+            lease: Mutex::new(None),
+            model_discoveries_in_flight: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -2112,8 +2438,8 @@ enum CopilotTokenError {
     /// The token exchange failed transiently and no valid token is left. The
     /// account recorded the outage; the next use tries the exchange again.
     /// Carries the outage as `AuthError::SourceUnavailable`, a kind that
-    /// clears on its own.
-    ExchangeUnavailable(ProviderAuthError),
+    /// clears on its own, and beside it what the outage adds to that kind.
+    ExchangeUnavailable(ProviderAuthError, Option<AuthFailureDetail>),
     /// Every other failure, an account action included.
     Failed(ProviderAuthError),
 }
@@ -2127,7 +2453,16 @@ impl From<ProviderAuthError> for CopilotTokenError {
 impl CopilotTokenError {
     fn into_provider(self) -> ProviderAuthError {
         match self {
-            Self::ExchangeUnavailable(error) | Self::Failed(error) => error,
+            Self::ExchangeUnavailable(error, _) | Self::Failed(error) => error,
+        }
+    }
+
+    /// What the failure adds to its kind, when the account holds such a
+    /// typed fact.
+    fn failure_detail(&self) -> Option<AuthFailureDetail> {
+        match self {
+            Self::ExchangeUnavailable(_, detail) => *detail,
+            Self::Failed(_) => None,
         }
     }
 }
@@ -2477,7 +2812,7 @@ impl CopilotAuthorizer {
         unavailable.not_before = unavailable
             .retry_after
             .map(|retry_after| exchange_not_before(now, retry_after));
-        let error = unavailable.source_unavailable();
+        let error = unavailable.token_error();
         let mut cache = self.state.cache.write();
         let Some(cached) = cache.as_mut() else {
             // No token was minted for this account yet. The outage is kept on
@@ -2497,7 +2832,7 @@ impl CopilotAuthorizer {
                 source.expires_at,
                 unavailable,
             ));
-            return Err(CopilotTokenError::ExchangeUnavailable(error));
+            return Err(error);
         };
         let same_source = cached.source_generation == source_generation
             && cached.source_published_at_millis == source_published_at_millis;
@@ -2540,10 +2875,10 @@ impl CopilotAuthorizer {
                 source.expires_at,
                 unavailable,
             ));
-            return Err(CopilotTokenError::ExchangeUnavailable(error));
+            return Err(error);
         }
         cached.exchange_unavailable = Some(unavailable);
-        Err(CopilotTokenError::ExchangeUnavailable(error))
+        Err(error)
     }
 
     async fn mint_and_cache_token(
@@ -2649,7 +2984,7 @@ impl CopilotAuthorizer {
             && unavailable
                 .not_before
                 .is_some_and(|not_before| now < not_before))
-        .then(|| CopilotTokenError::ExchangeUnavailable(unavailable.source_unavailable()))
+        .then(|| unavailable.token_error())
     }
 
     /// The cached token, while it is fresh and was built for the source
@@ -2812,6 +3147,7 @@ impl CopilotAuthorizer {
             return Err(CopilotTokenExchangeError::from_status(
                 status,
                 response.retry_after,
+                response.rate_limited,
                 format!("Copilot token exchange returned {status}: {message}"),
             ));
         }
@@ -3682,6 +4018,9 @@ impl CopilotAuthorizer {
                 StdDuration::from_secs(MODEL_DISCOVERY_CLAIM_SECONDS),
             ));
         }
+        // Counted from here, before anything is spawned, so that a reader
+        // that waits right after this returns sees it.
+        let in_flight = ModelDiscoveryInFlight::begin(Arc::clone(&self.state));
         let discovery = BackgroundModelDiscovery {
             state: Arc::clone(&self.state),
             transport: Arc::clone(&self.transport),
@@ -3697,6 +4036,10 @@ impl CopilotAuthorizer {
                 .is_some_and(|identity| identity.installation),
         }
         .run();
+        let discovery = async move {
+            let _in_flight = in_flight;
+            discovery.await;
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => std::mem::drop(runtime.spawn(discovery)),
             Err(_) => discovery.await,
@@ -7652,15 +7995,18 @@ mod tests {
     }
 
     /// The class of a non-2xx exchange answer that asks for no account
-    /// action: a rate limit (429, or a 403) with its Retry-After, a server
-    /// error (5xx) and a request timeout (408) may pass; any other status
-    /// fails as before, with its text.
+    /// action: a rate limit (429, or a 403 GitHub marks as one) with its
+    /// Retry-After, a server error (5xx) and a request timeout (408) may
+    /// pass; a 403 that names no rate limit is held as refused without a
+    /// reason and is not called a rate limit; any other status fails as
+    /// before, with its text.
     #[test]
     fn token_exchange_statuses_are_classified() {
-        for status in [403, 429] {
+        for (status, rate_limited) in [(403, true), (429, true), (429, false)] {
             let classified = CopilotTokenExchangeError::from_status(
                 status,
                 Some(StdDuration::from_secs(7)),
+                rate_limited,
                 format!("Copilot token exchange returned {status}"),
             );
             assert!(
@@ -7671,16 +8017,38 @@ mod tests {
                         retryable: meerkat_llm_core::LlmError::RateLimited {
                             retry_after_ms: Some(7000)
                         },
+                        refused_without_reason: false,
                         ..
                     })
                 ),
                 "HTTP {status} is a rate limit carrying its Retry-After"
             );
         }
+        // What a 403 with an empty body and no header is: it names neither
+        // a rate limit nor an account action. It may answer a later attempt
+        // (retryable), is not called a rate limit, and is marked.
+        let message = "Copilot token exchange returned 403: no message".to_string();
+        let classified = CopilotTokenExchangeError::from_status(403, None, false, message.clone());
+        assert!(
+            matches!(
+                &classified,
+                CopilotTokenExchangeError::Unavailable(CopilotExchangeUnavailable {
+                    retry_after: None,
+                    retryable: meerkat_llm_core::LlmError::Unknown { message: class },
+                    refused_without_reason: true,
+                    ..
+                }) if class == &message
+            ),
+            "a 403 that names no rate limit is refused without a reason"
+        );
+        if let CopilotTokenExchangeError::Unavailable(unavailable) = &classified {
+            assert!(unavailable.retryable.is_retryable());
+        }
         for status in [500, 502, 503] {
             let classified = CopilotTokenExchangeError::from_status(
                 status,
                 None,
+                false,
                 format!("Copilot token exchange returned {status}"),
             );
             assert!(
@@ -7699,7 +8067,8 @@ mod tests {
         }
         for status in [400, 404, 422] {
             let message = format!("Copilot token exchange returned {status}");
-            let classified = CopilotTokenExchangeError::from_status(status, None, message.clone());
+            let classified =
+                CopilotTokenExchangeError::from_status(status, None, false, message.clone());
             assert!(
                 matches!(
                     &classified,
@@ -7713,6 +8082,7 @@ mod tests {
         let classified = CopilotTokenExchangeError::from_status(
             408,
             None,
+            false,
             "Copilot token exchange returned 408".to_string(),
         );
         assert!(
@@ -8519,11 +8889,11 @@ mod tests {
         assert_eq!(transport.inner.request_count(), 2);
     }
 
-    /// A device sign-in record the lease takes at its own generation is
+    /// A device sign-in record marked at the lease's own generation is
     /// another sign-in: the account does not serve the token derived from the
     /// earlier one. This lease publishes the first sign-in; another process
     /// signs in later at its own generation 1, and a status read takes that
-    /// record into the lease, which keeps generation 1 and the later
+    /// record into the lease, which advances to generation 2 under the later
     /// publication time. The next use derives a token from the later sign-in.
     #[tokio::test]
     async fn a_device_record_taken_at_the_same_generation_is_not_served_from_the_cache() {
@@ -8602,8 +8972,9 @@ mod tests {
         let after = auth_lease.snapshot(&lease_key);
         assert_eq!(
             (after.generation, after.adopted_marker_generation),
-            (before.generation, None),
-            "the lease takes the later record at its own generation"
+            (before.generation + 1, Some(before.generation)),
+            "the later record, marked at the lease's own generation, is another publication: \
+             the lease advances past it"
         );
         assert_ne!(
             after.credential_published_at_millis, before.credential_published_at_millis,
@@ -9089,6 +9460,11 @@ mod tests {
 
         async fn reauth(capability_wrapper: bool) {
             let fixture = Fixture::new(capability_wrapper).await;
+            assert_eq!(
+                fixture.client.on_reasoning_effort_unavailable(),
+                meerkat_core::ReasoningEffortUnavailable::default(),
+                "a lease that admits the sign-in names no cause"
+            );
             let key =
                 meerkat_core::handles::LeaseKey::from_credential_identity(&account_identity());
             fixture.auth_lease.mark_reauth_required(&key).unwrap();
@@ -9097,6 +9473,19 @@ mod tests {
                 refused.phase,
                 Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
             );
+            // What the lease holds for a refused reasoning level: the cause,
+            // no time, read without a request and without touching the lease.
+            let held = fixture.client.on_reasoning_effort_unavailable();
+            assert_eq!(
+                held.cause
+                    .as_ref()
+                    .map(meerkat_core::ReasoningEffortCause::as_str),
+                Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED),
+                "a device sign-in whose lease requires a new sign-in names it"
+            );
+            assert_eq!(held.not_before, None, "a new sign-in has no time");
+            assert_eq!(fixture.source_snapshot(), refused);
+            assert_eq!(fixture.transport.request_count(), 2);
             let result = fixture.client.prepare_controller_credential().await;
             assert!(
                 matches!(result, Err(AuthError::UserReauthRequired)),
@@ -9129,6 +9518,502 @@ mod tests {
         #[tokio::test]
         async fn capability_maintenance_preserves_typed_reauth() {
             reauth(true).await;
+        }
+
+        /// A device sign-in whose lease was released (a logout) names no
+        /// cause for a refused reasoning level: the lease's verdict is that
+        /// it is absent, not that it requires a new sign-in, and a cause is
+        /// never inferred from a missing lease.
+        #[tokio::test]
+        async fn released_device_lease_names_no_sign_in_cause() {
+            let fixture = Fixture::new(false).await;
+            let key =
+                meerkat_core::handles::LeaseKey::from_credential_identity(&account_identity());
+            fixture.auth_lease.release_lease(&key).expect("log out");
+            let released = fixture.source_snapshot();
+            assert_eq!(released.phase, None, "a released lease holds no phase");
+            let verdict = fixture
+                .auth_lease
+                .resolve_credential_use_admission(&key, CredentialUseIntent::UseCredential);
+            assert!(
+                matches!(verdict, Ok(CredentialUseDisposition::LeaseAbsent)),
+                "the released lease reads as absent: {verdict:?}"
+            );
+            let sent = fixture.transport.request_count();
+            assert_eq!(
+                fixture.client.on_reasoning_effort_unavailable(),
+                meerkat_core::ReasoningEffortUnavailable::default(),
+                "a device sign-in whose lease was released names no cause"
+            );
+            assert_eq!(fixture.source_snapshot(), released);
+            assert_eq!(
+                fixture.transport.request_count(),
+                sent,
+                "reading what the lease holds sends nothing"
+            );
+        }
+    }
+
+    /// Rows for the lease states that name NO cause for a refused reasoning
+    /// level. [`CopilotRuntime::reasoning_effort_unavailable`] names a cause
+    /// for one verdict of a device sign-in's lease (it requires a new
+    /// sign-in). In every other state the caller's refusal is the released
+    /// one, member for member, with the released retryability and text.
+    ///
+    /// Each row puts a real generated AuthMachine lease into the state
+    /// through its handle, witnesses the state and the machine's own verdict
+    /// for it, and reads the answer of the session's routed client. Nothing
+    /// is requested and the lease is left as it was.
+    mod refused_level_lease_states {
+        use super::*;
+        use meerkat_core::handles::{AuthLeasePhase, OAuthLoginCredentialFacts};
+
+        /// The text of the released refusal of [`released_refusal_document`].
+        const RELEASED_TEXT: &str = "reasoning effort 'high' cannot be checked for openai model \
+             'gpt-test' on copilot/responses: the account's model list is not loaded; try again \
+             once it is";
+
+        /// The refusal a caller receives when a strict level is refused
+        /// because the account's model list is not loaded, as it was released
+        /// before a cause existed: no `cause` member and no `not_before`
+        /// member. The route and the model are this module's stand-ins.
+        fn released_refusal_document() -> serde_json::Value {
+            serde_json::json!({
+                "requested": "high",
+                "provider": "openai",
+                "model": "gpt-test",
+                "route": {"backend": "copilot", "api": "responses"},
+                "reason": "supported_levels_unavailable",
+                "supported": null,
+                "facts": null,
+            })
+        }
+
+        /// The one place these rows build what they expect. `client` names
+        /// no cause: the refusal a caller receives, which is the resolver's
+        /// refusal with the two members the agent copies from the client's
+        /// answer, is the released document, is retryable as released, and
+        /// reads as released; and the client's answer is the empty one.
+        fn assert_released_refusal(client: &dyn meerkat_llm_core::LlmClient, context: &str) {
+            let held = client.on_reasoning_effort_unavailable();
+            let released = released_refusal_document();
+            let mut refusal: meerkat_core::ReasoningEffortRefusal =
+                serde_json::from_value(released.clone())
+                    .expect("a refusal reads from its wire form");
+            refusal.cause.clone_from(&held.cause);
+            refusal.not_before = held.not_before;
+            assert_eq!(
+                serde_json::to_value(&refusal).expect("a refusal serializes"),
+                released,
+                "{context}: the caller's refusal has no member the released one lacks"
+            );
+            assert!(
+                refusal.is_retryable(),
+                "{context}: the refusal is retryable, as released"
+            );
+            assert_eq!(refusal.to_string(), RELEASED_TEXT, "{context}");
+            assert_eq!(
+                held,
+                meerkat_core::ReasoningEffortUnavailable::default(),
+                "{context}: the client holds no cause and no time"
+            );
+        }
+
+        /// A device sign-in resolved on a runtime whose HTTP is scripted,
+        /// and the routed client of a session on it.
+        struct Scene {
+            runtime: Arc<CopilotRuntime>,
+            binding: ValidatedBinding,
+            env: ResolverEnvironment,
+            connection: meerkat_llm_core::provider_runtime::ResolvedConnection,
+            client: Arc<dyn meerkat_llm_core::LlmClient>,
+            auth_lease: GeneratedAuthLeaseHandle,
+            transport: Arc<ScriptedTransport>,
+        }
+
+        impl Scene {
+            async fn new() -> Self {
+                let (auth_binding, binding) = validated_binding();
+                let (env, auth_lease) = resolver_environment(&auth_binding).await;
+                let transport = Arc::new(ScriptedTransport::new([
+                    token_response("lease-state-derived"),
+                    models_response(),
+                ]));
+                let runtime = Arc::new(CopilotRuntime::with_transport(transport.clone()));
+                let resolved = runtime
+                    .resolve(&binding, &env)
+                    .await
+                    .expect("the device sign-in resolves");
+                let connection = meerkat_llm_core::provider_runtime::ResolvedConnection {
+                    provider: Provider::OpenAI,
+                    backend: binding.backend(),
+                    backend_profile: binding.backend_profile().clone(),
+                    credential_identity: binding.credential_identity().clone(),
+                    auth_lease: Arc::new(
+                        meerkat_llm_core::provider_runtime::DynamicLease::from_authorizer(
+                            resolved.authorizer(),
+                            resolved.metadata().clone(),
+                            crate::GITHUB_COPILOT_AUTHORIZER_LABEL,
+                        ),
+                    ),
+                };
+                let factory: CopilotRouteClientFactory =
+                    Arc::new(|_, _| Ok(Arc::new(NoopLlmClient)));
+                let client = routed_client(
+                    Arc::clone(&runtime),
+                    connection.clone(),
+                    Provider::OpenAI,
+                    "gpt-test".to_string(),
+                    factory,
+                )
+                .expect("the session's routed client");
+                let scene = Self {
+                    runtime,
+                    binding,
+                    env,
+                    connection,
+                    client,
+                    auth_lease,
+                    transport,
+                };
+                assert_eq!(scene.phase(), Some(AuthLeasePhase::Valid));
+                assert!(
+                    scene.stored_lease_is(&scene.auth_lease),
+                    "the account state holds the scene's own lease"
+                );
+                scene
+            }
+
+            fn key(&self) -> LeaseKey {
+                LeaseKey::from_credential_identity(&account_identity())
+            }
+
+            fn phase(&self) -> Option<AuthLeasePhase> {
+                self.auth_lease.snapshot(&self.key()).phase
+            }
+
+            /// The machine's verdict for the intent the cause is read with.
+            fn verdict(&self) -> Result<CredentialUseDisposition, DslTransitionError> {
+                self.auth_lease.resolve_credential_use_admission(
+                    &self.key(),
+                    CredentialUseIntent::UseCredential,
+                )
+            }
+
+            /// The account state the session's connection reaches.
+            fn state(&self) -> Arc<CopilotAccountState> {
+                self.runtime
+                    .connection_state(&self.connection)
+                    .expect("the connection's account state is found")
+            }
+
+            /// Whether the account state holds exactly `lease`.
+            fn stored_lease_is(&self, lease: &GeneratedAuthLeaseHandle) -> bool {
+                self.state()
+                    .lease
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|stored| stored.same_owner(lease))
+            }
+
+            /// The session's client names a cause.
+            fn names_a_cause(&self) -> bool {
+                self.client.on_reasoning_effort_unavailable()
+                    != meerkat_core::ReasoningEffortUnavailable::default()
+            }
+
+            /// The session's client names no cause, and reading that sent
+            /// nothing and left the scene's lease as it was.
+            fn assert_names_no_cause(&self, context: &str) {
+                let lease = self.auth_lease.snapshot(&self.key());
+                let sent = self.transport.request_count();
+                assert_released_refusal(self.client.as_ref(), context);
+                assert_eq!(
+                    self.auth_lease.snapshot(&self.key()),
+                    lease,
+                    "{context}: the lease is as it was"
+                );
+                assert_eq!(
+                    self.transport.request_count(),
+                    sent,
+                    "{context}: reading what the lease holds sends nothing"
+                );
+            }
+        }
+
+        /// The scene's own witness: the same client names the cause once the
+        /// lease requires a new sign-in, so a row's "no cause" is the lease
+        /// state's answer and not a client that never answers.
+        #[tokio::test]
+        async fn the_scene_names_the_cause_only_for_a_required_new_sign_in() {
+            let scene = Scene::new().await;
+            assert!(matches!(
+                scene.verdict(),
+                Ok(CredentialUseDisposition::Authorized)
+            ));
+            scene.assert_names_no_cause("a lease that admits the sign-in");
+            scene
+                .auth_lease
+                .mark_reauth_required(&scene.key())
+                .expect("the lease is marked");
+            assert!(matches!(
+                scene.verdict(),
+                Ok(CredentialUseDisposition::ReauthRequired)
+            ));
+            assert!(scene.names_a_cause());
+        }
+
+        /// A lease inside its refresh window (`Expiring`): the machine says
+        /// the credential must be refreshed first (`RefreshRequired`). That
+        /// is no required new sign-in.
+        #[tokio::test]
+        async fn an_expiring_device_lease_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            scene
+                .auth_lease
+                .mark_expiring(&scene.key())
+                .expect("the lease is marked expiring");
+            assert_eq!(scene.phase(), Some(AuthLeasePhase::Expiring));
+            let verdict = scene.verdict();
+            assert!(
+                matches!(verdict, Ok(CredentialUseDisposition::RefreshRequired)),
+                "an expiring lease must be refreshed first: {verdict:?}"
+            );
+            scene.assert_names_no_cause("an expiring lease");
+        }
+
+        /// A lease whose credential expired (`Expired`): the machine's
+        /// verdict is again `RefreshRequired`, and no cause is named.
+        #[tokio::test]
+        async fn an_expired_device_lease_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            let now = u64::try_from(Utc::now().timestamp()).expect("a time after the epoch");
+            scene
+                .auth_lease
+                .acquire_lease(&scene.key(), now + 60)
+                .expect("the lease records an expiry");
+            scene
+                .auth_lease
+                .observe_credential_freshness(&scene.key(), now + 120, 0)
+                .expect("the machine observes the expiry");
+            assert_eq!(scene.phase(), Some(AuthLeasePhase::Expired));
+            let verdict = scene.verdict();
+            assert!(
+                matches!(verdict, Ok(CredentialUseDisposition::RefreshRequired)),
+                "an expired lease must be refreshed first: {verdict:?}"
+            );
+            scene.assert_names_no_cause("an expired lease");
+        }
+
+        /// A lease whose refresh is in flight (`Refreshing`). The machine
+        /// answers `AlreadyRefreshing` to the gate that begins a refresh and
+        /// `RefreshRequired` to the read the cause is taken from; neither is
+        /// a required new sign-in.
+        #[tokio::test]
+        async fn a_device_lease_already_refreshing_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            scene
+                .auth_lease
+                .begin_refresh(&scene.key())
+                .expect("a refresh begins");
+            assert_eq!(scene.phase(), Some(AuthLeasePhase::Refreshing));
+            let begin = scene
+                .auth_lease
+                .resolve_credential_use_admission(&scene.key(), CredentialUseIntent::BeginRefresh);
+            assert!(
+                matches!(begin, Ok(CredentialUseDisposition::AlreadyRefreshing)),
+                "a second refresh is told one is in flight: {begin:?}"
+            );
+            let verdict = scene.verdict();
+            assert!(
+                matches!(verdict, Ok(CredentialUseDisposition::RefreshRequired)),
+                "a lease in refresh is not usable yet: {verdict:?}"
+            );
+            scene.assert_names_no_cause("a lease whose refresh is in flight");
+        }
+
+        /// A lease that needs a refresh its binding does not allow: the
+        /// machine's cached-or-refresh classifier answers `RefreshDisallowed`
+        /// and the read the cause is taken from answers `RefreshRequired`.
+        /// A refresh that may not run is not a required new sign-in.
+        #[tokio::test]
+        async fn a_device_lease_whose_refresh_is_disallowed_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            scene
+                .auth_lease
+                .mark_expiring(&scene.key())
+                .expect("the lease is marked expiring");
+            let disallowed = scene.auth_lease.resolve_oauth_login_credential_disposition(
+                &scene.key(),
+                OAuthLoginCredentialFacts {
+                    credential_present: true,
+                    force_refresh: false,
+                    refresh_allowed: false,
+                },
+            );
+            assert!(
+                matches!(disallowed, Ok(CredentialUseDisposition::RefreshDisallowed)),
+                "the binding does not allow the refresh the lease needs: {disallowed:?}"
+            );
+            let verdict = scene.verdict();
+            assert!(
+                matches!(verdict, Ok(CredentialUseDisposition::RefreshRequired)),
+                "{verdict:?}"
+            );
+            scene.assert_names_no_cause("a lease whose refresh is disallowed");
+        }
+
+        /// An account state that a later runtime machine resolved answers
+        /// from that machine's lease. The session's own lease requires a new
+        /// sign-in and its client names it; then another machine, with a
+        /// lease registry of its own, resolves the same account on the same
+        /// runtime and store. The session's client now reads the later
+        /// machine's lease, which requires no new sign-in: no cause, although
+        /// the session's own lease still requires one.
+        #[tokio::test]
+        async fn the_later_machines_lease_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            scene
+                .auth_lease
+                .mark_reauth_required(&scene.key())
+                .expect("the lease is marked");
+            assert!(
+                scene.names_a_cause(),
+                "the session's own lease requires a new sign-in"
+            );
+
+            let later_machine = meerkat_runtime::MeerkatMachine::ephemeral();
+            let later_lease = later_machine.generated_auth_lease_handle();
+            assert!(
+                !later_lease.same_owner(&scene.auth_lease),
+                "the later machine holds a lease handle of its own"
+            );
+            let later_env = ResolverEnvironment::testing()
+                .with_provider_auth_persistence(
+                    scene
+                        .env
+                        .provider_auth_persistence()
+                        .cloned()
+                        .expect("the scene's persistence"),
+                )
+                .with_auth_lease_handle(later_lease.clone());
+            let later = scene.runtime.resolve(&scene.binding, &later_env).await;
+            assert!(
+                later.is_ok(),
+                "the later machine resolves the stored sign-in: {:?}",
+                later.as_ref().err()
+            );
+            assert!(
+                scene.stored_lease_is(&later_lease),
+                "the account state holds the later machine's lease"
+            );
+            assert_eq!(
+                later_lease.snapshot(&scene.key()).phase,
+                Some(AuthLeasePhase::Valid),
+                "the later machine's lease admits the sign-in"
+            );
+            let later_verdict = later_lease
+                .resolve_credential_use_admission(&scene.key(), CredentialUseIntent::UseCredential);
+            assert!(
+                matches!(later_verdict, Ok(CredentialUseDisposition::Authorized)),
+                "the later machine's lease requires no new sign-in: {later_verdict:?}"
+            );
+            assert_eq!(
+                scene.phase(),
+                Some(AuthLeasePhase::ReauthRequired),
+                "the session's own lease still requires a new sign-in"
+            );
+            scene.assert_names_no_cause("the later machine's lease");
+        }
+
+        /// An account state that holds no lease handle names no cause. A
+        /// later resolution whose environment carries no handle is refused
+        /// before it reaches the account state, which keeps the lease of the
+        /// resolution before it; the row then takes the handle away itself,
+        /// as nothing in the product does, to read the answer of a state
+        /// without one while the lease requires a new sign-in.
+        #[tokio::test]
+        async fn an_account_state_without_a_lease_handle_names_no_sign_in_cause() {
+            let scene = Scene::new().await;
+            let without_a_handle = ResolverEnvironment::testing().with_provider_auth_persistence(
+                scene
+                    .env
+                    .provider_auth_persistence()
+                    .cloned()
+                    .expect("the scene's persistence"),
+            );
+            assert!(without_a_handle.auth_lease_handle.is_none());
+            let refused = scene
+                .runtime
+                .resolve(&scene.binding, &without_a_handle)
+                .await;
+            assert!(
+                matches!(refused, Err(ProviderAuthError::SourceResolutionFailed(_))),
+                "a resolution without a lease handle is refused: {:?}",
+                refused.as_ref().err()
+            );
+            assert!(
+                scene.stored_lease_is(&scene.auth_lease),
+                "the refused resolution leaves the account's lease as it was"
+            );
+
+            scene
+                .auth_lease
+                .mark_reauth_required(&scene.key())
+                .expect("the lease is marked");
+            assert!(
+                scene.names_a_cause(),
+                "the lease the state holds requires a new sign-in"
+            );
+            *scene.state().lease.lock() = None;
+            scene.assert_names_no_cause("an account state without a lease handle");
+        }
+
+        /// Every verdict the machine can give, by name, on the function that
+        /// decides whether a refused level names the cause
+        /// ([`lease_requires_new_sign_in`]): only a required new sign-in
+        /// does. The rows above reach the function through a real lease,
+        /// which for the intent the cause is read with never answers
+        /// `RefreshDisallowed` or `AlreadyRefreshing` and always gives a
+        /// verdict. Those three are decided here, with the others beside
+        /// them: each names no cause.
+        #[test]
+        fn only_a_required_new_sign_in_verdict_names_the_cause() {
+            use CredentialUseDisposition as Verdict;
+
+            let rows = [
+                (Verdict::Authorized, false),
+                (Verdict::RefreshRequired, false),
+                (Verdict::RefreshDisallowed, false),
+                (Verdict::ReauthRequired, true),
+                (Verdict::LeaseAbsent, false),
+                (Verdict::AlreadyRefreshing, false),
+            ];
+            for (verdict, names_the_cause) in rows {
+                // A verdict added to the machine does not compile here until
+                // it has a row above.
+                match verdict {
+                    Verdict::Authorized
+                    | Verdict::RefreshRequired
+                    | Verdict::RefreshDisallowed
+                    | Verdict::ReauthRequired
+                    | Verdict::LeaseAbsent
+                    | Verdict::AlreadyRefreshing => {}
+                }
+                assert_eq!(
+                    lease_requires_new_sign_in(&Ok(verdict)),
+                    names_the_cause,
+                    "{verdict:?}"
+                );
+            }
+            // A verdict the machine could not give: nothing is inferred.
+            for unreadable in [
+                DslTransitionError::no_matching("row", "the verdict cannot be read"),
+                DslTransitionError::guard_rejected("row", "the verdict cannot be read"),
+            ] {
+                let verdict: Result<Verdict, DslTransitionError> = Err(unreadable);
+                assert!(!lease_requires_new_sign_in(&verdict), "{verdict:?}");
+            }
         }
     }
 
@@ -9528,6 +10413,68 @@ mod tests {
             let identity = authorizer.account_identity().expect("account identity");
             assert_eq!(identity.api_base, BUSINESS_API);
             assert!(!identity.installation);
+        }
+
+        /// An operator token's lease that requires a new token names no
+        /// cause for a refused reasoning level: nobody signs in for an
+        /// operator-supplied token, and the cause is a device sign-in's.
+        #[tokio::test]
+        async fn operator_token_lease_names_no_sign_in_cause() {
+            let harness = Harness::new([Ok(svc_bot()), Ok(models_response())]);
+            harness
+                .operator
+                .set("COPILOT_GITHUB_TOKEN", &user_token("primary"));
+            let resolved = harness
+                .resolve(CopilotProviderRoute::OpenAi)
+                .await
+                .expect("the operator token resolves");
+            let binding = token_binding(CopilotProviderRoute::OpenAi, env_source());
+            let connection = meerkat_llm_core::provider_runtime::ResolvedConnection {
+                provider: Provider::OpenAI,
+                backend: binding.backend(),
+                backend_profile: binding.backend_profile().clone(),
+                credential_identity: binding.credential_identity().clone(),
+                auth_lease: Arc::new(
+                    meerkat_llm_core::provider_runtime::DynamicLease::from_authorizer(
+                        resolved.authorizer(),
+                        resolved.metadata().clone(),
+                        crate::GITHUB_COPILOT_AUTHORIZER_LABEL,
+                    ),
+                ),
+            };
+            harness
+                .operator
+                .auth_lease
+                .mark_reauth_required(&lease_key())
+                .expect("the lease is marked");
+            assert_eq!(
+                harness.operator.lease().phase,
+                Some(AuthLeasePhase::ReauthRequired)
+            );
+            // The answer below is read from this account's state and from
+            // this row's lease, not given because no state was found.
+            let state = harness
+                .runtime
+                .connection_state(&connection)
+                .expect("the connection's account state is found");
+            assert!(
+                state
+                    .lease
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|stored| stored.same_owner(&harness.operator.auth_lease)),
+                "the account state holds the row's own lease"
+            );
+            assert_eq!(
+                harness.runtime.reasoning_effort_unavailable(&connection),
+                meerkat_core::ReasoningEffortUnavailable::default(),
+                "an operator token's lease names no cause"
+            );
+            assert_eq!(
+                harness.transport.request_count(),
+                2,
+                "reading what the lease holds sends nothing"
+            );
         }
 
         /// The operator's token travels in `Authorization` values marked
@@ -10965,8 +11912,9 @@ mod tests {
         /// later record names the publication by the lease's own generation,
         /// so it withdraws the token. This lease published twice and withdrew
         /// its credential (a logout); another process then stored a token at
-        /// its own generation 1, which this lease takes (it keeps generation
-        /// 2 and records the record's 1); GitHub refuses the token.
+        /// its own generation 1, which this lease takes (another publication
+        /// than the withdrawn one: it advances to generation 3 and records
+        /// the record's 1); GitHub refuses the token.
         #[tokio::test]
         async fn a_refusal_of_a_stored_token_from_another_process_withdraws_it() {
             let harness = Harness::new([Ok(json_response(
@@ -11037,8 +11985,8 @@ mod tests {
             let lease = harness.operator.lease();
             assert_eq!(
                 (lease.generation, lease.adopted_marker_generation),
-                (2, Some(1)),
-                "the lease took the other process's record and kept its generation"
+                (3, Some(1)),
+                "the lease took the other process's record, another publication, and advanced"
             );
             assert_eq!(
                 lease.phase,
@@ -11047,12 +11995,13 @@ mod tests {
             );
         }
 
-        /// A record the lease takes at its own generation is another
+        /// A record marked at the lease's own generation is another
         /// publication: the account does not serve the token cached for the
         /// earlier one. This lease publishes a stored token; another process
         /// stores a later token at its own generation 1, and a status read
-        /// takes that record into the lease, which keeps generation 1 and the
-        /// later publication time. The next use serves the later token.
+        /// takes that record into the lease, which advances to generation 2
+        /// under the later publication time. The next use serves the later
+        /// token.
         #[tokio::test]
         async fn a_record_taken_at_the_same_generation_is_not_served_from_the_cache() {
             let harness = Harness::new([
@@ -11146,8 +12095,9 @@ mod tests {
             let after = harness.operator.lease();
             assert_eq!(
                 (after.generation, after.adopted_marker_generation),
-                (before.generation, None),
-                "the lease takes the later record at its own generation"
+                (before.generation + 1, Some(before.generation)),
+                "the later record, marked at the lease's own generation, is another \
+                 publication: the lease advances past it"
             );
             assert_ne!(
                 after.credential_published_at_millis, before.credential_published_at_millis,
@@ -15218,6 +16168,322 @@ mod tests {
                 session.bearers().is_empty(),
                 "no request was sent through the session: {:?}",
                 session.bearers()
+            );
+        }
+
+        /// Bringing a session's level source up to date before a run is
+        /// refused (`refresh_reasoning_effort_source`) does what preparing a
+        /// request does for the account, and waits for the listing it
+        /// starts: when it returns, the session answers the list the account
+        /// then holds, with nothing left to settle. While the account's next
+        /// listing is not due it asks nothing. No request is sent through
+        /// the session either way.
+        #[tokio::test]
+        async fn bringing_the_level_source_up_to_date_waits_for_the_listing_that_is_due() {
+            use meerkat_core::AccountLevelStatement;
+            use meerkat_core::model_profile::capabilities::EffortLevel;
+
+            let clock = TestClock::new();
+            let transport = Arc::new(ScriptedTransport::new([
+                token_at("derived-one", clock.at(3600), 1800),
+                // The first listing fails, and so does its one immediate retry.
+                json_response(503, serde_json::json!({"message": "temporary"})),
+                json_response(503, serde_json::json!({"message": "temporary"})),
+                listing_stating_levels(&["low", "medium", "high"]),
+            ]));
+            let account = RouteAccount::new(transport.clone(), &clock).await;
+            let session = account.session([]).await;
+            assert_eq!(
+                transport.request_count(),
+                3,
+                "one mint, two failed listings"
+            );
+            let stated_now = || {
+                session
+                    .client
+                    .reasoning_route()
+                    .map(|observed| observed.account)
+            };
+            assert_eq!(stated_now(), Some(AccountLevelStatement::ListUnavailable));
+
+            // The next listing is not due (30 s after the failed one): the
+            // account is asked nothing, and the list stays unread.
+            session.client.refresh_reasoning_effort_source().await;
+            assert_eq!(transport.request_count(), 3, "nothing is due");
+            assert_eq!(stated_now(), Some(AccountLevelStatement::ListUnavailable));
+
+            // The listing is due. The reload starts it and waits for it: the
+            // answer is read on return, without letting anything settle.
+            clock.set(31);
+            session.client.refresh_reasoning_effort_source().await;
+            assert_eq!(transport.request_count(), 4, "one more listing");
+            assert_eq!(
+                stated_now(),
+                Some(AccountLevelStatement::Stated(vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                ])),
+                "the session answers the list the reload loaded"
+            );
+            assert!(
+                session.bearers().is_empty(),
+                "no request was sent through the session: {:?}",
+                session.bearers()
+            );
+        }
+
+        /// A build that does not admit a pending exchange fails while the
+        /// exchange cannot mint a token, as a credential source that cannot
+        /// answer now. The failure says what the exchange's answer adds to
+        /// that kind: `token_exchange_refused` for a 403 with an empty body
+        /// and no header (neither a rate limit nor an action on the
+        /// account), and nothing for an outage (HTTP 503). The error is the
+        /// released one, which has no member for it: the resolution states
+        /// it into the slot its environment carries.
+        #[tokio::test]
+        async fn a_build_failed_by_the_token_exchange_names_its_detail() {
+            let slot = meerkat_core::AuthFailureDetailSlot::new();
+            let stated = |error: ProviderAuthError| match error {
+                ProviderAuthError::Auth(AuthError::SourceUnavailable { reason: _ }) => slot.take(),
+                other => panic!("expected source_unavailable, got {other:?}"),
+            };
+            let clock = TestClock::new();
+            let transport = Arc::new(ScriptedTransport::new([
+                // Exactly this: 403, an empty body, no header.
+                CopilotHttpResponse {
+                    status: 403,
+                    body: Vec::new(),
+                    retry_after: None,
+                    rate_limited: false,
+                    rate_limit_reset: None,
+                },
+                json_response(503, serde_json::json!({"message": "unavailable"})),
+            ]));
+            let mut account = RouteAccount::new(transport.clone(), &clock).await;
+            account.env = account
+                .env
+                .clone()
+                .with_auth_failure_detail_slot(slot.clone());
+
+            let Err(refused) = account.try_session([]).await else {
+                panic!("a build during a refused exchange must fail");
+            };
+            assert_eq!(transport.request_count(), 1, "the build's one exchange");
+            assert_eq!(
+                stated(refused),
+                Some(AuthFailureDetail::TokenExchangeRefused),
+                "a 403 that names neither a rate limit nor an account action"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "nobody is told to sign in: the sign-in stays valid"
+            );
+
+            clock.set(61);
+            let Err(outage) = account.try_session([]).await else {
+                panic!("a build during an exchange outage must fail");
+            };
+            assert_eq!(transport.request_count(), 2, "the second build's exchange");
+            assert_eq!(stated(outage), None, "an outage adds nothing to its kind");
+        }
+
+        /// Resolutions of one account made at once each state into their own
+        /// slot: two that carry a slot both read the refused exchange's
+        /// detail, one that fails for another reason (its environment has no
+        /// provider-auth persistence, so it never reaches the account) reads
+        /// nothing from its slot, and one that carries no slot, as a caller
+        /// of the released API does, fails with the released error and
+        /// nothing else.
+        #[tokio::test]
+        async fn resolutions_at_once_state_each_into_their_own_slot() {
+            let clock = TestClock::new();
+            // Exactly this, once for each of the three resolutions that
+            // reach the account: 403, an empty body, no header.
+            let refused = || CopilotHttpResponse {
+                status: 403,
+                body: Vec::new(),
+                retry_after: None,
+                rate_limited: false,
+                rate_limit_reset: None,
+            };
+            let transport = Arc::new(ScriptedTransport::new([refused(), refused(), refused()]));
+            let account = RouteAccount::new(transport.clone(), &clock).await;
+            let first_slot = meerkat_core::AuthFailureDetailSlot::new();
+            let second_slot = meerkat_core::AuthFailureDetailSlot::new();
+            let other_slot = meerkat_core::AuthFailureDetailSlot::new();
+            let on_account = |env: ResolverEnvironment| RouteAccount {
+                runtime: Arc::clone(&account.runtime),
+                binding: account.binding.clone(),
+                env,
+                auth_lease: account.auth_lease.clone(),
+            };
+            let first = on_account(
+                account
+                    .env
+                    .clone()
+                    .with_auth_failure_detail_slot(first_slot.clone()),
+            );
+            let second = on_account(
+                account
+                    .env
+                    .clone()
+                    .with_auth_failure_detail_slot(second_slot.clone()),
+            );
+            let other = on_account(
+                ResolverEnvironment::testing().with_auth_failure_detail_slot(other_slot.clone()),
+            );
+
+            let (first_result, second_result, other_result, plain_result) = tokio::join!(
+                first.try_session([]),
+                second.try_session([]),
+                other.try_session([]),
+                account.try_session([]),
+            );
+
+            let refused_exchange = |result: Result<RouteSession, ProviderAuthError>| match result {
+                Err(ProviderAuthError::Auth(AuthError::SourceUnavailable { reason: _ })) => true,
+                Err(other) => panic!("expected source_unavailable, got {other:?}"),
+                Ok(_) => panic!("a build during a refused exchange must fail"),
+            };
+            assert!(refused_exchange(first_result));
+            assert!(refused_exchange(second_result));
+            assert!(
+                refused_exchange(plain_result),
+                "no slot: the released error"
+            );
+            match other_result {
+                Err(ProviderAuthError::SourceResolutionFailed(_)) => {}
+                Err(other) => panic!("expected a failure before the account, got {other:?}"),
+                Ok(_) => panic!("a resolution without persistence must fail"),
+            }
+            assert_eq!(
+                transport.request_count(),
+                3,
+                "each resolution that reached the account asked the exchange once"
+            );
+
+            assert_eq!(
+                first_slot.take(),
+                Some(AuthFailureDetail::TokenExchangeRefused)
+            );
+            assert_eq!(
+                second_slot.take(),
+                Some(AuthFailureDetail::TokenExchangeRefused)
+            );
+            assert_eq!(
+                other_slot.take(),
+                None,
+                "a failure that is no exchange outage states nothing"
+            );
+        }
+
+        /// What the account's own token exchange last answered is the cause
+        /// of a level that cannot be judged, while that answer leaves the
+        /// account no token to serve. A 403 with an empty body and no
+        /// header names neither a rate limit nor an action on the account:
+        /// it is reported as refused without a reason, with no time, and
+        /// the sign-in stays valid. An outage (HTTP 503 with `Retry-After`)
+        /// is reported as unavailable, with the instant before which the
+        /// exchange is not tried again. Once a token is minted the account
+        /// names no cause. Reading the cause sends nothing.
+        #[tokio::test]
+        async fn a_token_exchange_that_left_no_token_names_its_cause() {
+            use meerkat_core::AccountLevelStatement;
+            use meerkat_core::ReasoningEffortCause;
+            use meerkat_core::model_profile::capabilities::EffortLevel;
+
+            let clock = TestClock::new();
+            let transport = Arc::new(ScriptedTransport::new([
+                // Exactly this: 403, an empty body, no header.
+                CopilotHttpResponse {
+                    status: 403,
+                    body: Vec::new(),
+                    retry_after: None,
+                    rate_limited: false,
+                    rate_limit_reset: None,
+                },
+                with_retry_after(
+                    json_response(503, serde_json::json!({"message": "unavailable"})),
+                    60,
+                ),
+                token_at("derived-one", clock.at(3600), 1800),
+                listing_stating_levels(&["low", "high"]),
+            ]));
+            let account = RouteAccount::admitting_pending_limits(transport.clone(), &clock).await;
+            let session = account.session([]).await;
+            assert_eq!(transport.request_count(), 1, "the build's one exchange");
+            let stated_now = || {
+                session
+                    .client
+                    .reasoning_route()
+                    .map(|observed| observed.account)
+            };
+            assert_eq!(stated_now(), Some(AccountLevelStatement::ListUnavailable));
+
+            let held = session.client.on_reasoning_effort_unavailable();
+            assert_eq!(
+                held.cause,
+                Some(ReasoningEffortCause::TokenExchangeRefused),
+                "a 403 that names neither a rate limit nor an account action"
+            );
+            assert_eq!(held.not_before, None, "the exchange named no time");
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "nobody is told to sign in: the sign-in stays valid"
+            );
+            assert_eq!(
+                account.recorded_outage().map(|class| class.to_string()),
+                Some("Unknown error: Copilot token exchange returned 403: no message".to_string()),
+                "a turn that needs the token fails with what the exchange said, not as a rate \
+                 limit"
+            );
+            assert_eq!(
+                transport.request_count(),
+                1,
+                "reading the cause sends nothing"
+            );
+
+            // The reload tries the exchange again: an outage that names a
+            // time.
+            session.client.refresh_reasoning_effort_source().await;
+            assert_eq!(transport.request_count(), 2);
+            let held = session.client.on_reasoning_effort_unavailable();
+            assert_eq!(
+                held.cause,
+                Some(ReasoningEffortCause::TokenExchangeUnavailable)
+            );
+            assert_eq!(
+                held.not_before,
+                Some(exchange_not_before(clock.now(), StdDuration::from_mins(1))),
+                "the instant the exchange's Retry-After names"
+            );
+
+            // Before that instant the exchange is not tried again.
+            clock.set(30);
+            session.client.refresh_reasoning_effort_source().await;
+            assert_eq!(transport.request_count(), 2);
+            assert_eq!(
+                session.client.on_reasoning_effort_unavailable().cause,
+                Some(ReasoningEffortCause::TokenExchangeUnavailable)
+            );
+
+            // After it the exchange answers and the list loads: no cause.
+            clock.set(61);
+            session.client.refresh_reasoning_effort_source().await;
+            assert_eq!(transport.request_count(), 4, "one mint and its listing");
+            assert_eq!(
+                stated_now(),
+                Some(AccountLevelStatement::Stated(vec![
+                    EffortLevel::Low,
+                    EffortLevel::High,
+                ]))
+            );
+            assert_eq!(
+                session.client.on_reasoning_effort_unavailable(),
+                meerkat_core::ReasoningEffortUnavailable::default()
             );
         }
 

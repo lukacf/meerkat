@@ -1324,6 +1324,9 @@ impl From<crate::traits::RuntimeDriverError> for LiveBridgeOutcomeBindingError {
             | E::ValidationFailed { .. }
             // A refused reconfiguration is the request's own content.
             | E::ReasoningEffortRefused(_)
+            // Provider authentication clears by an act on the account (a
+            // new sign-in), not on its own.
+            | E::ProviderAuthFailed(_)
             | E::QueuedInputsRefused(_)
             | E::ScopedContextGenerationNotAdvanced { .. }
             | E::InputIdempotencyConflict { .. }

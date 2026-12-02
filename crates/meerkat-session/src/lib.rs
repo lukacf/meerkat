@@ -82,8 +82,9 @@ pub use persistent::{
     DEFAULT_WHOLE_BLOB_BODY_CACHE_BYTES, DurableSessionForkWithProvenance, ForkInstructionPolicies,
     LiveChannelProjectionBoundaryHold, LiveContextCommittedBoundary, LiveResyncRelease,
     LiveSessionActorTurnBoundaryLease, LiveSessionExport, LiveStalenessPosition,
-    MachineServiceTurnCommitProtocol, MachineSessionArchiveProtocol, PendingLiveResync,
-    PersistentSessionService, PreparedActorSessionSeed, PreparedCommittedBoundaryResume,
+    MachineCommittedLiveTurnFailure, MachineServiceTurnCommitProtocol,
+    MachineSessionArchiveProtocol, PendingLiveResync, PersistentSessionService,
+    PreparedActorSessionSeed, PreparedCommittedBoundaryResume,
     PreparedCommittedBoundaryResumeMaterialization, PreparedCommittedBoundaryResumeUnavailable,
     RealtimeOpenSnapshot, RealtimeRefreshSnapshot,
 };

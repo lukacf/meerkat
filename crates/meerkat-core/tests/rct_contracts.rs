@@ -767,3 +767,119 @@ fn test_regression_global_config_path_should_not_be_cwd() {
         "Identity path should be under global config dir"
     );
 }
+
+/// The turn error and the apply failure's cause are exhaustive public
+/// structs of the released API: a consumer may build either by a literal
+/// that names every member, and match either by a pattern that names every
+/// member. This row is such a consumer, with exactly the members the
+/// released 0.9.19 types have. It stops compiling when either struct gains
+/// or loses a member.
+#[test]
+fn the_turn_error_and_the_apply_failure_cause_keep_their_released_members() {
+    use meerkat_core::lifecycle::{CoreApplyFailureCause, CoreApplyFailureCauseKind};
+    use meerkat_core::{TurnErrorMetadata, TurnTerminalCauseKind, TurnTerminalOutcome};
+
+    let error = TurnErrorMetadata {
+        kind: TurnTerminalCauseKind::RuntimeApplyFailure,
+        terminal: true,
+        outcome: Some(TurnTerminalOutcome::Failed),
+        detail: Some("the build failed".to_string()),
+        provider: None,
+        model: None,
+        retryable: None,
+        reason: None,
+    };
+    let TurnErrorMetadata {
+        kind,
+        terminal,
+        outcome,
+        detail,
+        provider,
+        model,
+        retryable,
+        reason,
+    } = error.clone();
+    assert_eq!(
+        TurnErrorMetadata {
+            kind,
+            terminal,
+            outcome,
+            detail,
+            provider,
+            model,
+            retryable,
+            reason,
+        },
+        error
+    );
+    assert_eq!(
+        error,
+        TurnErrorMetadata::runtime_apply_failure("the build failed")
+    );
+
+    let cause = CoreApplyFailureCause {
+        kind: CoreApplyFailureCauseKind::RuntimeTurn,
+        message: "the build failed".to_string(),
+        reason: None,
+    };
+    let CoreApplyFailureCause {
+        kind,
+        message,
+        reason,
+    } = cause.clone();
+    assert_eq!(
+        CoreApplyFailureCause {
+            kind,
+            message,
+            reason,
+        },
+        cause
+    );
+    assert_eq!(
+        cause,
+        CoreApplyFailureCause::runtime_turn("the build failed")
+    );
+}
+
+/// The auth error's source-unavailable variant and the provider-auth
+/// failure of a session are exhaustive public items of the released API: a
+/// consumer may build either by a literal that names every member, and
+/// match either by a pattern that names every member. This row is such a
+/// consumer, with exactly the members the released 0.9.19 types have. It
+/// stops compiling when either gains or loses a member.
+#[test]
+fn the_source_unavailable_error_and_the_provider_auth_failure_keep_their_released_members() {
+    use meerkat_core::service::SessionProviderAuthFailure;
+    use meerkat_core::{AuthError, AuthErrorKind, BindingId, Provider, RealmId};
+
+    let error = AuthError::SourceUnavailable {
+        reason: "token endpoint answered 503".to_string(),
+    };
+    let AuthError::SourceUnavailable { reason } = error.clone() else {
+        unreachable!("built as source unavailable");
+    };
+    assert_eq!(AuthError::SourceUnavailable { reason }, error);
+    assert_eq!(error.kind(), AuthErrorKind::SourceUnavailable);
+
+    let failure = SessionProviderAuthFailure {
+        kind: AuthErrorKind::SourceUnavailable,
+        provider: Provider::OpenAI,
+        realm_id: RealmId::parse("global").ok(),
+        binding_id: BindingId::parse("copilot_openai").ok(),
+    };
+    let SessionProviderAuthFailure {
+        kind,
+        provider,
+        realm_id,
+        binding_id,
+    } = failure.clone();
+    assert_eq!(
+        SessionProviderAuthFailure {
+            kind,
+            provider,
+            realm_id,
+            binding_id,
+        },
+        failure
+    );
+}

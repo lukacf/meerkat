@@ -18,6 +18,7 @@
     "enabled in a release build of any rendered repository of that crate."
   ],
   "features": [
+    "__meerkat-test-scripted-copilot",
     "experimental-gpt-live-gate0-harness",
     "integration-real-tests",
     "test-mcp-oauth-fixtures",

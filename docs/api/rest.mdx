@@ -1835,8 +1835,8 @@ envelope:
 | 410 | `GONE` | Resource is no longer available |
 | 499 | `REQUEST_CANCELLED` | Request cancellation won before committed success; may include `details` |
 | 500 | `CONFIGURATION_ERROR` | Server/configuration resolution failure |
-| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error |
-| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error |
+| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error; a session build that provider authentication prevents (`details.cause` is `provider_auth`) |
+| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error; an attach or rebuild of a stored session that provider authentication prevents (`details.cause` is `provider_auth`) |
 | 503 | `SERVICE_UNAVAILABLE` | Required service or capacity is unavailable |
 
 The adapter's data-bearing bad-request/internal variants use HTTP `400`/`500`
@@ -1862,6 +1862,37 @@ when they have no value; they are never left out. When a refused turn
 belongs to the request that created its session,
 `details` also carries `session_id`, `session_ref`, `session_created: true`
 and `resumable: true`.
+
+A request that has to build a client on an account that needs a new sign-in
+(a GitHub Copilot device sign-in that must be renewed, for one) fails at the
+client's build, before a level is judged. It answers HTTP `500` with
+`details`
+`{"cause": "provider_auth", "kind": "user_reauth_required", "provider": ..., "realm_id": ..., "binding_id": ..., "agent_build_failure_cause": "LlmIdentityUnresolvable"}`,
+the object JSON-RPC carries as `error.data` (`realm_id` and `binding_id`
+when the session names a binding): `POST /sessions` under the code
+`AGENT_ERROR`, and a request that attaches or rebuilds a stored session
+this server does not hold live (a message to it, plain or naming a level or
+a model; a terminal peer response,
+`POST /sessions/{id}/peer-response-terminal`, the one webhook route that
+wakes its session) under the code `INTERNAL_ERROR`.
+Earlier releases carried the failure in the text of these answers only; the
+status, the code and the text are unchanged. Read `details.cause` and
+`details.kind`, never the status, the code or the text. While GitHub
+refuses the Copilot token exchange without naming a reason, a create that
+names a level is answered with the level refusal's `details` and the cause
+`token_exchange_refused`, retryable, and its text ends with what to do
+(try again; if it is refused again, sign in again or check the account's
+access).
+REST builds a
+session's client before the turn, so a turn's own error never carries this
+data. A turn of a session the server holds live that fails at its provider
+request's authorization on such an account is a failed turn: it answers
+`TURN_ABANDONED` with the typed turn error as `details.error`, whose
+`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+An input that is abandoned before its turn completes (the runtime's other
+abandoned outcome) answers `INTERNAL_ERROR` with the text
+`turn abandoned: <reason>` and no `details`: from that outcome's turn error
+REST hands on a refused level only.
 
 For a session that was durably created but whose first turn failed, the server
 returns `SESSION_CREATED_WITH_TURN_FAILURE` with resumable session identity in

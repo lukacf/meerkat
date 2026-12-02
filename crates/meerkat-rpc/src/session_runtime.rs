@@ -250,6 +250,23 @@ struct RuntimePreAdmissionEntry {
     admission: RpcRuntimePreAdmission,
 }
 
+/// What the first apply of one input left, kept for the request that
+/// admitted `input_id`: the typed provider-auth failure when that apply
+/// failed for it (with what the provider runtime added to its kind),
+/// `None` while it runs and when it left any other way.
+struct TurnProviderAuthFailureEntry {
+    input_id: InputId,
+    failure: Option<meerkat_core::service::DetailedProviderAuthFailure>,
+}
+
+/// How many first-apply records one session keeps. An entry is taken
+/// by the request that admitted its input; the entry of an input whose
+/// request never takes it stays until the session is archived or this bound
+/// drops it, oldest first. An input whose entry was dropped is answered with
+/// the turn's error as the runtime gives it: the failure's sentence, no
+/// typed data.
+const TURN_PROVIDER_AUTH_FAILURES_PER_SESSION: usize = 32;
+
 /// Where the turn that applies one admitted input writes its `session/event`
 /// copies, as the request that admitted the input asked: to that request's
 /// connection, or nowhere (the request opted out of them).
@@ -2792,6 +2809,9 @@ fn runtime_driver_error_to_session_error(err: RuntimeDriverError) -> SessionErro
     if let Some(refused) = err.reasoning_effort_refused_session_error() {
         return refused;
     }
+    if let Some(auth) = err.provider_auth_session_error() {
+        return auth;
+    }
     SessionError::Agent(meerkat_core::error::AgentError::InternalError(
         err.to_string(),
     ))
@@ -2857,6 +2877,12 @@ pub(crate) fn runtime_driver_error_to_rpc(err: RuntimeDriverError) -> RpcError {
     // a refused build answers: invalid params with the typed refusal data.
     if let Some(refused) = err.reasoning_effort_refused_session_error() {
         return session_error_to_rpc(refused);
+    }
+    // A reconfiguration, or the judgment of a turn's target, whose client
+    // build provider authentication prevented answers what a session build
+    // answers: the typed provider-auth failure.
+    if let Some(auth) = err.provider_auth_session_error() {
+        return session_error_to_rpc(auth);
     }
     match err {
         RuntimeDriverError::ValidationFailed { reason } => RpcError {
@@ -3287,6 +3313,12 @@ pub struct SessionRuntime {
     /// materialized into live session handles.
     staged_capacity_admissions: StagedCapacityAdmissions,
     runtime_pre_admissions: Arc<StdMutex<HashMap<SessionId, Vec<RuntimePreAdmissionEntry>>>>,
+    /// The typed provider-auth failures of turns whose build provider
+    /// authentication prevented, by session and by the input the failed
+    /// apply was for (see [`Self::record_turn_provider_auth_failure`]). In
+    /// process only: nothing of it is stored or sent.
+    turn_provider_auth_failures:
+        Arc<StdMutex<HashMap<SessionId, Vec<TurnProviderAuthFailureEntry>>>>,
     /// The inputs whose admitting request is still waiting, with where the
     /// turn applying each one writes its `session/event` copies (see
     /// [`TurnSessionEventsRequest`]).
@@ -4502,6 +4534,7 @@ impl SessionRuntime {
             pending_session_event_streams,
             staged_capacity_admissions,
             runtime_pre_admissions: Arc::new(StdMutex::new(HashMap::new())),
+            turn_provider_auth_failures: Arc::new(StdMutex::new(HashMap::new())),
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
@@ -4688,6 +4721,7 @@ impl SessionRuntime {
             pending_session_event_streams,
             staged_capacity_admissions,
             runtime_pre_admissions: Arc::new(StdMutex::new(HashMap::new())),
+            turn_provider_auth_failures: Arc::new(StdMutex::new(HashMap::new())),
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
@@ -5244,6 +5278,173 @@ impl SessionRuntime {
             pre_admissions.remove(session_id);
         }
         Some(entry.admission)
+    }
+
+    /// Mark the first apply of each of `input_ids` as begun, and return the
+    /// inputs this call marked: the inputs the calling apply is the FIRST
+    /// apply of. The turn's executor calls it at the start of every apply.
+    ///
+    /// One writer, once: an input's record is made here, empty, by its
+    /// first apply, and only that same apply may put a provider-auth
+    /// failure on it ([`Self::record_turn_first_apply_provider_auth_failure`]).
+    /// An input the runtime replays already has its record, so a later
+    /// apply marks nothing and can put nothing on it, however the first
+    /// apply left. A record is therefore always of the attempt the input's
+    /// admitting request is answered for
+    /// ([`Self::turn_completion_to_rpc_result`]), never of a later one.
+    ///
+    /// A session keeps at most [`TURN_PROVIDER_AUTH_FAILURES_PER_SESSION`]
+    /// records and drops the oldest beyond that; all of a session's
+    /// records go when it is archived.
+    pub(crate) fn begin_turn_first_apply(
+        &self,
+        session_id: &SessionId,
+        input_ids: &[InputId],
+    ) -> Vec<InputId> {
+        if input_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut failures = self
+            .turn_provider_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = failures.entry(session_id.clone()).or_default();
+        let mut marked = Vec::new();
+        for input_id in input_ids {
+            if entries.iter().any(|entry| &entry.input_id == input_id) {
+                continue;
+            }
+            while entries.len() >= TURN_PROVIDER_AUTH_FAILURES_PER_SESSION {
+                entries.remove(0);
+            }
+            entries.push(TurnProviderAuthFailureEntry {
+                input_id: input_id.clone(),
+                failure: None,
+            });
+            marked.push(input_id.clone());
+        }
+        marked
+    }
+
+    /// Put `failure` on the records of `first_apply_inputs`: the typed
+    /// provider-auth failure of the apply that
+    /// [`Self::begin_turn_first_apply`] returned those inputs to. The
+    /// runtime's turn error for the apply keeps its released members and
+    /// holds the failure's sentence only, so the typed data is kept here,
+    /// in this process. An input whose record the bound dropped meanwhile
+    /// gets none.
+    pub(crate) fn record_turn_first_apply_provider_auth_failure(
+        &self,
+        session_id: &SessionId,
+        first_apply_inputs: &[InputId],
+        failure: &meerkat_core::service::DetailedProviderAuthFailure,
+    ) {
+        let mut failures = self
+            .turn_provider_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entries) = failures.get_mut(session_id) else {
+            return;
+        };
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| first_apply_inputs.contains(&entry.input_id))
+        {
+            entry.failure = Some(failure.clone());
+        }
+    }
+
+    /// [`Self::begin_turn_first_apply`] and
+    /// [`Self::record_turn_first_apply_provider_auth_failure`] in one step:
+    /// the first apply of `input_ids` begins and fails for `failure`.
+    #[cfg(test)]
+    pub(crate) fn record_turn_provider_auth_failure(
+        &self,
+        session_id: &SessionId,
+        input_ids: &[InputId],
+        failure: &meerkat_core::service::SessionProviderAuthFailure,
+    ) {
+        let first_apply_inputs = self.begin_turn_first_apply(session_id, input_ids);
+        self.record_turn_first_apply_provider_auth_failure(
+            session_id,
+            &first_apply_inputs,
+            &meerkat_core::service::DetailedProviderAuthFailure::new(failure.clone(), None),
+        );
+    }
+
+    /// Take the record of `input_id`, once: a second take of the same input
+    /// finds nothing. Returns the provider-auth failure the record holds;
+    /// the record of a first apply that left any other way is taken too and
+    /// gives `None`.
+    pub(crate) fn take_turn_provider_auth_failure(
+        &self,
+        session_id: &SessionId,
+        input_id: &InputId,
+    ) -> Option<meerkat_core::service::DetailedProviderAuthFailure> {
+        let mut failures = self
+            .turn_provider_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = failures.get_mut(session_id)?;
+        let index = entries
+            .iter()
+            .position(|entry| &entry.input_id == input_id)?;
+        let entry = entries.remove(index);
+        if entries.is_empty() {
+            failures.remove(session_id);
+        }
+        entry.failure
+    }
+
+    /// Forget every record of `session_id`.
+    fn forget_turn_provider_auth_failures(&self, session_id: &SessionId) {
+        self.turn_provider_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+    }
+
+    /// The answer of a turn request whose runtime completion is `outcome`.
+    ///
+    /// A turn whose build provider authentication prevented answers what a
+    /// session build answers, from the typed failure its executor recorded,
+    /// when three typed facts hold. The request ADMITTED the input:
+    /// `admitted_input_id` is the input this request's own accept created,
+    /// and `None` for a request that waits on an input another request
+    /// admitted. The outcome is the failed attempt itself:
+    /// `AbandonedWithError` whose error kind is the runtime apply failure.
+    /// And the input's first apply failed for provider authentication
+    /// ([`Self::record_turn_first_apply_provider_auth_failure`]). The answer
+    /// is made from that record.
+    ///
+    /// Every other outcome answers as [`completion_outcome_to_rpc_result`]
+    /// does, and takes the admitted input's record with it. Deliberately
+    /// not typed: a first attempt that was suspended and then fails for
+    /// provider authentication when it resumes (its record says "another
+    /// cause"), and a request that waits on an input it did not admit.
+    fn turn_completion_to_rpc_result(
+        &self,
+        outcome: meerkat_runtime::completion::CompletionOutcome,
+        session_id: &SessionId,
+        admitted_input_id: Option<&InputId>,
+    ) -> Result<RunResult, RpcError> {
+        use meerkat_runtime::completion::CompletionOutcome;
+
+        let recorded = admitted_input_id
+            .and_then(|input_id| self.take_turn_provider_auth_failure(session_id, input_id));
+        match (&outcome, recorded) {
+            (CompletionOutcome::AbandonedWithError { error, .. }, Some(failure))
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure =>
+            {
+                Err(session_error_to_rpc(
+                    SessionError::provider_auth_failure_with_detail(
+                        failure.failure,
+                        failure.detail,
+                    ),
+                ))
+            }
+            _ => completion_outcome_to_rpc_result(outcome, session_id),
+        }
     }
 
     fn insert_runtime_pre_admission(
@@ -7885,10 +8086,14 @@ impl SessionRuntime {
 
     /// Judge a turn's target for the level it carries, before the turn's
     /// input is admitted. A level the target's route refuses is answered
-    /// with the typed refusal. One reason is left to the build of a session
-    /// that is not live: the transient one (the levels' source exists and
-    /// cannot be read now). That build reads the source again when the turn
-    /// starts, and answers as it always did.
+    /// with the typed refusal. One refusal is left to the build of a session
+    /// that is not live: the one that may pass by itself (the levels' source
+    /// exists and cannot be read now, and the refusal says a later identical
+    /// request may succeed). That build reads the source again when the turn
+    /// starts, and answers as it always did. A refusal that cannot pass by
+    /// itself is answered here, by its own `is_retryable`: with the cause
+    /// that a new sign-in is required, the build would read the same account
+    /// and refuse the same way after the turn was stored.
     async fn judge_turn_level_before_admission(
         &self,
         session_id: &SessionId,
@@ -7904,7 +8109,7 @@ impl SessionRuntime {
         {
             Ok(()) => Ok(()),
             Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                if !live && refusal.reason.is_transient() =>
+                if !live && refusal.is_retryable() =>
             {
                 Ok(())
             }
@@ -10486,6 +10691,13 @@ impl SessionRuntime {
             AcceptOutcome::Accepted { input_id, .. } => input_id.clone(),
             _ => input_id.clone(),
         };
+        // Only the request that admitted the input takes the record of the
+        // input's first failed apply; one that waits on an existing input
+        // takes nothing.
+        let admitted_input_id = match &outcome {
+            AcceptOutcome::Accepted { input_id, .. } => Some(input_id.clone()),
+            _ => None,
+        };
         let completion_rx = self.spawn_runtime_pre_admission_cleanup_with_outcome(
             session_id.clone(),
             input_id,
@@ -10514,7 +10726,7 @@ impl SessionRuntime {
                     .await);
             }
         };
-        completion_outcome_to_rpc_result(outcome, session_id)
+        self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())
     }
 
     /// Admit a canonical external event through the runtime-backed path.
@@ -13885,6 +14097,7 @@ impl SessionRuntime {
             // and no turn left to write session/event copies for.
             self.unbind_session_callback_route(session_id);
             self.release_session_event_route(session_id);
+            self.forget_turn_provider_auth_failures(session_id);
         }
         archived
     }
@@ -14893,6 +15106,10 @@ impl SessionRuntime {
         // Clear pending sessions.
         self.staged_sessions.clear().await;
         self.runtime_pre_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.turn_provider_auth_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -17089,7 +17306,13 @@ fn turn_failure_rpc_code(turn_error: &meerkat_core::TurnErrorMetadata) -> i32 {
 /// the same way, so a caller sees one shape whichever checkpoint refused. Any
 /// other turn answers its [`turn_failure_rpc_code`] with the typed turn error
 /// as `data.error`.
-fn abandoned_turn_rpc_error(
+///
+/// A turn whose session's build, or whose reconfiguration, provider
+/// authentication prevented is not answered here: its turn error carries the
+/// failure's sentence and no typed reason, and the request that waits on the
+/// turn answers the typed provider-auth failure from what the turn's executor
+/// recorded ([`SessionRuntime::turn_completion_to_rpc_result`]).
+pub(crate) fn abandoned_turn_rpc_error(
     reason: String,
     turn_error: meerkat_core::TurnErrorMetadata,
 ) -> RpcError {
@@ -18624,6 +18847,77 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(request.provider_params.clone());
+            MOCK.stream(request)
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// [`MockLlmClient`] on an account route whose model list is loaded
+    /// (it states `high`) or not loaded, and which reports a cause and a
+    /// fixed time when it is asked about a list that is not loaded. It
+    /// counts how often it is asked and how many requests it serves.
+    struct CauseReportingMockLlmClient {
+        list_loaded: AtomicBool,
+        cause: Option<&'static str>,
+        asks: AtomicUsize,
+        requests: AtomicUsize,
+    }
+
+    impl CauseReportingMockLlmClient {
+        const NOT_BEFORE: &'static str = "2020-01-02T03:04:05Z";
+
+        fn new(cause: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                list_loaded: AtomicBool::new(true),
+                cause,
+                asks: AtomicUsize::new(0),
+                requests: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for CauseReportingMockLlmClient {
+        fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
+            let mut route = HighStatingMockLlmClient.reasoning_route()?;
+            if !self.list_loaded.load(AtomicOrdering::SeqCst) {
+                route.account = meerkat_core::AccountLevelStatement::ListUnavailable;
+            }
+            Some(route)
+        }
+
+        fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+            self.asks.fetch_add(1, AtomicOrdering::SeqCst);
+            let mut held = meerkat_core::ReasoningEffortUnavailable::default();
+            held.cause = self
+                .cause
+                .map(meerkat_core::ReasoningEffortCause::from_name);
+            held.not_before = Self::NOT_BEFORE.parse().ok();
+            held
+        }
+
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            MockLlmClient.project_replay_messages(messages)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            static MOCK: MockLlmClient = MockLlmClient;
+            self.requests.fetch_add(1, AtomicOrdering::SeqCst);
             MOCK.stream(request)
         }
 
@@ -31707,6 +32001,450 @@ mod tests {
         assert_eq!(result.unwrap_err().code, error::SESSION_NOT_FOUND);
     }
 
+    /// A provider-auth failure as a failed build reports it, for `provider`.
+    fn sign_in_failure(
+        provider: meerkat_core::Provider,
+    ) -> meerkat_core::service::SessionProviderAuthFailure {
+        meerkat_core::service::SessionProviderAuthFailure {
+            kind: meerkat_core::AuthErrorKind::UserReauthRequired,
+            provider,
+            realm_id: Some(meerkat_core::RealmId::parse("global").unwrap()),
+            binding_id: Some(meerkat_core::BindingId::parse("copilot_openai").unwrap()),
+        }
+    }
+
+    /// The runtime's completion of a turn whose apply failed for `failure`:
+    /// the abandoned attempt with the released turn error, which holds the
+    /// failure's sentence and no typed reason.
+    fn turn_abandoned_for(
+        failure: &meerkat_core::service::SessionProviderAuthFailure,
+    ) -> meerkat_runtime::completion::CompletionOutcome {
+        let cause = meerkat_core::lifecycle::CoreApplyFailureCause::from_session_error(
+            &SessionError::provider_auth_failure(failure.clone()),
+        );
+        let mut error = meerkat_core::TurnErrorMetadata::runtime_apply_failure(cause.message());
+        error.reason = cause.reason().cloned();
+        meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+            reason: cause.message().to_string(),
+            error,
+        }
+    }
+
+    /// The parts of an answer a caller reads.
+    fn answer_parts(answer: RpcError) -> (i32, String, Option<serde_json::Value>) {
+        (answer.code, answer.message, answer.data)
+    }
+
+    /// A turn abandoned for a build that provider authentication prevented
+    /// answers what a session build answers, from the typed failure the
+    /// turn's executor recorded for the waited input. The runtime's turn
+    /// error for it holds the failure's sentence only. The entry is taken
+    /// once: asked again, and for an input with no entry or no waited input
+    /// at all, the turn answers the released turn failure with the
+    /// sentence in its error's detail. A recorded failure changes no other
+    /// outcome.
+    #[tokio::test]
+    async fn a_turn_abandoned_for_provider_auth_answers_its_recorded_failure_once() {
+        use meerkat_runtime::completion::CompletionOutcome;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let input_id = InputId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let session_answer = answer_parts(session_error_to_rpc(
+            SessionError::provider_auth_failure(failure.clone()),
+        ));
+        let released_answer = answer_parts(
+            completion_outcome_to_rpc_result(turn_abandoned_for(&failure), &session_id)
+                .expect_err("an abandoned turn is an error"),
+        );
+        let released_error = &released_answer.2.as_ref().expect("typed turn error")["error"];
+        assert_eq!(
+            released_error["detail"],
+            "provider authentication failed: provider=openai kind=user_reauth_required \
+             binding=global/copilot_openai"
+        );
+        assert!(released_error.get("reason").is_none(), "{released_error}");
+        assert!(
+            released_error.get("provider_auth").is_none(),
+            "{released_error}"
+        );
+        assert_ne!(session_answer, released_answer);
+
+        runtime.record_turn_provider_auth_failure(
+            &session_id,
+            std::slice::from_ref(&input_id),
+            &failure,
+        );
+        let typed = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(
+                    turn_abandoned_for(&failure),
+                    &session_id,
+                    Some(&input_id),
+                )
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_eq!(
+            typed, session_answer,
+            "the turn answers as the session error"
+        );
+        let data = typed.2.expect("typed data");
+        assert_eq!(data["cause"], "provider_auth");
+        assert_eq!(data["kind"], "user_reauth_required");
+        assert_eq!(data["provider"], "openai");
+
+        // Taken once.
+        for waited in [Some(&input_id), Some(&InputId::new()), None] {
+            let again = answer_parts(
+                runtime
+                    .turn_completion_to_rpc_result(
+                        turn_abandoned_for(&failure),
+                        &session_id,
+                        waited,
+                    )
+                    .expect_err("an abandoned turn is an error"),
+            );
+            assert_eq!(again, released_answer, "waited input {waited:?}");
+        }
+
+        // A recorded failure changes no other outcome, and that answer takes
+        // the entry too.
+        runtime.record_turn_provider_auth_failure(
+            &session_id,
+            std::slice::from_ref(&input_id),
+            &failure,
+        );
+        let cancelled = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(
+                    CompletionOutcome::Cancelled,
+                    &session_id,
+                    Some(&input_id),
+                )
+                .expect_err("a cancelled turn is an error"),
+        );
+        assert_eq!(
+            cancelled,
+            answer_parts(
+                completion_outcome_to_rpc_result(CompletionOutcome::Cancelled, &session_id)
+                    .expect_err("a cancelled turn is an error")
+            )
+        );
+        assert!(
+            runtime
+                .take_turn_provider_auth_failure(&session_id, &input_id)
+                .is_none()
+        );
+    }
+
+    /// A recorded provider-auth failure answers only the failed attempt
+    /// that made it. An input that has a record and then ends in another
+    /// way (an attempt that failed for another cause, an end without an
+    /// attempt's error) answers the released answer of that end, and the
+    /// entry is taken by it.
+    #[tokio::test]
+    async fn a_recorded_provider_auth_failure_answers_only_a_failed_apply() {
+        use meerkat_runtime::completion::CompletionOutcome;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let input_id = InputId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let sentence = SessionError::provider_auth_failure(failure.clone()).to_string();
+        let other_ends = [
+            // A later attempt that failed for another cause.
+            CompletionOutcome::AbandonedWithError {
+                reason: "the model failed".to_string(),
+                error: meerkat_core::TurnErrorMetadata::terminal(
+                    meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                    meerkat_core::TurnTerminalOutcome::Failed,
+                    "the model failed",
+                ),
+            },
+            // An end without an attempt's error, even one that names the
+            // same sentence.
+            CompletionOutcome::Abandoned {
+                reason: "retired".to_string(),
+                error: meerkat_core::TurnErrorMetadata::runtime_apply_failure(sentence),
+            },
+        ];
+        for outcome in other_ends {
+            runtime.record_turn_provider_auth_failure(
+                &session_id,
+                std::slice::from_ref(&input_id),
+                &failure,
+            );
+            let answer = answer_parts(
+                runtime
+                    .turn_completion_to_rpc_result(outcome.clone(), &session_id, Some(&input_id))
+                    .expect_err("an abandoned turn is an error"),
+            );
+            assert_eq!(
+                answer,
+                answer_parts(
+                    completion_outcome_to_rpc_result(outcome.clone(), &session_id)
+                        .expect_err("an abandoned turn is an error")
+                ),
+                "the released answer of {outcome:?}"
+            );
+            assert!(
+                runtime
+                    .take_turn_provider_auth_failure(&session_id, &input_id)
+                    .is_none(),
+                "the entry was taken by that answer"
+            );
+        }
+    }
+
+    /// The table of recorded provider-auth failures is bounded per session.
+    /// At the bound the oldest entry is dropped, and the request that waits
+    /// on that input answers the released turn failure. An input's first
+    /// record stays (a later apply of it writes nothing), and another
+    /// session's entries are not counted.
+    #[tokio::test]
+    async fn the_recorded_provider_auth_failures_of_a_session_are_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let other_session = SessionId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let other_input = InputId::new();
+        runtime.record_turn_provider_auth_failure(
+            &other_session,
+            std::slice::from_ref(&other_input),
+            &failure,
+        );
+
+        let inputs: Vec<InputId> = (0..=TURN_PROVIDER_AUTH_FAILURES_PER_SESSION)
+            .map(|_| InputId::new())
+            .collect();
+        for input_id in &inputs {
+            runtime.record_turn_provider_auth_failure(
+                &session_id,
+                std::slice::from_ref(input_id),
+                &failure,
+            );
+        }
+        let dropped = &inputs[0];
+        let answer = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(
+                    turn_abandoned_for(&failure),
+                    &session_id,
+                    Some(dropped),
+                )
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_eq!(
+            answer,
+            answer_parts(
+                completion_outcome_to_rpc_result(turn_abandoned_for(&failure), &session_id)
+                    .expect_err("an abandoned turn is an error")
+            ),
+            "the input whose entry was dropped answers the released turn failure"
+        );
+        for kept in &inputs[1..] {
+            assert_eq!(
+                runtime.take_turn_provider_auth_failure(&session_id, kept),
+                Some(meerkat_core::service::DetailedProviderAuthFailure::new(
+                    failure.clone(),
+                    None
+                ))
+            );
+        }
+        assert_eq!(
+            runtime.take_turn_provider_auth_failure(&other_session, &other_input),
+            Some(meerkat_core::service::DetailedProviderAuthFailure::new(
+                failure.clone(),
+                None
+            )),
+            "another session's entry is kept"
+        );
+
+        // An input's first record stays: a later apply of it writes nothing.
+        let input_id = InputId::new();
+        let later = sign_in_failure(meerkat_core::Provider::Anthropic);
+        for recorded in [&failure, &later] {
+            runtime.record_turn_provider_auth_failure(
+                &session_id,
+                std::slice::from_ref(&input_id),
+                recorded,
+            );
+        }
+        assert_eq!(
+            runtime.take_turn_provider_auth_failure(&session_id, &input_id),
+            Some(meerkat_core::service::DetailedProviderAuthFailure::new(
+                failure, None
+            ))
+        );
+        assert!(
+            runtime
+                .take_turn_provider_auth_failure(&session_id, &input_id)
+                .is_none()
+        );
+    }
+
+    /// Only an input's first apply can record a provider-auth failure, and
+    /// only the request that admitted the input takes the record. An input
+    /// whose first apply left another way and whose replayed apply then
+    /// fails for provider authentication has nothing typed: its admitting
+    /// request answers the released turn failure. A request that did not
+    /// admit an input (it waits on an input another request admitted)
+    /// passes no input, answers the released turn failure and leaves the
+    /// record where it is. The same holds, deliberately, for a first
+    /// attempt that was suspended and fails for provider authentication
+    /// when it resumes: its record was made by the suspended apply.
+    #[tokio::test]
+    async fn only_an_inputs_first_apply_records_and_only_its_admitting_request_takes() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let input_id = InputId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let released_answer = answer_parts(
+            completion_outcome_to_rpc_result(turn_abandoned_for(&failure), &session_id)
+                .expect_err("an abandoned turn is an error"),
+        );
+
+        // The first apply begins and leaves without a provider-auth failure.
+        let first = runtime.begin_turn_first_apply(&session_id, std::slice::from_ref(&input_id));
+        assert_eq!(first, vec![input_id.clone()]);
+        // The runtime replays the input: the second apply marks nothing, so
+        // its provider-auth failure reaches no record.
+        let second = runtime.begin_turn_first_apply(&session_id, std::slice::from_ref(&input_id));
+        assert!(second.is_empty(), "{second:?}");
+        runtime.record_turn_first_apply_provider_auth_failure(
+            &session_id,
+            &second,
+            &meerkat_core::service::DetailedProviderAuthFailure::new(failure.clone(), None),
+        );
+        let answer = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(
+                    turn_abandoned_for(&failure),
+                    &session_id,
+                    Some(&input_id),
+                )
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_eq!(
+            answer, released_answer,
+            "a later apply's failure is not typed"
+        );
+
+        // A request that did not admit the input passes none.
+        let admitted_elsewhere = InputId::new();
+        runtime.record_turn_provider_auth_failure(
+            &session_id,
+            std::slice::from_ref(&admitted_elsewhere),
+            &failure,
+        );
+        let answer = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(turn_abandoned_for(&failure), &session_id, None)
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_eq!(
+            answer, released_answer,
+            "a waiting request that did not admit"
+        );
+        assert_eq!(
+            runtime.take_turn_provider_auth_failure(&session_id, &admitted_elsewhere),
+            Some(meerkat_core::service::DetailedProviderAuthFailure::new(
+                failure, None
+            )),
+            "the record stays for the request that admitted the input"
+        );
+    }
+
+    /// The record keeps what the provider runtime added to the failure's
+    /// kind: the admitting request's typed answer carries the detail's name
+    /// in its data and what to do in its text, exactly as the session error
+    /// built with that detail is answered. The released failure holds no
+    /// detail; it rides beside it in the record.
+    #[tokio::test]
+    async fn a_recorded_provider_auth_failure_answers_with_its_detail() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let input_id = InputId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let refused = Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused);
+
+        let first = runtime.begin_turn_first_apply(&session_id, std::slice::from_ref(&input_id));
+        runtime.record_turn_first_apply_provider_auth_failure(
+            &session_id,
+            &first,
+            &meerkat_core::service::DetailedProviderAuthFailure::new(failure.clone(), refused),
+        );
+        let answer = runtime
+            .turn_completion_to_rpc_result(
+                turn_abandoned_for(&failure),
+                &session_id,
+                Some(&input_id),
+            )
+            .expect_err("an abandoned turn is an error");
+        let data = answer.data.clone().expect("a typed answer has data");
+        assert_eq!(data["cause"], "provider_auth");
+        assert_eq!(data["detail"], "token_exchange_refused");
+        assert!(
+            answer.message.contains("sign in again"),
+            "{}",
+            answer.message
+        );
+        assert_eq!(
+            answer_parts(answer),
+            answer_parts(session_error_to_rpc(
+                SessionError::provider_auth_failure_with_detail(failure, refused)
+            )),
+            "the answer of the session error built with the detail"
+        );
+    }
+
+    /// The recorded provider-auth failures of a session go when the session
+    /// is archived; another session's stay.
+    #[tokio::test]
+    async fn archiving_a_session_forgets_its_recorded_provider_auth_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let other_session = SessionId::new();
+        let failure = sign_in_failure(meerkat_core::Provider::OpenAI);
+        let input_id = InputId::new();
+        let other_input = InputId::new();
+        runtime.record_turn_provider_auth_failure(
+            &session_id,
+            std::slice::from_ref(&input_id),
+            &failure,
+        );
+        runtime.record_turn_provider_auth_failure(
+            &other_session,
+            std::slice::from_ref(&other_input),
+            &failure,
+        );
+
+        runtime.archive_session(&session_id).await.unwrap();
+
+        assert!(
+            runtime
+                .take_turn_provider_auth_failure(&session_id, &input_id)
+                .is_none(),
+            "the archived session's entry is gone"
+        );
+        assert_eq!(
+            runtime.take_turn_provider_auth_failure(&other_session, &other_input),
+            Some(meerkat_core::service::DetailedProviderAuthFailure::new(
+                failure, None
+            ))
+        );
+    }
+
     /// set_mob_tools writes through to the builder, so sessions get mob tools.
     #[cfg(feature = "mob")]
     #[tokio::test]
@@ -44469,6 +45207,1613 @@ mod tests {
         assert_eq!(live_identity().await, identity_before);
     }
 
+    /// A level refused because the account's model list is not loaded
+    /// carries what the session's client reports when it is asked, and its
+    /// `retryable` is the refusal's own: `false` when the client reports
+    /// that a new sign-in is required, `true` for an exchange outage and for
+    /// no cause. In three scenes: the first turn of a session created with
+    /// the level (its first build), a turn that sets the level on a live
+    /// session (the judgment before admission), and the same turn on a
+    /// stored session that is not live (its recovery build). The client
+    /// serves no request for the refused level, and a live session keeps its
+    /// identity and admits no input. How often the client is asked is pinned
+    /// per scene: once, except for the stored session that is not live with
+    /// a refusal that may pass by itself, where it is asked three times: the
+    /// judgment before admission runs twice for a turn that names a level
+    /// (before and under the registration lock), leaves that refusal to the
+    /// build each time, and the build asks again. For the sign-in cause the
+    /// stored session's client is asked once too: the judgment before
+    /// admission reads the refusal's own retryability, so a refusal that
+    /// cannot pass by itself is answered there and reaches no build.
+    #[tokio::test]
+    async fn a_level_refused_for_a_list_that_is_not_loaded_answers_the_clients_cause() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ProviderParamsOverride, TurnMetadataOverride,
+        };
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        for (cause, retryable) in [
+            (
+                Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED),
+                false,
+            ),
+            (
+                Some(meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE),
+                true,
+            ),
+            (None, true),
+        ] {
+            let mut asked = Vec::new();
+            for kind in ["never built", "live", "stored, not live"] {
+                let scene = format!("cause {cause:?}, session {kind}");
+                let never_built = kind == "never built";
+                let live = kind == "live";
+                let temp = tempfile::tempdir().unwrap();
+                let runtime = make_runtime_with_runtime_store(temp_factory(&temp), 10);
+                let client = CauseReportingMockLlmClient::new(cause);
+                let session_client: Arc<dyn LlmClient> = client.clone();
+                runtime.set_default_llm_client(Some(Arc::clone(&session_client)));
+                // Never built: the session is created with the level while
+                // the list is not loaded, and its first turn builds it. The
+                // two others: a session without a level runs a turn, the
+                // list stops being loaded (and the session stops being
+                // live), and a turn sets the level.
+                client
+                    .list_loaded
+                    .store(!never_built, AtomicOrdering::SeqCst);
+                let session_id = runtime
+                    .create_session(
+                        AgentBuildConfig {
+                            llm_client_override: Some(session_client),
+                            provider_params: never_built.then(|| ProviderParamsOverride {
+                                reasoning_effort: Some(EffortLevel::High),
+                                ..Default::default()
+                            }),
+                            ..AgentBuildConfig::new("claude-sonnet-4-5")
+                        },
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                let live_identity = || {
+                    let runtime = Arc::clone(&runtime);
+                    let session_id = session_id.clone();
+                    async move {
+                        runtime
+                            .service
+                            .export_live_session(&session_id)
+                            .await
+                            .ok()
+                            .and_then(|session| session.session_metadata())
+                            .map(|metadata| metadata.llm_identity())
+                    }
+                };
+                let overrides = if never_built {
+                    None
+                } else {
+                    spawn_runtime_turn(&runtime, &session_id, "first", None)
+                        .await
+                        .unwrap()
+                        .expect("a turn without a level runs");
+                    client.list_loaded.store(false, AtomicOrdering::SeqCst);
+                    if !live {
+                        runtime
+                            .service
+                            .discard_live_session(&session_id)
+                            .await
+                            .expect("the session is stored and no longer live");
+                    }
+                    Some(level_overrides(TurnMetadataOverride::Set(
+                        EffortLevel::High,
+                    )))
+                };
+                let identity_before = live_identity().await;
+                assert_eq!(identity_before.is_some(), live, "{scene}");
+                let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
+                let stored_inputs = || {
+                    let runtime = Arc::clone(&runtime);
+                    let runtime_id = runtime_id.clone();
+                    async move {
+                        runtime
+                            .service
+                            .runtime_store()
+                            .load_input_states_strict(&runtime_id)
+                            .await
+                            .expect("the stored input rows are readable")
+                            .len()
+                    }
+                };
+                let inputs_before = if live {
+                    Some(stored_inputs().await)
+                } else {
+                    None
+                };
+                let asks_before = client.asks.load(AtomicOrdering::SeqCst);
+                let requests_before = client.requests.load(AtomicOrdering::SeqCst);
+
+                let refused = spawn_runtime_turn(&runtime, &session_id, "refused", overrides)
+                    .await
+                    .unwrap()
+                    .expect_err("a level whose list is not loaded is refused");
+                assert_eq!(
+                    refusal_answer_shape(&refused),
+                    (
+                        error::INVALID_PARAMS,
+                        Some(serde_json::json!("reasoning_effort_refused")),
+                        Some(serde_json::json!("supported_levels_unavailable")),
+                    ),
+                    "{scene}: {refused:?}"
+                );
+                let data = refused.data.as_ref().expect("the typed refusal");
+                let refusal = &data["reasoning_effort_refusal"];
+                assert_eq!(data["retryable"], retryable, "{scene}: {refused:?}");
+                assert_eq!(
+                    refusal.get("cause").and_then(serde_json::Value::as_str),
+                    cause,
+                    "{scene}: {refused:?}"
+                );
+                assert_eq!(
+                    refusal["not_before"],
+                    CauseReportingMockLlmClient::NOT_BEFORE,
+                    "{scene}: {refused:?}"
+                );
+                // The witness: the cause is the answer of this session's
+                // client, asked for this refusal, and no request was sent.
+                let asks = client.asks.load(AtomicOrdering::SeqCst) - asks_before;
+                asked.push((kind, asks));
+                assert_eq!(
+                    client.requests.load(AtomicOrdering::SeqCst),
+                    requests_before,
+                    "{scene}: no provider request for a refused level"
+                );
+                if live {
+                    assert_eq!(live_identity().await, identity_before, "{scene}");
+                    // Refused by the judgment before admission, not at the
+                    // turn's apply: no input was stored for the turn.
+                    assert_eq!(
+                        Some(stored_inputs().await),
+                        inputs_before,
+                        "{scene}: no input was admitted"
+                    );
+                }
+            }
+            assert_eq!(
+                asked,
+                [
+                    ("never built", 1),
+                    ("live", 1),
+                    ("stored, not live", if retryable { 3 } else { 1 })
+                ],
+                "cause {cause:?}: how often the client was asked per scene"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // The built-in Copilot client at the door, over scripted HTTP answers
+    // -------------------------------------------------------------------
+
+    const COPILOT_DOOR_BINDING: &str = "copilot_openai";
+    const COPILOT_DOOR_ACCOUNT: &str = "github_copilot_door";
+    const COPILOT_DOOR_MODEL: &str = "gpt-5.4";
+
+    /// What the scripted account of a [`CopilotDoor`] answers after the second
+    /// sign-in's two failed listings.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CopilotDoorScript {
+        /// After the account needs a new sign-in: the next sign-in's
+        /// listing asks for an account action too, and the one after it
+        /// loads the list.
+        TheNextSignInIsRefusedToo,
+        /// The first sign-in mints a token and lists. The next sign-in's
+        /// two token exchanges are answered 403 with an empty body; the
+        /// third mints a token, and its listing loads.
+        TheExchangeIsRefusedWithoutAReason,
+        /// The third sign-in's listing, and every request after it, asks
+        /// for an action on the account.
+        NeedsANewSignIn,
+        /// As [`Self::NeedsANewSignIn`], and a fourth sign-in then gets a
+        /// token and a model list that states the model's levels again.
+        ThenAFourthSignIn,
+        /// No third sign-in: the second sign-in's account, which serves
+        /// without a list, answers its next listing with the model list.
+        TheListLoadsLater,
+    }
+
+    /// A door runtime whose factory resolves a GitHub Copilot device sign-in
+    /// through the product's own path: the realm's binding, the stored
+    /// sign-in, the Copilot runtime's resolution and mint, the routed
+    /// client. Only the Copilot runtime's HTTP transport is replaced, by
+    /// scripted answers (`AgentFactory::with_scripted_copilot_answers_for_tests`).
+    /// No client is handed in as an object, so every client build of the
+    /// door, a level-setting turn's judgment included, runs the factory's
+    /// own resolution.
+    ///
+    /// The script, in the order the scene asks for it:
+    /// 1. a token and a model list that states the model's levels (the
+    ///    first sign-in: sessions are built on it);
+    /// 2. a token whose listing is unavailable, twice (the second sign-in:
+    ///    the account serves without a list);
+    /// 3. a token whose listing asks for an action on the account (the
+    ///    third sign-in: it needs a new one);
+    /// 4. after that every request is answered with the account action.
+    ///
+    /// Steps 3 and 4 are [`CopilotDoorScript::NeedsANewSignIn`]; the two
+    /// other scripts replace them.
+    struct CopilotDoor {
+        _temp: tempfile::TempDir,
+        runtime: Arc<SessionRuntime>,
+        /// Seconds the door's provider resolutions read past the system
+        /// clock: a row adds to it to let an account deadline pass.
+        clock_offset_seconds: Arc<std::sync::atomic::AtomicI64>,
+        requests: Arc<dyn Fn() -> u64 + Send + Sync>,
+        token_store: Arc<meerkat_providers::auth_store::EphemeralTokenStore>,
+        identity: meerkat_core::AuthCredentialIdentity,
+    }
+
+    impl CopilotDoor {
+        async fn open() -> Self {
+            Self::open_scripted(CopilotDoorScript::NeedsANewSignIn).await
+        }
+
+        /// [`Self::open`], with what the account answers after the second
+        /// sign-in's two failed listings chosen by `script`.
+        async fn open_scripted(script: CopilotDoorScript) -> Self {
+            // A base no request can leave the host for: nothing listens on
+            // the loopback discard port.
+            let token = |name: &str| {
+                (
+                    200_u16,
+                    serde_json::json!({
+                        "token": name,
+                        "expires_at": chrono::Utc::now().timestamp() + 3600,
+                        "refresh_in": 1800,
+                        "endpoints": {"api": "https://127.0.0.1:9"}
+                    }),
+                )
+            };
+            let list = (
+                200_u16,
+                serde_json::json!({
+                    "data": [{
+                        "id": COPILOT_DOOR_MODEL,
+                        "policy": {"state": "enabled"},
+                        "supported_endpoints": ["/responses"],
+                        "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                    }]
+                }),
+            );
+            let unavailable = (503_u16, serde_json::json!({"message": "temporary"}));
+            let needs_an_account_action = (
+                403_u16,
+                serde_json::json!({
+                    "message": "Copilot access needs an action on the account",
+                    "error_details": {"notification_id": "copilot_account_action"}
+                }),
+            );
+            let mut answers = vec![
+                token("derived-one"),
+                list.clone(),
+                token("derived-two"),
+                unavailable.clone(),
+                unavailable,
+            ];
+            match script {
+                CopilotDoorScript::NeedsANewSignIn => {
+                    answers.push(token("derived-three"));
+                }
+                CopilotDoorScript::ThenAFourthSignIn => {
+                    answers.push(token("derived-three"));
+                    answers.push(needs_an_account_action.clone());
+                    answers.push(token("derived-four"));
+                    answers.push(list);
+                }
+                CopilotDoorScript::TheListLoadsLater => {
+                    answers.push(list);
+                }
+                CopilotDoorScript::TheNextSignInIsRefusedToo => {
+                    answers.push(token("derived-three"));
+                    answers.push(needs_an_account_action.clone());
+                    answers.push(token("derived-four"));
+                    answers.push(needs_an_account_action.clone());
+                    answers.push(token("derived-five"));
+                    answers.push(list);
+                }
+                CopilotDoorScript::TheExchangeIsRefusedWithoutAReason => {
+                    // Exactly this: 403, an empty body (a JSON null scripts
+                    // one), no header.
+                    let refused = (403_u16, serde_json::Value::Null);
+                    answers = vec![
+                        token("derived-one"),
+                        list.clone(),
+                        refused.clone(),
+                        refused,
+                        token("derived-two"),
+                        list,
+                    ];
+                }
+            }
+            answers.extend(std::iter::repeat_n(needs_an_account_action, 9));
+
+            let mut section = meerkat_core::RealmConfigSection::default();
+            section.backend.insert(
+                COPILOT_DOOR_BINDING.into(),
+                meerkat_core::BackendProfileConfig {
+                    provider: "openai".into(),
+                    backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+                        .as_str()
+                        .into(),
+                    base_url: None,
+                    options: serde_json::Value::Null,
+                    server: None,
+                },
+            );
+            section.auth.insert(
+                COPILOT_DOOR_BINDING.into(),
+                meerkat_core::AuthProfileConfig {
+                    provider: "openai".into(),
+                    auth_method:
+                        meerkat_core::provider_matrix::OpenAiAuthMethod::GitHubCopilotOauth
+                            .as_str()
+                            .into(),
+                    source: meerkat_core::CredentialSourceSpec::ManagedStore,
+                    constraints: Default::default(),
+                    metadata_defaults: Default::default(),
+                },
+            );
+            section.binding.insert(
+                COPILOT_DOOR_BINDING.into(),
+                meerkat_core::ProviderBindingConfig {
+                    backend_profile: COPILOT_DOOR_BINDING.into(),
+                    auth_profile: COPILOT_DOOR_BINDING.into(),
+                    credential_account: Some(
+                        meerkat_core::CredentialAccountId::parse(COPILOT_DOOR_ACCOUNT)
+                            .expect("valid account"),
+                    ),
+                    default_model: None,
+                    policy: Default::default(),
+                    provider_default: true,
+                },
+            );
+            let mut config = meerkat_core::Config::default();
+            config.realm.insert("global".into(), section);
+            // A request that reaches the scripted account's endpoint finds
+            // nothing listening; it is not asked again.
+            config.retry.max_retries = 0;
+
+            let temp = tempfile::tempdir().unwrap();
+            let token_store = Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new());
+            let clock_offset_seconds = Arc::new(std::sync::atomic::AtomicI64::new(0));
+            let offset = Arc::clone(&clock_offset_seconds);
+            let (factory, requests) = temp_factory(&temp)
+                .with_provider_auth_persistence(
+                    meerkat_providers::auth_store::ProviderAuthPersistence::new(
+                        token_store.clone(),
+                        Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+                    ),
+                )
+                .with_scripted_copilot_clock_for_tests(Arc::new(move || {
+                    chrono::Utc::now()
+                        + chrono::Duration::seconds(offset.load(AtomicOrdering::SeqCst))
+                }))
+                .with_scripted_copilot_answers_for_tests(answers);
+            let runtime = make_runtime_with_config(factory, 10, config.clone());
+            runtime.set_config_runtime(Arc::new(meerkat_core::ConfigRuntime::new(
+                Arc::new(meerkat_core::MemoryConfigStore::new(
+                    config,
+                    meerkat_models::canonical(),
+                )),
+                temp.path().join("config_state.json"),
+            )));
+            let door = Self {
+                _temp: temp,
+                runtime,
+                clock_offset_seconds,
+                requests,
+                token_store,
+                identity: meerkat_core::AuthCredentialIdentity::Account(
+                    meerkat_core::CredentialAccountRef {
+                        realm: meerkat_core::RealmId::global(),
+                        account: meerkat_core::CredentialAccountId::parse(COPILOT_DOOR_ACCOUNT)
+                            .expect("valid account"),
+                    },
+                ),
+            };
+            door.sign_in().await;
+            door
+        }
+
+        /// As a device login does: the sign-in is published to the door's
+        /// auth lease and stored, marked with that publication.
+        async fn sign_in(&self) {
+            self.sign_in_through(&self.runtime.generated_auth_lease_handle())
+                .await;
+        }
+
+        /// As `rkat auth login` in another process does while this host
+        /// keeps running: the sign-in is published to that process's own
+        /// auth lease and stored where this host reads its sign-in, marked
+        /// with that publication. This host's lease is told nothing. The
+        /// record is published later than the sign-in this host's lease
+        /// holds.
+        async fn sign_in_from_another_process(&self) {
+            let other_temp = tempfile::tempdir().unwrap();
+            let other = make_runtime(temp_factory(&other_temp), 10);
+            let ours = self
+                .runtime
+                .generated_auth_lease_handle()
+                .snapshot(&meerkat_core::handles::LeaseKey::from_credential_identity(
+                    &self.identity,
+                ))
+                .credential_published_at_millis
+                .expect("this host's lease holds a published sign-in");
+            while u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0) <= ours {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.sign_in_through(&other.generated_auth_lease_handle())
+                .await;
+        }
+
+        async fn sign_in_through(&self, lease: &meerkat_core::handles::GeneratedAuthLeaseHandle) {
+            use meerkat_providers::auth_store::TokenStore as _;
+            let tokens = meerkat_providers::auth_store::PersistedTokens {
+                auth_mode: meerkat_providers::auth_store::PersistedAuthMode::GithubCopilotOauth,
+                primary_secret: Some(format!("{}-{}-{}", "stub", "source", "token")),
+                refresh_token: None,
+                id_token: None,
+                expires_at: None,
+                last_refresh: Some(chrono::Utc::now()),
+                scopes: vec!["read:user".to_string()],
+                account_id: None,
+                metadata: serde_json::Value::Null,
+            };
+            let transition = meerkat_core::publish_token_lifecycle_acquired_for_identity(
+                lease,
+                &self.identity,
+                &tokens,
+            )
+            .expect("the sign-in is published to the lease");
+            let key =
+                meerkat_providers::auth_store::TokenKey::from_credential_identity(&self.identity);
+            let marked = meerkat_core::mark_tokens_lifecycle_published_for_transition(
+                &key,
+                &tokens,
+                &transition,
+            )
+            .expect("the stored sign-in carries its publication");
+            self.token_store
+                .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+                .await
+                .expect("the sign-in is stored");
+        }
+
+        fn phase(&self) -> Option<meerkat_core::handles::AuthLeasePhase> {
+            self.runtime
+                .generated_auth_lease_handle()
+                .snapshot(&meerkat_core::handles::LeaseKey::from_credential_identity(
+                    &self.identity,
+                ))
+                .phase
+        }
+
+        /// One more resolution of the account's binding through the door's
+        /// own client build, as any other session of the account makes.
+        async fn resolve_again(&self) -> Result<(), RuntimeDriverError> {
+            self.runtime
+                .llm_reconfigure_host()
+                .build_adapter_for_llm_identity(&SessionLlmIdentity {
+                    model: COPILOT_DOOR_MODEL.to_string(),
+                    provider: meerkat_core::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params: None,
+                    auth_binding: Some(test_auth_binding("global", COPILOT_DOOR_BINDING)),
+                })
+                .await
+                .map(|_| ())
+        }
+
+        fn build(
+            &self,
+            level: Option<meerkat_core::model_profile::capabilities::EffortLevel>,
+        ) -> AgentBuildConfig {
+            AgentBuildConfig {
+                provider: Some(meerkat_core::Provider::OpenAI),
+                auth_binding: Some(test_auth_binding("global", COPILOT_DOOR_BINDING)),
+                provider_params: level.map(|level| {
+                    meerkat_core::lifecycle::run_primitive::ProviderParamsOverride {
+                        reasoning_effort: Some(level),
+                        ..Default::default()
+                    }
+                }),
+                ..AgentBuildConfig::new(COPILOT_DOOR_MODEL)
+            }
+        }
+
+        /// A session built and live on the first sign-in, with no turn run:
+        /// nothing is sent to a provider.
+        async fn live_session(
+            &self,
+            level: Option<meerkat_core::model_profile::capabilities::EffortLevel>,
+        ) -> SessionId {
+            let session_id = self
+                .runtime
+                .create_or_resume_session_without_turn(
+                    self.build(level),
+                    None,
+                    None,
+                    Default::default(),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("a session builds on the account's loaded list: {error:?}")
+                });
+            assert_eq!(
+                (self.requests)(),
+                2,
+                "one mint and its listing serve every build on the first sign-in"
+            );
+            session_id
+        }
+
+        /// The account loses its list and then needs a new sign-in, by the
+        /// listing's own answers: the second sign-in's listing is
+        /// unavailable (its token serves without a list), and the third's
+        /// asks for an action on the account. The witnesses are the scene's,
+        /// not a row's: the requests made and the lease's phase.
+        async fn lose_the_list_and_need_a_new_sign_in(&self) {
+            self.sign_in().await;
+            self.resolve_again()
+                .await
+                .unwrap_or_else(|error| panic!("a token without a list still resolves: {error:?}"));
+            assert_eq!((self.requests)(), 5, "a mint and two failed listings");
+            self.sign_in().await;
+            let refused = self.resolve_again().await;
+            assert!(
+                refused.is_err(),
+                "a mint whose listing asks for an account action does not resolve"
+            );
+            assert_eq!((self.requests)(), 7, "a mint and its listing");
+            assert_eq!(
+                self.phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                "the listing's answer marked the sign-in"
+            );
+        }
+
+        async fn turn(
+            &self,
+            session_id: &SessionId,
+            overrides: Option<crate::handlers::turn::TurnOverrides>,
+        ) -> Result<RunResult, RpcError> {
+            spawn_runtime_turn(&self.runtime, session_id, "a turn", overrides)
+                .await
+                .unwrap()
+        }
+    }
+
+    /// Whether `answer` is the level refusal that names the new sign-in:
+    /// the typed refusal with the cause and `retryable` false.
+    fn refuses_the_level_for_a_new_sign_in(answer: &RpcError) -> bool {
+        answer.data.as_ref().is_some_and(|data| {
+            data.get("kind") == Some(&serde_json::json!("reasoning_effort_refused"))
+                && data.pointer("/reasoning_effort_refusal/cause")
+                    == Some(&serde_json::json!(
+                        meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED
+                    ))
+                && data.get("retryable") == Some(&serde_json::json!(false))
+        })
+    }
+
+    /// The level each run that started resolved, read from a session's
+    /// events up to the first run that ends: a wait on the run's terminal
+    /// event, which a turn that was answered has published, and not on a
+    /// quiet window. The bound only ends a run that publishes no terminal.
+    async fn levels_of_the_runs_started_until_a_run_ends(
+        session_events: &mut meerkat_core::EventStream,
+    ) -> Vec<Option<meerkat_core::ReasoningEffortResolution>> {
+        let mut started = Vec::new();
+        loop {
+            let envelope = tokio::time::timeout(Duration::from_mins(1), session_events.next())
+                .await
+                .expect("a run that started publishes its terminal event")
+                .expect("the session's event stream stays open");
+            match envelope.payload {
+                AgentEvent::RunStarted {
+                    reasoning_effort, ..
+                } => started.push(reasoning_effort),
+                AgentEvent::RunCompleted { .. } | AgentEvent::RunFailed { .. } => return started,
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `answer` is the typed provider-auth failure that asks for a
+    /// new sign-in.
+    fn is_the_typed_sign_in_failure(answer: &RpcError) -> bool {
+        answer.data.as_ref().is_some_and(|data| {
+            data.get("cause") == Some(&serde_json::json!("provider_auth"))
+                && data.get("kind") == Some(&serde_json::json!("user_reauth_required"))
+        })
+    }
+
+    /// Whether `answer` is the level refusal for a list that is not loaded
+    /// with no cause and `retryable` true.
+    fn refuses_the_level_without_a_cause(answer: &RpcError) -> bool {
+        refusal_answer_shape(answer)
+            == (
+                error::INVALID_PARAMS,
+                Some(serde_json::json!("reasoning_effort_refused")),
+                Some(serde_json::json!("supported_levels_unavailable")),
+            )
+            && answer.data.as_ref().is_some_and(|data| {
+                data.pointer("/reasoning_effort_refusal/cause").is_none()
+                    && data.get("retryable") == Some(&serde_json::json!(true))
+            })
+    }
+
+    /// Whether `answer` is the failed client build of the judgment before
+    /// admission as text only: the internal error code, its message, no
+    /// data.
+    fn is_the_failed_client_build_as_text(answer: &RpcError) -> bool {
+        answer.code == error::INTERNAL_ERROR
+            && answer.data.is_none()
+            && answer
+                .message
+                .contains("Failed to build LLM client for session identity hot-swap")
+    }
+
+    /// Whether `answer` is an abandoned turn whose build failed for the
+    /// sign-in, with that failure as text only: the internal error code,
+    /// the turn error as `data.error` (a runtime apply failure), and the
+    /// provider-auth kind inside its detail text, in no typed member.
+    fn is_the_abandoned_turn_with_the_sign_in_failure_as_text(answer: &RpcError) -> bool {
+        answer.code == error::INTERNAL_ERROR
+            && answer.data.as_ref().is_some_and(|data| {
+                data.pointer("/error/kind") == Some(&serde_json::json!("runtime_apply_failure"))
+                    && data
+                        .pointer("/error/detail")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|detail| detail.contains("kind=user_reauth_required"))
+                    && data.get("kind").is_none()
+                    && data.get("cause").is_none()
+            })
+    }
+
+    /// One line per answer, so a run records what the caller received and
+    /// which of the two readings held.
+    fn report_copilot_door_answer(scene: &str, answer: &RpcError, today: bool, actionable: bool) {
+        println!(
+            "COPILOT DOOR [{scene}] received: code={} message={:?} data={}",
+            answer.code,
+            answer.message,
+            answer
+                .data
+                .as_ref()
+                .map_or_else(|| "none".to_string(), ToString::to_string)
+        );
+        println!(
+            "COPILOT DOOR [{scene}] the answer of 0.9.19: {}; actionable: {}",
+            if today { "HOLDS" } else { "DOES NOT HOLD" },
+            if actionable { "YES" } else { "NO" }
+        );
+    }
+
+    /// A plain turn of a live session that holds a level, on an account
+    /// that has lost its list and needs a new sign-in.
+    ///
+    /// The answer of 0.9.19, as read by lines: the session is live and the turn
+    /// changes nothing, so nothing is judged before admission; the run
+    /// start asks the session's own client, which states no list, and the
+    /// level is refused as a list that is not loaded, with no cause and
+    /// `retryable` true. No request is made for the refused turn.
+    ///
+    /// The outcome's answer: the same refusal names the new sign-in, with
+    /// `retryable` false.
+    #[tokio::test]
+    async fn copilot_door_a_plain_turn_at_a_held_level_on_an_account_that_needs_a_new_sign_in() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open().await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+        door.lose_the_list_and_need_a_new_sign_in().await;
+        let requests_before = (door.requests)();
+
+        let answer = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a turn at a level on an account without a list does not run");
+        let today = refuses_the_level_without_a_cause(&answer);
+        let actionable = refuses_the_level_for_a_new_sign_in(&answer);
+        report_copilot_door_answer("plain turn, level held", &answer, today, actionable);
+        println!(
+            "COPILOT DOOR [plain turn, level held] requests for the turn: {}",
+            (door.requests)() - requests_before
+        );
+
+        // The answer of 0.9.19, or the outcome's.
+        assert!(
+            today || actionable,
+            "neither the refusal without a cause nor the one that names the new sign-in: \
+             {answer:?}"
+        );
+        assert_eq!(
+            (door.requests)(),
+            requests_before,
+            "no request is made for a refused level"
+        );
+        // OUTCOME: the caller is told to sign in again.
+        assert!(
+            actionable,
+            "the refusal does not name the new sign-in: {answer:?}"
+        );
+    }
+
+    /// A turn that sets a level on a live session without one, and a turn
+    /// that changes the level a live session holds, on an account that has
+    /// lost its list and needs a new sign-in.
+    ///
+    /// The answer of 0.9.19, as read by lines: the turn changes the session's LLM
+    /// identity, so it is judged before admission on a client built anew
+    /// for the target; that build's resolution fails on the marked sign-in,
+    /// and the failure is answered as the internal error code with text
+    /// only: neither the provider-auth failure nor the level refusal.
+    ///
+    /// The outcome's answer: typed data that names the new sign-in, as the
+    /// level refusal with its cause or as the provider-auth failure.
+    #[tokio::test]
+    async fn copilot_door_a_turn_that_sets_or_changes_the_level_on_an_account_that_needs_a_new_sign_in()
+     {
+        use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open().await;
+        let without_a_level = door.live_session(None).await;
+        let at_high = door.live_session(Some(EffortLevel::High)).await;
+        door.lose_the_list_and_need_a_new_sign_in().await;
+
+        let mut verdicts = Vec::new();
+        for (scene, session_id, level) in [
+            ("turn sets the level", &without_a_level, EffortLevel::High),
+            ("turn changes the level", &at_high, EffortLevel::Low),
+        ] {
+            let requests_before = (door.requests)();
+            let answer = door
+                .turn(
+                    session_id,
+                    Some(level_overrides(TurnMetadataOverride::Set(level))),
+                )
+                .await
+                .expect_err("a level-setting turn on a marked account does not run");
+            let today = is_the_failed_client_build_as_text(&answer);
+            let actionable = refuses_the_level_for_a_new_sign_in(&answer)
+                || is_the_typed_sign_in_failure(&answer);
+            report_copilot_door_answer(scene, &answer, today, actionable);
+            println!(
+                "COPILOT DOOR [{scene}] requests for the turn: {}",
+                (door.requests)() - requests_before
+            );
+            verdicts.push((scene, today, actionable, format!("{answer:?}")));
+        }
+
+        // The answer of 0.9.19, or the outcome's.
+        for (scene, today, actionable, answer) in &verdicts {
+            assert!(
+                *today || *actionable,
+                "{scene}: neither the failed client build as text nor a typed answer that \
+                 names the new sign-in: {answer}"
+            );
+        }
+        // OUTCOME: the caller is told to sign in again, typed.
+        for (scene, _, actionable, answer) in &verdicts {
+            assert!(
+                *actionable,
+                "{scene}: the answer does not name the new sign-in as typed data: {answer}"
+            );
+        }
+    }
+
+    /// A turn of a stored session that is not live, on an account that has
+    /// lost its list and needs a new sign-in: a plain turn of a session
+    /// that holds a level, and a turn that names a level on a session
+    /// without one.
+    ///
+    /// The answer of 0.9.19, as read by lines: a session that is not live is
+    /// judged before admission whatever the turn names, on a client built
+    /// anew; that build's resolution fails on the marked sign-in, and the
+    /// failure is answered as the internal error code with text only.
+    ///
+    /// The outcome's answer: typed data that names the new sign-in, as the
+    /// level refusal with its cause or as the provider-auth failure.
+    #[tokio::test]
+    async fn copilot_door_a_turn_of_a_stored_session_on_an_account_that_needs_a_new_sign_in() {
+        use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open().await;
+        let holds_high = door.live_session(Some(EffortLevel::High)).await;
+        let without_a_level = door.live_session(None).await;
+        for session_id in [&holds_high, &without_a_level] {
+            door.runtime
+                .service
+                .discard_live_session(session_id)
+                .await
+                .expect("the session is stored and no longer live");
+        }
+        door.lose_the_list_and_need_a_new_sign_in().await;
+
+        let mut verdicts = Vec::new();
+        for (scene, session_id, overrides) in [
+            ("stored session holds the level", &holds_high, None),
+            (
+                "stored session, turn names the level",
+                &without_a_level,
+                Some(level_overrides(TurnMetadataOverride::Set(
+                    EffortLevel::High,
+                ))),
+            ),
+        ] {
+            let requests_before = (door.requests)();
+            let answer = door
+                .turn(session_id, overrides)
+                .await
+                .expect_err("a stored session's turn on a marked account does not run");
+            let today = is_the_failed_client_build_as_text(&answer);
+            let actionable = refuses_the_level_for_a_new_sign_in(&answer)
+                || is_the_typed_sign_in_failure(&answer);
+            report_copilot_door_answer(scene, &answer, today, actionable);
+            println!(
+                "COPILOT DOOR [{scene}] requests for the turn: {}",
+                (door.requests)() - requests_before
+            );
+            verdicts.push((scene, today, actionable, format!("{answer:?}")));
+        }
+
+        // The answer of 0.9.19, or the outcome's.
+        for (scene, today, actionable, answer) in &verdicts {
+            assert!(
+                *today || *actionable,
+                "{scene}: neither the failed client build as text nor a typed answer that \
+                 names the new sign-in: {answer}"
+            );
+        }
+        // OUTCOME: the caller is told to sign in again, typed.
+        for (scene, _, actionable, answer) in &verdicts {
+            assert!(
+                *actionable,
+                "{scene}: the answer does not name the new sign-in as typed data: {answer}"
+            );
+        }
+    }
+
+    /// A session created with a level, on an account that has lost its list
+    /// and needs a new sign-in: its first turn builds it.
+    ///
+    /// The answer of 0.9.19: a session that was never built is not judged before
+    /// admission; its first build resolves the binding, and the resolution
+    /// fails on the marked sign-in before the level is judged. The builder's
+    /// failure is typed (provider-auth, kind `user_reauth_required`), but
+    /// the turn that carried the build is answered as an abandoned turn:
+    /// the internal error code, with the turn error as data and the
+    /// provider-auth kind only inside its text.
+    ///
+    /// The outcome's answer: typed data that names the new sign-in, as the
+    /// level refusal with its cause or as the provider-auth failure.
+    #[tokio::test]
+    async fn copilot_door_a_create_with_a_level_on_an_account_that_needs_a_new_sign_in() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open().await;
+        door.resolve_again()
+            .await
+            .unwrap_or_else(|error| panic!("the first sign-in resolves: {error:?}"));
+        assert_eq!((door.requests)(), 2, "one mint and its listing");
+        door.lose_the_list_and_need_a_new_sign_in().await;
+
+        let session_id = door
+            .runtime
+            .create_session(door.build(Some(EffortLevel::High)), None, None, Vec::new())
+            .await
+            .expect("a create stages the session; its first turn builds it");
+        let answer = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a build on a marked account does not run");
+        let today = is_the_abandoned_turn_with_the_sign_in_failure_as_text(&answer);
+        let actionable =
+            refuses_the_level_for_a_new_sign_in(&answer) || is_the_typed_sign_in_failure(&answer);
+        report_copilot_door_answer("create with a level", &answer, today, actionable);
+
+        // The answer of 0.9.19, or the outcome's.
+        assert!(
+            today || actionable,
+            "neither the abandoned turn with the sign-in failure as text nor a typed answer \
+             that names the new sign-in: {answer:?}"
+        );
+        // OUTCOME: the caller is told to sign in again, typed.
+        assert!(
+            actionable,
+            "the answer does not name the new sign-in as typed data: {answer:?}"
+        );
+    }
+
+    /// What the typed answer of a failed turn rests on, on the real path:
+    /// the turn that builds a session ends with that answer.
+    ///
+    /// The account's sign-in is renewed, and the provider refuses the new
+    /// sign-in's exchange without a reason. A session is created, and its
+    /// first turn builds it: the build fails for provider authentication,
+    /// and the request that admitted the turn is answered with that typed
+    /// failure. Nothing of the session is active afterwards, and the turn's
+    /// record is gone with the answer.
+    ///
+    /// Which apply of an input a recorded failure answers is judged on the
+    /// record alone, by the record's own rows
+    /// (`a_recorded_provider_auth_failure_answers_only_a_failed_apply`,
+    /// `only_an_inputs_first_apply_records_and_only_its_admitting_request_takes`).
+    #[tokio::test]
+    async fn copilot_door_a_turn_whose_session_build_is_refused_ends_with_its_typed_answer() {
+        use meerkat_runtime::service_ext::SessionServiceRuntimeExt as _;
+
+        let door =
+            CopilotDoor::open_scripted(CopilotDoorScript::TheExchangeIsRefusedWithoutAReason).await;
+        door.resolve_again()
+            .await
+            .unwrap_or_else(|error| panic!("the first sign-in resolves: {error:?}"));
+        assert_eq!((door.requests)(), 2, "one mint and its listing");
+        // The sign-in is renewed. That alone asks the account nothing.
+        door.sign_in().await;
+        assert_eq!((door.requests)(), 2);
+
+        let session_id = door
+            .runtime
+            .create_session(door.build(None), None, None, Vec::new())
+            .await
+            .expect("a create stages the session; its first turn builds it");
+        let answer = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a build whose exchange is refused does not run");
+        println!("COPILOT DOOR [a refused build's turn] received: {answer:?}");
+
+        // The admitting request's answer: the build's typed failure.
+        let data = answer.data.as_ref().expect("typed data");
+        assert_eq!(
+            data.get("cause"),
+            Some(&serde_json::json!("provider_auth")),
+            "{answer:?}"
+        );
+        assert_eq!(
+            data.get("kind"),
+            Some(&serde_json::json!("source_unavailable")),
+            "{answer:?}"
+        );
+
+        // Nothing of the session stays active: its runtime lists no active
+        // input, or is gone with the session that was not built. A wait on
+        // that fact; the bound only ends a turn that stays active.
+        let mut active = door
+            .runtime
+            .runtime_adapter
+            .list_active_inputs(&session_id)
+            .await;
+        let settled = tokio::time::timeout(Duration::from_mins(1), async {
+            while active.as_ref().is_ok_and(|inputs| !inputs.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                active = door
+                    .runtime
+                    .runtime_adapter
+                    .list_active_inputs(&session_id)
+                    .await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "the failed turn does not stay active: {active:?}"
+        );
+        assert!(
+            matches!(active, Ok(_) | Err(RuntimeDriverError::NotReady { .. })),
+            "the session's runtime answers with no active input or as gone: {active:?}"
+        );
+        assert!(
+            !door
+                .runtime
+                .turn_provider_auth_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&session_id),
+            "the turn's record went with the answer"
+        );
+    }
+
+    /// A refusal that passes by itself stays apart from one that asks for a
+    /// sign-in, and the same session takes the same request unchanged once
+    /// the account's list can be read.
+    ///
+    /// A live session holds a level. Its account's next sign-in is served
+    /// without a model list (the listing is unavailable): a plain turn is
+    /// refused as temporary, with no cause, `retryable` true and the words
+    /// "try again"; nothing asks for a sign-in, and the sign-in stays
+    /// valid. The account's next listing is not due yet, so the refused
+    /// turn asks the account nothing. Thirty-one seconds later the listing
+    /// is due. The same plain turn is sent again: at its run's start, and
+    /// only there, the session's client brings the account up to date (the
+    /// listing, which it waits for, no inference request), the level is
+    /// judged again on the list, the run starts and its request leaves for
+    /// the provider.
+    #[tokio::test]
+    async fn copilot_door_a_list_that_is_not_loaded_is_refused_as_temporary_and_the_same_request_runs_once_it_loads()
+     {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::TheListLoadsLater).await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+        // The second sign-in's listing is unavailable: its token serves
+        // without a list.
+        door.sign_in().await;
+        door.resolve_again()
+            .await
+            .unwrap_or_else(|error| panic!("a token without a list still resolves: {error:?}"));
+        assert_eq!((door.requests)(), 5, "a mint and two failed listings");
+
+        // The request, refused as temporary.
+        let requests_before = (door.requests)();
+        let refused = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a turn at a level on an account without a list does not run");
+        assert!(
+            refuses_the_level_without_a_cause(&refused),
+            "a list that is not loaded yet is refused as retryable, with no cause: {refused:?}"
+        );
+        assert!(
+            refused.message.ends_with("try again once it is"),
+            "the caller is not told to sign in: {refused:?}"
+        );
+        assert_eq!(
+            (door.requests)(),
+            requests_before,
+            "the account's token is fresh and its next listing is not due: nothing is asked"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::Valid),
+            "the sign-in stays valid"
+        );
+
+        // The account's next listing is due.
+        door.clock_offset_seconds
+            .fetch_add(31, AtomicOrdering::SeqCst);
+
+        // The same request, unchanged.
+        let mut session_events = door
+            .runtime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe session events");
+        let answer = door.turn(&session_id, None).await;
+        println!("COPILOT DOOR [the same request once the list loads] received: {answer:?}");
+        assert!(
+            (door.requests)() > requests_before,
+            "the run's start asked for the list that was due, at least once"
+        );
+        let started = levels_of_the_runs_started_until_a_run_ends(&mut session_events).await;
+        assert_eq!(started.len(), 1, "the run started: {answer:?}");
+        let resolution = started[0]
+            .as_ref()
+            .expect("the run started with its level resolved");
+        assert_eq!(resolution.level, EffortLevel::High);
+        assert_eq!(
+            resolution.facts,
+            meerkat_core::ReasoningFactsSource::Account
+        );
+        let unreachable = answer.expect_err("nothing answers at the scripted endpoint");
+        assert!(
+            !is_the_typed_sign_in_failure(&unreachable)
+                && unreachable.data.as_ref().and_then(|data| data.get("kind"))
+                    != Some(&serde_json::json!("reasoning_effort_refused")),
+            "the request is neither refused for its level nor for a sign-in: {unreachable:?}"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::Valid)
+        );
+    }
+
+    /// A turn that changes a live session's level builds a client for the
+    /// target and judges the level on that client, not at a run's start. It
+    /// takes the same road as a plain turn while the account's list is not
+    /// loaded. Refused as temporary first (no cause, nothing asked of the
+    /// account, the sign-in stays valid); and once the listing is due, the
+    /// same request brings the account up to date before it is judged (the
+    /// listing, which it waits for), so it is not refused once more: it
+    /// goes on to its run, whose request leaves for the provider.
+    #[tokio::test]
+    async fn copilot_door_a_turn_that_changes_the_level_runs_once_the_list_loads() {
+        use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        {
+            let scene = "turn changes the level";
+            let door = CopilotDoor::open_scripted(CopilotDoorScript::TheListLoadsLater).await;
+            let session_id = door.live_session(Some(EffortLevel::High)).await;
+            let overrides = || Some(level_overrides(TurnMetadataOverride::Set(EffortLevel::Low)));
+            // The second sign-in's listing is unavailable: its token serves
+            // without a list.
+            door.sign_in().await;
+            door.resolve_again().await.unwrap_or_else(|error| {
+                panic!("{scene}: a token without a list still resolves: {error:?}")
+            });
+            assert_eq!(
+                (door.requests)(),
+                5,
+                "{scene}: a mint and two failed listings"
+            );
+
+            // The request, refused as temporary.
+            let requests_before = (door.requests)();
+            let refused = door
+                .turn(&session_id, overrides())
+                .await
+                .expect_err("a level on an account without a list is not taken");
+            let refused = format!("{refused:?}");
+            println!("COPILOT DOOR [{scene}, the list is not loaded] received: {refused}");
+            assert!(
+                refused.contains("supported_levels_unavailable")
+                    && !refused.contains(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED)
+                    && !refused.contains("user_reauth_required"),
+                "{scene}: refused for the list that is not loaded, and nobody is asked to \
+                 sign in: {refused}"
+            );
+            assert_eq!(
+                (door.requests)(),
+                requests_before,
+                "{scene}: the token is fresh and the next listing is not due: nothing is asked"
+            );
+            assert_eq!(
+                door.phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "{scene}: the sign-in stays valid"
+            );
+
+            // The account's next listing is due.
+            door.clock_offset_seconds
+                .fetch_add(31, AtomicOrdering::SeqCst);
+
+            // The same request, unchanged.
+            let answer = door.turn(&session_id, overrides()).await;
+            println!(
+                "COPILOT DOOR [{scene}, the same request once the list loads] received: {answer:?}"
+            );
+            assert!(
+                (door.requests)() > requests_before,
+                "{scene}: the list that was due was asked for, at least once"
+            );
+            let unreachable = answer.expect_err("nothing answers at the scripted endpoint");
+            assert!(
+                !is_the_typed_sign_in_failure(&unreachable)
+                    && !format!("{unreachable:?}").contains("reasoning_effort_refused"),
+                "{scene}: the request is neither refused for its level nor for a sign-in: \
+                 {unreachable:?}"
+            );
+            assert_eq!(
+                door.phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "{scene}"
+            );
+        }
+    }
+
+    /// A token exchange the provider answers 403 with an empty body: it
+    /// names neither a rate limit nor an action on the account, so nothing
+    /// says whether a later attempt passes.
+    ///
+    /// A live session holds a level. Its account's sign-in is renewed, and
+    /// the new sign-in's exchange is refused that way: the account holds no
+    /// token and no list for it. A plain turn of the session is refused
+    /// with that as its typed cause (`token_exchange_refused`), `retryable`
+    /// true, and words in both directions: try again, and if it is refused
+    /// again, sign in again or check the account's access. Nobody is told
+    /// that they must sign in, the sign-in stays valid, and the refusal is
+    /// not called a rate limit. Before it refuses, the run's start tried
+    /// the exchange once more. Once the exchange answers, the same request
+    /// of the same session runs.
+    ///
+    /// A build during the refused exchange (another session of the account)
+    /// does not reach a level judgment: it is answered as the typed
+    /// provider-auth failure, kind `source_unavailable` as before, which
+    /// now carries the exchange's refusal as its `detail`
+    /// (`token_exchange_refused`) and the same words.
+    #[tokio::test]
+    async fn copilot_door_a_token_exchange_refused_without_a_reason_names_its_cause() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door =
+            CopilotDoor::open_scripted(CopilotDoorScript::TheExchangeIsRefusedWithoutAReason).await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+
+        // The sign-in is renewed; its exchange is refused without a reason.
+        door.sign_in().await;
+        let build = door.resolve_again().await;
+        println!(
+            "COPILOT DOOR [a build while the exchange answers 403 with an empty body] received: \
+             {build:?}"
+        );
+        let failed = build
+            .expect_err("a build that needs the account's limits does not resolve without a token");
+        assert_eq!((door.requests)(), 3, "the build's one exchange");
+        // The door's answer for that build: the provider-auth failure with
+        // its kind unchanged, the exchange's refusal as its detail, and the
+        // same words in both directions.
+        let answer = runtime_driver_error_to_rpc(failed);
+        println!(
+            "COPILOT DOOR [the door's answer for a build during that exchange] received: \
+             {answer:?}"
+        );
+        let data = answer.data.as_ref().expect("typed data");
+        assert_eq!(
+            data.get("cause"),
+            Some(&serde_json::json!("provider_auth")),
+            "{answer:?}"
+        );
+        assert_eq!(
+            data.get("kind"),
+            Some(&serde_json::json!("source_unavailable")),
+            "the kind does not move: {answer:?}"
+        );
+        assert_eq!(
+            data.get("detail"),
+            Some(&serde_json::json!(
+                meerkat_core::AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED
+            )),
+            "the detail is the exchange's refusal without a reason: {answer:?}"
+        );
+        assert!(
+            data.get("reasoning_effort_refusal").is_none(),
+            "no level was judged: {answer:?}"
+        );
+        assert!(
+            answer.message.ends_with(
+                "detail=token_exchange_refused. The provider refused the account's token \
+                 exchange and named neither a rate limit nor an action on the account: try \
+                 again, and if it is refused again, sign in again or check the account's access."
+            ),
+            "the words say both directions: {answer:?}"
+        );
+
+        // The plain turn of the live session.
+        let refused = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("no token, no list: the level cannot be judged");
+        println!(
+            "COPILOT DOOR [the exchange answers 403 with an empty body] received: {refused:?}"
+        );
+        let data = refused.data.as_ref().expect("typed data");
+        assert_eq!(
+            data.get("kind"),
+            Some(&serde_json::json!("reasoning_effort_refused")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            data.pointer("/reasoning_effort_refusal/reason"),
+            Some(&serde_json::json!("supported_levels_unavailable")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            data.pointer("/reasoning_effort_refusal/cause"),
+            Some(&serde_json::json!(
+                meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED
+            )),
+            "the cause is the exchange's refusal without a reason: {refused:?}"
+        );
+        assert_eq!(
+            data.get("retryable"),
+            Some(&serde_json::json!(true)),
+            "nothing says it will not pass: {refused:?}"
+        );
+        assert!(
+            refused.message.ends_with(
+                "The provider refused the account's token exchange and named neither a rate \
+                 limit nor an action on the account: try again, and if it is refused again, \
+                 sign in again or check the account's access."
+            ),
+            "the words say both directions: {refused:?}"
+        );
+        assert!(
+            !refused
+                .message
+                .to_ascii_lowercase()
+                .contains("rate limited"),
+            "it is not called a rate limit: {refused:?}"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::Valid),
+            "the sign-in stays valid"
+        );
+        assert_eq!(
+            (door.requests)(),
+            4,
+            "the run's start tried the exchange once more before it refused"
+        );
+
+        // The exchange answers: the same request of the same session.
+        let answer = door.turn(&session_id, None).await;
+        println!("COPILOT DOOR [the same request once the exchange answers] received: {answer:?}");
+        assert!(
+            (door.requests)() > 4,
+            "the run's start exchanged the sign-in and loaded the list, at least once"
+        );
+        let unreachable = answer.expect_err("nothing answers at the scripted endpoint");
+        assert!(
+            !is_the_typed_sign_in_failure(&unreachable)
+                && !format!("{unreachable:?}").contains("reasoning_effort_refused"),
+            "the request is neither refused for its level nor for a sign-in: {unreachable:?}"
+        );
+    }
+
+    /// The acceptance path: the same session, after a new sign-in, takes
+    /// the same request unchanged.
+    ///
+    /// A live session holds a level; its account loses its list and needs a
+    /// new sign-in, and a plain turn is refused with that cause. The caller
+    /// signs in again and does nothing else: no other session is built and
+    /// nothing resolves the account. The same plain turn is sent again.
+    ///
+    /// A refused level prepares no request, so the retried request itself
+    /// has to bring the account up to date: before a run is refused for a
+    /// list that is not loaded, the session's client reads the stored
+    /// sign-in, exchanges the new one and loads the list (no inference
+    /// request), and the level is judged again. The
+    /// run then starts with the level resolved on the account's list, and
+    /// its request leaves for the provider. The scripted account serves no
+    /// inference endpoint, so that request finds nothing listening: its
+    /// failure is not this row's subject and is only told apart from the
+    /// two answers that ask for a sign-in.
+    #[tokio::test]
+    async fn copilot_door_the_same_session_takes_the_same_request_after_a_new_sign_in() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::ThenAFourthSignIn).await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+        door.lose_the_list_and_need_a_new_sign_in().await;
+
+        // The request, refused: the caller is told to sign in again. A
+        // sign-in that requires a new one is not exchanged again for it.
+        let requests_before = (door.requests)();
+        let refused = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a turn at a level on an account without a list does not run");
+        assert!(
+            refuses_the_level_for_a_new_sign_in(&refused),
+            "the refusal names the new sign-in: {refused:?}"
+        );
+        assert_eq!(
+            (door.requests)(),
+            requests_before,
+            "no request is made for the refused turn"
+        );
+
+        // The caller signs in again. The sign-in alone asks the account
+        // nothing.
+        door.sign_in().await;
+        assert_eq!((door.requests)(), requests_before);
+
+        // The same request, unchanged.
+        let mut session_events = door
+            .runtime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe session events");
+        let answer = door.turn(&session_id, None).await;
+        println!("COPILOT DOOR [the same request after a new sign-in] received: {answer:?}");
+        assert!(
+            (door.requests)() > requests_before,
+            "the run's start exchanged the new sign-in and loaded the list, at least once"
+        );
+        assert_ne!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+            "the new sign-in is the account's sign-in"
+        );
+        let started = levels_of_the_runs_started_until_a_run_ends(&mut session_events).await;
+        assert_eq!(started.len(), 1, "the run started: {answer:?}");
+        let resolution = started[0]
+            .as_ref()
+            .expect("the run started with its level resolved");
+        assert_eq!(resolution.requested, EffortLevel::High);
+        assert_eq!(resolution.level, EffortLevel::High);
+        assert_eq!(
+            resolution.facts,
+            meerkat_core::ReasoningFactsSource::Account,
+            "the level is judged on the account's list the new sign-in loaded"
+        );
+        // The run's request left for the provider and found nothing
+        // listening at the scripted endpoint.
+        let unreachable = answer.expect_err("nothing answers at the scripted endpoint");
+        assert!(
+            !refuses_the_level_for_a_new_sign_in(&unreachable)
+                && !is_the_typed_sign_in_failure(&unreachable)
+                && unreachable.data.as_ref().and_then(|data| data.get("kind"))
+                    != Some(&serde_json::json!("reasoning_effort_refused")),
+            "the request is neither refused for its level nor for a sign-in: {unreachable:?}"
+        );
+    }
+
+    /// A running host takes a sign-in another process stored. A person can
+    /// sign in again in two ways: through this host (its own login, as
+    /// `sign_in` here), or in another process (`rkat auth login copilot` in
+    /// a terminal) while this host keeps running. The other process stores
+    /// its sign-in where this host reads it, and publishes it to its own
+    /// lease; this host's lease is told nothing and still requires a new
+    /// sign-in.
+    ///
+    /// The same request of the same session, unchanged, then runs: at its
+    /// run's start the session's client reads the stored sign-in, the
+    /// host's lease takes the record (it was published after the sign-in
+    /// that was refused), the new sign-in is exchanged and the list loads
+    /// (no inference request), and the level is
+    /// judged on the account's list.
+    #[tokio::test]
+    async fn copilot_door_a_running_host_takes_a_sign_in_another_process_stored() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::ThenAFourthSignIn).await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+        door.lose_the_list_and_need_a_new_sign_in().await;
+        let requests_before = (door.requests)();
+
+        // The request, refused: the caller is told to sign in again.
+        let refused = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a turn at a level on an account without a list does not run");
+        assert!(
+            refuses_the_level_for_a_new_sign_in(&refused),
+            "the refusal names the new sign-in: {refused:?}"
+        );
+        assert_eq!((door.requests)(), requests_before);
+
+        // Another process signs in. Nothing is told to this host.
+        door.sign_in_from_another_process().await;
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+            "another process's sign-in is not published to this host's lease"
+        );
+        assert_eq!((door.requests)(), requests_before);
+
+        // The same request, unchanged.
+        let mut session_events = door
+            .runtime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe session events");
+        let answer = door.turn(&session_id, None).await;
+        println!(
+            "COPILOT DOOR [the same request after another process signed in] received: \
+             {answer:?}"
+        );
+        assert!(
+            (door.requests)() > requests_before,
+            "the run's start exchanged the other process's sign-in and loaded the list, at \
+             least once"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::Valid),
+            "the host's lease took the stored sign-in"
+        );
+        let started = levels_of_the_runs_started_until_a_run_ends(&mut session_events).await;
+        assert_eq!(started.len(), 1, "the run started: {answer:?}");
+        let resolution = started[0]
+            .as_ref()
+            .expect("the run started with its level resolved");
+        assert_eq!(resolution.level, EffortLevel::High);
+        assert_eq!(
+            resolution.facts,
+            meerkat_core::ReasoningFactsSource::Account,
+            "the level is judged on the list the other process's sign-in loaded"
+        );
+        let unreachable = answer.expect_err("nothing answers at the scripted endpoint");
+        assert!(
+            !refuses_the_level_for_a_new_sign_in(&unreachable)
+                && !is_the_typed_sign_in_failure(&unreachable)
+                && unreachable.data.as_ref().and_then(|data| data.get("kind"))
+                    != Some(&serde_json::json!("reasoning_effort_refused")),
+            "the request is neither refused for its level nor for a sign-in: {unreachable:?}"
+        );
+    }
+
+    /// No loop: a stored sign-in is taken once. Another process signs in,
+    /// and the provider refuses that sign-in too (its listing asks for an
+    /// action on the account). The host took it, exchanged it once, and is
+    /// marked again; the same request is then refused with the same cause
+    /// however often it is sent, and the account is asked nothing more,
+    /// because the record whose sign-in was refused is not taken a second
+    /// time. A still later sign-in from another process is taken in its
+    /// turn, and the same request runs.
+    #[tokio::test]
+    async fn copilot_door_a_stored_sign_in_that_is_refused_too_is_taken_once() {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::TheNextSignInIsRefusedToo).await;
+        let session_id = door.live_session(Some(EffortLevel::High)).await;
+        door.lose_the_list_and_need_a_new_sign_in().await;
+        let requests_before = (door.requests)();
+
+        // Another process signs in; the provider refuses that sign-in too.
+        door.sign_in_from_another_process().await;
+        let refused = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("the other process's sign-in is refused too");
+        println!("COPILOT DOOR [the stored sign-in is refused too] received: {refused:?}");
+        assert!(
+            refuses_the_level_for_a_new_sign_in(&refused),
+            "the refusal names the new sign-in: {refused:?}"
+        );
+        assert_eq!(
+            (door.requests)(),
+            requests_before + 2,
+            "the stored sign-in was taken and exchanged once: one mint and its listing"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+            "the listing's answer marked the taken sign-in"
+        );
+
+        // The same request again, and again: the same record is not taken
+        // a second time.
+        for attempt in 1..=3 {
+            let refused = door
+                .turn(&session_id, None)
+                .await
+                .expect_err("a refused record is not taken again");
+            assert!(
+                refuses_the_level_for_a_new_sign_in(&refused),
+                "attempt {attempt}: {refused:?}"
+            );
+            assert_eq!(
+                (door.requests)(),
+                requests_before + 2,
+                "attempt {attempt}: the account is asked nothing more"
+            );
+            assert_eq!(
+                door.phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+            );
+        }
+
+        // A still later sign-in from another process is taken in its turn.
+        door.sign_in_from_another_process().await;
+        let mut session_events = door
+            .runtime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe session events");
+        let answer = door.turn(&session_id, None).await;
+        assert!(
+            (door.requests)() > requests_before + 2,
+            "the later sign-in was exchanged and its list loaded, at least once"
+        );
+        let started = levels_of_the_runs_started_until_a_run_ends(&mut session_events).await;
+        assert_eq!(started.len(), 1, "the run started: {answer:?}");
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::Valid)
+        );
+    }
+
     /// A turn that names the level the session already holds changes
     /// nothing, so it is no reconfiguration: the client's route is read
     /// exactly as often as for a turn that names no level (no judgement, no
@@ -48278,6 +50623,109 @@ mod tests {
                 serde_json::to_string(&swap_answer).expect("serialize"),
                 build_bytes,
                 "a refused live reconfiguration answers the build refusal's bytes"
+            );
+        }
+    }
+
+    /// A refusal that carries a cause answers its own retryability, not its
+    /// reason's class, at every checkpoint: the session error path, a turn
+    /// that failed for the refusal (an apply failure, a failed run) and a
+    /// refused live reconfiguration answer the same bytes. A cause that says
+    /// a new sign-in is required answers `retryable: false`; an exchange
+    /// outage and no cause answer `true`. The cause and the time arrive in
+    /// the refusal as they were given.
+    #[test]
+    fn a_refusal_with_a_cause_answers_its_instance_retryability_at_every_checkpoint() {
+        let session_id = SessionId::new();
+        for (cause, retryable) in [
+            (
+                Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED),
+                false,
+            ),
+            (
+                Some(meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE),
+                true,
+            ),
+            (None, true),
+        ] {
+            let mut document = serde_json::json!({
+                "requested": "high", "provider": "openai", "model": "account-model-1",
+                "route": {"backend": "copilot", "api": "responses"},
+                "reason": "supported_levels_unavailable", "supported": null, "facts": null,
+            });
+            if let Some(cause) = cause {
+                document["cause"] = serde_json::json!(cause);
+                document["not_before"] = serde_json::json!("2020-01-02T03:04:05Z");
+            }
+            let refusal: meerkat_core::ReasoningEffortRefusal =
+                serde_json::from_value(document.clone()).expect("a refusal document reads");
+            // The witness: the refusal read holds the cause the document
+            // names, so `false` below comes from the cause and not from a
+            // document whose cause was dropped at the read.
+            assert_eq!(
+                refusal
+                    .cause
+                    .as_ref()
+                    .map(meerkat_core::ReasoningEffortCause::as_str),
+                cause
+            );
+            assert_eq!(refusal.not_before.is_some(), cause.is_some());
+
+            let build_answer = session_error_to_rpc(SessionError::Agent(
+                meerkat_core::AgentError::ReasoningEffortRefused(Box::new(refusal.clone())),
+            ));
+            assert_eq!(build_answer.code, error::INVALID_PARAMS, "{build_answer:?}");
+            assert_eq!(
+                build_answer.data,
+                Some(serde_json::json!({
+                    "kind": "reasoning_effort_refused",
+                    "retryable": retryable,
+                    "reasoning_effort_refusal": document,
+                })),
+                "cause {cause:?}"
+            );
+            let build_bytes = serde_json::to_string(&build_answer).expect("serialize");
+
+            let reason = meerkat_core::event::AgentErrorReason::ReasoningEffortRefused {
+                refusal: Box::new(refusal.clone()),
+            };
+            let detail = format!("agent error: {refusal}");
+            let mut apply_failure =
+                meerkat_core::TurnErrorMetadata::runtime_apply_failure(detail.clone());
+            apply_failure.reason = Some(reason.clone());
+            let mut failed_run = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::FatalFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                detail.clone(),
+            );
+            failed_run.reason = Some(reason);
+            for turn_error in [apply_failure, failed_run] {
+                for outcome in [
+                    meerkat_runtime::completion::CompletionOutcome::Abandoned {
+                        reason: detail.clone(),
+                        error: turn_error.clone(),
+                    },
+                    meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                        reason: detail.clone(),
+                        error: turn_error.clone(),
+                    },
+                ] {
+                    let answer = completion_outcome_to_rpc_result(outcome, &session_id)
+                        .expect_err("a refused level is an RPC error");
+                    assert_eq!(
+                        serde_json::to_string(&answer).expect("serialize"),
+                        build_bytes,
+                        "cause {cause:?}: a refused turn answers the build refusal's bytes"
+                    );
+                }
+            }
+            let swap_answer = runtime_driver_error_to_rpc(
+                meerkat_runtime::RuntimeDriverError::ReasoningEffortRefused(Box::new(refusal)),
+            );
+            assert_eq!(
+                serde_json::to_string(&swap_answer).expect("serialize"),
+                build_bytes,
+                "cause {cause:?}: a refused live reconfiguration answers the build refusal's bytes"
             );
         }
     }

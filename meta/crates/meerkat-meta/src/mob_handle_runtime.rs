@@ -20390,6 +20390,8 @@ shell = true
             .iter()
             .copied()
             .chain(external_names)
+            // The session can be compacted, so it has the handover tool.
+            .chain([meerkat_core::COMPACTION_HANDOVER_TOOL_NAME])
             .map(String::from)
             .collect::<std::collections::BTreeSet<_>>();
 

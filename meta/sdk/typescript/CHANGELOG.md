@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- Agent memory: `recordId`, the id that names a record across its updates
+  (`memoryId` names one version and changes with every update). With a
+  gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,
+  `AgentMemoryRecordMeta`, `AgentMemoryUpdateResult` and
+  `AgentMemoryForgetResult` carry `recordId` (absent when the gateway does
+  not answer it). `MobHandle.updateAgentMemory`, `forgetAgentMemory` and
+  `recallAgentMemory` take `recordId` in their options: an update edits the
+  record's active version and a forget forgets the record, whichever
+  version's id is given; a recall reads that one record. Pass `null` as the
+  `memoryId` argument to name the record by `recordId` alone; a call that
+  names neither rejects before anything is sent. A call that names two
+  different records is refused by the gateway (`-32602`, `data.kind`
+  `memory_target_mismatch`), which arrives as the SDK's RPC error. Calls
+  that pass `memoryId` as before are sent and answered as before.
+
 ### Changed
 
 - `MetaRuntime.onDecisionNotice(handler)`: with a stdio gateway of this

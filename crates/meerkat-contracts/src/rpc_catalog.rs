@@ -2475,4 +2475,253 @@ mod tests {
             "the member inbox read needs the mob surface"
         );
     }
+
+    /// The method names of release 0.9.19, in the catalog's order then.
+    const RELEASED_0_9_19: &[&str] = &[
+        "initialize",
+        "tools/register",
+        "jobs/get",
+        "jobs/list",
+        "jobs/cancel",
+        "jobs/progress",
+        "jobs/result",
+        "jobs/artifacts",
+        "jobs/retry",
+        "jobs/health",
+        "monitors/start",
+        "jobs/subscribe",
+        "jobs/unsubscribe",
+        "meta/jobs/heartbeat",
+        "meta/jobs/progress",
+        "meta/jobs/checkpoint",
+        "meta/jobs/complete",
+        "meta/jobs/fail",
+        "meta/jobs/cancel_ack",
+        "session/create",
+        "session/list",
+        "session/read",
+        "session/history",
+        "session/export_atif",
+        "session/fork_at",
+        "session/fork_replace",
+        "session/rewrite_transcript",
+        "session/update_system_prompt",
+        "session/activate_instruction",
+        "session/instruction_activations",
+        "session/set_instruction",
+        "session/revoke_instruction",
+        "session/instruction_status",
+        "session/transcript_revision",
+        "session/transcript_revisions",
+        "session/restore_transcript_revision",
+        "session/archive",
+        "turn/start",
+        "turn/interrupt",
+        "turn/stop_run",
+        "session/compact",
+        "config/get",
+        "config/set",
+        "config/patch",
+        "capabilities/get",
+        "runtime/host_info",
+        "runtime/capabilities",
+        "runtime/health",
+        "approval/request",
+        "approval/list",
+        "approval/get",
+        "approval/decide",
+        "models/catalog",
+        "auth/profile/list",
+        "auth/profile/get",
+        "auth/profile/create",
+        "auth/profile/delete",
+        "auth/login/start",
+        "auth/login/complete",
+        "auth/login/cancel",
+        "auth/login/device_start",
+        "auth/login/device_complete",
+        "auth/login/provision_api_key",
+        "auth/status/get",
+        "auth/logout",
+        "realm/list",
+        "realm/get",
+        "help/ask",
+        "tool_grants/grant",
+        "tool_grants/request",
+        "tool_grants/revoke",
+        "tool_grants/list",
+        "tool_grants/audit",
+        "decision/list",
+        "decision/get",
+        "decision/rendering",
+        "decision/present",
+        "decision/withdraw",
+        "blob/get",
+        "artifact/list",
+        "artifact/get",
+        "artifact/download",
+        "session/external_event",
+        "session/peer_response_terminal",
+        "session/inject_context",
+        "session/input_status",
+        "session/recall_input",
+        "events/latest_cursor",
+        "events/list_since",
+        "events/snapshot",
+        "session/stream_open",
+        "session/stream_close",
+        "schedule/create",
+        "schedule/get",
+        "schedule/list",
+        "schedule/update",
+        "schedule/pause",
+        "schedule/resume",
+        "schedule/delete",
+        "schedule/occurrences",
+        "schedule/tools",
+        "schedule/call",
+        "workgraph/get",
+        "workgraph/list",
+        "workgraph/ready",
+        "workgraph/snapshot",
+        "workgraph/events",
+        "workgraph/goal/status",
+        "workgraph/attention/list",
+        "skills/list",
+        "live/open",
+        "live/status",
+        "live/close",
+        "live/send_input",
+        "live/commit_input",
+        "live/interrupt",
+        "live/truncate",
+        "live/playback_complete",
+        "live/refresh",
+        "live/webrtc/answer",
+        "live/media_health",
+        "mob/create",
+        "mob/list",
+        "mob/status",
+        "mob/lifecycle",
+        "mob/spawn",
+        "mob/spawn_many",
+        "mob/ensure_member",
+        "mob/reconcile",
+        "mob/list_members_matching",
+        "mob/retire",
+        "mob/respawn",
+        "mob/wire",
+        "mob/wire_members_batch",
+        "mob/unwire",
+        "mob/members",
+        "mob/member_tool_declaration",
+        "mob/apply_member_tool_declaration",
+        "mob/adopt_member_identity_declaration",
+        "mob/resolve_identity_convergence_block",
+        "mob/events",
+        "mob/member_send",
+        "mob/ingress_interaction",
+        "mob/append_system_context",
+        "mob/set_instruction",
+        "mob/revoke_instruction",
+        "mob/instruction_status",
+        "mob/flows",
+        "mob/flow_run",
+        "mob/run",
+        "mob/flow_status",
+        "mob/run_result",
+        "mob/flow_cancel",
+        "mob/spawn_helper",
+        "mob/fork_helper",
+        "mob/fork_member",
+        "mob/force_cancel",
+        "mob/turn_start",
+        "mob/member_status",
+        "mob/snapshot",
+        "mob/destroy",
+        "mob/rotate_supervisor",
+        "mob/restore_retry",
+        "mob/claim_callback_route",
+        "mob/submit_work",
+        "mob/conclude_objective",
+        "mob/cancel_work",
+        "mob/cancel_all_work",
+        "mob/wait_kickoff",
+        "mob/wait_ready",
+        "mob/profile/create",
+        "mob/profile/get",
+        "mob/profile/list",
+        "mob/profile/update",
+        "mob/profile/delete",
+        "mob/stream_open",
+        "mob/stream_close",
+        "mob/grant_scopes",
+        "mob/revoke_scopes",
+        "mob/grants",
+        "mob/member_history",
+        "mob/hosts",
+        "mob/route_installs",
+        "mob/bind_host",
+        "mob/revoke_host",
+        "mob/hard_cancel_member",
+        "mob/stop_member_run",
+        "mob/compact_member",
+        "mob/member_live_open",
+        "mob/member_live_close",
+        "mob/member_live_status",
+        "mob/member_live_control",
+        "mcp/add",
+        "mcp/remove",
+        "mcp/reload",
+        "comms/send",
+        "comms/peers",
+    ];
+
+    /// The methods added since that release, in the order they were appended.
+    /// A new method goes at the end of this list.
+    const APPENDED_SINCE_RELEASE: &[&str] = &["mob/member_inbox", "mob/standing", "mob/member_job"];
+
+    /// The catalog's order is held. The methods of the last release are an
+    /// exact prefix of the catalog, in their released order, and every method
+    /// added since is appended after them: no released method moves in the
+    /// catalog, in `rpc-methods.json` or in the generated contract files.
+    /// The appended mob methods are absent without the mob surface.
+    #[test]
+    fn released_methods_are_a_prefix_and_new_methods_are_appended_in_order() {
+        let names = rpc_method_names(RpcMethodCatalogOptions::documented_surface());
+        let released: Vec<&str> = names
+            .iter()
+            .take(RELEASED_0_9_19.len())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            released,
+            RELEASED_0_9_19.to_vec(),
+            "a released method moved or left, or a new method stands inside the released list"
+        );
+        let appended: Vec<&str> = names
+            .iter()
+            .skip(RELEASED_0_9_19.len())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            appended,
+            APPENDED_SINCE_RELEASE.to_vec(),
+            "the methods added since the release are appended in this order"
+        );
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        for name in APPENDED_SINCE_RELEASE
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("mob/"))
+        {
+            assert!(
+                !without_mob.iter().any(|listed| listed == name),
+                "{name} needs the mob surface"
+            );
+        }
+    }
 }

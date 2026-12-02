@@ -15,7 +15,12 @@
 //! file work this crate runs through their runner, count their blocking
 //! work there from the moment it is handed to the blocking pool until it
 //! has returned. A stand-down waits for that count to reach zero, inside
-//! its deadline, before it reads the state settled.
+//! its deadline, before it reads the state settled. The count does not
+//! cover the SQLite runtime store's operations other than its delivery
+//! operations, the SQLite session store's reads and writes, or blocking
+//! work of its own that a store a host supplies runs: such work of an
+//! aborted task can still read or write under the state directory after a
+//! stand-down has answered clean.
 //!
 //! Custody stays here, never in a stand-down caller's frame: a task leaves
 //! the set only when its future is dropped (it finished, was aborted, or

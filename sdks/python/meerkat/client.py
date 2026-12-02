@@ -63,6 +63,7 @@ from .instructions import (
     parse_session_instruction_status,
     parse_session_instruction_write_result,
 )
+from .member_inbox import parse_member_inbox
 from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
@@ -154,6 +155,7 @@ from .generated.types import (
     MobStopMemberRunResult,
     MobCompactMemberParams,
     MobCompactMemberResult,
+    MobMemberInboxResult,
     MobHostStatus,
     MobIdParams,
     MobIngressInteractionParams,
@@ -4844,6 +4846,23 @@ class MeerkatClient:
             wire["reasoning_effort"] = reasoning_effort
         self._opt_out_of_turn_session_events(wire)
         return await self._request("mob/turn_start", wire)
+
+    async def mob_member_inbox(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        *,
+        ended_tail: int | None = None,
+    ) -> MobMemberInboxResult:
+        """Read what a mob member was sent (``mob/member_inbox``).
+
+        See :meth:`meerkat.Mob.member_inbox`.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if ended_tail is not None:
+            params["ended_tail"] = ended_tail
+        result = await self._request("mob/member_inbox", params)
+        return parse_member_inbox(result, "Invalid mob/member_inbox response")
 
     async def mob_member_status(
         self, mob_id: str, agent_identity: str

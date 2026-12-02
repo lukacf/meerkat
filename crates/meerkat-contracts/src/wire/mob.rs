@@ -3792,6 +3792,618 @@ pub struct MobSnapshotResult {
     pub members: Vec<MobMemberListEntryWire>,
 }
 
+/// Request payload for `mob/member_inbox`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MobMemberInboxParams {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// How many of the most recently ended inputs to read. Absent reads 16;
+    /// the read never gives more than the runtime's maximum of 512.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_tail: Option<u32>,
+}
+
+tolerant_wire_vocabulary! {
+    /// Whether a `mob/member_inbox` answer may leave something out because
+    /// of who asked. It is said from the caller alone, never from whether
+    /// something was left out. The vocabulary may grow: a reader keeps a word
+    /// it does not know and never reads it as `complete`.
+    pub enum WireMemberInboxCompleteness, schema member_inbox_completeness_schema {
+        /// Nothing is left out because of who asked.
+        Complete => "complete",
+        /// Rows and counts may be left out; the answer does not say whether
+        /// any are.
+        MayBeIncomplete => "may_be_incomplete",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// Why a part of a `mob/member_inbox` answer was not read. The vocabulary
+    /// may grow: a reader keeps a word it does not know; the part is still
+    /// not read.
+    pub enum WireMemberInboxUnreadCause, schema member_inbox_unread_cause_schema {
+        /// The member has no session: it is not built.
+        MemberNotBuilt => "member_not_built",
+        /// The member's session has no comms runtime this host can read.
+        NoCommsRuntime => "no_comms_runtime",
+        /// The comms runtime refused the read.
+        CommsReadFailed => "comms_read_failed",
+        /// The mob has no runtime adapter: the input ledger is not readable
+        /// here.
+        NoRuntimeAdapter => "no_runtime_adapter",
+        /// The runtime refused the read.
+        RuntimeReadFailed => "runtime_read_failed",
+        /// Not read, for a cause this version does not name.
+        NotRead => "not_read",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// What kind of item a member's comms queue holds or handed off. The
+    /// vocabulary may grow: a reader keeps a word it does not know.
+    pub enum WireMemberInboxItemKind, schema member_inbox_item_kind_schema {
+        /// A message from a peer.
+        Message => "message",
+        /// A request from a peer, which expects a response.
+        Request => "request",
+        /// A response to a request.
+        Response => "response",
+        /// An acknowledgement.
+        Ack => "ack",
+        /// An event that names no sending peer.
+        PlainEvent => "plain_event",
+    }
+}
+
+/// Who sent a row of a `mob/member_inbox` answer. A kind this version does
+/// not know reads as `not_known`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireMemberInboxSender {
+    /// A member of the same mob.
+    Member { agent_identity: String },
+    /// A comms peer that is no member of the mob.
+    Peer {
+        peer_id: String,
+        /// The display name fixed at ingress. Not an identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+    },
+    /// No peer sent it: an operator's input, a flow step, an external event
+    /// or the system's own.
+    NoPeer,
+    /// The record no longer says who sent it.
+    #[serde(other)]
+    NotKnown,
+}
+
+/// An item the member's comms queue holds: arrived, not yet taken by the
+/// runtime.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMemberInboxQueuedRow {
+    pub from: WireMemberInboxSender,
+    pub kind: WireMemberInboxItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    /// When the queue admitted the item (RFC 3339, UTC, milliseconds). Left
+    /// out where the queue held no clock for it or the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+}
+
+/// How an admitted input ended, in the runtime's own form: `outcome_type`
+/// names the outcome, and the members beside it are that outcome's own (the
+/// input that superseded it, the reason it was abandoned). The outcomes may
+/// grow: a reader keeps an `outcome_type` it does not know.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMemberInboxInputOutcome {
+    pub outcome_type: String,
+    #[serde(flatten)]
+    pub detail: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// One admitted input of the member, as its runtime's ledger holds it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMemberInboxInputRow {
+    pub input_id: String,
+    pub from: WireMemberInboxSender,
+    /// The input's lifecycle phase, in the runtime's own word (`queued`,
+    /// `staged`, `applied`, ...). The phases may grow: a reader keeps a word
+    /// it does not know.
+    pub phase: String,
+    /// When the input was admitted (RFC 3339, UTC, milliseconds).
+    pub admitted_at: String,
+    /// When the input last changed (RFC 3339, UTC, milliseconds).
+    pub updated_at: String,
+    /// The session's number of this input among all it admitted. Left out
+    /// of an answer that may be incomplete: the session numbers every
+    /// sender's inputs with one counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_sequence: Option<u64>,
+    /// How the input ended, for an ended input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WireMemberInboxInputOutcome>,
+}
+
+/// How an item left the member's comms queue. A `by` this version does not
+/// know reads as `not_known`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "by", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireMemberInboxDeliveredOutcome {
+    /// The runtime's admission answered it; `answer` is the runtime's own
+    /// word for how. The answers may grow: a reader keeps a word it does not
+    /// know.
+    Runtime { answer: String },
+    /// It was handed to the control consumer; no runtime admission stands
+    /// behind it.
+    Control,
+    /// An outcome this version does not name.
+    #[serde(other)]
+    NotKnown,
+}
+
+/// An item the member's comms queue handed off, among the most recent ones
+/// of its sender.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMemberInboxDeliveredRow {
+    pub from: WireMemberInboxSender,
+    pub kind: WireMemberInboxItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    /// When the queue admitted the item (RFC 3339, UTC, milliseconds). Left
+    /// out where the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+    /// When the queue handed the item off (RFC 3339, UTC, milliseconds).
+    /// Left out where the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    pub outcome: WireMemberInboxDeliveredOutcome,
+    /// The runtime input the item became, while one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+}
+
+/// One part of a `mob/member_inbox` answer, in one of three states that a
+/// reader keeps apart: `observed` with the value that was read,
+/// `not_observed` with the cause it was not read, or `hidden` from this
+/// caller. Neither of the last two says anything about the value: a part
+/// that is not observed is never an empty list and never a zero. A reader
+/// that does not know a part's `state` refuses the part; it never reads it
+/// as observed.
+macro_rules! member_inbox_part {
+    ($(#[$meta:meta])* $name:ident, $value:ty) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        pub enum $name {
+            /// The part was read, and this is its value.
+            Observed { value: $value },
+            /// The read did not reach the part.
+            NotObserved { cause: WireMemberInboxUnreadCause },
+            /// The caller is not shown this part.
+            Hidden,
+        }
+
+        impl $name {
+            /// The value, when the part was read.
+            #[must_use]
+            pub fn value(&self) -> Option<&$value> {
+                match self {
+                    Self::Observed { value } => Some(value),
+                    Self::NotObserved { .. } | Self::Hidden => None,
+                }
+            }
+        }
+    };
+}
+
+member_inbox_part! {
+    /// The queued items of a `mob/member_inbox` answer: observed, not
+    /// observed with its cause, or hidden.
+    WireMemberInboxQueuedPart, Vec<WireMemberInboxQueuedRow>
+}
+
+member_inbox_part! {
+    /// A list of admitted inputs of a `mob/member_inbox` answer (waiting,
+    /// running or ended): observed, not observed with its cause, or hidden.
+    WireMemberInboxInputsPart, Vec<WireMemberInboxInputRow>
+}
+
+member_inbox_part! {
+    /// The kept hand-offs of a `mob/member_inbox` answer: observed, not
+    /// observed with its cause, or hidden.
+    WireMemberInboxDeliveredPart, Vec<WireMemberInboxDeliveredRow>
+}
+
+member_inbox_part! {
+    /// A count of a `mob/member_inbox` answer: observed, not observed with
+    /// its cause, or hidden.
+    WireMemberInboxCountPart, u64
+}
+
+/// What one sender has with the member now, counted over the rows the
+/// answer shows. Each count is a part: a count of a part that was not read
+/// is `not_observed` with that part's cause, never a zero.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMemberInboxSenderCounts {
+    pub from: WireMemberInboxSender,
+    /// Items of this sender the comms queue holds now.
+    pub queued: WireMemberInboxCountPart,
+    /// Admitted inputs of this sender that wait for a run.
+    pub waiting: WireMemberInboxCountPart,
+    /// Admitted inputs of this sender a run has taken.
+    pub running: WireMemberInboxCountPart,
+    /// How many of this sender's hand-offs the queue keeps a row of now. It
+    /// is no count of what the sender ever sent.
+    pub delivered_kept: WireMemberInboxCountPart,
+}
+
+/// Response payload for `mob/member_inbox`: one member's inbox as the caller
+/// is shown it. No row holds the content of a message, and the answer holds
+/// no total and no count of what it leaves out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobMemberInboxResult {
+    pub mob_id: String,
+    pub agent_identity: String,
+    pub completeness: WireMemberInboxCompleteness,
+    /// The items the member's comms queue holds and the runtime has not
+    /// taken yet.
+    pub queued: WireMemberInboxQueuedPart,
+    /// The admitted inputs that wait for a run, in the backlog's order.
+    pub waiting: WireMemberInboxInputsPart,
+    /// The admitted inputs a run has taken and not consumed yet.
+    pub running: WireMemberInboxInputsPart,
+    /// The hand-offs the comms queue keeps, oldest first.
+    pub delivered: WireMemberInboxDeliveredPart,
+    /// The inputs that ended most recently, oldest first.
+    pub ended: WireMemberInboxInputsPart,
+    /// Counts per sender the answer shows, ordered by sender: the senders
+    /// seen in the parts that were read. Left out when none of `queued`,
+    /// `waiting` and `running` was read: such an answer names no senders,
+    /// and an absent list is not an empty one. An empty list says that what
+    /// was read of them held no sender's item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub senders: Option<Vec<WireMemberInboxSenderCounts>>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod member_inbox_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn member(name: &str) -> WireMemberInboxSender {
+        WireMemberInboxSender::Member {
+            agent_identity: name.to_owned(),
+        }
+    }
+
+    /// The answer's spelling, member by member: the three states of a part,
+    /// the four sender kinds, the three hand-off outcomes, the clocks left
+    /// out where there is none, and the runtime's own form of an input's
+    /// end.
+    #[test]
+    fn the_answer_is_spelled_as_the_read_spells_it() {
+        let result = MobMemberInboxResult {
+            mob_id: "mob-1".to_owned(),
+            agent_identity: "desk".to_owned(),
+            completeness: WireMemberInboxCompleteness::MayBeIncomplete,
+            queued: WireMemberInboxQueuedPart::Observed {
+                value: vec![WireMemberInboxQueuedRow {
+                    from: member("scout"),
+                    kind: WireMemberInboxItemKind::Request,
+                    interaction_id: Some("i-1".to_owned()),
+                    queued_at: None,
+                }],
+            },
+            waiting: WireMemberInboxInputsPart::Observed {
+                value: vec![WireMemberInboxInputRow {
+                    input_id: "in-1".to_owned(),
+                    from: WireMemberInboxSender::Peer {
+                        peer_id: "peer-1".to_owned(),
+                        display_name: None,
+                    },
+                    phase: "queued".to_owned(),
+                    admitted_at: "2026-01-02T03:04:05.006Z".to_owned(),
+                    updated_at: "2026-01-02T03:04:05.007Z".to_owned(),
+                    admission_sequence: None,
+                    outcome: None,
+                }],
+            },
+            running: WireMemberInboxInputsPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+            },
+            delivered: WireMemberInboxDeliveredPart::Hidden,
+            ended: WireMemberInboxInputsPart::Hidden,
+            senders: Some(vec![WireMemberInboxSenderCounts {
+                from: member("scout"),
+                queued: WireMemberInboxCountPart::Observed { value: 1 },
+                waiting: WireMemberInboxCountPart::Observed { value: 0 },
+                running: WireMemberInboxCountPart::NotObserved {
+                    cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+                },
+                delivered_kept: WireMemberInboxCountPart::Hidden,
+            }]),
+        };
+        let wire = json!({
+            "mob_id": "mob-1",
+            "agent_identity": "desk",
+            "completeness": "may_be_incomplete",
+            "queued": {"state": "observed", "value": [
+                {"from": {"kind": "member", "agent_identity": "scout"},
+                 "kind": "request", "interaction_id": "i-1"}
+            ]},
+            "waiting": {"state": "observed", "value": [
+                {"input_id": "in-1", "from": {"kind": "peer", "peer_id": "peer-1"},
+                 "phase": "queued", "admitted_at": "2026-01-02T03:04:05.006Z",
+                 "updated_at": "2026-01-02T03:04:05.007Z"}
+            ]},
+            "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+            "delivered": {"state": "hidden"},
+            "ended": {"state": "hidden"},
+            "senders": [
+                {"from": {"kind": "member", "agent_identity": "scout"},
+                 "queued": {"state": "observed", "value": 1},
+                 "waiting": {"state": "observed", "value": 0},
+                 "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                 "delivered_kept": {"state": "hidden"}}
+            ]
+        });
+        assert_eq!(serde_json::to_value(&result).expect("serialize"), wire);
+        assert_eq!(
+            serde_json::from_value::<MobMemberInboxResult>(wire).expect("deserialize"),
+            result
+        );
+
+        let delivered = WireMemberInboxDeliveredRow {
+            from: WireMemberInboxSender::NoPeer,
+            kind: WireMemberInboxItemKind::PlainEvent,
+            interaction_id: None,
+            queued_at: Some("2026-01-02T03:04:05.006Z".to_owned()),
+            delivered_at: None,
+            outcome: WireMemberInboxDeliveredOutcome::Runtime {
+                answer: "accepted".to_owned(),
+            },
+            input_id: Some("in-2".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&delivered).expect("serialize"),
+            json!({
+                "from": {"kind": "no_peer"},
+                "kind": "plain_event",
+                "queued_at": "2026-01-02T03:04:05.006Z",
+                "outcome": {"by": "runtime", "answer": "accepted"},
+                "input_id": "in-2"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxDeliveredOutcome::Control).expect("serialize"),
+            json!({"by": "control"})
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxDeliveredOutcome::NotKnown).expect("serialize"),
+            json!({"by": "not_known"})
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxSender::NotKnown).expect("serialize"),
+            json!({"kind": "not_known"})
+        );
+    }
+
+    /// A sender's count is a part too: a bare number is refused, so a zero
+    /// can never be said of a part that was not read. An answer that read
+    /// nothing names no senders: the member is left out, and an absent list
+    /// is not an empty one.
+    #[test]
+    fn a_senders_count_is_a_part_and_an_unread_inbox_names_no_senders() {
+        let sender = |queued: serde_json::Value| {
+            json!({
+                "from": {"kind": "member", "agent_identity": "scout"},
+                "queued": queued,
+                "waiting": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "delivered_kept": {"state": "hidden"}
+            })
+        };
+        let counts: WireMemberInboxSenderCounts =
+            serde_json::from_value(sender(json!({"state": "observed", "value": 0})))
+                .expect("counts");
+        assert_eq!(counts.queued.value(), Some(&0));
+        assert_eq!(counts.waiting.value(), None);
+        assert_eq!(counts.running.value(), None);
+        for bare in [json!(0), json!(1), json!("1"), json!(null)] {
+            assert!(
+                serde_json::from_value::<WireMemberInboxSenderCounts>(sender(bare.clone()))
+                    .is_err(),
+                "a bare {bare} is no count of a part"
+            );
+        }
+
+        let unread = || WireMemberInboxInputsPart::NotObserved {
+            cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+        };
+        let result = MobMemberInboxResult {
+            mob_id: "mob-1".to_owned(),
+            agent_identity: "desk".to_owned(),
+            completeness: WireMemberInboxCompleteness::Complete,
+            queued: WireMemberInboxQueuedPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            waiting: unread(),
+            running: unread(),
+            delivered: WireMemberInboxDeliveredPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            ended: unread(),
+            senders: None,
+        };
+        let wire = serde_json::to_value(&result).expect("serialize");
+        assert!(
+            wire.get("senders").is_none(),
+            "an answer that read nothing names no senders: {wire}"
+        );
+        assert_eq!(
+            serde_json::from_value::<MobMemberInboxResult>(wire.clone()).expect("deserialize"),
+            result
+        );
+        let mut looked = wire;
+        looked["senders"] = json!([]);
+        let looked: MobMemberInboxResult = serde_json::from_value(looked).expect("deserialize");
+        assert_eq!(looked.senders, Some(Vec::new()));
+        assert_ne!(looked, result, "an empty list is not an absent one");
+    }
+
+    /// A part keeps its three states apart: an observed empty list is not a
+    /// hidden part and not an unread one, a count that is hidden or unread
+    /// is no zero, and a state this version does not know is refused, never
+    /// read as observed.
+    #[test]
+    fn a_part_is_observed_not_observed_or_hidden_and_never_anything_else() {
+        let empty: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "observed", "value": []})).expect("observed");
+        let hidden: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "hidden"})).expect("hidden");
+        let unread: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "not_observed", "cause": "member_not_built"}))
+                .expect("not observed");
+        assert_eq!(empty.value(), Some(&Vec::new()));
+        assert_eq!(hidden.value(), None);
+        assert_eq!(unread.value(), None);
+        assert_ne!(empty, hidden);
+        assert_ne!(empty, unread);
+        assert_ne!(hidden, unread);
+
+        let count: WireMemberInboxCountPart =
+            serde_json::from_value(json!({"state": "hidden"})).expect("hidden count");
+        assert_eq!(count.value(), None);
+        let zero: WireMemberInboxCountPart =
+            serde_json::from_value(json!({"state": "observed", "value": 0})).expect("zero");
+        assert_eq!(zero.value(), Some(&0));
+        assert_ne!(count, zero);
+
+        for refused in [
+            json!({"state": "withheld"}),
+            json!({"state": "withheld", "value": []}),
+            json!({"value": []}),
+            json!({"state": "observed"}),
+            json!({"state": "not_observed"}),
+            json!([]),
+            json!(null),
+        ] {
+            assert!(
+                serde_json::from_value::<WireMemberInboxQueuedPart>(refused.clone()).is_err(),
+                "{refused} must not read as a part"
+            );
+        }
+    }
+
+    /// The words that may grow are kept as they were sent and written back
+    /// the same; a sender kind or a hand-off `by` this version does not know
+    /// reads as not known. No unknown word reads as `complete`.
+    #[test]
+    fn words_this_version_does_not_know_are_kept_and_never_read_as_complete() {
+        let completeness: WireMemberInboxCompleteness =
+            serde_json::from_value(json!("complete_for_this_host")).expect("word");
+        assert_ne!(completeness, WireMemberInboxCompleteness::Complete);
+        assert_eq!(
+            serde_json::to_value(&completeness).expect("serialize"),
+            json!("complete_for_this_host")
+        );
+        let cause: WireMemberInboxUnreadCause =
+            serde_json::from_value(json!("member_on_another_host")).expect("word");
+        assert_eq!(
+            serde_json::to_value(&cause).expect("serialize"),
+            json!("member_on_another_host")
+        );
+        let kind: WireMemberInboxItemKind = serde_json::from_value(json!("receipt")).expect("word");
+        assert_eq!(
+            serde_json::to_value(&kind).expect("serialize"),
+            json!("receipt")
+        );
+
+        let sender: WireMemberInboxSender =
+            serde_json::from_value(json!({"kind": "schedule", "schedule_id": "s-1"}))
+                .expect("sender");
+        assert_eq!(sender, WireMemberInboxSender::NotKnown);
+        let outcome: WireMemberInboxDeliveredOutcome =
+            serde_json::from_value(json!({"by": "relay", "to": "elsewhere"})).expect("outcome");
+        assert_eq!(outcome, WireMemberInboxDeliveredOutcome::NotKnown);
+    }
+
+    /// An ended input's outcome is carried in the runtime's own form: the
+    /// outcome's name and whatever stands beside it, a name this version
+    /// does not know included.
+    #[test]
+    fn an_input_outcome_keeps_the_runtimes_own_form() {
+        for wire in [
+            json!({"outcome_type": "consumed"}),
+            json!({"outcome_type": "superseded", "superseded_by": "in-9"}),
+            json!({"outcome_type": "abandoned",
+                   "reason": {"max_attempts_exhausted": {"attempts": 3}}}),
+            json!({"outcome_type": "handed_over", "to": "another session"}),
+        ] {
+            let outcome: WireMemberInboxInputOutcome =
+                serde_json::from_value(wire.clone()).expect("outcome");
+            assert_eq!(
+                Some(outcome.outcome_type.as_str()),
+                wire["outcome_type"].as_str()
+            );
+            assert_eq!(serde_json::to_value(&outcome).expect("serialize"), wire);
+        }
+        assert!(
+            serde_json::from_value::<WireMemberInboxInputOutcome>(json!({"reason": "stopped"}))
+                .is_err(),
+            "an outcome without its name is refused"
+        );
+    }
+
+    /// The request names the mob and the member; the ended tail is optional
+    /// and a member this version does not know is refused.
+    #[test]
+    fn the_request_refuses_a_member_it_does_not_know() {
+        let params: MobMemberInboxParams =
+            serde_json::from_value(json!({"mob_id": "mob-1", "agent_identity": "desk"}))
+                .expect("params");
+        assert_eq!(params.ended_tail, None);
+        assert_eq!(
+            serde_json::to_value(&params).expect("serialize"),
+            json!({"mob_id": "mob-1", "agent_identity": "desk"})
+        );
+        let params: MobMemberInboxParams = serde_json::from_value(
+            json!({"mob_id": "mob-1", "agent_identity": "desk", "ended_tail": 4}),
+        )
+        .expect("params");
+        assert_eq!(params.ended_tail, Some(4));
+        assert!(
+            serde_json::from_value::<MobMemberInboxParams>(
+                json!({"mob_id": "mob-1", "agent_identity": "desk", "caller": "scout"})
+            )
+            .is_err(),
+            "the request names no caller"
+        );
+        assert!(
+            serde_json::from_value::<MobMemberInboxParams>(
+                json!({"mob_id": "mob-1", "agent_identity": "desk", "ended_tail": -1})
+            )
+            .is_err()
+        );
+    }
+}
+
 #[cfg(test)]
 mod member_status_capability_tests {
     use super::*;

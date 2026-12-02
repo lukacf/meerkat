@@ -190,6 +190,8 @@ from .types import (
     MobListResult,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberInboxParams,
+    MobMemberInboxResult,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -603,14 +605,6 @@ class RpcRequest(Protocol):
         params: SessionInstructionStatusParams,
         /,
     ) -> Awaitable[SessionInstructionStatusResult]: ...
-
-    @overload
-    def __call__(
-        self,
-        method: Literal["session/no_action_record"],
-        params: SessionNoActionRecordParams,
-        /,
-    ) -> Awaitable[SessionNoActionRecordResult]: ...
 
     @overload
     def __call__(
@@ -1931,3 +1925,19 @@ class RpcRequest(Protocol):
         params: CommsPeersParams,
         /,
     ) -> Awaitable[CommsPeersResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_inbox"],
+        params: MobMemberInboxParams,
+        /,
+    ) -> Awaitable[MobMemberInboxResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/no_action_record"],
+        params: SessionNoActionRecordParams,
+        /,
+    ) -> Awaitable[SessionNoActionRecordResult]: ...

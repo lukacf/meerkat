@@ -298,12 +298,6 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "SessionInstructionStatusResult",
         ),
         RpcMethodDescriptor::typed(
-            "session/no_action_record",
-            "Read the session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
-            "SessionNoActionRecordParams",
-            "SessionNoActionRecordResult",
-        ),
-        RpcMethodDescriptor::typed(
             "session/transcript_revision",
             "Read a retained immutable transcript revision body",
             "ReadSessionTranscriptRevisionParams",
@@ -1364,6 +1358,28 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ]);
     }
 
+    // The member inbox read is a mob method. It is appended after the last
+    // method the catalog held at the last release (`comms/peers`).
+    if options.mob_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "mob/member_inbox",
+            "Read what a mob member was sent: queued, waiting, running, handed off and ended, without content; each part is observed, not observed with its cause, or hidden",
+            "MobMemberInboxParams",
+            "MobMemberInboxResult",
+        ));
+    }
+
+    // The no-action record read is a session method and needs no optional
+    // surface. It is appended after the last method the catalog held at the
+    // last release (`comms/peers`) and after the member inbox read, so no
+    // released method moves.
+    methods.push(RpcMethodDescriptor::typed(
+        "session/no_action_record",
+        "Read the session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
+        "SessionNoActionRecordParams",
+        "SessionNoActionRecordResult",
+    ));
+
     methods
 }
 
@@ -1806,6 +1822,43 @@ mod tests {
                 .iter()
                 .any(|name| name == "session/no_action_record"),
             "the no-action record read does not need the mob surface"
+        );
+    }
+
+    /// The no-action record read is appended after the last method of the
+    /// released catalog (`comms/peers`) and after the member inbox read,
+    /// with and without the mob surface. It does not have to be the last:
+    /// another appended method may follow.
+    #[test]
+    fn no_action_record_method_follows_the_released_methods_and_the_member_inbox_read() {
+        let methods = rpc_method_names(RpcMethodCatalogOptions::documented_surface());
+        let position = |name: &str| {
+            methods
+                .iter()
+                .position(|method| method == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog"))
+        };
+        assert!(
+            position("session/no_action_record") > position("comms/peers"),
+            "the no-action record read is appended after the released methods"
+        );
+        assert!(
+            position("session/no_action_record") > position("mob/member_inbox"),
+            "the no-action record read follows the member inbox read"
+        );
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        let position_without_mob = |name: &str| {
+            without_mob
+                .iter()
+                .position(|method| method == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog without the mob surface"))
+        };
+        assert!(
+            position_without_mob("session/no_action_record") > position_without_mob("comms/peers"),
+            "without the mob surface the read still follows the released methods"
         );
     }
 
@@ -2436,6 +2489,11 @@ mod tests {
                 Some("MobMemberLiveControlParams"),
                 Some("BridgeLiveControlOutcome"),
             ),
+            (
+                "mob/member_inbox",
+                Some("MobMemberInboxParams"),
+                Some("MobMemberInboxResult"),
+            ),
         ] {
             let descriptor = methods
                 .iter()
@@ -2450,5 +2508,48 @@ mod tests {
                 "{name} must advertise its concrete result type"
             );
         }
+    }
+
+    /// The member inbox read: one mob method with its typed request and
+    /// result, answered inline, appended after the last method of the
+    /// released catalog (`comms/peers`) and absent without the mob surface.
+    /// It does not have to be the last: another appended method may follow.
+    #[test]
+    fn member_inbox_method_follows_the_released_methods_and_the_mob_surface() {
+        let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let descriptors: Vec<_> = methods
+            .iter()
+            .filter(|method| method.name == "mob/member_inbox")
+            .collect();
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "missing or duplicated descriptor for mob/member_inbox"
+        );
+        assert_eq!(descriptors[0].params_type, Some("MobMemberInboxParams"));
+        assert_eq!(descriptors[0].result_type, Some("MobMemberInboxResult"));
+        assert_eq!(
+            descriptors[0].request_lifecycle.resolve(None),
+            RequestLifecycle::InlineObservation,
+            "mob/member_inbox answers inline"
+        );
+        let position = |name: &str| {
+            methods
+                .iter()
+                .position(|method| method.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog"))
+        };
+        assert!(
+            position("mob/member_inbox") > position("comms/peers"),
+            "the member inbox read is appended after the released methods"
+        );
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without_mob.iter().any(|name| name == "mob/member_inbox"),
+            "the member inbox read needs the mob surface"
+        );
     }
 }

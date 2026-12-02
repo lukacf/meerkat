@@ -6,7 +6,10 @@
 //! stop work that was already handed to the blocking pool: it runs to its
 //! end, with the store's database open. A [`StoreWorkOwner`] counts such
 //! work from the moment it is handed over until it has returned and closed
-//! what it opened.
+//! what it opened. What the work hands back is not part of that: an answer
+//! that itself holds something open (a lock) stays counted only where the
+//! runner keeps the count with it until the answer is taken or dropped, as
+//! the mob crate's runner does for the claims of its maintenance fence.
 //!
 //! A task chooses its owner with [`with_store_work_owner`]. The runners
 //! that hand store work to the blocking pool ask for the calling task's

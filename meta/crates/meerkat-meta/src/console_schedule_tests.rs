@@ -5558,6 +5558,98 @@ async fn the_console_lists_a_schedule_another_writer_aimed_at_the_agent() -> Tes
     Ok(())
 }
 
+/// A carrier of a WorkGraph wait's wake is the host's own schedule, and the
+/// Console shows and changes none. A schedule on the carrier's runnable with
+/// a carrier's labels, written with host authority as the host arms one, is
+/// on no agent's view: neither among its Console schedules nor among its
+/// other schedules. A pause and a delete that name it by its id are answered
+/// the Console's own not-found, exactly as for an id no schedule holds, and
+/// the carrier is as it was.
+#[tokio::test]
+async fn the_console_shows_no_carrier_of_a_waits_wake_and_changes_none() -> TestResult {
+    let fixture = fixture(
+        "console-wait-carrier",
+        Some(ScheduleFiringHostBinding::external_driver()),
+    )
+    .await?;
+    let wait_id = uuid::Uuid::new_v4();
+    let carrier = fixture
+        .service
+        .create(meerkat::CreateScheduleRequest {
+            name: Some(format!("workgraph wait wake {wait_id}")),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+            },
+            target: meerkat::TargetBinding::host_runnable(meerkat::HostRunnableTargetBinding {
+                runnable: meerkat::HostRunnableName::parse(
+                    meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+                )
+                .map_err(|error| error.to_string())?,
+                params: None,
+            }),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: BTreeMap::from([
+                (
+                    "meerkat.workgraph.wait_wake_carrier".to_string(),
+                    "true".to_string(),
+                ),
+                ("meerkat.workgraph.wait_id".to_string(), wait_id.to_string()),
+            ]),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let carrier_id = carrier.schedule_id.to_string();
+
+    for identity in ["alpha", "beta"] {
+        let listed = call(
+            &fixture,
+            Caller::human(FRANK),
+            "meta/schedule/list",
+            json!({ "identity": identity }),
+        )
+        .await;
+        assert_eq!(
+            (
+                &listed["result"]["schedules"],
+                &listed["result"]["other_schedules"]
+            ),
+            (&json!([]), &json!([])),
+            "{identity}'s view shows the host's carrier: {listed:#?}"
+        );
+    }
+
+    let no_schedule = ScheduleId::new().to_string();
+    for method in ["meta/schedule/pause", "meta/schedule/delete"] {
+        let asked = |schedule_id: &str| json!({ "identity": "alpha", "schedule_id": schedule_id });
+        let of_the_carrier = call(&fixture, Caller::human(FRANK), method, asked(&carrier_id)).await;
+        let of_no_schedule =
+            call(&fixture, Caller::human(FRANK), method, asked(&no_schedule)).await;
+        assert!(
+            of_no_schedule["error"].is_object(),
+            "{method} of an id no schedule holds is refused: {of_no_schedule:#?}"
+        );
+        assert_eq!(
+            of_the_carrier["error"], of_no_schedule["error"],
+            "{method} answers the carrier's id apart from an id no schedule holds: \
+             {of_the_carrier:#?}"
+        );
+    }
+
+    let after = fixture.service.get(&carrier.schedule_id).await?;
+    assert_eq!(
+        (after.phase, after.revision),
+        (carrier.phase, carrier.revision),
+        "no Console call changed or ended the carrier"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
 /// A model that counts the requests it is sent and answers each with one
 /// short turn.
 struct CountedModel {

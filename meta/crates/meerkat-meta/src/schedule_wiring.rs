@@ -1989,6 +1989,28 @@ fn names_mob(
     }
 }
 
+/// Whether `schedule` is the timer of a work item wait: a schedule on the
+/// host's wait runnable. Only the host writes a schedule on that runnable
+/// (an agent's schedule tools refuse a create and an update that name it).
+fn is_work_wait_timer(schedule: &Schedule) -> bool {
+    matches!(
+        &schedule.target,
+        TargetBinding::HostRunnable(binding)
+            if binding.runnable.as_str() == meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+    )
+}
+
+/// The WorkGraph realm of the wait whose deadline the timer `schedule`
+/// fires: a timer carries its wait's realm in its params, which are the
+/// host's own word. `None` when the params do not read or carry no realm.
+fn work_wait_timer_realm(schedule: &Schedule) -> Option<String> {
+    let (_, params) = host_runnable_target(&schedule.target)?;
+    params
+        .get("realm_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// The mob `schedule` names by its id, when its target is not a Console
 /// caller's send: the mob of a member, flow or helper target, the mob of the
 /// member an identity target names, or the mob of the announcement source a
@@ -2440,6 +2462,16 @@ impl crate::console_schedules::AgentScheduleAudience for ScheduleMobTargetRegist
             AudienceSession::NotPlaced { handle_withheld } => return handle_withheld,
             AudienceSession::Unreadable => return true,
         };
+        // The timer of a work item wait is its realm's mob's. A member's
+        // wait is in its own mob's WorkGraph realm, so the timer is on the
+        // schedule tools of that mob's members and of no other mob's; a
+        // timer whose realm is no mob's, or does not read, is on no
+        // member's.
+        if is_work_wait_timer(schedule) {
+            return !work_wait_timer_realm(schedule).is_some_and(|realm| {
+                meerkat_core::mob_realm_id(&callers_mob).is_ok_and(|own| own.as_str() == realm)
+            });
+        }
         let named = match target_mob(schedule) {
             Some(named) => Some(named),
             None => match &schedule.target {
@@ -3771,6 +3803,22 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
             .deliver_identity_target(occurrence, delivery_identity, binding)
             .await
     }
+
+    /// The mob this lane serves is held by its host: the lane holds the
+    /// mob's handle. Any other mob, and an identity that names no member of
+    /// a mob, is the wrapped host's to answer. Nothing is read or loaded for
+    /// the answer, and it is written to no log.
+    async fn identity_holding(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
+            && self.lane_of(&named.mob_id).is_some()
+        {
+            return meerkat::surface::MobIdentityHolding::HeldHere;
+        }
+        self.inner.identity_holding(binding).await
+    }
 }
 
 /// The internal delivery lanes of the mobs a host serves beside its launch
@@ -3868,6 +3916,36 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
             .deliver_identity_target(occurrence, delivery_identity, binding)
             .await
     }
+
+    /// Whether the host holds the mob of the member `binding` names, from
+    /// the mob set's own read of the mobs it serves, which builds and loads
+    /// nothing: a mob the set serves, loaded or stored and not loaded, is
+    /// held here. A mob the set does not serve is the wrapped host's to
+    /// answer, and so is an identity that names no member of a mob. Where
+    /// the set cannot be read, the answer is never "not held here": the
+    /// wrapped host's "held here" stands, and whatever else it says is
+    /// "cannot say". The answer is written to no log.
+    async fn identity_holding(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        use meerkat::surface::MobIdentityHolding;
+        let Some(named) = parse_mob_member_schedule_identity(binding.identity()) else {
+            return self.inner.identity_holding(binding).await;
+        };
+        let served = self
+            .mobs
+            .serves_without_a_load(&meerkat_mob::MobId::from(named.mob_id.as_str()))
+            .await;
+        if served == Some(true) {
+            return MobIdentityHolding::HeldHere;
+        }
+        match (served, self.inner.identity_holding(binding).await) {
+            (Some(_), wrapped) => wrapped,
+            (None, MobIdentityHolding::HeldHere) => MobIdentityHolding::HeldHere,
+            (None, _) => MobIdentityHolding::CannotSay,
+        }
+    }
 }
 
 #[must_use]
@@ -3924,6 +4002,34 @@ pub fn spawn_schedule_host_with_identity_runtime<B: SessionAgentBuilder + 'stati
     )
 }
 
+/// The schedule mob host of a launch over `inner`, the host of its mob set:
+/// the launch mob's internal lane, and under it, with `host_mobs`, the lanes
+/// of the other mobs the host serves. What neither takes goes to `inner`.
+pub(crate) fn launch_mob_host_over(
+    inner: Arc<dyn SurfaceScheduleMobHost>,
+    mob_handle: MobHandle,
+    identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
+    host_mobs: Option<crate::unified_runtime::MobResolver>,
+) -> Arc<dyn SurfaceScheduleMobHost> {
+    // A fire for a member of another mob the host serves takes that mob's
+    // own internal lane; every other fire that is not the launch mob's
+    // goes to the stock host as before.
+    let inner: Arc<dyn SurfaceScheduleMobHost> = match host_mobs {
+        Some(mobs) => Arc::new(HostMobsInternalDelivery { inner, mobs }),
+        None => inner,
+    };
+    // Member-addressed deliveries take the INTERNAL work lane (schedule
+    // delivery to a mob member is mob coordination, not external ingress),
+    // so internal-only members receive their own schedules.
+    Arc::new(InternalDeliveryScheduleMobHost {
+        inner,
+        lane: MobInternalLane {
+            handle: mob_handle,
+            identity_runtime,
+        },
+    })
+}
+
 /// [`spawn_schedule_host_with_identity_runtime`] for a launch whose host
 /// may serve further mobs: with `host_mobs`, the resolver of the launch's
 /// runtime, a fire addressed to a member of another mob the host serves is
@@ -3950,26 +4056,7 @@ pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'stati
             "scheduled mob targets are not supported: no mob runtime",
         )),
     };
-    // A fire for a member of another mob the host serves takes that mob's
-    // own internal lane; every other fire that is not the launch mob's
-    // goes to the stock host as before.
-    let inner_mob_host: Arc<dyn SurfaceScheduleMobHost> = match host_mobs {
-        Some(mobs) => Arc::new(HostMobsInternalDelivery {
-            inner: inner_mob_host,
-            mobs,
-        }),
-        None => inner_mob_host,
-    };
-    // Member-addressed deliveries take the INTERNAL work lane (schedule
-    // delivery to a mob member is mob coordination, not external ingress) —
-    // internal-only members receive their own schedules.
-    let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(InternalDeliveryScheduleMobHost {
-        inner: inner_mob_host,
-        lane: MobInternalLane {
-            handle: mob_handle,
-            identity_runtime,
-        },
-    });
+    let mob_host = launch_mob_host_over(inner_mob_host, mob_handle, identity_runtime, host_mobs);
     // meerkat 0.7.13 (upstream ask 10): thread a host-runnable registry so
     // host-registered runnables (e.g. the memory steward's dream) can be
     // driven as schedule occurrences. `None` keeps mob/session targets only.
@@ -6393,7 +6480,9 @@ external_addressable = true
     /// roster pass registered it, leaves the fire reclaimable
     /// (`DeliveryRepairDeferred`). Nothing reaches a member. (An identity
     /// created at runtime is no such name: its door registers it from its
-    /// row, and the fire reaches its member.)
+    /// row, and the fire reaches its member.) The identity door answers the
+    /// two alike for the binding the wake of a wait on a work item carries
+    /// for a member, so such a wake ends only for a removed identity.
     ///
     /// RED: read `identity_for_member_mutation`'s refusal as "no identity"
     /// (the fire is then not the internal door's, and falls back to the
@@ -6559,6 +6648,54 @@ external_addressable = true
             Some(Err(other)) => panic!("the fire stays reclaimable, not {other:?}"),
             Some(Ok(_)) => panic!("the fire of an entry before its roster pass is deferred"),
             None => panic!("the identity's refusal answers the fire, never a member door"),
+        }
+
+        // The same two names through the identity door, with the binding the
+        // wake of a wait on a work item carries for a member: the member's
+        // schedule identity with no role named, and a plain prompt. The
+        // lane answers them alike, so such a wake ends for a removed identity
+        // and stays owed for an entry before its roster pass.
+        let wake_for = |member: &str| {
+            meerkat::IdentityTargetBinding::resumable(
+                meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                    mob_id: "schedule-unregistered".to_string(),
+                    role: String::new(),
+                    member: member.to_string(),
+                }),
+                ScheduledSessionAction::Prompt {
+                    prompt: content.clone(),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )
+        };
+        let dispatch = host
+            .deliver_identity_target(&occurrence, &delivery, &wake_for("sched-removed"))
+            .await
+            .expect("a final refusal ends the fire, it is not deferred")
+            .expect("the identity's refusal answers the fire, never the wrapped host");
+        let terminal = dispatch.completion.await.expect("delivery terminal");
+        assert_eq!(
+            (terminal.phase, terminal.delivery_failure_reason),
+            (
+                OccurrencePhase::DeliveryFailed,
+                Some(meerkat::DeliveryFailureReason::TargetMissing)
+            ),
+            "{:?}",
+            terminal.detail
+        );
+        match host
+            .deliver_identity_target(&occurrence, &delivery, &wake_for("sched-declared"))
+            .await
+        {
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail, .. }) => {
+                assert!(detail.contains("sched-declared"), "{detail}");
+            }
+            Err(other) => panic!("the fire stays reclaimable, not {other:?}"),
+            Ok(Some(_)) => panic!("the fire of an entry before its roster pass is deferred"),
+            Ok(None) => panic!("the identity's refusal answers the fire, never the wrapped host"),
         }
         assert!(bridge.delivered().is_empty(), "nothing reaches a member");
         runtime.shutdown().await;

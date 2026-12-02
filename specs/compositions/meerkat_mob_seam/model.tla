@@ -31622,6 +31622,7 @@ meerkat_DrainQueuedRunRetired(arg_run_id) ==
        /\ meerkat_phase = "Retired"
        /\ (IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))
        /\ (meerkat_run_start_holds = {})
+       /\ (meerkat_resumable_run_id = None)
        /\ meerkat_phase' = "Running"
        /\ meerkat_current_run_id' = Some(packet.payload.run_id)
        /\ meerkat_pre_run_phase' = Some("Retired")
@@ -31650,6 +31651,7 @@ meerkat_DrainQueuedRunRetiredRetainingUnsettledCompletion(arg_run_id) ==
        /\ meerkat_phase = "Retired"
        /\ ((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))
        /\ (meerkat_run_start_holds = {})
+       /\ (meerkat_resumable_run_id = None)
        /\ meerkat_phase' = "Running"
        /\ meerkat_current_run_id' = Some(packet.payload.run_id)
        /\ meerkat_pre_run_phase' = Some("Retired")
@@ -148453,8 +148455,8 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {})) /\ ((IF (meerkat_resumable_run_id = None) THEN TRUE ELSE (meerkat_resumable_run_id = Some(packet.payload.run_id))))
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {})) /\ ((IF (meerkat_resumable_run_id = None) THEN TRUE ELSE (meerkat_resumable_run_id = Some(packet.payload.run_id))))
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_run_start_holds # {}))
-    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {}))
-    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {}))
+    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
+    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
     \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_run_start_holds # {}))
     \/ /\ (packet.variant = "StartConversationRun") /\ (meerkat_phase = "Idle") /\ ((meerkat_active_runtime_id # None)) /\ ((IF (meerkat_turn_phase = "Ready") THEN TRUE ELSE (IF (meerkat_turn_phase = "Completed") THEN TRUE ELSE (IF (meerkat_turn_phase = "Failed") THEN TRUE ELSE (meerkat_turn_phase = "Cancelled"))))) /\ (((packet.payload.primitive_kind = "ConversationTurn") /\ (IF (packet.payload.admitted_content_shape = "conversation") THEN TRUE ELSE (packet.payload.admitted_content_shape = "empty")))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
     \/ /\ (packet.variant = "StartConversationRun") /\ (meerkat_phase = "Idle") /\ ((meerkat_run_start_holds # {}))

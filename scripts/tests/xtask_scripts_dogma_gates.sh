@@ -317,7 +317,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # of its six seeded defects' invariant or action property violated.
 # run_start_hold_audit.sh requires each of its nine reachability witnesses
 # (seven in its main run, two in its reasons run) to be reported violated.
-# retained_run_settle_audit.sh requires its eleven witnesses violated, and
+# retained_run_settle_audit.sh requires its fifteen witnesses violated, and
 # with --mutants each seeded defect's action property violated.
 # requeue_across_stop_audit.sh requires each of its fifteen reachability
 # witnesses to be reported violated.
@@ -534,11 +534,16 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingRetired is violated."' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingStopped is violated."' \
   'echo "Error: Invariant NotAuditWitnessInertDestroyed is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainTaken is violated."' \
   'echo "Error: Action property AuditAcceptedSettlesTheRetainedRun is violated."' \
   'echo "Error: Action property AuditSettleNotAcceptedWhileDraining is violated."' \
   'echo "Error: Action property AuditRefusedSettleRecordsNothing is violated."' \
   'echo "Error: Action property AuditSettledRunNeverResumes is violated."' \
   'echo "Error: Action property AuditSettledRunEndsCancelled is violated."' \
+  'echo "Error: Action property AuditRetiredDrainOnlyWithNoRunMarked is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterGracefulStop is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterCrash is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredSettled is violated."' \

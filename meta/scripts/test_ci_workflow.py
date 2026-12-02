@@ -523,9 +523,10 @@ class CiWorkflowTests(unittest.TestCase):
                     self.assertRegex(line, r"^make (test-python|e2e-live) CARGO=\.\./scripts/repo-cargo$")
         self.assertEqual(sum(line.startswith("make ") for line in commands), 2)
         # Two more than before the lib jobs' builds became steps of their
-        # own (each of the two jobs gained one build command), and one fewer
-        # since the voice lib job runs its two cases in one nextest command.
-        self.assertEqual(len(commands), 25, commands)
+        # own (each of the two jobs gained one build command), one fewer
+        # since the voice lib job runs its two cases in one nextest command,
+        # and one more for the SDK productization row that ends test-python.
+        self.assertEqual(len(commands), 26, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
     def test_the_no_workspace_rule_passes_only_the_archive_remap_flag(self):

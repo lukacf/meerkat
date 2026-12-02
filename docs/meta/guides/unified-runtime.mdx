@@ -4,7 +4,7 @@ description: "Combine a Meerkat mob with Meta modules into a single managed runt
 icon: "layer-group"
 ---
 
-*Mirrored from Meerkat Meta main at [d80fb66d996c](https://github.com/lukacf/meerkat/commit/d80fb66d996c62f2ef6799fa7197fdf2ec97c8c5) on 2026-12-01; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [90cb5d4641a6](https://github.com/lukacf/meerkat/commit/90cb5d4641a687a2368980b7a34f2348551fe02e) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 The unified runtime is the production entry point for Meta. It bootstraps a Meerkat mob and Meta's module subsystems together, merges their event streams, and manages the combined lifecycle through a single handle.
 
@@ -881,7 +881,7 @@ let runtime = meerkat_meta::UnifiedRuntime::builder()
     .definition(definition)
     .session_store(session_store)                 // persistent sessions are required
     .meerkat_config(host_config)                  // carries the realm's openai binding
-    .console_voice(registration)                  // gpt-live-1 through the console
+    .console_voice(registration)                  // gpt-live-1.1 through the console
     // external meta/live/* over /live/ws; the public origin is required
     // because only the embedder knows where it serves the router
     .live(LiveOptions::new("wss://meta.example.com"))

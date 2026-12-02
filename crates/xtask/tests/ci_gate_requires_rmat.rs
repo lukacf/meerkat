@@ -572,6 +572,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         "make seam-inventory",
         "make runtime-authority-bypass",
         "make storage-ambient-gate",
+        "make wrapper-forwarding-gate",
         "make sync-meerkat-dogma-skill-docs",
         "make machine-authority-docs-gate",
         "make audit-generated-headers",
@@ -1231,6 +1232,42 @@ fn ci_runs_the_runtime_authority_bypass_audit_on_every_rust_change() {
     assert!(
         ci.contains("require_success \"Generation ratchets\""),
         "the CI gate requires the ratchets job"
+    );
+}
+
+/// The wrapper forwarding gate reads every production impl of the traits
+/// declared in `ci/trait-wrapper-forwarding.toml`, and any crate can add
+/// one. It runs beside the runtime authority bypass audit, in the same job
+/// and on the same condition.
+#[test]
+fn ci_runs_the_wrapper_forwarding_gate_on_every_rust_change() {
+    let ci_yml = workflow_yml_path("ci.yml");
+    let doc = read_workflow(&ci_yml);
+    let steps = doc
+        .get("jobs")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|jobs| jobs.get("ratchets"))
+        .and_then(|ratchets| ratchets.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("ratchets steps");
+    let condition_of = |command: &str| {
+        steps
+            .iter()
+            .find(|step| step.get("run").and_then(serde_json::Value::as_str) == Some(command))
+            .unwrap_or_else(|| panic!("the ratchets job runs `{command}`"))
+            .get("if")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let gate = condition_of("make wrapper-forwarding-gate");
+    assert!(
+        gate.is_some(),
+        "the gate has a condition of its own: it is not left to a job-level default"
+    );
+    assert_eq!(
+        gate,
+        condition_of("make runtime-authority-bypass"),
+        "the gate runs whenever the runtime authority bypass audit runs"
     );
 }
 

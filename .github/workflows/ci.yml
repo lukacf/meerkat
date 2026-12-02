@@ -966,6 +966,18 @@ jobs:
         if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
         run: make runtime-authority-bypass
 
+      # The wrapper forwarding gate reads the declared traits and every
+      # production impl of them: a provided method added to a declared trait
+      # fails here until each declared wrapper forwards it or lists it with a
+      # reason in ci/trait-wrapper-forwarding.toml. Any crate can add such an
+      # impl, so it runs with the audit above, on the same condition, and
+      # reuses its xtask build. A change to the declaration file alone runs
+      # the gate's own unit row through the reader inventory.
+      # `make wrapper-forwarding-gate` is the same command locally.
+      - name: Wrapper forwarding gate
+        if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
+        run: make wrapper-forwarding-gate
+
   # The typed governance gates over the live workspace: the effect-authority,
   # ownership-ledger and strict RMAT audits, the strict seam inventory and
   # the machine-authority docs alignment test (the runtime authority bypass

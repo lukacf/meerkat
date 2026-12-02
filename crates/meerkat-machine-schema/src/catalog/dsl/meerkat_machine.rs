@@ -23640,6 +23640,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.runtime_completion_result_resolved == true
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // While a run is marked resumable no drain begins a run. In
+            // Retired the marked run is settled or released, never resumed
+            // (the resume step prepares it from Idle or Attached), so the
+            // marked run's own id is refused too: a drain under another id
+            // would commit over the marked run's provisional tail, and one
+            // under its id would make it current outside `ResumeRun`. The
+            // retire ends the marked run before its drain begins.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {
@@ -23662,6 +23670,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.runtime_completion_result_resolved == false
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // As for `DrainQueuedRunRetired`.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {

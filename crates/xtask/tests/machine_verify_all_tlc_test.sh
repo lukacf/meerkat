@@ -374,21 +374,28 @@ fi
 # another run, the attachment, the start and resume of the kept run or the
 # start of a new one, the runtime's settlement of the kept run as cancelled or
 # as a refused resume, a stop of it, the abandonment of an input, the holds
-# and releases, the start of an unregister, a retire, an executor exit and a
-# destroy (and a run marked before the runtime initializes), under every
-# generated invariant plus six action properties (a settle changes nothing
-# but the stop it records; an accepted settle records the stop of exactly the
-# marked run, only with no run current; no settle is accepted while the
-# registration drains; a refused settle records nothing; a run whose settle
-# was accepted never resumes, and is never settled as a refused resume) and
-# one invariant (Running always has a run current). It requires eleven
-# witnesses reached and refuses eight seeded defects (--mutants): an accept
-# of a run other than the marked one, an accept with no run marked, an accept
-# with a run current, an accept while the registration drains, an accept that
-# records no stop, a busy settle that records the stop, a resume that ignores
-# the stop, and a settlement of a stopped run as a refused resume. 10 steps
-# reach every witness and mutant. It runs in shard audits-b, the lighter of
-# audits-b and audits-c; not yet measured on a hosted runner.
+# and releases, the start of an unregister, a retire, a retired runtime's
+# two drain starts and its recovery of an unresolved completion result, an
+# executor exit and a destroy (and a run marked before the runtime
+# initializes), under every generated invariant plus seven action properties
+# (a settle changes nothing but the stop it records; an accepted settle
+# records the stop of exactly the marked run, only with no run current; no
+# settle is accepted while the registration drains; a refused settle records
+# nothing; a run whose settle was accepted never resumes, and is never
+# settled as a refused resume; a retired runtime starts a drain run only
+# while no run is marked resumable) and one invariant (Running always has a
+# run current). It requires fifteen witnesses reached and refuses ten seeded
+# defects (--mutants): an accept of a run other than the marked one, an
+# accept with no run marked, an accept with a run current, an accept while
+# the registration drains, an accept that records no stop, a busy settle
+# that records the stop, a resume that ignores the stop, a settlement of a
+# stopped run as a refused resume, and each of the two retired drain starts
+# taken while a run is marked. 11 steps reach every witness and mutant; the
+# lane runs 11 (twenty-six TLC runs, 181-200 s locally with 8 TLC workers on a
+# loaded host, against 138-146 s for the twenty runs at bound 10 before the
+# drain starts were added; two readings under load 294 and 200 at their
+# end, not counted). It runs in shard audits-b, the lighter of audits-b
+# and audits-c; not yet measured on a hosted runner.
 retained_run_settle_audit="${workspace_root}/specs/machines/meerkat_machine/retained_run_settle_audit.sh"
 if [[ ! -x "${retained_run_settle_audit}" ]]; then
   echo "error: retained-run settle audit runner is missing from workspace runfiles: ${retained_run_settle_audit}" >&2
@@ -396,7 +403,7 @@ if [[ ! -x "${retained_run_settle_audit}" ]]; then
 fi
 if run_part audits-b; then
   echo "running bounded retained-run settle TLC audit"
-  TLC_WORKERS="${tlc_workers}" "${retained_run_settle_audit}" "${RETAINED_RUN_SETTLE_AUDIT_MAX_STEPS:-10}" --mutants
+  TLC_WORKERS="${tlc_workers}" "${retained_run_settle_audit}" "${RETAINED_RUN_SETTLE_AUDIT_MAX_STEPS:-11}" --mutants
 fi
 
 # Keeping queued inputs across a graceful stop: an unregister records the

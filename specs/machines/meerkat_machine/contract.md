@@ -11727,6 +11727,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `completion_correlation_settled`
   - `run_starts_not_held`
+  - `no_other_resumable_run`
 - Emits: `SubmitRunPrimitive`
 - To: `Running`
 
@@ -11736,6 +11737,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `completion_correlation_unsettled`
   - `run_starts_not_held`
+  - `no_other_resumable_run`
 - Emits: `SubmitRunPrimitive`
 - To: `Running`
 

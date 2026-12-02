@@ -65,9 +65,16 @@ starts no turn of its own:
   declared delivery decides how its signals arrive.
 - A job whose process could not be started. The `shell` call that asked for
   it returns the failure, in the turn that made the call.
-- A job that waited for a slot before it started. A background command over
-  a limit on running processes waits and is started later, when no call of
-  the agent is behind it; its end is a notice.
+- A job that waited for a slot and was started after its session was built
+  again. A background command over a limit on running processes waits and
+  is started later. It is the agent's own job from the call that asked for
+  it, like one that starts at once: its end gives the agent a turn, also
+  when its process could not be started in the end. The session stays
+  loaded for it for as long as it waits; behind a mob's or the realm's
+  limit that is as long as other sessions hold the places. A session that
+  was built again took no call: a waiting job its tools start ends as a
+  notice. So does a waiting job that was cancelled before it ran, and one
+  an earlier host process left waiting.
 - A job whose starter is no longer permitted, in a governed realm. There the
   turn is a governed turn: the host's delivery owner starts it as a resume of
   the work the starting run held, and checks again the original invocation,

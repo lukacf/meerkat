@@ -322,6 +322,10 @@ enum RetirementObservation {
     SpawnRollback(SpawnRollbackObservation),
     LiveMutations(Vec<Result<MemberLiveMutationCompletion, tokio::task::JoinError>>),
     LiveClosed(Result<(), MobError>),
+    /// What a failed release left of the member's registration was ended,
+    /// or there was nothing of it to end.
+    #[cfg(feature = "runtime-adapter")]
+    LeftoverRegistrationEnded(Result<(), MobError>),
     BeforeAdmissionQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
     RuntimeQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
     RuntimeQuiescedAfterDetach(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
@@ -4064,6 +4068,74 @@ impl MobActor {
         }
     }
 
+    /// Before a retirement starts: end what a failed release left of the
+    /// member's registration. A release whose close failed after the
+    /// registration's teardown began leaves the member Dormant over that
+    /// same registration, which the runtime keeps, with no runtime loop, as
+    /// the anchor a later unregister retries from. It serves nothing and
+    /// refuses every other change, the retirement's ingress detach among
+    /// them, so the retirement retries its unregister first.
+    ///
+    /// A member MobMachine holds Dormant has no wake in flight, so a
+    /// registration its session holds in this step is no wake's. It is read
+    /// here, on the actor, and ended as that exact registration: a wake
+    /// admitted afterwards replaces it with its own, which the retry leaves
+    /// alone, and the retirement then goes its ordinary way. A retry that
+    /// fails ends the retirement not started, with that failure as its
+    /// cause.
+    async fn retirement_end_leftover_registration(&mut self, continuation: RetirementContinuation) {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let dormant = matches!(
+                self.dsl_authority.state().member_materialization.get(
+                    &mob_dsl::AgentIdentity::from_domain(&continuation.entry.agent_identity)
+                ),
+                Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            );
+            if dormant
+                && let Some(adapter) = self.runtime_adapter.clone()
+                && let Some(session) = continuation.entry.bridge_session_id().cloned()
+                && let Some(leftover) = adapter.current_session_registration_witness(&session).await
+                && !leftover.has_ended()
+                && !adapter.session_has_live_executor_attachment(&session).await
+            {
+                let member = continuation.entry.agent_identity.clone();
+                // Fence scope: self-only; ends the retiring member's own
+                // leftover registration, the exact one read above.
+                self.dispatch_retirement(
+                    continuation,
+                    "retire-leftover-registration",
+                    RetirementFenceScope::SelfOnly,
+                    async move {
+                        let result = match adapter
+                            .unregister_session_registration_until_terminal_if_quiescent(&leftover)
+                            .await
+                        {
+                            Ok(meerkat_runtime::RuntimeSessionQuiescentClose::Busy) => {
+                                Err(MobError::LifecycleOperationPending {
+                                    intent: format!(
+                                        "retirement of member '{member}': its session has work \
+                                         in flight"
+                                    ),
+                                })
+                            }
+                            // Ended by this call, ending under another
+                            // unregister, or replaced meanwhile.
+                            Ok(_) => Ok(()),
+                            Err(error) => Err(MobError::Internal(format!(
+                                "retirement of member '{member}' could not end the registration \
+                                 its failed release left of session {session}: {error}"
+                            ))),
+                        };
+                        RetirementObservation::LeftoverRegistrationEnded(result)
+                    },
+                );
+                return;
+            }
+        }
+        self.retirement_admit(continuation).await;
+    }
+
     async fn retirement_admit(&mut self, mut continuation: RetirementContinuation) {
         let entry = &continuation.entry;
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
@@ -4075,6 +4147,10 @@ impl MobActor {
         let live = state.live_runtime_ids.contains(&runtime);
         let retiring =
             state.member_state_markers.get(&runtime) == Some(&mob_dsl::MobMemberState::Retiring);
+        // MobMachine routes no runtime retire to a member whose release is
+        // closing its registration: it refuses the start below, and this
+        // fact names that refusal.
+        let release_closing = state.member_release_closing.contains_key(&identity);
         let releasing = if continuation.preserve_binding {
             None
         } else {
@@ -4144,17 +4220,37 @@ impl MobActor {
                     phase_changed,
                 })?;
             } else if live && !released {
-                let mut prepared = self.prepare_dsl_input_transition(
-                    mob_dsl::MobMachineInput::Retire {
-                        mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
-                        agent_identity: identity.clone(),
-                        agent_runtime_id: runtime.clone(),
-                        generation: mob_dsl::Generation::from_domain(entry.generation),
-                        releasing,
-                        session_id: session.clone(),
-                    },
-                    "handle_retire_inner_mark_retiring",
-                )?;
+                let mut prepared = self
+                    .prepare_dsl_input_transition(
+                        mob_dsl::MobMachineInput::Retire {
+                            mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
+                            agent_identity: identity.clone(),
+                            agent_runtime_id: runtime.clone(),
+                            generation: mob_dsl::Generation::from_domain(entry.generation),
+                            releasing,
+                            session_id: session.clone(),
+                        },
+                        "handle_retire_inner_mark_retiring",
+                    )
+                    .map_err(|error| {
+                        if release_closing {
+                            // The retirement has started nothing: MobMachine
+                            // is unchanged and the member stays seated and
+                            // Live. Its steps before this one (the drain of
+                            // member-live mutations, the close of the
+                            // member's live channel when it has one) have
+                            // run. Its caller tries it again once the
+                            // release has ended.
+                            MobError::LifecycleOperationPending {
+                                intent: format!(
+                                    "release of member '{}': its registration is closing",
+                                    entry.agent_identity
+                                ),
+                            }
+                        } else {
+                            error
+                        }
+                    })?;
                 Self::require_member_lifecycle_journal_effect(
                     &prepared.transition,
                     journal,
@@ -5343,9 +5439,19 @@ impl MobActor {
                 if let Err(error) = result {
                     self.finish_retirement(continuation, Err(error)).await;
                 } else {
-                    self.retirement_admit(continuation).await;
+                    self.retirement_end_leftover_registration(continuation)
+                        .await;
                 }
             }),
+            #[cfg(feature = "runtime-adapter")]
+            RetirementObservation::LeftoverRegistrationEnded(result) => {
+                boxed_arm_future(move || async move {
+                    match result {
+                        Ok(()) => self.retirement_admit(continuation).await,
+                        Err(error) => self.finish_retirement(continuation, Err(error)).await,
+                    }
+                })
+            }
             RetirementObservation::BeforeAdmissionQuiesced(result) => {
                 boxed_arm_future(move || async move {
                     match result {

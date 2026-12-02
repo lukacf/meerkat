@@ -1176,6 +1176,30 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 machine_anchor(
+                    "mob_member_release_close_authority",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/member_wake.rs",
+                    "MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "BeginMemberReleaseCloseRunning",
+                            "BeginMemberReleaseCloseStopped",
+                            "BeginMemberReleaseCloseCompleted",
+                            "ResolveMemberReleaseClosedRunning",
+                            "ResolveMemberReleaseClosedStopped",
+                            "ResolveMemberReleaseClosedCompleted",
+                            "ResolveMemberReleaseClosedStaleRunning",
+                            "ResolveMemberReleaseClosedStaleStopped",
+                            "ResolveMemberReleaseClosedStaleCompleted",
+                            "ResolveMemberReleaseClosedStaleDestroyed",
+                            "EndMemberReleaseCloseRunning",
+                            "EndMemberReleaseCloseStopped",
+                            "EndMemberReleaseCloseCompleted",
+                            "EndMemberReleaseCloseDestroyed",
+                        ])
+                        .invariants(&["release_closing_follows_the_phase"]),
+                ),
+                machine_anchor(
                     "mob_flow_fault_topology_escalation_authority",
                     "MobMachine",
                     "crates/meerkat-mob/src/runtime/flow.rs",

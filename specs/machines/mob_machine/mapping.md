@@ -25,6 +25,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
+- `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
 - `mob_flow_fault_topology_escalation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/flow.rs` — MobMachine flow-step fault, topology-edge, and supervisor-escalation classifiers owned by the flow engine: classify step output fault retry or terminal malformed json into a step fault disposition; evaluate topology edge rule allow deny or default into a policy decision verdict; and escalate to supervisor target found with a real supervisor identity or no eligible target, emitting the step output fault classified, topology edge verdict resolved, supervisor escalation requested, and supervisor escalation failed effects
 
 ### Scenarios
@@ -6168,6 +6169,48 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecoverIdentityLifeResetsDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleDestroyed`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseDestroyed`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
 
 ### Effects
 - `HoldMemberRunStarts`
@@ -6993,6 +7036,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `attempt_and_epoch_follow_the_phase`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `release_closing_follows_the_phase`
+  - anchors: `mob_member_release_close_authority`
   - scenarios: (unclaimed)
 - `only_a_running_mob_wakes`
   - anchors: (unclaimed)

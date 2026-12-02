@@ -531,6 +531,10 @@ impl SignalConsumerSurface for MobSignalConsumerSurface {
             mob_dsl::MobMachineSignal::ObserveRuntimeReady {
                 agent_runtime_id, ..
             } => ready_signal_test_hold::held(agent_runtime_id.as_str()),
+            mob_dsl::MobMachineSignal::ReleaseMemberMaterialization {
+                agent_runtime_id: Some(agent_runtime_id),
+                ..
+            } => release_signal_test_hold::held(agent_runtime_id.as_str()),
             _ => None,
         };
         #[cfg(test)]
@@ -598,6 +602,42 @@ pub(crate) mod ready_signal_test_hold {
 
     /// Hold every readiness observation of `identity`'s runtimes until the
     /// returned sender sends `true`.
+    pub(crate) fn hold(identity: &str) -> watch::Sender<bool> {
+        let (released_tx, released_rx) = watch::channel(false);
+        HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(identity.to_string(), released_rx);
+        released_tx
+    }
+
+    pub(super) fn held(runtime_id: &str) -> Option<watch::Receiver<bool>> {
+        let (identity, _generation) = runtime_id.rsplit_once(':')?;
+        HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(identity)
+            .cloned()
+    }
+}
+
+/// Test seam: the routed release of a member's registration
+/// (`ReleaseMemberMaterialization`) held until the test releases it, so a
+/// row can act in the window between the end of a member release's close and
+/// the application of the release that close published. Keyed by member
+/// identity, as [`ready_signal_test_hold`]; a release that names no runtime
+/// id is never held.
+#[cfg(all(test, feature = "runtime-adapter"))]
+pub(crate) mod release_signal_test_hold {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use crate::tokio::sync::watch;
+
+    static HOLDS: Mutex<BTreeMap<String, watch::Receiver<bool>>> = Mutex::new(BTreeMap::new());
+
+    /// Hold every release of a registration of `identity`'s runtimes until
+    /// the returned sender sends `true`.
     pub(crate) fn hold(identity: &str) -> watch::Sender<bool> {
         let (released_tx, released_rx) = watch::channel(false);
         HOLDS

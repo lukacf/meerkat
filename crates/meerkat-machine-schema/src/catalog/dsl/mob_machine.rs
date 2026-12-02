@@ -935,6 +935,17 @@ macro_rules! mob_catalog_machine_dsl {
             // it (the arms that move identity_life_ends), a respawn of the
             // fork keeps it, and the destroy and the reset clear it.
             member_instruction_lineage: Map<AgentIdentity, AgentIdentity>,
+            // The incarnation of a member whose registration the mob is
+            // closing for a release: from BeginMemberReleaseClose, taken in
+            // the actor step that starts the close, to the close's end,
+            // which the actor reports in one step: the close closed the
+            // registration (ResolveMemberReleaseClosed, which demotes the
+            // member) or it closed nothing (EndMemberReleaseClose). The
+            // member stays Live meanwhile, and no runtime retire is routed
+            // to a registration that is closing. The mark follows the
+            // phase: every arm that ends a member's Live phase or changes
+            // the incarnation its identity is seated as drops it.
+            member_release_closing: Map<AgentIdentity, AgentRuntimeId>,
         }
 
         init(Running) {
@@ -1276,6 +1287,7 @@ macro_rules! mob_catalog_machine_dsl {
             member_instruction_blocked = EmptyMap,
             member_dispatch_admission_lineage = EmptyMap,
             member_instruction_lineage = EmptyMap,
+            member_release_closing = EmptyMap,
         }
 
         terminal [Destroyed]
@@ -2462,6 +2474,24 @@ macro_rules! mob_catalog_machine_dsl {
             // follow this list's order, so a new input goes at the end and
             // no published variant's implicit discriminant moves.
             AuthorizeExternalPeerReciprocalTrustRemoval { key: ExternalPeerKey, agent_identity: AgentIdentity },
+            // A member's release closes its registration: the incarnation
+            // agent_runtime_id of agent_identity, Live and current, is marked
+            // as closing in the actor step that starts the close. A member
+            // already marked is refused: one close of a member's
+            // registration runs at a time. Declared last, as the list's
+            // order requires.
+            BeginMemberReleaseClose { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken },
+            // The close of a member's release closed that incarnation's
+            // registration: the member is Dormant, whatever a release of
+            // the registration would be answered by now, and the mark ends.
+            // Without a mark of that incarnation it changes nothing.
+            ResolveMemberReleaseClosed { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId },
+            // The close of a member's release closed nothing (the session
+            // had work in flight, another close owned the teardown, the
+            // registration was no longer current, the close failed and the
+            // registration stands): the mark of that incarnation ends and
+            // the member stays as it is. Total and stale-tolerant.
+            EndMemberReleaseClose { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId },
         }
 
         surface_only [
@@ -6017,6 +6047,16 @@ macro_rules! mob_catalog_machine_dsl {
                 || self.member_materialization.get_cloned(id) == Some(MemberMaterializationPhase::Waking))
         }
 
+        // A release's closing mark follows the phase: it names an identity
+        // that is Live and seated as the incarnation the mark records. Every
+        // arm that ends a member's Live phase or changes the incarnation its
+        // identity is seated as drops the mark.
+        invariant release_closing_follows_the_phase {
+            for_all(id in self.member_release_closing.keys(),
+                self.member_materialization.get_cloned(id) == Some(MemberMaterializationPhase::Live)
+                && self.identity_to_runtime.get_cloned(id) == self.member_release_closing.get_cloned(id))
+        }
+
         // A mob that is not Running holds no open wake attempt: Stop,
         // Complete and the destroy admission close every Waking member.
         invariant only_a_running_mob_wakes {
@@ -9082,6 +9122,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -9118,6 +9159,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_boot_obligation_owed.remove(agent_identity);
                 self.member_kickoff_pending.remove(agent_identity);
                 self.member_kickoff_starting.remove(agent_identity);
@@ -9237,6 +9279,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -9267,6 +9310,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -9429,6 +9473,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -10833,6 +10878,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -11003,6 +11049,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -11102,6 +11149,7 @@ macro_rules! mob_catalog_machine_dsl {
                     && self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring)
                 {
                     self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(agent_identity);
                 }
             }
             to Running
@@ -11389,6 +11437,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -11411,11 +11460,13 @@ macro_rules! mob_catalog_machine_dsl {
                     && self.member_placement.contains_key(agent_identity) == false
                 {
                     self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(agent_identity);
                 }
                 self.member_startup_binding_requested.remove(agent_runtime_id);
                 self.member_startup_runtime_ready.remove(agent_runtime_id);
                 self.member_startup_ready.remove(agent_runtime_id);
                 self.member_materialization_epoch.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
@@ -11488,6 +11539,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -11574,6 +11626,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -11618,6 +11671,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -11661,6 +11715,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -12022,6 +12077,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // side effect again after terminal completion.
                 self.pending_session_ingress_detach_runtime_ids.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -12038,6 +12094,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -12088,6 +12145,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -12200,6 +12258,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.pending_session_ingress_detach_runtime_ids.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -12216,6 +12275,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14231,6 +14291,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_binding_matches" { self.member_session_bindings.get_cloned(agent_identity) == session_id }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 // Trust eligibility just changed: a Retiring member may not be
@@ -14242,6 +14303,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14297,6 +14359,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14339,6 +14402,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14390,6 +14454,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14429,6 +14494,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14462,6 +14528,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_restore_failures.insert(agent_identity, reason);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14682,9 +14749,11 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_binding_matches" { self.member_session_bindings.get_cloned(agent_identity) == session_id }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14743,6 +14812,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.runtime_retire_archive_only.insert(agent_runtime_id);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14788,9 +14858,11 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_binding_matches" { self.member_session_bindings.get_cloned(agent_identity) == session_id }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14849,6 +14921,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.runtime_retire_archive_only.insert(agent_runtime_id);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14903,6 +14976,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -14951,6 +15025,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15003,6 +15078,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15045,6 +15121,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15083,6 +15160,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15126,6 +15204,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15395,6 +15474,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -15434,6 +15514,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_definition_wiring_exempt.remove(agent_identity);
                 self.member_seat_session_unborn.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15547,6 +15628,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -15598,6 +15680,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15696,6 +15779,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -15717,6 +15801,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15807,6 +15892,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -15858,6 +15944,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -15945,6 +16032,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -15997,6 +16085,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16086,6 +16175,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -16108,6 +16198,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16190,6 +16281,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -16242,6 +16334,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16324,6 +16417,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -16369,6 +16463,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16470,6 +16565,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -16516,6 +16612,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16717,6 +16814,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -16749,6 +16847,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16823,6 +16922,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -16855,6 +16955,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -16923,6 +17024,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -16955,6 +17057,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17022,6 +17125,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -17054,6 +17158,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17137,6 +17242,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -17169,6 +17275,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17256,6 +17363,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -17288,6 +17396,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17411,6 +17520,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_restore_failures.insert(agent_identity, reason);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17460,6 +17570,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.insert(agent_identity, self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(agent_identity);
                 // The binding ladder goes: the wake binds anew. The
@@ -17494,6 +17605,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "durable_snapshot_missing" { observation == MemberLiveMaterializationObservationKind::DurableSnapshotMissing }
             update {
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17618,6 +17730,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "attempt_open" { self.member_wake_attempts.get_copied(agent_identity) == Some(attempt) }
             update {
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -17656,6 +17769,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // provision, whose commit now fails its attempt fence.
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -17714,6 +17828,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // Running (see StopRunning).
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -17788,6 +17903,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.unborn_seat_sessions = EmptySet;
                 self.external_peer_edges_by_key = EmptyMap;
                 self.identity_to_runtime = EmptyMap;
+                self.member_release_closing = EmptyMap;
                 self.identity_entry_origins = EmptyMap;
                 self.identity_entry_unseated = EmptyMap;
                 self.identity_entry_retiring = EmptySet;
@@ -18155,6 +18271,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // provision, whose commit now fails its attempt fence.
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -18234,6 +18351,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // provision, whose commit now fails its attempt fence.
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -21021,6 +21139,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // Running (see StopRunning).
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -22511,6 +22630,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // Running (see StopRunning).
                 for member_id in self.member_wake_attempts.keys() {
                     self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(member_id);
                     self.member_materialization_epoch.remove(member_id);
                     self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
                     self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(member_id).get("value"));
@@ -24388,6 +24508,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_matches_releasing" { session_id == releasing }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             guard "runtime_retire_routable" { self.runtime_retire_archive_only.contains(agent_runtime_id) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
@@ -24396,6 +24517,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24455,6 +24577,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24507,6 +24630,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // reason; archive-confirmed terminalization clears both.
                 self.member_restore_failures.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24550,6 +24674,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_restore_failures.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24581,6 +24706,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_binding_matches" { self.member_session_bindings.get_cloned(agent_identity) == session_id }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             guard "runtime_retire_routable" { self.runtime_retire_archive_only.contains(agent_runtime_id) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
@@ -24593,6 +24719,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24645,6 +24772,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24684,6 +24812,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24715,6 +24844,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_matches_releasing" { session_id == releasing }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             guard "runtime_retire_routable" { self.runtime_retire_archive_only.contains(agent_runtime_id) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
@@ -24723,6 +24853,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24780,6 +24911,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24881,6 +25013,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // and custody disposal precede session/endpoint removal.
                 self.member_restore_failures.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24924,6 +25057,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_restore_failures.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -24955,6 +25089,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "session_binding_matches" { self.member_session_bindings.get_cloned(agent_identity) == session_id }
             guard "member_not_dormant" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Dormant) }
             guard "member_not_waking" { self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Waking) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             guard "runtime_retire_routable" { self.runtime_retire_archive_only.contains(agent_runtime_id) == false }
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
@@ -24967,6 +25102,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -25019,6 +25155,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -25058,6 +25195,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -25349,6 +25487,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.unborn_seat_sessions = EmptySet;
                 self.external_peer_edges_by_key = EmptyMap;
                 self.identity_to_runtime = EmptyMap;
+                self.member_release_closing = EmptyMap;
                 self.identity_entry_origins = EmptyMap;
                 self.identity_entry_unseated = EmptyMap;
                 self.identity_entry_retiring = EmptySet;
@@ -26025,6 +26164,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.explicit_resume_member_work.insert(agent_identity, binding);
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.insert(agent_identity, self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(agent_identity);
                 // A Dormant member has no live registration: the wake starts
@@ -26079,6 +26219,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 // A Broken setter removes the phase and every wake record.
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -28378,6 +28519,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "attempt_open" { self.member_wake_attempts.get_copied(agent_identity) == Some(attempt) }
             update {
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -28402,6 +28544,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_restore_failures.insert(agent_identity, reason);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -28598,6 +28741,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_state_markers.insert(agent_runtime_id, MobMemberState::Retiring);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -28677,6 +28821,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.insert(agent_identity, self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(agent_identity);
                 // A Dormant member has no live registration: the wake starts
@@ -28873,6 +29018,7 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.insert(agent_identity, self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(agent_identity);
                 // A Dormant member has no live registration: the wake starts
@@ -29119,6 +29265,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(agent_runtime_id, fence_token);
                 self.identity_to_runtime.insert(agent_identity, agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // A seat ends the identity entry's unseated standing and its
                 // archived session record: the identity is a member again.
                 self.identity_entry_unseated.remove(agent_identity);
@@ -29158,6 +29305,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29399,6 +29547,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29536,6 +29685,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // The next incarnation's session is created by its first wake.
                 self.member_seat_session_unborn.insert(agent_identity);
                 self.unborn_seat_sessions.insert(self.member_rotation_session_ids.get_cloned(agent_identity).get("value"));
@@ -29577,6 +29727,7 @@ macro_rules! mob_catalog_machine_dsl {
                     self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
                 }
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29750,6 +29901,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // The next incarnation's session is created by its first wake.
                 self.member_seat_session_unborn.insert(agent_identity);
                 self.unborn_seat_sessions.insert(self.member_rotation_session_ids.get_cloned(agent_identity).get("value"));
@@ -29791,6 +29943,7 @@ macro_rules! mob_catalog_machine_dsl {
                     self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
                 }
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29917,6 +30070,7 @@ macro_rules! mob_catalog_machine_dsl {
             }
             update {
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29945,6 +30099,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "no_host_preparation_owed" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
             update {
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29973,6 +30128,7 @@ macro_rules! mob_catalog_machine_dsl {
             }
             update {
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -29996,6 +30152,7 @@ macro_rules! mob_catalog_machine_dsl {
             }
             update {
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -30125,6 +30282,7 @@ macro_rules! mob_catalog_machine_dsl {
                             false)
                     {
                         self.member_materialization.insert(member_id, MemberMaterializationPhase::Dormant);
+                        self.member_release_closing.remove(member_id);
                         self.member_materialization_epoch.remove(member_id);
                     }
                 }
@@ -30175,6 +30333,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "seat_session_born" { self.member_seat_session_unborn.contains(agent_identity) == false }
             update {
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -30227,6 +30386,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.explicit_resume_member_work.insert(agent_identity, binding);
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.insert(agent_identity, self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(agent_identity);
             }
@@ -30302,8 +30462,10 @@ macro_rules! mob_catalog_machine_dsl {
 
         // The release verdict for one member (the shell's release_member
         // answers through it, never from a shell phase read). A pure verdict
-        // in every lifecycle phase; the Live -> Dormant demotion itself stays
-        // the registration release route, fenced by the epoch.
+        // in every lifecycle phase; the Live -> Dormant demotion itself is
+        // made by the registration release route, fenced by the epoch, and
+        // by the report of a release's close that closed the registration
+        // (ResolveMemberReleaseClosed).
         transition ClassifyMemberRelease {
             per_phase [Running, Stopped, Completed, Destroyed]
             on input ClassifyMemberRelease { agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id }
@@ -30460,6 +30622,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // The next incarnation's session is created by its first wake.
                 self.member_seat_session_unborn.insert(agent_identity);
                 self.unborn_seat_sessions.insert(self.member_rotation_session_ids.get_cloned(agent_identity).get("value"));
@@ -30501,6 +30664,7 @@ macro_rules! mob_catalog_machine_dsl {
                     self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
                 }
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -30685,6 +30849,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 // The next incarnation's session is created by its first wake.
                 self.member_seat_session_unborn.insert(agent_identity);
                 self.unborn_seat_sessions.insert(self.member_rotation_session_ids.get_cloned(agent_identity).get("value"));
@@ -30726,6 +30891,7 @@ macro_rules! mob_catalog_machine_dsl {
                     self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
                 }
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -30915,6 +31081,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 self.identity_runtime_generations.insert(agent_identity, next_generation);
                 self.identity_runtime_fence_tokens.insert(agent_identity, next_fence_token);
                 // A successor under another role than the member's (the role
@@ -30979,6 +31146,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_runtime_ready.remove(next_agent_runtime_id);
                 self.member_startup_ready.remove(next_agent_runtime_id);
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -31140,6 +31308,7 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 self.runtime_fence_tokens.insert(next_agent_runtime_id, next_fence_token);
                 self.identity_to_runtime.insert(agent_identity, next_agent_runtime_id);
+                self.member_release_closing.remove(agent_identity);
                 self.identity_runtime_generations.insert(agent_identity, next_generation);
                 self.identity_runtime_fence_tokens.insert(agent_identity, next_fence_token);
                 // A successor under another role than the member's (the role
@@ -31204,6 +31373,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_runtime_ready.remove(next_agent_runtime_id);
                 self.member_startup_ready.remove(next_agent_runtime_id);
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -31424,6 +31594,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.topology_epoch += 1;
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(mob_machine_wiring_edge_a(edge), MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(mob_machine_wiring_edge_a(edge));
                 self.member_wake_attempts.insert(mob_machine_wiring_edge_a(edge), self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(mob_machine_wiring_edge_a(edge));
                 // A Dormant member has no live registration: the wake starts
@@ -31491,6 +31662,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.topology_epoch += 1;
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(mob_machine_wiring_edge_b(edge), MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(mob_machine_wiring_edge_b(edge));
                 self.member_wake_attempts.insert(mob_machine_wiring_edge_b(edge), self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(mob_machine_wiring_edge_b(edge));
                 // A Dormant member has no live registration: the wake starts
@@ -31563,6 +31735,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.topology_epoch += 1;
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(mob_machine_wiring_edge_a(edge), MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(mob_machine_wiring_edge_a(edge));
                 self.member_wake_attempts.insert(mob_machine_wiring_edge_a(edge), self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(mob_machine_wiring_edge_a(edge));
                 // A Dormant member has no live registration: the wake starts
@@ -31643,6 +31816,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.topology_epoch += 1;
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(mob_machine_wiring_edge_b(edge), MemberMaterializationPhase::Waking);
+                self.member_release_closing.remove(mob_machine_wiring_edge_b(edge));
                 self.member_wake_attempts.insert(mob_machine_wiring_edge_b(edge), self.member_wake_attempt_sequence);
                 self.member_wake_bound.remove(mob_machine_wiring_edge_b(edge));
                 // A Dormant member has no live registration: the wake starts
@@ -36770,6 +36944,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -36798,6 +36973,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -36892,6 +37068,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_refusal_reasons.remove(agent_runtime_id);
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -36921,6 +37098,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_materialization.remove(agent_identity);
+                self.member_release_closing.remove(agent_identity);
                 self.member_wake_attempts.remove(agent_identity);
                 self.member_wake_bound.remove(agent_identity);
                 self.member_materialization_epoch.remove(agent_identity);
@@ -38812,6 +38990,80 @@ macro_rules! mob_catalog_machine_dsl {
             guard "highwater_recovery_open" { self.identity_generation_highwater_sealed == false }
             update {
                 self.identity_life_resets = resets;
+            }
+            to Running
+        }
+
+        // A member's release closes its registration: the actor marks the
+        // incarnation in the step that starts the close. Only the current,
+        // Live incarnation is marked, and only one close of a member's
+        // registration runs at a time: a member already marked has no arm,
+        // so a second close is refused and does not run.
+        transition BeginMemberReleaseClose {
+            per_phase [Running, Stopped, Completed]
+            on input BeginMemberReleaseClose { agent_identity, agent_runtime_id, fence_token }
+            guard "identity_binding_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
+            update {
+                self.member_release_closing.insert(agent_identity, agent_runtime_id);
+            }
+            to Running
+        }
+
+        // The close of a member's release closed the marked incarnation's
+        // registration: Live -> Dormant, its epoch and binding ladder
+        // cleared, as the registration release route does it
+        // (ReleaseMemberMaterializationReleased), and the mark ends. It asks
+        // nothing of what a release of the registration would be answered
+        // by now: the registration is closed, and the machine records it.
+        // The release the runtime routes for that registration afterwards
+        // is then the Stale no-op. The release route refuses a member that
+        // has no durable endpoint once the boot plan is sealed; this report
+        // cannot refuse a fact, so such a member is left Dormant owed
+        // EndpointPending, the seal's typed exception: its next wake
+        // registers the endpoint.
+        transition ResolveMemberReleaseClosed {
+            per_phase [Running, Stopped, Completed]
+            on input ResolveMemberReleaseClosed { agent_identity, agent_runtime_id }
+            guard "release_closing_marked" { self.member_release_closing.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            update {
+                self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_release_closing.remove(agent_identity);
+                self.member_materialization_epoch.remove(agent_identity);
+                self.member_startup_binding_requested.remove(agent_runtime_id);
+                self.member_startup_runtime_ready.remove(agent_runtime_id);
+                self.member_startup_ready.remove(agent_runtime_id);
+                if self.boot_plan_sealed == true && self.member_peer_endpoints.contains_key(agent_identity) == false {
+                    self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                }
+            }
+            to Running
+            emit MemberMaterializationReleased { agent_runtime_id: Some(agent_runtime_id), cause: MemberMaterializationLossCause::RegistrationReleased, outcome: MemberMaterializationReleaseOutcome::Released }
+        }
+
+        // The same report for an incarnation that holds no mark (its Live
+        // phase ended meanwhile, or the mark is another incarnation's):
+        // nothing changes.
+        transition ResolveMemberReleaseClosedStale {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ResolveMemberReleaseClosed { agent_identity, agent_runtime_id }
+            guard "release_closing_not_marked" { self.member_release_closing.get_cloned(agent_identity) != Some(agent_runtime_id) }
+            update {}
+            to Running
+        }
+
+        // The close of a member's release closed nothing: the mark of that
+        // incarnation ends, and the member stays as it is. A mark of
+        // another incarnation, or none, is left as it is.
+        transition EndMemberReleaseClose {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input EndMemberReleaseClose { agent_identity, agent_runtime_id }
+            update {
+                if self.member_release_closing.get_cloned(agent_identity) == Some(agent_runtime_id) {
+                    self.member_release_closing.remove(agent_identity);
+                }
             }
             to Running
         }

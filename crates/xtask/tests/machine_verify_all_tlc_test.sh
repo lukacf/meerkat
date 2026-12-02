@@ -1132,11 +1132,13 @@ fi
 # keeps the member's session, endpoint, entry and host preparation mark and
 # never unseats it, a scoped release that answers Stale for any incarnation
 # but the current one, a replayed rotation its own terminal can always
-# finish, and a replay that keeps the edges a same-session terminal records
-# again, with the ASSUME over the wake refusal helper. It runs with TLC
-# coverage and requires every listed arm to fire and a floor of distinct
-# states per run, and requires its forty-eight witnesses reached. With
-# --mutants it refuses seventy-two seeded defects, one per residency invariant
+# finish, a replay that keeps the edges a same-session terminal records
+# again, a closed registration's report that leaves the member whose
+# release was closing Dormant, and no runtime retire routed for a member
+# whose release is closing, with the ASSUME over the wake refusal helper. It
+# runs with TLC coverage and requires every listed arm to fire and a floor of
+# distinct states per run, and requires its fifty-one witnesses reached. With
+# --mutants it refuses seventy-six seeded defects, one per residency invariant
 # and property (a same-session start or replay that records no started
 # role, and a terminal that keeps it, among them). The lane runs it in
 # three parts, each with --mutants: its whole-space runs in shard audits-g

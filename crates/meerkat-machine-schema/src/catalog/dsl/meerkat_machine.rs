@@ -5031,7 +5031,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The job an operation was started for by the session's own
             // agent, by operation id: declared right after registration,
             // withdrawn before an end its producer's live attempt did not
-            // observe, and kept until the completion-feed entry is evicted.
+            // observe, and kept until its operation is collected or evicted.
             // Recovery never writes it: a record read back after a restart
             // names no starter.
             op_starter_jobs: Map<String, String>,
@@ -29019,9 +29019,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 max_concurrent == None || self.active_op_count < max_concurrent.get("value")
             }
             update {
-                // A refused delivery's mark does not outlive this operation's
-                // starter fact.
-                self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.insert(operation_id, OperationStatus::Provisioning);
                 self.op_kinds.insert(operation_id, kind);
                 if source != None {
@@ -29029,10 +29026,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.op_peer_ready.insert(operation_id, false);
                 self.op_progress_counts.insert(operation_id, 0);
-                // A registration begins with no starter fact: one a collected
-                // operation of the same id left behind is not this one's.
-                self.op_starter_jobs.remove(operation_id);
-                self.op_starter_work.remove(operation_id);
                 self.active_op_count += 1;
             }
             to Idle
@@ -29540,15 +29533,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.get("value").is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
-                // A refused delivery's mark does not outlive this operation's
-                // starter fact.
-                self.op_starter_delivery_refused.remove(operation_id);
-                // A record read back names no starter. The registry recovers
-                // only into a new instance, which holds no fact; clearing it
-                // here makes that true of the machine by itself, whatever an
-                // earlier operation of the same id left behind.
-                self.op_starter_jobs.remove(operation_id);
-                self.op_starter_work.remove(operation_id);
                 self.op_statuses.insert(operation_id, status);
                 self.op_kinds.insert(operation_id, kind);
                 if source != None {
@@ -30626,7 +30610,11 @@ macro_rules! meerkat_catalog_machine_dsl {
         // starting run's retained work, and whose delivery was not refused,
         // is held and nothing changes; any other ended operation is
         // collected. So a drain never removes the record an owed end is
-        // answered from.
+        // answered from. A collected operation's starter entries (its fact,
+        // its work kind and its refused mark) go with its record, as they
+        // go with an eviction. Its completion-feed entry stays, as a drain
+        // leaves it for every kind of operation: the public feed may still
+        // list the row.
         transition CollectCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input CollectCompletedOp { operation_id }
@@ -30661,6 +30649,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_terminal_outcomes.remove(operation_id);
                 self.op_terminal_payload.remove(operation_id);
                 self.op_completion_seq.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+                self.op_starter_delivery_refused.remove(operation_id);
             }
             to Idle
             emit CollectCompletedResult

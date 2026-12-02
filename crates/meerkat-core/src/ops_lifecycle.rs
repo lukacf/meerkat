@@ -773,6 +773,14 @@ pub trait OpsLifecycleRegistry: Send + Sync {
     /// starting run's retained work (the same operations it keeps past its
     /// retention bound). Such an operation is drained by a later call, once
     /// its end has been taken or its delivery was refused.
+    ///
+    /// A drained operation's record is gone, and with it what the registry
+    /// knew of the job the agent started on it. So an end that nothing holds
+    /// (the starting run's work is not retained, or its delivery was
+    /// refused) and that the runtime's wake has not yet taken is, after a
+    /// drain, told as a notice only: it no longer continues the agent that
+    /// started the job. The completion feed keeps the drained operation's
+    /// entry.
     fn collect_completed(
         &self,
     ) -> Result<Vec<(OperationId, OperationTerminalOutcome)>, OpsLifecycleError> {

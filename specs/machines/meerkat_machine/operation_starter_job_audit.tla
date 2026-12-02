@@ -18,8 +18,10 @@
 \* Nothing but a declaration writes the fact, and a registration, a rollback
 \* and a recovered record begin without one: a record read back after a
 \* restart, and a later operation of the same id, name no starter. The fact
-\* stays through a collect and goes with the eviction of the operation's
-\* completion-feed entry.
+\* goes with the operation's record: a collect (a host's drain) and an
+\* eviction remove it, with the work and the mark. A collect leaves the
+\* operation's completion-feed entry, as it does for every kind of
+\* operation; an eviction takes that too.
 \*
 \* A declaration also names the starter's work (op_starter_work: Unbound,
 \* or Retained when the starter's authority is kept for the job's end); that
@@ -37,8 +39,8 @@
 \* (ReleaseOperationStarterDelivery; op_starter_delivery_refused, by
 \* operation id): one arm without a guard, which marks only an operation
 \* that holds the fact and a completion-feed entry, so a refusal said before
-\* the end marks nothing. The mark goes with the eviction and with every arm
-\* that removes the fact.
+\* the end marks nothing. The mark goes with every arm that removes the
+\* fact, the eviction and the collect among them.
 \*
 \* Three classifiers answer from the fact, each as two arms with
 \* complementary guards, so the answer is which arm is enabled:
@@ -72,7 +74,7 @@
 \*
 \*   every generated invariant of ci.cfg (kept);
 \*   AuditFactNamesAHeldOperation (invariant): every fact names an operation
-\*     the instance holds or whose completion-feed entry it keeps;
+\*     the instance holds;
 \*   AuditContinuationAnswersExactly (invariant): Continues is enabled
 \*     exactly for the fact with a completed, failed or cancelled stored
 \*     end, and Declines exactly otherwise;
@@ -100,8 +102,8 @@
 \*     or an end;
 \*   AuditFactGoesOnlyWithItsOperation (action property): a fact is removed
 \*     only by a step on its own operation, and only by a withdrawal, an
-\*     eviction, a rollback, a registration, a recovered record or a
-\*     recovered feed entry: a collect and an end keep it;
+\*     eviction, a collect, a rollback or a recovered feed entry: an end
+\*     keeps it, and a registration and a recovered record never meet one;
 \*   AuditSettleAnswersExactly (invariant): for an end kind and an applier
 \*     the Keeps arm is enabled exactly for an end its attempt observed, the
 \*     Withdraws arm exactly for another end of an operation that has not
@@ -116,8 +118,8 @@
 \*   AuditWithdrawRemovesOnlyBeforeTheEnd (action property): the Withdraws
 \*     arm is taken only for an operation that has not ended (Provisioning,
 \*     Running or Retiring) and removes that operation's fact and no other;
-\*   AuditEvictRemovesTheFact (action property): an eviction removes the
-\*     fact of the evicted operation and no other;
+\*   AuditEvictRemovesTheFact (action property): an eviction and a collect
+\*     remove the fact of their own operation and no other;
 \*   AuditOperationBeginsWithoutAFact (action property): a rollback, a
 \*     registration, a recovered record and a recovered feed entry leave
 \*     their operation without a fact and every other fact as it was;
@@ -140,9 +142,10 @@
 \*     delivery was not refused, and the collect exactly otherwise; neither
 \*     arm for an operation that has not ended or is not held;
 \*   AuditNoCollectOfAnOwedEnd (action property): a collect is never taken
-\*     while the resume is owed and not refused; its Held arm is taken only
-\*     then and changes no variable an eviction assigns, no completion cursor
-\*     and no mark;
+\*     while the resume is owed and not refused; it takes the operation's
+\*     mark with it and changes no completion-feed entry; its Held arm is
+\*     taken only while the resume is owed and changes no variable an
+\*     eviction assigns, no completion cursor and no mark;
 \*   AuditOnlyTheReleaseMarks (action property): only the release adds a
 \*     mark, and only for its own operation, which holds the fact and a
 \*     completion-feed entry;
@@ -151,12 +154,12 @@
 \*     status or stored end), no completion cursor and no other operation's
 \*     mark;
 \*   AuditAMarkGoesOnlyWithItsOperation (action property): a mark is removed
-\*     only by a step on its own operation: its eviction, or an arm that
-\*     removes its fact (a collect and an end keep it);
+\*     only by a step on its own operation: its eviction or its collect
+\*     (an end keeps it; a withdrawal, a rollback and a recovered feed entry
+\*     remove a mark with the fact but never meet one);
 \*   AuditAnOwedEndStaysResumable (action property): while the resume is
-\*     owed and not refused it stays admissible, unless the agent's own
-\*     boundary takes the end or the operation's record is read back again
-\*     under the same id (a recovered record or feed entry).
+\*     owed and not refused it stays admissible until the agent's own
+\*     boundary takes the end.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. With --mutants
@@ -170,8 +173,11 @@
 \* steps, and TLC still checks every step it generates. The runner refuses
 \* the view when an audit variable is read unprimed. A refusal also shows its
 \* state reached, so there is no witness for: a settlement after the end,
-\* a rollback, a registration and a recovered record of an operation that
-\* holds a fact, and a held fact beside an end the registry made itself.
+\* a rollback of an operation that holds a fact, and a held fact beside an
+\* end the registry made itself. A registration and a recovered record never
+\* meet a fact, a work kind or a mark: the machine refuses both for an id it
+\* still holds, and a fact names only an operation the instance holds; their
+\* arms write none of the three.
 \*
 \* What the session machine does not say, so this audit cannot:
 \*   - that a job's end was handed over, or that its turn was started (it
@@ -196,14 +202,14 @@
 \*     of when to declare, the work kind it declares, the end kind and the
 \*     applier it states, and what it does with the resume classifier's
 \*     answer;
-\*   - that an operation's record is not read back over a live one. An owed
-\*     end that was not refused stops being resumable, unsettled, in one way
-\*     only: its record or its feed entry is recovered again under the same
-\*     id (AuditAnOwedEndStaysResumable names the two steps). A registration
-\*     under the same id is not such a way: the machine refuses one for an id
-\*     it still holds, and it holds an owed end against an eviction and
-\*     against a collect. That the shell recovers records only into a
-\*     registration that holds none is the shell's fact, not checked here.
+\*   - when a host drains. A collect takes the fact of an ended operation
+\*     that nothing holds (its work is not retained, or its delivery was
+\*     refused), also one whose end the runtime's wake has not taken yet:
+\*     such an end is then no continuation (the continuation classifier's
+\*     Declines arm answers) and is told as a notice only. Whether a host
+\*     drains in that instant is the host's choice, not checked here. An end
+\*     whose resume is owed is held against a drain and stays resumable
+\*     until the agent's own boundary takes it (AuditAnOwedEndStaysResumable).
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.
@@ -373,11 +379,10 @@ AuditPathSpec == AuditInit /\ [][AuditPathNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
-\* Every fact names an operation the instance holds or whose completion-feed
-\* entry it keeps.
+\* Every fact names an operation the instance holds: a collect and an
+\* eviction take the fact with the operation's record.
 AuditFactNamesAHeldOperation ==
-    \A op \in DOMAIN op_starter_jobs :
-        op \in DOMAIN op_statuses \/ op \in DOMAIN completion_feed_sequences
+    \A op \in DOMAIN op_starter_jobs : op \in DOMAIN op_statuses
 
 \* The continuation classifier: exactly one arm answers, and Continues
 \* exactly for the fact with an end its producer's attempt applied.
@@ -443,14 +448,13 @@ AuditOnlyADeclarationWritesAFact ==
       ]_<<vars, auditVars>>
 
 \* A fact is removed only by a step on its own operation, and only by a
-\* withdrawal, an eviction, a rollback, a registration, a recovered record or
-\* a recovered feed entry.
+\* withdrawal, an eviction, a collect, a rollback or a recovered feed entry.
 AuditFactGoesOnlyWithItsOperation ==
     [][\A op \in AuditOps :
          (op \in DOMAIN op_starter_jobs /\ op \notin DOMAIN op_starter_jobs')
              => /\ audit_step_op' = op
-                /\ audit_step' \in {"withdraw", "evict", "rollback", "register",
-                                    "recover_record", "recover_feed_entry"}
+                /\ audit_step' \in {"withdraw", "evict", "collect", "rollback",
+                                    "recover_feed_entry"}
       ]_<<vars, auditVars>>
 
 \* Which settle arm answers an end kind and an applier.
@@ -496,9 +500,10 @@ AuditWithdrawRemovesOnlyBeforeTheEnd ==
          /\ op_starter_jobs' = MapRemove(op_starter_jobs, op)
       ]_<<vars, auditVars>>
 
-\* An eviction removes the evicted operation's fact and no other.
+\* An eviction and a collect remove their own operation's fact and no other.
 AuditEvictRemovesTheFact ==
-    [][audit_step' = "evict" => op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
+    [][audit_step' \in {"evict", "collect"} =>
+         op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
       ]_<<vars, auditVars>>
 
 \* A rollback, a registration, a recovered record and a recovered feed entry
@@ -567,11 +572,21 @@ AuditCollectAnswersExactly ==
             /\ (ENABLED CollectCompletedOpIdle(op)) = (AuditEnded(op) /\ ~AuditEvictionHeld(op))
             /\ (ENABLED CollectCompletedOpHeldIdle(op)) = (AuditEnded(op) /\ AuditEvictionHeld(op))
 
+\* The completion-feed entries, which a collect leaves as they are.
+AuditFeedVars ==
+    <<completion_sequence_claims, completion_feed_sequences, completion_feed_kinds,
+      completion_feed_terminal_outcomes, completion_feed_terminal_payload>>
+
 \* A collect is never taken for an ended operation whose resume is owed and
-\* not refused; its Held arm is taken only for such an operation and changes
-\* no variable an eviction assigns, no completion cursor and no mark.
+\* not refused; it takes the operation's mark with it and changes no
+\* completion-feed entry. Its Held arm is taken only for an operation whose
+\* resume is owed and changes no variable an eviction assigns, no completion
+\* cursor and no mark.
 AuditNoCollectOfAnOwedEnd ==
-    [][/\ audit_step' = "collect" => ~AuditEvictionHeld(audit_step_op')
+    [][/\ audit_step' = "collect" =>
+            /\ ~AuditEvictionHeld(audit_step_op')
+            /\ audit_step_op' \notin op_starter_delivery_refused'
+            /\ UNCHANGED AuditFeedVars
        /\ audit_step' = "collect_held" =>
             /\ AuditEvictionHeld(audit_step_op')
             /\ UNCHANGED AuditOperationVars
@@ -599,27 +614,22 @@ AuditTheReleaseOnlyMarks ==
               (other \in op_starter_delivery_refused') = (other \in op_starter_delivery_refused)
       ]_<<vars, auditVars>>
 
-\* A mark goes only with its own operation: by its eviction, or by an arm
-\* that removes its starter fact.
+\* A mark goes only with its own operation, by its eviction or its collect.
 AuditAMarkGoesOnlyWithItsOperation ==
     [][\A op \in AuditOps :
          (op \in op_starter_delivery_refused /\ op \notin op_starter_delivery_refused') =>
              /\ audit_step_op' = op
-             /\ audit_step' \in {"evict", "register", "rollback", "recover_record",
-                                 "recover_feed_entry", "withdraw"}
+             /\ audit_step' \in {"evict", "collect"}
       ]_<<vars, auditVars>>
 
-\* While an operation's resume is owed and not refused it stays admissible,
-\* unless the agent's own boundary takes the end or the operation's record
-\* is read back again (a recovered record or feed entry). A registration
-\* under the same id is not among them: the machine refuses it for an id it
-\* still holds, and neither an eviction nor a collect removes an owed end.
+\* While an operation's resume is owed and not refused it stays admissible
+\* until the agent's own boundary takes the end. Nothing else ends it: the
+\* machine refuses a registration and a recovered record for an id it still
+\* holds and a recovered feed entry for an operation that has one, and
+\* neither an eviction nor a collect removes an owed end.
 AuditAnOwedEndStaysResumable ==
     [][\A op \in AuditOps :
-         (AuditEvictionHeld(op) /\ ~(AuditResumeAdmissible(op))') =>
-              \/ audit_step' = "take"
-              \/ /\ audit_step' \in {"recover_record", "recover_feed_entry"}
-                 /\ audit_step_op' = op
+         (AuditEvictionHeld(op) /\ ~(AuditResumeAdmissible(op))') => audit_step' = "take"
       ]_<<vars, auditVars>>
 
 \* Reachability goals. Step goals first, each checked as an expected
@@ -639,12 +649,14 @@ AuditWitnessFactEvictedStep ==
     /\ audit_step' = "evict"
     /\ audit_step_op' \in DOMAIN op_starter_jobs
     /\ audit_step_op' \notin DOMAIN op_starter_jobs'
-\* A collect keeps a fact that was held.
-AuditWitnessFactKeptThroughCollectStep ==
+\* A collect removes a fact that was held and leaves the operation's
+\* completion-feed entry.
+AuditWitnessFactCollectedStep ==
     /\ audit_step' = "collect"
     /\ audit_step_op' \in DOMAIN op_starter_jobs
     /\ audit_step_op' \notin DOMAIN op_statuses'
-    /\ audit_step_op' \in DOMAIN op_starter_jobs'
+    /\ audit_step_op' \notin DOMAIN op_starter_jobs'
+    /\ audit_step_op' \in DOMAIN completion_feed_sequences'
 
 \* An eviction is held for an ended operation whose resume is owed.
 AuditWitnessEvictionHeldForAnOwedEndStep == audit_step' = "evict_held"
@@ -714,8 +726,8 @@ AuditWitnessSettledOnceTheBoundaryTookTheEnd ==
 NotAuditWitnessFactDeclared == [][~AuditWitnessFactDeclaredStep]_<<vars, auditVars>>
 NotAuditWitnessFactWithdrawn == [][~AuditWitnessFactWithdrawnStep]_<<vars, auditVars>>
 NotAuditWitnessFactEvicted == [][~AuditWitnessFactEvictedStep]_<<vars, auditVars>>
-NotAuditWitnessFactKeptThroughCollect ==
-    [][~AuditWitnessFactKeptThroughCollectStep]_<<vars, auditVars>>
+NotAuditWitnessFactCollected ==
+    [][~AuditWitnessFactCollectedStep]_<<vars, auditVars>>
 NotAuditWitnessContinuesForADeclaredEnd == ~AuditWitnessContinuesForADeclaredEnd
 NotAuditWitnessOwedBeforeTheEnd == ~AuditWitnessOwedBeforeTheEnd
 NotAuditWitnessOwedUntilTheEndIsTaken == ~AuditWitnessOwedUntilTheEndIsTaken

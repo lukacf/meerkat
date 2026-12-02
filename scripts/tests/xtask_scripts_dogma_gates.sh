@@ -371,7 +371,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # property violated.
 # operation_starter_job_audit.sh requires its sixteen witnesses violated (ten
 # as action properties, six as invariants), and with --mutants each of its
-# forty-three seeded defects' invariant or action property violated.
+# forty-one seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -866,7 +866,7 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessFactDeclared is violated."' \
   'echo "Error: Action property NotAuditWitnessFactWithdrawn is violated."' \
   'echo "Error: Action property NotAuditWitnessFactEvicted is violated."' \
-  'echo "Error: Action property NotAuditWitnessFactKeptThroughCollect is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactCollected is violated."' \
   'echo "Error: Invariant NotAuditWitnessContinuesForADeclaredEnd is violated."' \
   'echo "Error: Invariant NotAuditWitnessOwedBeforeTheEnd is violated."' \
   'echo "Error: Invariant NotAuditWitnessOwedUntilTheEndIsTaken is violated."' \

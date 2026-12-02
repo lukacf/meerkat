@@ -4070,12 +4070,15 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
             // The machine answers for each ended operation: collected, or
             // held because the resume of its starting run's retained work
             // is still owed for its end. A held operation is left in place
-            // with its record and its retained work, and is not returned.
+            // with its record and its retained work, and is not returned. A
+            // collected operation's retained work goes with its record, as
+            // the machine's starter entries do; its feed entry stays.
             if !state.collect_completed_unless_held(&id)? {
                 continue;
             }
             state.completed_order.retain(|queued| queued != &id);
             state.records.remove(&id);
+            state.starter_retained_work.remove(&id);
             if let Some(outcome) = outcome {
                 collected.push((id, outcome));
             }
@@ -4942,6 +4945,149 @@ mod tests {
         );
     }
 
+    /// A host's drain of the ended operations takes a starter job's entries
+    /// with its record. Three jobs the agent started have ended: one whose
+    /// work the registration retains and one whose work it does not, both
+    /// taken by a turn of the agent, and one whose delivery was refused.
+    /// The drain returns all three, and afterwards the machine holds for
+    /// none of them a starter fact (`op_starter_jobs`), a work kind
+    /// (`op_starter_work`) or a refused mark (`op_starter_delivery_refused`),
+    /// and the registry no retained work (`starter_retained_work`).
+    ///
+    /// Their completion-feed entries stay, as a drain leaves them for every
+    /// kind of operation: the public feed still lists the three rows, and
+    /// the snapshot capture, which refuses a public row that has no machine
+    /// entry, still answers.
+    ///
+    /// What a drain costs: an end that is not held (its work is not
+    /// retained, or its delivery was refused) and that the runtime's wake
+    /// has not yet taken loses its fact at the drain, so the wake classifies
+    /// it as no continuation and it is told as a notice only
+    /// (`the_starter_fact_goes_with_collection_and_is_not_restored_by_recovery`
+    /// shows that case). An end whose resume is owed is not drained at all
+    /// (the row above).
+    #[test]
+    fn a_drain_takes_a_collected_starter_jobs_entries_and_leaves_its_feed_entry() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 8,
+            max_concurrent: None,
+        });
+        // What the machine and the registry still hold for one operation, by
+        // the name of the map.
+        let held = |id: &OperationId| -> Vec<&'static str> {
+            let state = registry.read_state().unwrap();
+            let machine = state.dsl.0.state();
+            let key = mm_dsl::OperationId::from_domain(id).0;
+            let mut names = Vec::new();
+            if machine.op_starter_jobs.contains_key(&key) {
+                names.push("op_starter_jobs");
+            }
+            if machine.op_starter_work.contains_key(&key) {
+                names.push("op_starter_work");
+            }
+            if machine.op_starter_delivery_refused.contains(&key) {
+                names.push("op_starter_delivery_refused");
+            }
+            if state.starter_retained_work.contains_key(id) {
+                names.push("starter_retained_work");
+            }
+            if machine.completion_feed_sequences.contains_key(&key) {
+                names.push("completion_feed_sequences");
+            }
+            names
+        };
+
+        let (retained, _) = started_with_retained_work(&registry, "job-retained");
+        let unbound = started_by_the_agent(&registry, "job-unbound");
+        let (refused, _) = started_with_retained_work(&registry, "job-refused");
+        for id in [&retained, &unbound, &refused] {
+            registry.complete_operation(id, done(id)).unwrap();
+        }
+        registry
+            .release_starter_job_end_delivery("job-refused")
+            .unwrap();
+        // A turn of the agent takes the ends.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        assert_eq!(
+            held(&retained),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "starter_retained_work",
+                "completion_feed_sequences"
+            ],
+            "what an ended starter job with retained work holds before a drain"
+        );
+        assert_eq!(
+            held(&unbound),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "completion_feed_sequences"
+            ],
+            "what an ended starter job without retained work holds before a drain"
+        );
+        assert_eq!(
+            held(&refused),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "op_starter_delivery_refused",
+                "starter_retained_work",
+                "completion_feed_sequences"
+            ],
+            "what a refused starter end holds before a drain"
+        );
+
+        let drained: Vec<OperationId> = registry
+            .collect_completed()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in [&retained, &unbound, &refused] {
+            assert!(drained.contains(id), "the drain left {id}: {drained:?}");
+            assert!(registry.snapshot(id).unwrap().is_none());
+            assert_eq!(
+                held(id),
+                ["completion_feed_sequences"],
+                "a drained starter job left more than its feed entry"
+            );
+        }
+
+        // The feed entries stay: the public feed lists the rows, and the
+        // snapshot capture still answers.
+        let listed: Vec<OperationId> = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .map(|entry| entry.operation_id)
+            .collect();
+        for id in [&retained, &unbound, &refused] {
+            assert!(
+                listed.contains(id),
+                "the public feed lost a drained row: {listed:?}"
+            );
+        }
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state);
+        assert!(
+            snapshot.is_ok(),
+            "the snapshot capture refused the drained state: {:?}",
+            snapshot.err()
+        );
+    }
+
     /// The feed keeps the row of an operation kept past the bound, so a turn
     /// that reaches its boundary before the resume still tells that end, and
     /// it still types the gap the rows dropped beside it left: a kept row is
@@ -5093,10 +5239,13 @@ mod tests {
         assert!(!outstanding(&registry));
     }
 
-    /// The fact lives as long as the completion-feed entry: collecting the
-    /// completed operation keeps it, a restart does not restore it.
+    /// The fact goes with the operation's record: a restart does not restore
+    /// it, and collecting the completed operation removes it. The end here
+    /// is one the runtime's wake has not taken and whose work is not
+    /// retained, so nothing holds it against a drain: the drain costs it its
+    /// continuation, and it is told as a notice only.
     #[test]
-    fn the_starter_fact_survives_collection_and_is_not_restored_by_recovery() {
+    fn the_starter_fact_goes_with_collection_and_is_not_restored_by_recovery() {
         let registry = RuntimeOpsLifecycleRegistry::new();
         let id = started_by_the_agent(&registry, "job-before-restart");
         registry.fail_operation(&id, "boom".into()).unwrap();
@@ -5141,8 +5290,9 @@ mod tests {
             "a recovered registry holds no starter job"
         );
 
-        // Collection removes the operation's own maps and keeps the feed
-        // entry: the answer for that entry stands.
+        // Collection removes the operation's own maps and its starter
+        // entries and keeps the feed entry: the end no longer continues its
+        // starter, and no turn is owed for it.
         let collected = registry.collect_completed().unwrap();
         assert_eq!(collected.len(), 1);
         assert!(registry.snapshot(&id).unwrap().is_none());
@@ -5150,8 +5300,12 @@ mod tests {
             registry
                 .classify_operation_starter_continuation(&id)
                 .unwrap(),
-            starter_job("job-before-restart"),
-            "the fact lives as long as the feed entry"
+            None,
+            "the fact went with the collected record"
+        );
+        assert!(
+            !outstanding(&registry),
+            "a drained end owes no turn of its own"
         );
     }
 

@@ -942,3 +942,447 @@ async fn a_replay_for_another_requester_conflicts() {
         assert_eq!(replay.job_id, first.job_id, "store {index}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Capacity-judged claims
+// ---------------------------------------------------------------------------
+
+use meerkat_jobs::{
+    CapacityAttemptClaim, JobCapacityLimit, JobCapacityRequest, JobCapacityScope, JobCapacityWait,
+    JobPhase, OriginMemberId,
+};
+
+const SHELL_RUNNER: &str = "example.shell";
+
+/// The wall clock in Unix milliseconds: the time base of attempt leases, and
+/// the one a store judges them by.
+fn wall_clock_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_millis(),
+    )
+    .expect("milliseconds fit")
+}
+
+/// A queued job of `runner` in `realm`, submitted by `member` if one is given.
+async fn queued_job(
+    service: &DetachedJobService,
+    realm: &str,
+    key: &str,
+    runner: &str,
+    member: Option<&str>,
+) -> meerkat_jobs::JobId {
+    let mut spec = JobSpec::new(
+        realm,
+        SessionId::new(),
+        ExecutionIntentId::new(),
+        InteractionLineageId::new(),
+        ToolIdentity::new("shell", "v1").expect("tool"),
+        RunnerIdentity::new(runner, "v1").expect("runner"),
+        RestartClass::NonResumable,
+        CanonicalArgumentsHash::new("sha256:capacity").expect("hash"),
+        JobSubmissionKey::new(key).expect("key"),
+    );
+    if let Some(member) = member {
+        spec = spec.with_origin_member_id(OriginMemberId::new(member).expect("member"));
+    }
+    service.submit(spec).await.expect("submit").job_id
+}
+
+fn claim_until(claimed_at_ms: u64, lease_expires_at_ms: u64) -> AttemptClaim {
+    AttemptClaim::new(
+        WorkerId::new("worker-a").expect("worker"),
+        claimed_at_ms,
+        lease_expires_at_ms,
+        RunnerHandleRef::new("handle-a").expect("handle"),
+    )
+}
+
+fn capacity(limits: Vec<(JobCapacityScope, u64)>) -> JobCapacityRequest {
+    JobCapacityRequest::new(
+        vec![SHELL_RUNNER.to_string()],
+        limits
+            .into_iter()
+            .map(|(scope, limit)| JobCapacityLimit::new(scope, limit))
+            .collect(),
+    )
+}
+
+/// Both stores, each behind the trait.
+fn both_stores(temp: &tempfile::TempDir) -> Vec<(&'static str, Arc<dyn DetachedJobStore>)> {
+    vec![
+        ("memory", Arc::new(MemoryDetachedJobStore::new())),
+        (
+            "sqlite",
+            Arc::new(
+                SqliteDetachedJobStore::open(temp.path().join("capacity.sqlite3"))
+                    .expect("sqlite open"),
+            ),
+        ),
+    ]
+}
+
+/// Two claims judged against a limit with one place left cannot both take
+/// it: the count and the write are one step. The claim that is held leaves
+/// its job exactly as it was and names the limit, what was counted and when
+/// the counted job's lease runs out.
+#[tokio::test]
+async fn two_capacity_judged_claims_cannot_both_take_the_last_place() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (name, store) in both_stores(&temp) {
+        assert!(store.judges_capacity(), "{name}");
+        let service = DetachedJobService::new(store.clone());
+        let left = queued_job(&service, "realm-a", "left", SHELL_RUNNER, None).await;
+        let right = queued_job(&service, "realm-a", "right", SHELL_RUNNER, None).await;
+        let limit = capacity(vec![(JobCapacityScope::Store, 1)]);
+        let submitted_revision = store.get(&left).await.expect("read").expect("job").revision;
+        let now = wall_clock_ms();
+        let lease = now + 60_000;
+
+        let (left_claim, right_claim) = tokio::join!(
+            service.claim_attempt_within_capacity(&left, claim_until(now, lease), &limit),
+            service.claim_attempt_within_capacity(&right, claim_until(now, lease), &limit),
+        );
+        let left_claim = left_claim.expect("left answered");
+        let right_claim = right_claim.expect("right answered");
+        let left_claimed = matches!(left_claim, CapacityAttemptClaim::Claimed(_));
+        let right_claimed = matches!(right_claim, CapacityAttemptClaim::Claimed(_));
+        assert!(
+            left_claimed != right_claimed,
+            "{name}: exactly one claim takes the place: {left_claim:?} and {right_claim:?}"
+        );
+        let (claimed, held, held_job) = if left_claimed {
+            (&left, &right_claim, &right)
+        } else {
+            (&right, &left_claim, &left)
+        };
+        assert_eq!(
+            held,
+            &CapacityAttemptClaim::Held {
+                scope: JobCapacityScope::Store,
+                limit: 1,
+                running: 1,
+                next_lease_expiry_ms: Some(lease),
+            },
+            "{name}"
+        );
+        let claimed = store.get(claimed).await.expect("read").expect("job");
+        // A claim takes a queued job straight to running.
+        assert_eq!(
+            claimed.machine_state.lifecycle_phase,
+            JobPhase::Running,
+            "{name}"
+        );
+        let unchanged = store.get(held_job).await.expect("read").expect("job");
+        assert_eq!(
+            unchanged.machine_state.lifecycle_phase,
+            JobPhase::Queued,
+            "{name}"
+        );
+        assert_eq!(unchanged.machine_state.attempt_count, 0, "{name}");
+        assert_eq!(
+            unchanged.revision, submitted_revision,
+            "{name}: nothing was written"
+        );
+    }
+}
+
+/// A limit counts the jobs of its scope only: of the counted runners, held by
+/// an attempt whose lease has not run out by the store's own clock, and for a
+/// member scope those whose origin member begins with its text. The store
+/// scope counts across realm ids: a mob's members submit under a realm id of
+/// their own in the host realm's store, and count with the host's own
+/// sessions.
+#[tokio::test]
+async fn a_capacity_limit_counts_its_scope_only() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (name, store) in both_stores(&temp) {
+        let service = DetachedJobService::new(store.clone());
+        let now = wall_clock_ms();
+        let running = |realm: &'static str,
+                       key: &'static str,
+                       runner: &'static str,
+                       member: Option<&'static str>,
+                       claimed_at_ms: u64,
+                       lease_expires_at_ms: u64| {
+            let service = service.clone();
+            async move {
+                let job = queued_job(&service, realm, key, runner, member).await;
+                service
+                    .claim_attempt(&job, claim_until(claimed_at_ms, lease_expires_at_ms))
+                    .await
+                    .expect("claim");
+            }
+        };
+        // Held by an attempt, submitted by a member of mob `ops` under the
+        // mob's own realm id.
+        running(
+            "mob.ops",
+            "ops-anna",
+            SHELL_RUNNER,
+            Some("rt:member:ops:anna:1"),
+            now,
+            now + 60_000,
+        )
+        .await;
+        // Held by an attempt, submitted by a session of the host realm.
+        running(
+            "realm-a",
+            "host-session",
+            SHELL_RUNNER,
+            None,
+            now,
+            now + 50_000,
+        )
+        .await;
+        // Not counted: another runner, and a job whose worker stopped
+        // renewing its lease, which ran out five seconds ago.
+        running(
+            "realm-a",
+            "other-runner",
+            "example.scan",
+            None,
+            now,
+            now + 60_000,
+        )
+        .await;
+        running(
+            "realm-a",
+            "lease-over",
+            SHELL_RUNNER,
+            None,
+            now - 10_000,
+            now - 5_000,
+        )
+        .await;
+
+        let ops = || JobCapacityScope::OriginMemberPrefix("rt:member:ops:".to_string());
+        let try_claim = |key: &'static str,
+                         member: Option<&'static str>,
+                         limits: Vec<(JobCapacityScope, u64)>| {
+            let service = service.clone();
+            async move {
+                let job = queued_job(&service, "realm-a", key, SHELL_RUNNER, member).await;
+                service
+                    .claim_attempt_within_capacity(
+                        &job,
+                        claim_until(now, now + 70_000),
+                        &capacity(limits),
+                    )
+                    .await
+                    .expect("answered")
+            }
+        };
+
+        // The store counts two jobs, one under each realm id: the lease that
+        // ran out and the other runner are not counted. The earlier of the
+        // two live leases is named.
+        assert_eq!(
+            try_claim("store-full", None, vec![(JobCapacityScope::Store, 2)]).await,
+            CapacityAttemptClaim::Held {
+                scope: JobCapacityScope::Store,
+                limit: 2,
+                running: 2,
+                next_lease_expiry_ms: Some(now + 50_000),
+            },
+            "{name}"
+        );
+        // A second member of mob `ops` is held by the mob's limit, judged
+        // before the store's, which has room.
+        assert_eq!(
+            try_claim(
+                "ops-ben",
+                Some("rt:member:ops:ben:1"),
+                vec![(ops(), 1), (JobCapacityScope::Store, 5)]
+            )
+            .await,
+            CapacityAttemptClaim::Held {
+                scope: ops(),
+                limit: 1,
+                running: 1,
+                next_lease_expiry_ms: Some(now + 60_000),
+            },
+            "{name}"
+        );
+        // A member of a mob whose id only begins with `ops` is another
+        // scope and takes a place.
+        assert!(
+            matches!(
+                try_claim(
+                    "ops-two-cara",
+                    Some("rt:member:ops-two:cara:1"),
+                    vec![(
+                        JobCapacityScope::OriginMemberPrefix("rt:member:ops-two:".to_string()),
+                        1
+                    )]
+                )
+                .await,
+                CapacityAttemptClaim::Claimed(_)
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// The scope that holds a job back is the machine's own state: it is
+/// recorded on a queued job only, survives a reopen, and is cleared by the
+/// claim.
+#[tokio::test]
+async fn a_held_job_records_its_scope_until_it_is_claimed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("held.sqlite3");
+    let store = Arc::new(SqliteDetachedJobStore::open(&path).expect("open"));
+    let service = DetachedJobService::new(store.clone());
+    let job = queued_job(&service, "realm-a", "held", SHELL_RUNNER, None).await;
+
+    let refused = service
+        .hold_for_capacity(&job, JobCapacityWait::NotWaiting)
+        .await
+        .expect_err("a hold names the scope that holds");
+    assert!(
+        matches!(
+            refused,
+            meerkat_jobs::DetachedJobError::InvalidTransition { .. }
+        ),
+        "{refused:?}"
+    );
+    let held = service
+        .hold_for_capacity(&job, JobCapacityWait::Realm)
+        .await
+        .expect("hold");
+    assert_eq!(held.phase, JobPhase::Queued);
+    drop(service);
+    drop(store);
+
+    let store = Arc::new(SqliteDetachedJobStore::open(&path).expect("reopen"));
+    let service = DetachedJobService::new(store.clone());
+    let stored = store.get(&job).await.expect("read").expect("job");
+    assert_eq!(stored.machine_state.capacity_wait, JobCapacityWait::Realm);
+    assert_eq!(stored.machine_state.lifecycle_phase, JobPhase::Queued);
+
+    service
+        .claim_attempt(&job, claim_until(1_000, 9_000))
+        .await
+        .expect("claim");
+    let claimed = store.get(&job).await.expect("read").expect("job");
+    assert_eq!(
+        claimed.machine_state.capacity_wait,
+        JobCapacityWait::NotWaiting,
+        "the claim clears the record"
+    );
+    let refused = service
+        .hold_for_capacity(&job, JobCapacityWait::Session)
+        .await
+        .expect_err("only a queued job is held for capacity");
+    assert!(
+        matches!(
+            refused,
+            meerkat_jobs::DetachedJobError::InvalidTransition { .. }
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A store written before capacity-judged claims existed implements only
+/// the required methods. It still compiles, says that it judges no capacity,
+/// and refuses a capacity-judged claim without writing.
+struct StoreWithoutCapacity(MemoryDetachedJobStore);
+
+#[async_trait::async_trait]
+impl DetachedJobStore for StoreWithoutCapacity {
+    async fn insert_deduplicated(
+        &self,
+        job: meerkat_jobs::StoredJob,
+    ) -> Result<meerkat_jobs::InsertJobOutcome, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::insert_deduplicated(&self.0, job).await
+    }
+
+    async fn get(
+        &self,
+        job_id: &meerkat_jobs::JobId,
+    ) -> Result<Option<meerkat_jobs::StoredJob>, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::get(&self.0, job_id).await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        expected_revision: u64,
+        replacement: meerkat_jobs::StoredJob,
+    ) -> Result<meerkat_jobs::StoredJob, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::compare_and_swap(&self.0, expected_revision, replacement).await
+    }
+
+    async fn list_pending_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<meerkat_jobs::JobOutboxEntry>, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::list_pending_outbox(&self.0, limit).await
+    }
+
+    async fn list_for_origin(
+        &self,
+        realm_id: &str,
+        origin_session_id: &SessionId,
+        limit: usize,
+    ) -> Result<Vec<meerkat_jobs::StoredJob>, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::list_for_origin(&self.0, realm_id, origin_session_id, limit).await
+    }
+
+    async fn list_all(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<meerkat_jobs::StoredJob>, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::list_all(&self.0, limit).await
+    }
+
+    async fn count_pending_outbox_jobs(
+        &self,
+        realm_id: Option<&str>,
+    ) -> Result<u64, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::count_pending_outbox_jobs(&self.0, realm_id).await
+    }
+
+    async fn list_census_candidates(
+        &self,
+        realm_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<meerkat_jobs::StoredJob>, meerkat_jobs::DetachedJobError> {
+        DetachedJobStore::list_census_candidates(&self.0, realm_id, limit).await
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+
+    fn outbox_commit_signal(&self) -> meerkat_jobs::JobOutboxCommitSignal {
+        self.0.outbox_commit_signal()
+    }
+}
+
+#[tokio::test]
+async fn a_store_without_capacity_judgement_says_so_and_writes_nothing() {
+    let store: Arc<dyn DetachedJobStore> =
+        Arc::new(StoreWithoutCapacity(MemoryDetachedJobStore::new()));
+    assert!(!store.judges_capacity());
+    let service = DetachedJobService::new(store.clone());
+    let job = queued_job(&service, "realm-a", "plain", SHELL_RUNNER, None).await;
+    let submitted_revision = store.get(&job).await.expect("read").expect("job").revision;
+
+    let refused = service
+        .claim_attempt_within_capacity(
+            &job,
+            claim_until(1_000, 9_000),
+            &capacity(vec![(JobCapacityScope::Store, 1)]),
+        )
+        .await
+        .expect_err("a store that judges no capacity refuses the claim");
+    assert!(
+        matches!(refused, meerkat_jobs::DetachedJobError::Store(_)),
+        "{refused:?}"
+    );
+    let stored = store.get(&job).await.expect("read").expect("job");
+    assert_eq!(stored.machine_state.lifecycle_phase, JobPhase::Queued);
+    assert_eq!(stored.revision, submitted_revision);
+}

@@ -31,6 +31,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `terminal_kind`: `Option<DetachedJobTerminalKind>`
 - `terminal_delivery_sequence`: `u64`
 - `terminal_delivery_applied`: `Bool`
+- `capacity_wait`: `DetachedJobCapacityWait`
 
 ## Inputs
 - `Submit`(job_id: String, restart_class: DetachedJobRestartClass)
@@ -50,6 +51,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyWorkerLoss`(observed_at_ms: u64)
 - `MarkNeedsAttention`(observed_at_ms: u64)
 - `MarkDeliveryApplied`(delivery_id: String, delivery_sequence: u64)
+- `HoldForCapacity`(scope: DetachedJobCapacityWait)
 
 ## Signals
 
@@ -68,6 +70,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RetryScheduled`(retry_due_at_ms: u64)
 - `TerminalCommitted`(job_id: String, terminal_kind: DetachedJobTerminalKind, delivery_sequence: u64)
 - `DeliveryApplied`(delivery_id: String, delivery_sequence: u64)
+- `CapacityHoldRecorded`(scope: DetachedJobCapacityWait)
 
 ## Invariants
 - `fence_tracks_claim_count`
@@ -79,6 +82,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `applied_notifications_are_committed`
 - `nonterminal_has_no_terminal_delivery`
 - `terminal_delivery_follows_every_notification`
+- `capacity_wait_only_while_queued`
 
 ## Transitions
 ### `SubmitQueued`
@@ -600,6 +604,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - ``
 - Emits: `DeliveryApplied`
 - To: `NeedsAttention`
+
+### `HoldQueuedForCapacity`
+- From: `Queued`
+- On: `HoldForCapacity`(scope)
+- Guards:
+  - ``
+- Emits: `CapacityHoldRecorded`
+- To: `Queued`
 
 ## Coverage
 ### Code Anchors

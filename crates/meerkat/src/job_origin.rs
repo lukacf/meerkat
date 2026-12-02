@@ -110,6 +110,21 @@ impl DetachedJobStore for MemberOriginJobStore {
             .await
     }
 
+    fn judges_capacity(&self) -> bool {
+        self.inner.judges_capacity()
+    }
+
+    async fn compare_and_swap_within_capacity(
+        &self,
+        expected_revision: u64,
+        replacement: StoredJob,
+        capacity: &meerkat_jobs::JobCapacityRequest,
+    ) -> Result<meerkat_jobs::CapacityClaimOutcome, DetachedJobError> {
+        self.inner
+            .compare_and_swap_within_capacity(expected_revision, replacement, capacity)
+            .await
+    }
+
     async fn predicate_delivery_receipt(
         &self,
         job_id: &JobId,

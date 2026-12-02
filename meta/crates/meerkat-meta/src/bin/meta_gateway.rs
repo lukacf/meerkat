@@ -865,6 +865,7 @@ fn build_persistent_session_service(
     provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
     personal_accounts: Option<&meerkat_meta::PersonalAccountOwnerCheck>,
     named_paths: Vec<PathBuf>,
+    shell_limits: &meerkat::ShellHostLimits,
 ) -> anyhow::Result<PersistentSessionServiceParts> {
     let store_dir = layout.state_dir().to_path_buf();
     fs::create_dir_all(&store_dir)
@@ -906,6 +907,7 @@ fn build_persistent_session_service(
         .project_root(project_root)
         .builtins(true)
         .shell(true)
+        .with_shell_limits(shell_limits.clone())
         .mob(true)
         .comms(true)
         .memory(true)
@@ -2836,6 +2838,9 @@ struct GatewayLaunchArgs {
     /// goes on to bind and start. A flag only (no init param, no environment
     /// variable), and not part of the resume key.
     resume_from_registry: bool,
+    /// The host's limits on its members' shell processes, read at launch
+    /// from the four operational variables.
+    shell_limits: meerkat::ShellHostLimits,
 }
 
 fn main() {
@@ -2896,6 +2901,18 @@ fn main() {
         print_json_line(&init_error(Value::Null, -32603, error.to_string()));
         std::process::exit(2);
     }
+    // The host's limits on its members' shell processes, from the four
+    // operational variables. A variable that is set to something the host
+    // cannot take is refused here, as a predecessor variable is: it is never
+    // ignored and never replaced by the default.
+    let shell_limits = match meerkat::ShellHostLimits::from_host_environment() {
+        Ok(limits) => limits,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            print_json_line(&init_error(Value::Null, -32603, refusal.to_string()));
+            std::process::exit(2);
+        }
+    };
     // --control-listen <tcp://host:port | uds:///path>: bind the cross-mob
     // control listener so remote gateways can wire/unwire/inject/lookup
     // members of this runtime. Validated here so a typo is a launch error,
@@ -2929,6 +2946,8 @@ fn main() {
         version = env!("CARGO_PKG_VERSION"),
         "meta_gateway starting (console/HTTP gateway)"
     );
+    // The limits in force, as every member session's factory is given them.
+    tracing::info!("{shell_limits}");
     // Deep worker stacks for the generated machine-authority apply path; the
     // builder is shared with rpc_gateway, the failure reporting is not (this
     // binary's parent reads a JSON-RPC handshake on stdout).
@@ -2946,6 +2965,7 @@ fn main() {
         allow_remote,
         flow_editor_host_deploy,
         resume_from_registry,
+        shell_limits,
     }))) {
         // A refusal `run()` already answered on the request id must not be
         // followed by a second, id-less reply.
@@ -3000,6 +3020,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         allow_remote: allow_remote_flag,
         flow_editor_host_deploy,
         resume_from_registry,
+        shell_limits,
     } = launch;
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
@@ -3520,6 +3541,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
                 provider_credentials_root.as_deref(),
                 &definition,
             ),
+            &shell_limits,
         )?;
         if let Some(options) = tool_grant_options {
             options.apply(&adapter);
@@ -3650,6 +3672,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             .project_root(project_root.clone())
             .builtins(true)
             .shell(true)
+            .with_shell_limits(shell_limits.clone())
             .mob(true)
             .comms(true)
             .memory(true)

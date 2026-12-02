@@ -942,11 +942,15 @@ machine! {
             emit LeaseExpiryRecorded
         }
 
+        // A cancel request stands until the job ends: a lost job whose
+        // cancel was requested is not retried. Its request ends it
+        // (`RequestCancelLossObserved`).
         transition ScheduleRetryAfterLoss {
             on input ScheduleRetry { retry_due_at_ms }
             guard {
                 self.lifecycle_phase == Phase::LossObserved
                 && self.lease_expired
+                && self.cancel_requested == false
                 && self.restart_class != DetachedJobRestartClass::NonResumable
                 && (
                     self.restart_class != DetachedJobRestartClass::CheckpointResumable

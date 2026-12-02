@@ -472,6 +472,73 @@ fn a_held_queued_job_ended_for_its_archived_origin_gives_up_its_hold() {
     );
 }
 
+/// A record an earlier build could leave: a lost job whose cancel was
+/// requested and that was given a retry all the same. The machine no longer
+/// takes that step, so the record is rebuilt from the lost job's state.
+fn retry_scheduled_despite_a_cancel_request(
+    lost: &DetachedJobMachineAuthority,
+) -> DetachedJobMachineAuthority {
+    let mut state = lost.state().clone();
+    assert_eq!(state.lifecycle_phase, DetachedJobPhase::LossObserved);
+    assert!(state.cancel_requested);
+    state.lifecycle_phase = DetachedJobPhase::RetryScheduled;
+    state.retry_due_at_ms = Some(110);
+    DetachedJobMachineAuthority::recover_from_state(state)
+        .expect("an earlier build's record recovers")
+}
+
+/// A cancel request stands until the job ends: a lost job whose cancel was
+/// requested is refused a retry, and the refusal changes nothing. The plain
+/// cancel request then ends it. A lost job with no cancel request is given
+/// its retry as before.
+#[test]
+fn a_lost_job_whose_cancel_was_requested_is_refused_a_retry() {
+    let lose = |authority: &mut DetachedJobMachineAuthority| {
+        DetachedJobMachineMutator::apply(
+            authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+        )
+        .expect("the lease expires");
+    };
+
+    let mut asked = submitted();
+    claim(&mut asked, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(&mut asked, DetachedJobInput::RequestCancel {})
+        .expect("the cancel request");
+    lose(&mut asked);
+    let lost = asked.state().clone();
+    DetachedJobMachineMutator::apply(
+        &mut asked,
+        DetachedJobInput::ScheduleRetry {
+            retry_due_at_ms: 110,
+        },
+    )
+    .expect_err("a job whose cancel was requested is not retried");
+    assert_eq!(asked.state(), &lost, "a refused retry changed the job");
+    DetachedJobMachineMutator::apply(&mut asked, DetachedJobInput::RequestCancel {})
+        .expect("the request ends the lost job");
+    assert_eq!(asked.state().lifecycle_phase, DetachedJobPhase::Cancelled);
+
+    let mut unasked = submitted();
+    claim(&mut unasked, "attempt-1", 1);
+    lose(&mut unasked);
+    DetachedJobMachineMutator::apply(
+        &mut unasked,
+        DetachedJobInput::ScheduleRetry {
+            retry_due_at_ms: 110,
+        },
+    )
+    .expect("a lost job with no cancel request is given its retry");
+    assert_eq!(
+        unasked.state().lifecycle_phase,
+        DetachedJobPhase::RetryScheduled
+    );
+}
+
 /// A claim starts an attempt with the record's cancel request cleared, and
 /// the cause goes with the request it named: after the claim no record
 /// holds a cause without a cancel request.
@@ -494,13 +561,7 @@ fn a_claim_that_clears_the_cancel_request_clears_its_cause() {
         },
     )
     .expect("the lease expires");
-    DetachedJobMachineMutator::apply(
-        &mut authority,
-        DetachedJobInput::ScheduleRetry {
-            retry_due_at_ms: 110,
-        },
-    )
-    .expect("a retry is scheduled");
+    let mut authority = retry_scheduled_despite_a_cancel_request(&authority);
     claim(&mut authority, "attempt-2", 110);
     assert!(
         authority.state().cancel_requested || authority.state().cancel_cause.is_none(),
@@ -534,13 +595,7 @@ fn the_archives_earlier_cause_is_kept_when_a_callers_cancel_ends_the_lost_job() 
         )
         .expect("the lease expires");
         if through_retry {
-            DetachedJobMachineMutator::apply(
-                &mut authority,
-                DetachedJobInput::ScheduleRetry {
-                    retry_due_at_ms: 110,
-                },
-            )
-            .expect("a retry is scheduled");
+            authority = retry_scheduled_despite_a_cancel_request(&authority);
         }
         DetachedJobMachineMutator::apply(&mut authority, DetachedJobInput::RequestCancel {})
             .expect("the caller's cancel ends the lost job");
@@ -578,13 +633,7 @@ fn a_callers_earlier_cancel_keeps_no_cause_when_the_archive_ends_the_lost_job() 
         )
         .expect("the lease expires");
         if through_retry {
-            DetachedJobMachineMutator::apply(
-                &mut authority,
-                DetachedJobInput::ScheduleRetry {
-                    retry_due_at_ms: 110,
-                },
-            )
-            .expect("a retry is scheduled");
+            authority = retry_scheduled_despite_a_cancel_request(&authority);
         }
         assert!(authority.state().cancel_requested);
         DetachedJobMachineMutator::apply(

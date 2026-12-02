@@ -975,6 +975,13 @@ impl CallbackToolDispatcher {
 
     /// Reconcile host-visible attempts from committed authority without
     /// claiming, retrying, or otherwise advancing attempt/fence state.
+    ///
+    /// A cancel request stands until the job ends. A job whose cancel was
+    /// requested and whose worker is then lost ends cancelled here, with
+    /// what that request recorded: in the pass that observes the loss, and
+    /// in any later pass for a job that is already lost with its request
+    /// standing. Such a job is neither classified as a lost worker nor
+    /// retried. A lost job with no cancel request is left as it is.
     pub async fn reconcile_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
@@ -982,6 +989,20 @@ impl CallbackToolDispatcher {
         let jobs = runtime.store.list_all(10_000).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for reconciliation: {error}")
         })?;
+        // A lost job has no live attempt to ask and is offered to no host,
+        // so no callback is sent for it: the plain cancel request ends it.
+        for job in jobs.iter().filter(|job| {
+            job.spec.realm_id == runtime.realm_id
+                && self.owns_detached_callback_spec(&job.spec)
+                && job.machine_state.lifecycle_phase == meerkat::JobPhase::LossObserved
+                && job.machine_state.cancel_requested
+        }) {
+            runtime
+                .service
+                .request_cancel(&job.job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let active = jobs
             .into_iter()
             .filter(|job| {
@@ -1120,17 +1141,28 @@ impl CallbackToolDispatcher {
                         .map_err(|e| e.to_string())?,
                     fence: meerkat::FenceToken::new(attempt.authority.fence),
                 };
-                match runtime
+                let lost = match runtime
                     .service
                     .observe_lease_expired(&job_id, write, now_ms)
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(lost) => lost,
                     Err(meerkat::DetachedJobError::StaleRevision { .. })
                     | Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {
                         continue;
                     }
                     Err(error) => return Err(error.to_string()),
+                };
+                // A cancel requested before the worker was lost is still
+                // the job's intent: it ends cancelled, before the loss is
+                // classified or a retry is considered.
+                if lost.cancel_requested {
+                    runtime
+                        .service
+                        .request_cancel(&job_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    continue;
                 }
                 match attempt.restart_class {
                     meerkat_contracts::JobRestartClass::NonResumable => {
@@ -4672,6 +4704,223 @@ mod tests {
         assert_eq!(after.attempt_count, claim.attempt_count);
         assert_eq!(after.current_attempt_id, Some(claim.attempt_id));
         assert_eq!(after.current_fence, claim.fence);
+    }
+
+    /// A detached callback job of `restart_class`, claimed by a worker whose
+    /// lease has already run out (claimed at 1, lease until 2), with the
+    /// dispatcher that owns it, the channel its callback requests go to, and
+    /// the attempt's count and write authority.
+    async fn claimed_callback_job_with_an_expired_lease(
+        restart_class: meerkat::RestartClass,
+        key: &str,
+    ) -> (
+        meerkat::DetachedJobService,
+        Arc<CallbackToolDispatcher>,
+        mpsc::Receiver<CallbackRequestEnvelope>,
+        meerkat::JobId,
+        u64,
+        meerkat::AttemptWriteAuthority,
+    ) {
+        let job_store = Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let service = meerkat::DetachedJobService::new(job_store.clone());
+        let blob_store = Arc::new(meerkat::MemoryBlobStore::new());
+        let specification =
+            retain_durable_callback_specification(&*blob_store, r#"{"target":"lan"}"#).await;
+        let receipt = service
+            .submit(
+                meerkat::JobSpec::new(
+                    "realm-a",
+                    meerkat_core::SessionId::new(),
+                    meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
+                    meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
+                    meerkat::ToolIdentity::new("durable", "v1").unwrap(),
+                    meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
+                    restart_class,
+                    meerkat::CanonicalArgumentsHash::new("sha256:args").unwrap(),
+                    meerkat::JobSubmissionKey::new(key).unwrap(),
+                )
+                .with_runner_specification_ref(specification),
+            )
+            .await
+            .unwrap();
+        let claim = service
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker-original").unwrap(),
+                    1,
+                    2,
+                    meerkat::RunnerHandleRef::new("host-handle-original").unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let registry = Arc::new(CallbackToolRegistry::default());
+        registry
+            .replace_or_add_with_contracts(vec![(
+                make_provenanced_tool_def("durable"),
+                detached_execution_contract(),
+            )])
+            .unwrap();
+        let (callback_tx, callback_rx) = mpsc::channel(1);
+        let dispatcher = Arc::new(CallbackToolDispatcher::from_registry_with_job_runtime(
+            registry,
+            callback_tx,
+            Arc::new(AtomicU64::new(0)),
+            vec![],
+            "realm-a",
+            job_store,
+            blob_store,
+        ));
+        let write = meerkat::AttemptWriteAuthority {
+            attempt_id: claim.attempt_id.clone(),
+            fence: claim.fence,
+        };
+        (
+            service,
+            dispatcher,
+            callback_rx,
+            receipt.job_id,
+            claim.attempt_count,
+            write,
+        )
+    }
+
+    /// A cancel request stands until the job ends. A cancel is requested
+    /// while the job runs; its worker is then lost (the host omits the
+    /// attempt and its lease has run out). The reconcile that observes the
+    /// loss ends the job cancelled: a non-resumable job is not classified
+    /// as a lost worker, and a replayable job is not given a retry.
+    #[tokio::test]
+    async fn a_cancel_requested_before_the_loss_ends_the_job_cancelled_at_the_reconcile() {
+        let mut ended = Vec::new();
+        for (restart_class, key) in [
+            (meerkat::RestartClass::NonResumable, "cancel-then-lost-once"),
+            (
+                meerkat::RestartClass::Replayable,
+                "cancel-then-lost-replayable",
+            ),
+        ] {
+            let (service, dispatcher, mut callback_rx, job_id, attempt_count, _write) =
+                claimed_callback_job_with_an_expired_lease(restart_class, key).await;
+            let asked = service.request_cancel(&job_id).await.unwrap();
+            assert!(asked.cancel_requested && asked.terminal_result.is_none());
+
+            let reconciling = tokio::spawn({
+                let dispatcher = Arc::clone(&dispatcher);
+                async move { dispatcher.reconcile_detached_jobs().await }
+            });
+            let envelope = callback_rx.recv().await.unwrap();
+            let (request, response_tx, _permit) = envelope.into_parts();
+            assert_eq!(request.method, "callback/job/reconcile");
+            assert!(
+                response_tx
+                    .send(CallbackResponseHandoff::unmetered_for_test(
+                        RpcResponse::success(
+                            request.id,
+                            meerkat_contracts::CallbackJobReconcileResult {
+                                live_attempts: Vec::new(),
+                            },
+                        ),
+                    ))
+                    .is_ok()
+            );
+            reconciling.await.unwrap().unwrap();
+
+            let after = service.get(&job_id).await.unwrap().unwrap();
+            ended.push((
+                key,
+                after.phase,
+                after.terminal_result.clone(),
+                after.attempt_count == attempt_count,
+            ));
+        }
+        assert_eq!(
+            ended,
+            vec![
+                (
+                    "cancel-then-lost-once",
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    true
+                ),
+                (
+                    "cancel-then-lost-replayable",
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    true
+                ),
+            ],
+            "a job whose cancel was requested before its worker was lost ends cancelled, on \
+             the attempt it had (key, phase, terminal result, attempt count unchanged)"
+        );
+    }
+
+    /// A job that is already lost with its cancel request standing (a loss
+    /// observed by an earlier pass that ended nothing) is ended cancelled by
+    /// the next reconcile. It has no live attempt, so no host is asked.
+    #[tokio::test]
+    async fn a_lost_job_with_a_standing_cancel_request_is_ended_by_the_next_reconcile() {
+        let (service, dispatcher, mut callback_rx, job_id, attempt_count, write) =
+            claimed_callback_job_with_an_expired_lease(
+                meerkat::RestartClass::Replayable,
+                "lost-with-standing-cancel",
+            )
+            .await;
+        service.request_cancel(&job_id).await.unwrap();
+        let lost = service
+            .observe_lease_expired(&job_id, write, 3)
+            .await
+            .unwrap();
+        assert_eq!(lost.phase, meerkat::JobPhase::LossObserved);
+        assert!(lost.cancel_requested);
+
+        dispatcher.reconcile_detached_jobs().await.unwrap();
+        assert!(
+            callback_rx.try_recv().is_err(),
+            "a lost job has no live attempt: no host is asked"
+        );
+        let after = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                after.phase,
+                after.terminal_result.clone(),
+                after.attempt_count
+            ),
+            (
+                meerkat::JobPhase::Cancelled,
+                Some(meerkat::JobTerminalResult::Cancelled),
+                attempt_count
+            ),
+            "a lost job whose cancel request stands is ended cancelled by the next reconcile"
+        );
+    }
+
+    /// The pass that ends a lost job with a standing cancel request leaves a
+    /// lost job with NO cancel request exactly as it is: nothing is ended,
+    /// no retry is scheduled, and its record is not written.
+    #[tokio::test]
+    async fn a_lost_job_with_no_cancel_request_is_left_as_it_is_by_a_reconcile() {
+        let (service, dispatcher, mut callback_rx, job_id, _attempt_count, write) =
+            claimed_callback_job_with_an_expired_lease(
+                meerkat::RestartClass::Replayable,
+                "lost-without-cancel",
+            )
+            .await;
+        let lost = service
+            .observe_lease_expired(&job_id, write, 3)
+            .await
+            .unwrap();
+        assert_eq!(lost.phase, meerkat::JobPhase::LossObserved);
+        assert!(!lost.cancel_requested);
+
+        dispatcher.reconcile_detached_jobs().await.unwrap();
+        assert!(callback_rx.try_recv().is_err(), "no host is asked");
+        let after = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(
+            after, lost,
+            "a lost job with no cancel request is left exactly as it is"
+        );
     }
 
     #[test]

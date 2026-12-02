@@ -1094,6 +1094,104 @@ async fn a_session_given_no_blob_store_is_refused_an_image_where_the_machines_st
     );
 }
 
+/// The store a session's peer attachments are read from is the one its
+/// owner gave it, and the machine's own for a session no owner gave one: a
+/// blob only the session's store holds is found for that session and not
+/// for the other, and a blob only the machine's store holds is found for
+/// the other and not for that session.
+#[tokio::test]
+async fn a_sessions_peer_attachments_are_read_from_the_store_its_owner_gave_it() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let given_a_store = SessionId::new();
+    let given_none = SessionId::new();
+    adapter
+        .bind_session_blob_store(&given_a_store, of_the_session.clone())
+        .await;
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_the_session = adapter
+        .peer_attachment_blob_store_of(&given_a_store)
+        .expect("the session's own store");
+    assert!(for_the_session.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        !for_the_session.exists(&in_the_machines).await.unwrap(),
+        "a session with a store of its own is not shown the machine's blobs"
+    );
+    let for_the_other = adapter
+        .peer_attachment_blob_store_of(&given_none)
+        .expect("the machine's own store");
+    assert!(for_the_other.exists(&in_the_machines).await.unwrap());
+    assert!(
+        !for_the_other.exists(&in_the_sessions).await.unwrap(),
+        "a session no owner gave a store is not shown another session's blobs"
+    );
+}
+
+/// The store a session's sends read what they attach from is asked at each
+/// read: made before the session's owner gave the session its store, it
+/// finds the machine's blobs; from the moment the owner gives the store it
+/// finds that store's and no longer the machine's; and once the machine is
+/// gone it finds none.
+#[tokio::test]
+async fn a_sessions_store_for_its_sends_is_asked_at_each_read() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_sends = adapter.peer_attachment_blob_store_for_sends(&sid);
+    assert!(for_sends.exists(&in_the_machines).await.unwrap());
+    assert!(!for_sends.exists(&in_the_sessions).await.unwrap());
+
+    adapter
+        .bind_session_blob_store(&sid, of_the_session.clone())
+        .await;
+    assert!(for_sends.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        for_sends
+            .get_with_encoded_limit(&in_the_sessions, usize::MAX)
+            .await
+            .is_ok()
+    );
+    assert!(
+        !for_sends.exists(&in_the_machines).await.unwrap(),
+        "once the session has its own store its sends read no blob of the machine's"
+    );
+
+    drop(adapter);
+    assert!(matches!(
+        for_sends.get(&in_the_sessions).await,
+        Err(meerkat_core::BlobStoreError::NotFound(_))
+    ));
+}
+
 #[tokio::test]
 async fn lifecycle_commit_failure_restores_pre_retire_authority() {
     let store = Arc::new(HarnessRuntimeStore::failing_lifecycle_commit());

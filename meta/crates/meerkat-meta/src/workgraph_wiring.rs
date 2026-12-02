@@ -3824,4 +3824,448 @@ comms = true
         );
         assert_eq!(ephemeral_spec.workgraph_admission_slots.len(), 1);
     }
+
+    // -- An item and its targets come from one store read ---------------------
+
+    const FINISH_BY: &str = "2030-01-02T03:04:05Z";
+
+    /// A write that lands between an item read and the read of its targets.
+    type WriteBetween = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+    /// A view of a work store that forwards to it and holds the read of
+    /// targets alone (`read_item_targets`, the second read of an answer made
+    /// by two) until a write of the row's has landed. An answer the store
+    /// gives from one read never asks that second read, so nothing can land
+    /// between its item and its targets.
+    struct HeldSecondRead {
+        inner: Arc<dyn meerkat::WorkGraphStore>,
+        between: tokio::sync::Mutex<Option<WriteBetween>>,
+        second_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HeldSecondRead {
+        fn over(inner: Arc<dyn meerkat::WorkGraphStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                between: tokio::sync::Mutex::new(None),
+                second_reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// The write that lands when the next read of targets alone is asked.
+        async fn land_between(&self, write: WriteBetween) {
+            *self.between.lock().await = Some(write);
+        }
+
+        /// How many reads of targets alone were asked.
+        fn second_reads(&self) -> usize {
+            self.second_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat::WorkGraphStore for HeldSecondRead {
+        fn kind(&self) -> WorkGraphStoreKind {
+            self.inner.kind()
+        }
+
+        async fn get_store_time_utc(
+            &self,
+        ) -> Result<chrono::DateTime<chrono::Utc>, meerkat::WorkGraphError> {
+            self.inner.get_store_time_utc().await
+        }
+
+        async fn insert_item(
+            &self,
+            item: meerkat::WorkItem,
+            event: meerkat::WorkGraphEvent,
+        ) -> Result<meerkat::WorkItem, meerkat::WorkGraphError> {
+            self.inner.insert_item(item, event).await
+        }
+
+        async fn update_item_cas(
+            &self,
+            item: meerkat::WorkItem,
+            expected_previous_revision: u64,
+            event: meerkat::WorkGraphEvent,
+        ) -> Result<meerkat::WorkItem, meerkat::WorkGraphError> {
+            self.inner
+                .update_item_cas(item, expected_previous_revision, event)
+                .await
+        }
+
+        async fn update_item_and_attention_cas(
+            &self,
+            item: meerkat::WorkItem,
+            expected_previous_revision: u64,
+            item_event: meerkat::WorkGraphEvent,
+            attention_updates: Vec<(meerkat::WorkAttentionBinding, u64, meerkat::WorkGraphEvent)>,
+        ) -> Result<meerkat::WorkItem, meerkat::WorkGraphError> {
+            self.inner
+                .update_item_and_attention_cas(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                )
+                .await
+        }
+
+        async fn get_item(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+            id: &meerkat::WorkItemId,
+        ) -> Result<Option<meerkat::WorkItem>, meerkat::WorkGraphError> {
+            self.inner.get_item(realm_id, namespace, id).await
+        }
+
+        async fn list_items(
+            &self,
+            filter: meerkat::WorkItemFilter,
+        ) -> Result<Vec<meerkat::WorkItem>, meerkat::WorkGraphError> {
+            self.inner.list_items(filter).await
+        }
+
+        async fn insert_goal(
+            &self,
+            item: meerkat::WorkItem,
+            item_event: meerkat::WorkGraphEvent,
+            attention: meerkat::WorkAttentionBinding,
+            attention_event: meerkat::WorkGraphEvent,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkAttentionBinding), meerkat::WorkGraphError>
+        {
+            self.inner
+                .insert_goal(item, item_event, attention, attention_event)
+                .await
+        }
+
+        async fn get_attention(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+            binding_id: &meerkat::WorkAttentionBindingId,
+        ) -> Result<Option<meerkat::WorkAttentionBinding>, meerkat::WorkGraphError> {
+            self.inner
+                .get_attention(realm_id, namespace, binding_id)
+                .await
+        }
+
+        async fn list_attention(
+            &self,
+            filter: meerkat::AttentionListRequest,
+        ) -> Result<Vec<meerkat::WorkAttentionBinding>, meerkat::WorkGraphError> {
+            self.inner.list_attention(filter).await
+        }
+
+        async fn list_attention_matching_bounded(
+            &self,
+            filter: meerkat::AttentionListRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+            limit: usize,
+        ) -> Result<Vec<meerkat::WorkAttentionBinding>, meerkat::WorkGraphError> {
+            self.inner
+                .list_attention_matching_bounded(filter, observed_at, limit)
+                .await
+        }
+
+        async fn insert_edge(
+            &self,
+            edge: meerkat::WorkEdge,
+            event: meerkat::WorkGraphEvent,
+        ) -> Result<meerkat::WorkEdge, meerkat::WorkGraphError> {
+            self.inner.insert_edge(edge, event).await
+        }
+
+        async fn list_edges(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+        ) -> Result<Vec<meerkat::WorkEdge>, meerkat::WorkGraphError> {
+            self.inner.list_edges(realm_id, namespace).await
+        }
+
+        async fn list_events(
+            &self,
+            filter: meerkat::WorkGraphEventFilter,
+        ) -> Result<Vec<meerkat::WorkGraphEvent>, meerkat::WorkGraphError> {
+            self.inner.list_events(filter).await
+        }
+
+        async fn latest_event_seq(
+            &self,
+            filter: meerkat::WorkGraphEventFilter,
+        ) -> Result<Option<i64>, meerkat::WorkGraphError> {
+            self.inner.latest_event_seq(filter).await
+        }
+
+        fn keeps_item_targets(&self) -> bool {
+            self.inner.keeps_item_targets()
+        }
+
+        async fn read_item_targets(
+            &self,
+            items: &[meerkat::WorkItemRef],
+        ) -> Result<Vec<meerkat::WorkItemTargets>, meerkat::WorkGraphError> {
+            self.second_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let between = self.between.lock().await.take();
+            if let Some(write) = between {
+                write.await;
+            }
+            self.inner.read_item_targets(items).await
+        }
+
+        async fn get_item_with_targets(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+            id: &meerkat::WorkItemId,
+        ) -> Result<Option<(meerkat::WorkItem, meerkat::WorkItemTargets)>, meerkat::WorkGraphError>
+        {
+            self.inner
+                .get_item_with_targets(realm_id, namespace, id)
+                .await
+        }
+
+        async fn insert_goal_with_targets(
+            &self,
+            item: meerkat::WorkItem,
+            item_event: meerkat::WorkGraphEvent,
+            attention: meerkat::WorkAttentionBinding,
+            attention_event: meerkat::WorkGraphEvent,
+            targets: meerkat::WorkItemTargets,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkAttentionBinding), meerkat::WorkGraphError>
+        {
+            self.inner
+                .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+                .await
+        }
+    }
+
+    /// An update of `item` that only sets or clears its finish-by target,
+    /// written by another caller straight to `store`.
+    fn target_write(
+        store: Arc<dyn meerkat::WorkGraphStore>,
+        item: meerkat::WorkItem,
+        finish_by: serde_json::Value,
+    ) -> WriteBetween {
+        Box::pin(async move {
+            let writer =
+                WorkGraphService::with_scope(store, item.realm_id.clone(), item.namespace.clone());
+            let update: meerkat::UpdateWorkItemWithTargets =
+                serde_json::from_value(serde_json::json!({
+                    "id": item.id,
+                    "expected_revision": item.revision,
+                    "finish_by": finish_by,
+                }))
+                .expect("update arguments");
+            writer
+                .update_with_targets(update.request, update.targets)
+                .await
+                .expect("the target write lands between the two reads");
+        })
+    }
+
+    /// `meta/workgraph/get` answers an item and its targets from one store
+    /// read: a clear of the target that would land between an item read and
+    /// a read of its targets finds no such read, and the answer is the item
+    /// as its write left it beside the target that write gave it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_get_method_answers_an_item_and_its_target_from_one_store_read() {
+        let (runtime, service, _dispatcher, _dir, _mob_id) = bootstrapped_tool_plane().await;
+        let admission = runtime.workgraph_admission();
+        let create: meerkat::CreateWorkItemWithTargets =
+            serde_json::from_value(serde_json::json!({
+                "title": "read once",
+                "finish_by": FINISH_BY,
+            }))
+            .expect("create arguments");
+        let created = service
+            .create_with_targets(create.request, create.targets)
+            .await
+            .expect("create");
+
+        let held = HeldSecondRead::over(Arc::clone(service.store()));
+        held.land_between(target_write(
+            Arc::clone(service.store()),
+            created.item.clone(),
+            serde_json::json!({ "op": "clear" }),
+        ))
+        .await;
+        let reader = WorkGraphService::with_scope(
+            held.clone(),
+            service.default_realm_id().to_string(),
+            service.default_namespace().clone(),
+        );
+        let answer = crate::rpc::workgraph_methods::handle_workgraph_method(
+            Some(&reader),
+            &admission,
+            crate::rpc::workgraph_methods::WorkgraphSurface::HostStdin,
+            "meta/workgraph/get",
+            &serde_json::json!({ "id": created.item.id }),
+        )
+        .await
+        .expect("get");
+        assert_eq!(
+            answer["item"],
+            serde_json::to_value(&created).expect("the created item"),
+            "the item as its write left it, beside the target that write gave it"
+        );
+        assert_eq!(
+            held.second_reads(),
+            0,
+            "one store read answered the item and its targets"
+        );
+        runtime.handle().stop().await.expect("stop");
+    }
+
+    /// A goal in `realm_id` whose attention names a member of another mob,
+    /// as a runtime before the realm rule left it. The service refuses such
+    /// a binding now, so the rows go in through the store.
+    async fn seed_goal_of_another_mob(
+        store: &Arc<dyn meerkat::WorkGraphStore>,
+        realm_id: &str,
+        member_mob: &str,
+        finish_by: Option<&str>,
+    ) -> meerkat::WorkItem {
+        let namespace = meerkat::WorkNamespace::default();
+        let now = store.get_store_time_utc().await.expect("store time");
+        let (item, item_event) = meerkat::WorkGraphMachine::create_item(
+            CreateWorkItemRequest {
+                realm_id: Some(realm_id.to_string()),
+                namespace: Some(namespace.clone()),
+                title: "moves with its targets".to_string(),
+                ..Default::default()
+            },
+            realm_id.to_string(),
+            namespace.clone(),
+            now,
+        )
+        .expect("create the item");
+        let attention = meerkat::WorkAttentionBinding {
+            binding_id: meerkat::WorkAttentionBindingId::generated(),
+            work_ref: meerkat::WorkItemRef {
+                realm_id: realm_id.to_string(),
+                namespace: namespace.clone(),
+                item_id: item.id.clone(),
+            },
+            target: meerkat::WorkAttentionTarget::LoweredOwner {
+                owner_key: meerkat::WorkOwnerKey::mob_agent(member_mob, "reviewer")
+                    .expect("member owner key"),
+            },
+            mode: meerkat::WorkAttentionMode::Coordinate,
+            status: meerkat::WorkAttentionStatus::Active,
+            machine_state: Default::default(),
+            delegated_authority: meerkat::AttentionDelegatedAuthority::AddEvidence,
+            projection_policy: meerkat::AttentionProjectionPolicy::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let attention_event = meerkat::WorkGraphEvent::graph(
+            realm_id.to_string(),
+            namespace,
+            meerkat::WorkGraphEventKind::AttentionCreated,
+            now,
+            serde_json::json!({ "attention": attention }),
+        );
+        let targets = finish_by.map_or_else(meerkat::WorkItemTargets::none, |finish_by| {
+            meerkat::WorkItemTargets::with_finish_by(finish_by.parse().expect("finish-by"))
+        });
+        let (item, _) = store
+            .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+            .await
+            .expect("seed the goal");
+        item
+    }
+
+    /// The move of a goal into its mob's realm reads the item with its
+    /// targets in one store read, so the goal it creates carries the targets
+    /// of the item it read. `held_target` is the target the item has when it
+    /// is read and `written` the target write that would land between an
+    /// item read and a read of its targets: it finds no such read, the move
+    /// ends, and what moved is what was read.
+    async fn a_moved_goal_carries_the_targets_read_with_its_item(
+        held_target: Option<&str>,
+        written: serde_json::Value,
+    ) {
+        use crate::workgraph_realm::{
+            WorkGraphRealmMigrationMode, WorkGraphRealmMigrationOutcome,
+            migrate_member_bindings_to_mob_realms,
+        };
+        let realm_of = |mob: &str| {
+            meerkat_core::mob_realm_id(mob)
+                .expect("mob realm")
+                .as_str()
+                .to_string()
+        };
+        let (parent_realm, child_realm) = (realm_of("one-read-parent"), realm_of("one-read-child"));
+        let store: Arc<dyn meerkat::WorkGraphStore> =
+            Arc::new(meerkat::MemoryWorkGraphStore::new());
+        let seeded =
+            seed_goal_of_another_mob(&store, &parent_realm, "one-read-child", held_target).await;
+
+        let held = HeldSecondRead::over(Arc::clone(&store));
+        held.land_between(target_write(Arc::clone(&store), seeded, written))
+            .await;
+        let parent = WorkGraphService::with_scope(
+            held.clone(),
+            parent_realm,
+            meerkat::WorkNamespace::default(),
+        );
+        let report =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert_eq!(
+            report.outcome,
+            WorkGraphRealmMigrationOutcome::Completed,
+            "the move ends"
+        );
+        assert_eq!(
+            held.second_reads(),
+            0,
+            "one store read answered the item and its targets"
+        );
+        assert_eq!(report.migrated.len(), 1, "one goal moved");
+        let moved_id = report.migrated[0]
+            .new_item_id
+            .clone()
+            .expect("the moved goal's item");
+        let child = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            child_realm,
+            meerkat::WorkNamespace::default(),
+        );
+        let moved = child
+            .get_view(
+                None,
+                None,
+                meerkat::WorkItemId::new(moved_id).expect("item id"),
+            )
+            .await
+            .expect("the moved goal");
+        assert_eq!(
+            moved.targets.finish_by,
+            held_target.map(|finish_by| finish_by.parse().expect("finish-by")),
+            "the moved goal carries the target of the item that was read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clear_landing_between_drops_nothing_from_a_moved_goal() {
+        a_moved_goal_carries_the_targets_read_with_its_item(
+            Some(FINISH_BY),
+            serde_json::json!({ "op": "clear" }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_set_landing_between_adds_nothing_to_a_moved_goal() {
+        a_moved_goal_carries_the_targets_read_with_its_item(
+            None,
+            serde_json::json!({ "op": "set", "value": FINISH_BY }),
+        )
+        .await;
+    }
 }

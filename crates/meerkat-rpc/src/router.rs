@@ -18303,6 +18303,185 @@ mod tests {
         assert_eq!(error_code(&with_caller), error::INVALID_PARAMS);
     }
 
+    /// A member tool audience for the member inbox rows: a member whose
+    /// roster row carries the label `kept_for` is hidden from every call, a
+    /// call made by no member of the mob included, and no caller is said to
+    /// be shown every member.
+    #[cfg(feature = "mob")]
+    struct HidesKeptMembers;
+
+    #[cfg(feature = "mob")]
+    impl meerkat_mob::MemberToolAudience for HidesKeptMembers {
+        fn hides(
+            &self,
+            _mob_id: &meerkat_mob::MobId,
+            _caller: Option<&meerkat_mob::AgentIdentity>,
+            _caller_labels: Option<&std::collections::BTreeMap<String, String>>,
+            _target: &meerkat_mob::AgentIdentity,
+            target_labels: Option<&std::collections::BTreeMap<String, String>>,
+        ) -> bool {
+            target_labels.is_some_and(|labels| labels.contains_key("kept_for"))
+        }
+    }
+
+    /// A mob under [`HidesKeptMembers`], registered with the mob surface the
+    /// row's router is built over: the in-memory one, whose members are
+    /// spawned without a model provider. Member `desk` is shown to a call
+    /// made by no member; member
+    /// `shelf` carries the label and is hidden from it. The mob holds both:
+    /// the fixture reads each from the mob's own roster before it hands the
+    /// mob on, so a refusal of `shelf` is never the refusal of a member that
+    /// is not there.
+    #[cfg(feature = "mob")]
+    async fn insert_mob_with_a_hidden_member(
+        mob_state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    ) -> meerkat_mob::MobId {
+        // Unique per test: the mob id names a process-global participant.
+        let mob_id = meerkat_mob::MobId::from(format!(
+            "router-member-inbox-audience-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": mob_id.as_str(),
+            "profiles": {
+                "worker": {
+                    "model": "claude-sonnet-4-5",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("the mob definition is read");
+        let handle = meerkat_mob::MobBuilder::new(definition, meerkat_mob::MobStorage::in_memory())
+            .with_session_service(mob_state.session_service())
+            .allow_ephemeral_sessions(true)
+            .with_member_tool_audience(Arc::new(HidesKeptMembers))
+            .create()
+            .await
+            .expect("create the mob under an audience");
+        let kept =
+            std::collections::BTreeMap::from([("kept_for".to_string(), "vault".to_string())]);
+        for (member, labels) in [("desk", std::collections::BTreeMap::new()), ("shelf", kept)] {
+            let identity = meerkat_mob::AgentIdentity::from(member);
+            handle
+                .spawn_spec(
+                    meerkat_mob::SpawnMemberSpec::new(
+                        meerkat_mob::ProfileName::from("worker"),
+                        identity.clone(),
+                    )
+                    .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+                    .with_labels(labels),
+                )
+                .await
+                .expect("spawn the member");
+            assert!(
+                handle
+                    .get_member(&identity)
+                    .await
+                    .expect("the roster answers")
+                    .is_some(),
+                "staging: the mob holds {member}"
+            );
+        }
+        mob_state.mob_insert_handle(mob_id.clone(), handle).await;
+        mob_id
+    }
+
+    /// The written JSON-RPC answer to `mob/member_inbox` for `member`.
+    #[cfg(feature = "mob")]
+    async fn member_inbox_answer(
+        router: &MethodRouter,
+        mob_id: &meerkat_mob::MobId,
+        member: &str,
+    ) -> RpcResponse {
+        router
+            .dispatch(make_request(
+                "mob/member_inbox",
+                serde_json::json!({
+                    "mob_id": mob_id.as_str(),
+                    "agent_identity": member
+                }),
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// At the JSON-RPC door a member the mob's audience hides and a name the
+    /// mob does not hold are refused with the same written answer: the two
+    /// answers, as they are written, are equal byte for byte once the name
+    /// the caller itself sent is taken out of each (the code, the form of
+    /// the message, the data). The member beside the hidden one is answered.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_refuses_a_hidden_member_and_an_absent_one_with_the_same_written_answer()
+     {
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let (router, _notif_rx) = test_router_with_mob_state(mob_state.clone()).await;
+        let mob_id = insert_mob_with_a_hidden_member(&mob_state).await;
+
+        let mut refusals = Vec::new();
+        for member in ["shelf", "nobody"] {
+            let answer = member_inbox_answer(&router, &mob_id, member).await;
+            assert!(answer.result.is_none(), "{member} is refused");
+            assert!(answer.error.is_some(), "{member} is refused with an error");
+            let written = serde_json::to_string(&answer).expect("the answer is written");
+            refusals.push((
+                error_code(&answer),
+                written.replace(member, "<the name that was asked>"),
+            ));
+        }
+        assert_eq!(
+            refusals[0], refusals[1],
+            "the hidden member's written refusal is the absent name's"
+        );
+
+        // The contrast: the member beside the hidden one, which the call is
+        // shown, is answered.
+        let shown = member_inbox_answer(&router, &mob_id, "desk").await;
+        assert_eq!(result_value(&shown)["agent_identity"], "desk");
+    }
+
+    /// Under an audience that hides a member from a call made by no member,
+    /// a shown member's answer at the JSON-RPC door says that it may be
+    /// incomplete and writes none of the parts the read withholds from such
+    /// a call: the hand-offs and the ended inputs are written as hidden and
+    /// nothing else, so no row stands under either, and nothing of the
+    /// hidden member (its name, its label) is in the written answer. The
+    /// inbox is empty here; what the read leaves out of a filled one is
+    /// rowed at the read itself.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_inbox_under_an_audience_says_may_be_incomplete_and_writes_no_withheld_part()
+    {
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let (router, _notif_rx) = test_router_with_mob_state(mob_state.clone()).await;
+        let mob_id = insert_mob_with_a_hidden_member(&mob_state).await;
+
+        let answer = member_inbox_answer(&router, &mob_id, "desk").await;
+        let inbox = result_value(&answer);
+        assert_eq!(inbox["agent_identity"], "desk");
+        assert_eq!(inbox["completeness"], "may_be_incomplete");
+        for part in ["delivered", "ended"] {
+            assert_eq!(
+                inbox[part],
+                serde_json::json!({"state": "hidden"}),
+                "{part} is withheld whole: {inbox}"
+            );
+        }
+        // What is queued, waiting and running of the senders the call is
+        // shown is not withheld.
+        for part in ["queued", "waiting", "running"] {
+            assert_ne!(inbox[part]["state"], "hidden", "{part}: {inbox}");
+        }
+        let written = serde_json::to_string(&answer).expect("the answer is written");
+        for withheld in ["shelf", "kept_for", "vault"] {
+            assert!(
+                !written.contains(withheld),
+                "{withheld} is not in the written answer: {written}"
+            );
+        }
+    }
+
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_spawn_rejects_unknown_fields() {

@@ -32,6 +32,16 @@ pub enum DetachedJobCapacityWait {
     Realm,
 }
 
+/// Why a job's cancel was requested, where the request names a cause. A
+/// record with no cause is an ordinary cancel request (a caller's, or one
+/// made before this fact existed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum DetachedJobCancelCause {
+    /// The session the job was started from was archived.
+    #[default]
+    OriginSessionArchived,
+}
+
 machine! {
     machine DetachedJobMachine {
         version: 1,
@@ -64,6 +74,7 @@ machine! {
             terminal_delivery_sequence: u64,
             terminal_delivery_applied: bool,
             capacity_wait: Enum<DetachedJobCapacityWait>,
+            cancel_cause: Option<Enum<DetachedJobCancelCause>>,
         }
 
         init(Unsubmitted) {
@@ -92,6 +103,7 @@ machine! {
             terminal_delivery_sequence = 0,
             terminal_delivery_applied = false,
             capacity_wait = DetachedJobCapacityWait::NotWaiting,
+            cancel_cause = None,
         }
 
         terminal [Succeeded, Failed, Cancelled, WorkerLost, NeedsAttention]
@@ -196,6 +208,7 @@ machine! {
             HoldForCapacity {
                 scope: Enum<DetachedJobCapacityWait>,
             },
+            RequestCancelForArchivedOrigin,
         }
 
         effect DetachedJobEffect {
@@ -342,6 +355,11 @@ machine! {
                 || self.lifecycle_phase == Phase::Queued
         }
 
+        // A cancel's cause is recorded only with the cancel request it names.
+        invariant cancel_cause_requires_a_cancel_request {
+            self.cancel_cause == None || self.cancel_requested
+        }
+
         disposition JobSubmitted => local seam SurfaceResultAlignment,
         disposition AttemptClaimed => local seam SurfaceResultAlignment,
         disposition LeaseRenewed => local seam SurfaceResultAlignment,
@@ -398,6 +416,7 @@ machine! {
                 self.lease_expired = false;
                 self.retry_due_at_ms = None;
                 self.cancel_requested = false;
+                self.cancel_cause = None;
                 self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
             }
             to Running
@@ -439,6 +458,7 @@ machine! {
                 self.lease_expired = false;
                 self.retry_due_at_ms = None;
                 self.cancel_requested = false;
+                self.cancel_cause = None;
             }
             to Running
             emit AttemptClaimed {
@@ -1609,6 +1629,132 @@ machine! {
             }
             to Queued
             emit CapacityHoldRecorded { scope: scope }
+        }
+
+        // `RequestCancelForArchivedOrigin` is `RequestCancel` with a cause:
+        // one arm per `RequestCancel` arm, same guards, same phases, same
+        // effects. The request that sets `cancel_requested` also records
+        // the cause; a job whose cancel was already requested keeps the
+        // cause (or the absence of one) that first request left.
+        transition RequestCancelForArchivedOriginRunning {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::Running
+                && self.cancel_requested == false
+            }
+            update {
+                self.cancel_requested = true;
+                self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+            }
+            to Running
+            emit CancelRequested
+        }
+
+        transition RequestCancelForArchivedOriginWaitingExternal {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::WaitingExternal
+                && self.cancel_requested == false
+            }
+            update {
+                self.cancel_requested = true;
+                self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+            }
+            to WaitingExternal
+            emit CancelRequested
+        }
+
+        transition RequestCancelForArchivedOriginAlreadyRequestedRunning {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::Running
+                && self.cancel_requested
+            }
+            update {}
+            to Running
+            emit CancelRequested
+        }
+
+        transition RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::WaitingExternal
+                && self.cancel_requested
+            }
+            update {}
+            to WaitingExternal
+            emit CancelRequested
+        }
+
+        transition RequestCancelForArchivedOriginAlreadyCancelled {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+            }
+            update {}
+            to Cancelled
+            emit CancelRequested
+        }
+
+        transition RequestCancelForArchivedOriginQueued {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::Queued
+            }
+            update {
+                self.cancel_requested = true;
+                self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+                self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
+                self.terminal_delivery_sequence = self.delivery_sequence + 1;
+                self.delivery_sequence += 1;
+                self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
+            }
+            to Cancelled
+            emit TerminalCommitted {
+                job_id: self.job_id,
+                terminal_kind: DetachedJobTerminalKind::Cancelled,
+                delivery_sequence: self.terminal_delivery_sequence
+            }
+        }
+
+        transition RequestCancelForArchivedOriginRetryScheduled {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::RetryScheduled
+            }
+            update {
+                self.cancel_requested = true;
+                self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+                self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
+                self.terminal_delivery_sequence = self.delivery_sequence + 1;
+                self.delivery_sequence += 1;
+            }
+            to Cancelled
+            emit TerminalCommitted {
+                job_id: self.job_id,
+                terminal_kind: DetachedJobTerminalKind::Cancelled,
+                delivery_sequence: self.terminal_delivery_sequence
+            }
+        }
+
+        transition RequestCancelForArchivedOriginLossObserved {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::LossObserved
+            }
+            update {
+                self.cancel_requested = true;
+                self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+                self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
+                self.terminal_delivery_sequence = self.delivery_sequence + 1;
+                self.delivery_sequence += 1;
+            }
+            to Cancelled
+            emit TerminalCommitted {
+                job_id: self.job_id,
+                terminal_kind: DetachedJobTerminalKind::Cancelled,
+                delivery_sequence: self.terminal_delivery_sequence
+            }
         }
     }
 }

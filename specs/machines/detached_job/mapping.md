@@ -216,6 +216,30 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `HoldQueuedForCapacity`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginWaitingExternal`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyCancelled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginQueued`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginRetryScheduled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginLossObserved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `JobSubmitted`
@@ -293,6 +317,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `detached_job_authority`
   - scenarios: (unclaimed)
 - `capacity_wait_only_while_queued`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `cancel_cause_requires_a_cancel_request`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

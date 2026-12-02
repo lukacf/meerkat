@@ -27,6 +27,52 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum DetachedJobCancelCause {
+    #[default]
+    #[serde(rename = "OriginSessionArchived")]
+    OriginSessionArchived,
+}
+impl DetachedJobCancelCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OriginSessionArchived => "OriginSessionArchived",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DetachedJobCancelCause {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "OriginSessionArchived" => Ok(Self::OriginSessionArchived),
+            other => Err(format!("invalid DetachedJobCancelCause value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DetachedJobCancelCause {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DetachedJobCancelCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum DetachedJobCapacityWait {
     #[default]
     #[serde(rename = "NotWaiting")]
@@ -241,6 +287,7 @@ pub struct State {
     pub terminal_delivery_sequence: u64,
     pub terminal_delivery_applied: bool,
     pub capacity_wait: DetachedJobCapacityWait,
+    pub cancel_cause: Option<DetachedJobCancelCause>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -353,6 +400,8 @@ pub mod inputs {
     pub struct HoldForCapacity {
         pub scope: DetachedJobCapacityWait,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RequestCancelForArchivedOrigin {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -375,6 +424,7 @@ pub enum Input {
     MarkNeedsAttention(inputs::MarkNeedsAttention),
     MarkDeliveryApplied(inputs::MarkDeliveryApplied),
     HoldForCapacity(inputs::HoldForCapacity),
+    RequestCancelForArchivedOrigin(inputs::RequestCancelForArchivedOrigin),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -397,6 +447,7 @@ impl Input {
             Self::MarkNeedsAttention(_) => InputKind::MarkNeedsAttention,
             Self::MarkDeliveryApplied(_) => InputKind::MarkDeliveryApplied,
             Self::HoldForCapacity(_) => InputKind::HoldForCapacity,
+            Self::RequestCancelForArchivedOrigin(_) => InputKind::RequestCancelForArchivedOrigin,
         }
     }
 }
@@ -420,6 +471,7 @@ pub enum InputKind {
     MarkNeedsAttention,
     MarkDeliveryApplied,
     HoldForCapacity,
+    RequestCancelForArchivedOrigin,
 }
 
 pub mod effects {
@@ -599,6 +651,14 @@ pub enum TransitionId {
     ObserveWorkerLostNotificationDeliveryAlreadyApplied,
     ObserveNeedsAttentionNotificationDeliveryAlreadyApplied,
     HoldQueuedForCapacity,
+    RequestCancelForArchivedOriginRunning,
+    RequestCancelForArchivedOriginWaitingExternal,
+    RequestCancelForArchivedOriginAlreadyRequestedRunning,
+    RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal,
+    RequestCancelForArchivedOriginAlreadyCancelled,
+    RequestCancelForArchivedOriginQueued,
+    RequestCancelForArchivedOriginRetryScheduled,
+    RequestCancelForArchivedOriginLossObserved,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -696,5 +756,6 @@ pub fn initial_state() -> State {
         terminal_delivery_sequence: 0,
         terminal_delivery_applied: false,
         capacity_wait: DetachedJobCapacityWait::NotWaiting,
+        cancel_cause: None,
     }
 }

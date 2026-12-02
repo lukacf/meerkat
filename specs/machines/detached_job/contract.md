@@ -32,6 +32,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `terminal_delivery_sequence`: `u64`
 - `terminal_delivery_applied`: `Bool`
 - `capacity_wait`: `DetachedJobCapacityWait`
+- `cancel_cause`: `Option<DetachedJobCancelCause>`
 
 ## Inputs
 - `Submit`(job_id: String, restart_class: DetachedJobRestartClass)
@@ -52,6 +53,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MarkNeedsAttention`(observed_at_ms: u64)
 - `MarkDeliveryApplied`(delivery_id: String, delivery_sequence: u64)
 - `HoldForCapacity`(scope: DetachedJobCapacityWait)
+- `RequestCancelForArchivedOrigin`
 
 ## Signals
 
@@ -83,6 +85,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `nonterminal_has_no_terminal_delivery`
 - `terminal_delivery_follows_every_notification`
 - `capacity_wait_only_while_queued`
+- `cancel_cause_requires_a_cancel_request`
 
 ## Transitions
 ### `SubmitQueued`
@@ -612,6 +615,62 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - ``
 - Emits: `CapacityHoldRecorded`
 - To: `Queued`
+
+### `RequestCancelForArchivedOriginRunning`
+- From: `Running`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `Running`
+
+### `RequestCancelForArchivedOriginWaitingExternal`
+- From: `WaitingExternal`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `WaitingExternal`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedRunning`
+- From: `Running`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `Running`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal`
+- From: `WaitingExternal`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `WaitingExternal`
+
+### `RequestCancelForArchivedOriginAlreadyCancelled`
+- From: `Cancelled`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `CancelRequested`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginQueued`
+- From: `Queued`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginRetryScheduled`
+- From: `RetryScheduled`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginLossObserved`
+- From: `LossObserved`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
 
 ## Coverage
 ### Code Anchors

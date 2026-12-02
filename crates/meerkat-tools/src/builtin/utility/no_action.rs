@@ -1,11 +1,11 @@
 //! The tool an agent calls to end its turn without acting.
 //!
 //! A woken agent that looked at what woke it and rightly decided to do
-//! nothing calls this tool with a reason from a closed set. The call ends the
-//! turn: no further model request follows, and the run completes carrying the
-//! declared reason as typed data. The reason travels as the tool's typed
-//! arguments and, typed, on the dispatch's outcome beside the tool's answer;
-//! nothing is read from the agent's prose.
+//! nothing calls this tool with one of the reasons this build knows. The
+//! call ends the turn: no further model request follows, and the run
+//! completes carrying the declared reason as typed data. The reason travels
+//! as the tool's typed arguments and, typed, on the dispatch's outcome
+//! beside the tool's answer; nothing is read from the agent's prose.
 
 use crate::builtin::{BuiltinTool, BuiltinToolError, ToolOutput};
 use async_trait::async_trait;
@@ -28,11 +28,12 @@ struct NoActionArgs {
 }
 
 /// The schema of `reason`: a string that is one of the words this build
-/// knows. The words are read from the closed vocabulary, so a word added
+/// knows. The words are read from the reasons core names, so a word added
 /// there is offered here.
 fn reason_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let reasons: Vec<&'static str> = KnownNoActionReason::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .map(KnownNoActionReason::as_str)
         .collect();
     schemars::json_schema!({
@@ -45,7 +46,8 @@ fn reason_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema
 /// The reasons this build's tool accepts, as the agent is told them.
 fn known_words() -> String {
     KnownNoActionReason::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .map(KnownNoActionReason::as_str)
         .collect::<Vec<_>>()
         .join(", ")
@@ -125,7 +127,8 @@ impl BuiltinTool for NoActionTool {
     fn no_action_declaration_for_output(&self, output: &ToolOutput) -> Option<KnownNoActionReason> {
         match output {
             ToolOutput::Json(value) => KnownNoActionReason::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|reason| *value == declared_answer(*reason)),
             ToolOutput::Blocks(_)
             | ToolOutput::JsonWithEffects { .. }
@@ -150,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_reason_is_declared_typed_beside_the_answer() {
-        for reason in KnownNoActionReason::ALL {
+        for reason in KnownNoActionReason::ALL.iter().copied() {
             let tool = NoActionTool::new();
             let output = tool
                 .call(json!({ "reason": reason.as_str() }))
@@ -212,7 +215,7 @@ mod tests {
             .map(|word| word.as_str().unwrap().to_string())
             .collect();
         let expected: Vec<String> = KnownNoActionReason::ALL
-            .into_iter()
+            .iter()
             .map(|reason| reason.as_str().to_string())
             .collect();
         assert_eq!(listed, expected);

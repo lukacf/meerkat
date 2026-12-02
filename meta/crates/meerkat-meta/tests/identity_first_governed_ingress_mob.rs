@@ -1660,6 +1660,105 @@ async fn a_held_sends_reported_wait_stays_within_its_door_budget() {
     assert_eq!(binder.binds.load(Ordering::SeqCst), 1, "one bind");
 }
 
+/// How long the deadline binder's first bind takes to answer.
+const SLOW_FIRST_BIND: Duration = Duration::from_millis(400);
+
+/// The deadline binder's own deadline, counted from its creation.
+const DOOR_DEADLINE: Duration = Duration::from_millis(1200);
+
+/// A binder with a deadline of its own: its budget is what is left of that
+/// deadline when it is asked, and its first bind is slow to answer "not now",
+/// as a bind on a busy host. It keeps, for each read of its budget, how many
+/// binds had answered by then and what it answered.
+struct DeadlineBinder {
+    deadline: std::time::Instant,
+    binds: AtomicUsize,
+    budget_reads: std::sync::Mutex<Vec<(usize, Duration)>>,
+}
+
+impl DeadlineBinder {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + DOOR_DEADLINE,
+            binds: AtomicUsize::new(0),
+            budget_reads: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl GovernedInputBinder for DeadlineBinder {
+    async fn try_bind(
+        &self,
+        _context: &GovernedBindContext,
+        _input: Input,
+    ) -> Result<BoundGovernedInput, GovernedBindError> {
+        if self.binds.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(SLOW_FIRST_BIND);
+        }
+        self.binds.fetch_add(1, Ordering::SeqCst);
+        Err(GovernedBindError::NotNow(GovernedNotNow {
+            condition: meerkat_core::authorization::ControllerReadinessFailure::SourceHeld,
+            until: meerkat_core::authorization::NotNowWait::until_clear(|| true),
+        }))
+    }
+
+    fn wait_budget(&self) -> GovernedWaitBudget {
+        let left = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        self.budget_reads
+            .lock()
+            .expect("budget reads")
+            .push((self.binds.load(Ordering::SeqCst), left));
+        GovernedWaitBudget::Bounded(left)
+    }
+
+    fn retain_unresolved(&self, _settlement: Box<dyn GovernedSettlement>, _detail: &str) {}
+}
+
+/// A door whose budget is what is left of a deadline of its own is asked for
+/// it once, when the send's first bind answered "not now", and not at the
+/// send's start. A first bind that was slow to answer has then used its time
+/// of that deadline: the budget the door answers, and the wait the hold
+/// reports, are at most what the slow bind left of it.
+///
+/// RED before the fix: the budget was read at the send's start, before any
+/// bind had answered, so the send waited for what was left then, the slow
+/// bind's time past the door's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_doors_budget_is_read_when_its_first_bind_answered_not_now() {
+    let fixture = Arc::new(Fixture::new().await);
+    let (runtime, identity) = governed_runtime(&fixture, None).await;
+    let binder = Arc::new(DeadlineBinder::new());
+    let error = tokio::time::timeout(
+        WAIT,
+        runtime.send_governed_with_turn_ticket(&identity, None, raw_prompt(), binder.clone()),
+    )
+    .await
+    .expect("the send answers")
+    .expect_err("the send is held");
+    let data = error.structured_data().expect("the hold's structured data");
+    assert_eq!(data["kind"], "governed_input_held", "{data}");
+    let reads = binder.budget_reads.lock().expect("budget reads").clone();
+    assert_eq!(
+        reads.iter().map(|(binds, _)| *binds).collect::<Vec<_>>(),
+        vec![1],
+        "the budget is read once, after the first bind answered: {reads:?}"
+    );
+    let left = reads.first().expect("one budget read").1;
+    assert!(
+        left <= DOOR_DEADLINE.saturating_sub(SLOW_FIRST_BIND),
+        "the slow bind's time is off the budget the door answered: {left:?}"
+    );
+    let waited = data["waited_ms"].as_u64().expect("the hold's wait");
+    assert!(
+        u128::from(waited) <= left.as_millis(),
+        "the reported wait stays within what was left of the door's deadline: {data}, {left:?}"
+    );
+    assert_eq!(binder.binds.load(Ordering::SeqCst), 1, "one bind");
+}
+
 /// A binder's refusal ends the send at once, typed: one bind, nothing
 /// submitted, never waited out or bound again, and the structured data names
 /// the refusal's kind.

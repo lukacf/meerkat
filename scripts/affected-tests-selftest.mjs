@@ -626,6 +626,47 @@ check("readers: features, live-only readers and whole packages", () => {
   assert.ok(meta.notes.some((note) => note.includes("under meta/ outside its crates")));
 });
 
+check("readers: a row whose named tests are all ignored is named, not run", () => {
+  // nextest skips an #[ignore]d test, so such a row would select nothing and
+  // end as "no tests to run". The planner names the reader (reader_ignored);
+  // the local selection names it too and prints no command for it.
+  const inventory = parseNonRustReaders({
+    schema_version: 1,
+    paths: {
+      "sdk/": [
+        { package: "meerkat-sqlite", target: "test:feature_only", scope: "target", tests: ["sdk_parity_contracts"], sources: ["crates/meerkat-sqlite/tests/feature_only.rs"] },
+        { package: "meerkat-sqlite", target: "test:lane_only", scope: "target", sources: ["crates/meerkat-sqlite/tests/lane_only.rs"] },
+        { package: "meerkat-sqlite", target: "test:lock_sources", scope: "target", tests: ["every_host_is_listed"], sources: ["crates/meerkat-sqlite/tests/lock_sources.rs"] },
+      ],
+    },
+  });
+  const sources = {
+    feature_only: "#[test]\n#[ignore] // needs a Python environment\nfn sdk_parity_contracts() {}\n\n#[test]\nfn another_that_runs() {}\n",
+    lane_only: '#[test]\n#[ignore = "lane:e2e-system"]\nfn a() {}\n\n#[tokio::test]\n#[ignore = "lane:e2e-system"]\nasync fn b() {}\n',
+    lock_sources: "#[test]\nfn every_host_is_listed() {}\n",
+  };
+  const ctx = fixtureContext();
+  ctx.inventory = inventory;
+  ctx.targetTexts = (name, target) => (name === "meerkat-sqlite" && sources[target] ? [sources[target]] : []);
+  const selection = selectCommands({ paths: ["sdk/client.py"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(
+    lines(selection, "tests"),
+    [
+      nextest(`-p meerkat-sqlite --test lane_only --profile ${ROW_PROFILE} --no-tests=fail`),
+      nextest(`-p meerkat-sqlite --test lock_sources --profile ${ROW_PROFILE} -E 'test(/(^|::)(every_host_is_listed)$/)' --no-tests=fail`),
+    ],
+    "the reader whose named test is ignored gets no command; a reader of a whole target is not judged",
+  );
+  const note = "reader meerkat-sqlite --test feature_only: the 1 test the inventory names is ignored (needs a Python environment): not run";
+  assert.ok(selection.notes.includes(note), `${note}\n${selection.notes.join("\n")}`);
+  assert.ok(!selection.notes.some((line) => line.startsWith("reader meerkat-sqlite --test lane_only")), selection.notes.join("\n"));
+  // A context that cannot read a target's sources judges nothing: the rows
+  // are printed as before.
+  const blind = fixtureContext();
+  blind.inventory = inventory;
+  assert.equal(lines(selectCommands({ paths: ["sdk/client.py"], push: pushPlan(), pr: NO_PR, ctx: blind }), "tests").length, 3);
+});
+
 check("readers: a library whose tests compile in parts runs the planner's part rows", () => {
   // Meta's library test binary compiles in parts (the planner's
   // UNIT_SPLIT_PACKAGES): a reader of it runs the part rows the planner

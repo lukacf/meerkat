@@ -446,7 +446,7 @@ impl std::io::Write for SharedBuf {
 }
 
 /// Capture this thread's log lines from debug upward, without their times.
-fn capture_logs() -> (Arc<StdMutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Arc<StdMutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
     let buf = Arc::new(StdMutex::new(Vec::new()));
     let writer_buf = SharedBuf(Arc::clone(&buf));
     let subscriber = tracing_subscriber::fmt()

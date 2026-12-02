@@ -1485,7 +1485,8 @@ fn map_no_action_reason_name(
     context: &'static str,
 ) -> Result<crate::no_action::KnownNoActionReason, DslTransitionError> {
     crate::no_action::KnownNoActionReason::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .find(|reason| no_action_reason_variant(*reason) == name)
         .ok_or_else(|| {
             DslTransitionError::guard_rejected(

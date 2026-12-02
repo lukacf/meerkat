@@ -604,10 +604,15 @@ pub enum MemberSubstrateOption {
 /// Host B's member realm: durable session roots + runtime store that survive
 /// a fixture restart (the revival rows rebuild the service over the SAME
 /// realm — §15.7 / A20).
+///
+/// The realm's blob store survives a fixture restart too, as a daemon
+/// realm's store does: a row puts a blob there before the daemon starts and
+/// finds it after a restart.
 pub struct MemberRealm {
     pub temp: tempfile::TempDir,
     pub paths: ControllingMobPaths,
     pub runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    pub blob_store: Arc<dyn meerkat_core::BlobStore>,
 }
 
 pub fn member_realm() -> Arc<MemberRealm> {
@@ -621,6 +626,7 @@ pub fn member_realm() -> Arc<MemberRealm> {
         temp,
         paths,
         runtime_store,
+        blob_store: Arc::new(meerkat_store::MemoryBlobStore::default()),
     })
 }
 
@@ -2818,8 +2824,7 @@ pub async fn spawn_host_daemon_fixture(
         }
         MemberSubstrateOption::PersistentTemp => {
             let realm = opts.member_realm.clone().unwrap_or_else(member_realm);
-            let blob_store: Arc<dyn meerkat_core::BlobStore> =
-                Arc::new(meerkat_store::MemoryBlobStore::default());
+            let blob_store = Arc::clone(&realm.blob_store);
             let service = persistent_service_with_client_and_blob_store(
                 &realm.paths,
                 Arc::clone(&realm.runtime_store),

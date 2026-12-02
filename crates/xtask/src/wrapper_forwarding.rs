@@ -17,6 +17,10 @@
 //!   method is listed under the impl's `keeps_default` with a reason;
 //! - a `keeps_default` line that outlived its cause: the impl defines the
 //!   method now, or the trait no longer has it;
+//! - a `keeps_default` line that names, under `also_default_in`, the
+//!   implementor the wrapper hands its calls to, once a production impl of
+//!   the trait for that type defines the method, or when no such impl is
+//!   read;
 //! - a type declared `unused` that production code of its crate names
 //!   outside its own definition and impls.
 //!
@@ -31,6 +35,13 @@
 //! A `keeps_default` line may carry a `note`: what a first read of the
 //! method's callers found, kept for whoever judges the line. The gate
 //! decides nothing from it.
+//!
+//! A `keeps_default` line may carry `also_default_in`, the self type of the
+//! implementor the wrapper hands its calls to. It is for a reason of one
+//! kind: the wrapper keeps the default because that implementor keeps it
+//! too, so a forward would answer the same. The gate reads that fact and
+//! fails the line when it stops being true, where a written reason alone
+//! would go stale without a sound.
 //!
 //! The gate checks that a method is NAMED in the wrapper's impl block. A
 //! method the wrapper answers with a body of its own passes: whether that
@@ -187,6 +198,13 @@ struct KeepsDefault {
     /// who judges the line. It decides nothing here.
     #[serde(default)]
     note: Option<String>,
+    /// The self type, as written, of the implementor this wrapper hands its
+    /// calls to. With it the line rests on a fact the gate reads: that
+    /// implementor keeps the method at the trait's default too, so the
+    /// default is what a forward would answer. The line fails once a
+    /// production impl of the trait for that type defines the method.
+    #[serde(default)]
+    also_default_in: Option<String>,
 }
 
 /// What one run found, and the lines it prints when it found nothing.
@@ -341,7 +359,11 @@ fn check_declaration(root: &Path, declaration: &Declaration) -> Result<WrapperFo
                          test-only method, which is never required: remove the line",
                         line.method, entry.trait_name, entry.target,
                     )),
-                    Some(_) => {}
+                    Some(_) => {
+                        if let Some(held) = &line.also_default_in {
+                            held_default_findings(&found, entry, line, held, &mut findings);
+                        }
+                    }
                 }
             }
         }
@@ -508,6 +530,57 @@ fn wrapper_findings(
             )),
             _ => {}
         }
+    }
+}
+
+/// Holds a keeps_default line that rests on the implementor the wrapper
+/// hands its calls to (`also_default_in`): a production impl of the trait
+/// for that type must be read under the scan roots, and none may define the
+/// method. Once one does, the wrapper's default no longer answers what that
+/// implementor answers, and the line fails.
+fn held_default_findings(
+    found: &[FoundImpl],
+    entry: &ImplDeclaration,
+    line: &KeepsDefault,
+    held: &str,
+    findings: &mut Vec<String>,
+) {
+    if held == entry.target {
+        findings.push(format!(
+            "{DECLARATION_FILE}: keeps_default line `{}` of `impl {} for {}` names the wrapper \
+             itself under also_default_in: name the implementor it hands its calls to",
+            line.method, entry.trait_name, entry.target,
+        ));
+        return;
+    }
+    let mut read = false;
+    for held_impl in found
+        .iter()
+        .filter(|held_impl| held_impl.trait_name == entry.trait_name && held_impl.target == held)
+    {
+        read = true;
+        if held_impl.methods.contains(&line.method) {
+            findings.push(format!(
+                "{}:{}: `impl {} for {held}` defines `{}`, which the keeps_default line of \
+                 `impl {} for {}` in {DECLARATION_FILE} says that type keeps at the default \
+                 (also_default_in): the wrapper's default no longer answers what the \
+                 implementor it hands on to answers; forward the method and remove the line",
+                held_impl.file,
+                held_impl.line,
+                held_impl.trait_name,
+                line.method,
+                entry.trait_name,
+                entry.target,
+            ));
+        }
+    }
+    if !read {
+        findings.push(format!(
+            "{DECLARATION_FILE}: keeps_default line `{}` of `impl {} for {}` rests on `{held}` \
+             (also_default_in), and no production impl of the trait for that type was read: \
+             correct the name, or give the reason without it",
+            line.method, entry.trait_name, entry.target,
+        ));
     }
 }
 
@@ -1493,6 +1566,71 @@ role = "wrapper"
             "{}",
             joined(&report)
         );
+    }
+
+    #[test]
+    fn a_line_resting_on_the_held_implementor_holds_while_that_one_keeps_the_default() {
+        let quiet_base =
+            BASE_IMPL.replace("    fn refused(&self) -> Result<u8, ()> { Ok(9) }\n", "");
+        let forgetful = FULL_WRAPPER.replace(
+            "    fn refused(&self) -> Result<u8, ()> { self.inner.refused() }\n",
+            "",
+        );
+        let listed = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"refused\", reason = \"the service it holds keeps it at the default too\", also_default_in = \"Real\" }},\n]\n"
+        );
+
+        // The held service keeps the method at the default, and so may the
+        // wrapper: a forward would answer the same.
+        let report = check(
+            &[
+                ("crates/demo/src/real.rs", &quiet_base),
+                ("crates/demo/src/wrapper.rs", &forgetful),
+            ],
+            &listed,
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+        assert_eq!(report.keeps_default_lines, 1);
+
+        // The held service defines the method: the wrapper's default answers
+        // something else now, and the line is red at that impl.
+        let report = check(&[("crates/demo/src/wrapper.rs", &forgetful)], &listed);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/real.rs:3: `impl Service for Real` defines `refused`"
+            ),
+            "{}",
+            joined(&report)
+        );
+        assert!(
+            report.findings[0].contains("keeps_default line of `impl Service for Wrapper`"),
+            "{}",
+            joined(&report)
+        );
+
+        // A name no production impl carries, and the wrapper's own name.
+        for (held, wanted) in [
+            (
+                "Gone",
+                "no production impl of the trait for that type was read",
+            ),
+            ("Wrapper", "names the wrapper itself under also_default_in"),
+        ] {
+            let renamed = listed.replace(
+                "also_default_in = \"Real\"",
+                &format!("also_default_in = \"{held}\""),
+            );
+            let report = check(
+                &[
+                    ("crates/demo/src/real.rs", &quiet_base),
+                    ("crates/demo/src/wrapper.rs", &forgetful),
+                ],
+                &renamed,
+            );
+            assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+            assert!(report.findings[0].contains(wanted), "{}", joined(&report));
+        }
     }
 
     #[test]

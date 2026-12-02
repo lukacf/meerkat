@@ -448,22 +448,21 @@ impl MobMcpState {
                 continue;
             };
             // A kickoff the mob holds owed is the member's own work, and
-            // no session holds it yet: the session's work is not read. The
-            // rule is for a member this process holds, live or seated
-            // waiting for a wake. A member another host serves is not read
-            // for it: its listed entry carries its host's session, which
-            // no runtime here holds, and it goes on to the read below,
-            // which answers that its session is not here. Whether a
-            // runtime here holds the session is asked only where it
-            // decides: a kickoff is owed and the member is not seated
-            // waiting.
-            let runtime_here = *kickoff_owed
-                && !*unmaterialized
-                && self
-                    .session_service
-                    .comms_runtime(session_id)
-                    .await
-                    .is_some();
+            // the mob holds it whatever the member's session has done with
+            // it: the session's work is not read. The rule is for a member
+            // this process holds, live or seated waiting for a wake. A
+            // member another host serves is not read for it: its listed
+            // entry carries its host's session, which no runtime here
+            // holds, and it goes on to the read below, which answers that
+            // its session is not here. Whether a runtime here holds the
+            // session is asked for every listed member with a session and
+            // passed as it is: the three facts are combined in the
+            // decision alone.
+            let runtime_here = self
+                .session_service
+                .comms_runtime(session_id)
+                .await
+                .is_some();
             if owed_kickoff_is_busy_here(*kickoff_owed, *unmaterialized, runtime_here) {
                 readings.push(MemberReading::Busy);
                 continue;

@@ -65,6 +65,9 @@ starts no turn of its own:
   declared delivery decides how its signals arrive.
 - A job whose process could not be started. The `shell` call that asked for
   it returns the failure, in the turn that made the call.
+- A job that waited for a slot before it started. A background command over
+  a limit on running processes waits and is started later, when no call of
+  the agent is behind it; its end is a notice.
 - A job whose starter is no longer permitted, in a governed realm. There the
   turn is a governed turn: the host's delivery owner starts it as a resume of
   the work the starting run held, and checks again the original invocation,

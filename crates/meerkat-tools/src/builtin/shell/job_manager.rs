@@ -563,6 +563,17 @@ impl JobEndDeliveryLedger for DurableJobEndDeliveryLedger {
                     Ok(JobEndHostEventClaim::RecordedNow) => EndHostEventClaim::RecordedNow,
                     Ok(JobEndHostEventClaim::RecordedBefore) => EndHostEventClaim::RecordedBefore,
                     Ok(JobEndHostEventClaim::Untracked) => EndHostEventClaim::Unknown,
+                    // The claim's answers are open to later ones. An answer
+                    // this build does not name says nothing it can act on,
+                    // so no event is emitted for the end on a guess.
+                    Ok(unnamed) => {
+                        warn!(
+                            %job_id,
+                            claim = ?unnamed,
+                            "the claim of the job end's host event answered in a form this build does not name; no event is emitted for it"
+                        );
+                        EndHostEventClaim::Unknown
+                    }
                     Err(error) => {
                         warn!(
                             %job_id,

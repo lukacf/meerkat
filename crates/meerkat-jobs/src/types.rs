@@ -350,6 +350,7 @@ pub type JobEndHostEvent = dsl::DetachedJobEndHostEvent;
 
 /// What claiming the host event of a job's end answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JobEndHostEventClaim {
     /// The record held the event as not emitted and now holds it as
     /// emitted: the caller emits it.

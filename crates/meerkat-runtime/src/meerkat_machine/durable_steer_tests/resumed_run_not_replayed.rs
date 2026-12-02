@@ -1357,10 +1357,7 @@ async fn the_keep_of_a_resumed_run_takes_no_job_end_it_carried_and_the_next_star
         keeping
             .classify_completion_told_through(&restart.crashed_run)
             .expect("the registry answers where the run lists from"),
-        Some(CompletionToldThrough {
-            cursor: taken_before,
-            first_told_after: taken_before,
-        }),
+        Some(CompletionToldThrough::new(taken_before, taken_before)),
         "before its boundary the run carries nothing"
     );
     assert_eq!(
@@ -1448,10 +1445,10 @@ async fn the_keep_of_a_resumed_run_takes_no_job_end_it_carried_and_the_next_star
         resuming
             .classify_completion_told_through(&next.crashed_run)
             .expect("the registry answers where the run lists from"),
-        Some(CompletionToldThrough {
-            cursor: taken_at_the_start,
-            first_told_after: taken_at_the_start,
-        }),
+        Some(CompletionToldThrough::new(
+            taken_at_the_start,
+            taken_at_the_start
+        )),
         "the kept run is answered as a run that carries nothing: it lists every end no \
          completed run has taken"
     );
@@ -1469,10 +1466,7 @@ async fn the_keep_of_a_resumed_run_takes_no_job_end_it_carried_and_the_next_star
         resuming
             .classify_completion_told_through(&next.crashed_run)
             .expect("the registry answers where the run lists from"),
-        Some(CompletionToldThrough {
-            cursor: told_again,
-            first_told_after: told_again,
-        }),
+        Some(CompletionToldThrough::new(told_again, told_again)),
         "the run that carries the end lists it no second time"
     );
     discard_the_stood_tail_of(&next.store, &next.rig.session_id).await;

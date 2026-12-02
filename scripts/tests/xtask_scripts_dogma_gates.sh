@@ -2777,12 +2777,20 @@ place_shard_names() {
     }
   }' | sort -u
 }
+# count_in_words <count>: twenty to ninety-nine as the places write it (the
+# tens, then a hyphen and the units when there are any); "none" for every
+# other number.
 count_in_words() {
   local tens ones
   case "$1" in
     2[0-9]) tens=twenty ;;
     3[0-9]) tens=thirty ;;
     4[0-9]) tens=forty ;;
+    5[0-9]) tens=fifty ;;
+    6[0-9]) tens=sixty ;;
+    7[0-9]) tens=seventy ;;
+    8[0-9]) tens=eighty ;;
+    9[0-9]) tens=ninety ;;
     *) echo none; return ;;
   esac
   case "${1#?}" in
@@ -2827,7 +2835,7 @@ shard_lists_refusal() {
   fi
   word="$(count_in_words "$count")"
   if [ "$word" = none ]; then
-    echo "the lane has ${count} audit shards, a number this check has no word for (it knows twenty to forty-nine)"
+    echo "the lane has ${count} audit shards, a number this check has no word for (it knows twenty to ninety-nine)"
     return
   fi
   ends="$(printf '%s\n' "$shards" | lane_shard_run_ends)"
@@ -2920,6 +2928,86 @@ made_up_lacking_row "the build-and-ci table row" "$made_up/Makefile" "$made_up/b
   "the tlc-audits row of docs/reference/build-and-ci.mdx"
 made_up_lacking_row "the CLAUDE.md entry" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE-without.md" \
   "the tlc-audits entry of CLAUDE.md"
+
+# The count's word is composed of tens and units, twenty to ninety-nine. On
+# made-up lanes of forty-nine, fifty, fifty-one and ninety-nine shards
+# (audits-a to audits-z, then audits-aa to audits-az, audits-ba to audits-bz
+# and audits-ca on, as many as the lane has), places that carry every run end
+# and the count in words pass; a lane of fifty whose places still say
+# forty-nine fails in the two places that give a count, each with its own
+# line; and a lane of a hundred shards is refused as a number the check has
+# no word for.
+counted_lanes="$tlc_env_tmp/shard-lists-counted"
+counted_lane_names() {
+  awk -v shards="$1" 'BEGIN {
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    for (i = 0; i < shards; i++) {
+      if (i < 26) print "audits-" substr(letters, i + 1, 1)
+      else print "audits-" substr(letters, int((i - 26) / 26) + 1, 1) substr(letters, (i - 26) % 26 + 1, 1)
+    }
+  }'
+}
+# write_counted_lane <directory> <shards> <the count in words its places say>
+write_counted_lane() {
+  local dir="$1" shards="$2" word="$3" ends
+  ends="$(counted_lane_names "$shards" | lane_shard_run_ends | paste -sd ',' - | sed 's/,/, /g')"
+  mkdir -p "$dir" \
+    && printf '%s\n' \
+      'audit_shard() {' \
+      '  case "$1" in' \
+      "    $(counted_lane_names "$shards" | paste -sd '|' -)) return 0 ;;" \
+      '    *) return 1 ;;' \
+      '  esac' \
+      '}' \
+      > "$dir/lane.sh" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      "# (${ends})." \
+      'machine-verify: xtask-build' \
+      > "$dir/Makefile" \
+    && printf '%s\n' \
+      "| \`tlc-audits\`: the ${word} hand-written TLC audit shards (${ends}) | yes |" \
+      > "$dir/build-and-ci.mdx" \
+    && printf '%s\n' \
+      "- \`tlc-audits\`: the ${word} hand-written TLC" \
+      "  audit shards (${ends}) in parallel" \
+      '- `clippy`: one lane per shard' \
+      > "$dir/CLAUDE.md"
+}
+# counted_lane_answer <directory>: what the check says of that made-up lane.
+counted_lane_answer() {
+  shard_lists_refusal "$1/lane.sh" "$1/Makefile" "$1/build-and-ci.mdx" "$1/CLAUDE.md"
+}
+for counted in "49 forty-nine" "50 fifty" "51 fifty-one" "99 ninety-nine"; do
+  counted_shards="${counted%% *}"
+  counted_word="${counted#* }"
+  write_counted_lane "$counted_lanes/$counted_shards" "$counted_shards" "$counted_word" || true
+  counted_answer="$(counted_lane_answer "$counted_lanes/$counted_shards")"
+  if [ -s "$counted_lanes/$counted_shards/CLAUDE.md" ] && [ -z "$counted_answer" ]; then
+    ok "TLC lane shard lists: a lane of ${counted_shards} shards passes where the places say \"the ${counted_word} hand-written TLC\""
+  else
+    bad "TLC lane shard lists: a lane of ${counted_shards} shards whose places say \"the ${counted_word} hand-written TLC\" was refused (answer: ${counted_answer:-none; the made-up places were not written})"
+  fi
+done
+write_counted_lane "$counted_lanes/50-as-49" 50 forty-nine || true
+counted_answer="$(counted_lane_answer "$counted_lanes/50-as-49")"
+if [ "$counted_answer" = 'the tlc-audits row of docs/reference/build-and-ci.mdx does not say "the fifty hand-written TLC" audit shards, the lane has 50; the tlc-audits entry of CLAUDE.md does not say "the fifty hand-written TLC" audit shards, the lane has 50; ' ]; then
+  ok "TLC lane shard lists: a lane of 50 shards whose places still say forty-nine fails in the two places that give a count, each with its own line"
+else
+  bad "TLC lane shard lists: a lane of 50 shards whose places say forty-nine did not fail with the two count lines alone (answer: ${counted_answer:-none})"
+fi
+write_counted_lane "$counted_lanes/100" 100 "one hundred" || true
+counted_answer="$(counted_lane_answer "$counted_lanes/100")"
+if [ "$counted_answer" = "the lane has 100 audit shards, a number this check has no word for (it knows twenty to ninety-nine)" ]; then
+  ok "TLC lane shard lists: a lane of 100 shards is refused as a number the check has no word for"
+else
+  bad "TLC lane shard lists: a lane of 100 shards was not refused as a number without a word (answer: ${counted_answer:-none})"
+fi
+if [ "$(count_in_words 20) $(count_in_words 43) $(count_in_words 60) $(count_in_words 78) $(count_in_words 90) $(count_in_words 19) $(count_in_words 100) $(count_in_words 7)" = "twenty forty-three sixty seventy-eight ninety none none none" ]; then
+  ok "TLC lane shard lists: the count's word is tens and units from twenty to ninety-nine, and no word outside"
+else
+  bad "TLC lane shard lists: the count's words are not tens and units from twenty to ninety-nine (20, 43, 60, 78, 90, 19, 100, 7 read: $(count_in_words 20) $(count_in_words 43) $(count_in_words 60) $(count_in_words 78) $(count_in_words 90) $(count_in_words 19) $(count_in_words 100) $(count_in_words 7))"
+fi
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of
 # the tlaplus v1.8.0 build (tlaplus rebuilds that pre-release in place),

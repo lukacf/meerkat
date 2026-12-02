@@ -216,31 +216,30 @@ fn to_result_value<T: serde::Serialize>(value: &T) -> Value {
 
 /// The answer of a write that returns its item: the item as the write left
 /// it, with its targets, read after the write, beside its released members.
+/// The write is committed when this is asked, so the answer never fails:
+/// where the read of the targets fails it is the item without a target and
+/// `targets_not_read` beside it (`WorkGraphService::written_item_answer`),
+/// and the caller reads the item again and does not repeat the write.
 /// A read of an item does not answer through this: it takes the item and
 /// its targets from one store read (`get_view` and the page views).
-async fn item_answer(
-    service: &WorkGraphService,
-    item: meerkat::WorkItem,
-) -> Result<Value, JsonRpcError> {
-    let item = service
-        .item_view(item)
-        .await
-        .map_err(workgraph_error_to_rpc)?;
-    Ok(serde_json::json!({ "item": item }))
+async fn item_answer(service: &WorkGraphService, item: meerkat::WorkItem) -> Value {
+    service.written_item_answer(item).await
 }
 
 /// The answer of a goal write: the goal's item as the write left it, with
-/// its targets read after the write, and its attention binding.
+/// its targets read after the write, and its attention binding. It never
+/// fails either: `item` and `attention` are whole, and `targets_not_read`
+/// stands beside them where the targets could not be read.
 async fn goal_answer(
     service: &WorkGraphService,
     item: meerkat::WorkItem,
     attention: meerkat::WorkAttentionBinding,
-) -> Result<Value, JsonRpcError> {
-    let goal = service
-        .goal_view(item, attention)
-        .await
-        .map_err(workgraph_error_to_rpc)?;
-    Ok(to_result_value(&goal))
+) -> Value {
+    let mut answer = service.written_item_answer(item).await;
+    if let Value::Object(members) = &mut answer {
+        members.insert("attention".to_string(), to_result_value(&attention));
+    }
+    answer
 }
 
 /// Clone the request params as an object map. `null`/absent params are an
@@ -912,7 +911,7 @@ pub(crate) async fn handle_workgraph_method(
                 .claim(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/release" => {
             let request: ReleaseWorkItemRequest = parse_request(object)?;
@@ -951,7 +950,7 @@ pub(crate) async fn handle_workgraph_method(
                 }
             }
             .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
@@ -967,7 +966,7 @@ pub(crate) async fn handle_workgraph_method(
                 .close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/block" => {
             #[derive(serde::Deserialize)]
@@ -987,7 +986,7 @@ pub(crate) async fn handle_workgraph_method(
                 )
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/link" => {
             let request: LinkWorkItemsRequest = parse_request(object)?;
@@ -1003,7 +1002,7 @@ pub(crate) async fn handle_workgraph_method(
                 .add_evidence(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/policy/escalate" => {
             reject_non_default_namespace(service, &object)?;
@@ -1040,7 +1039,7 @@ pub(crate) async fn handle_workgraph_method(
                 })
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            item_answer(service, item).await
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/goal/create" => {
             reject_non_default_namespace(service, &object)?;
@@ -1134,7 +1133,7 @@ pub(crate) async fn handle_workgraph_method(
                 .goal_confirm(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            goal_answer(service, result.item, result.attention).await
+            Ok(goal_answer(service, result.item, result.attention).await)
         }
         "meta/workgraph/goal/request_close" => {
             let request: GoalRequestCloseRequest = parse_request(object)?;
@@ -1142,7 +1141,7 @@ pub(crate) async fn handle_workgraph_method(
                 .goal_request_close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            goal_answer(service, result.item, result.attention).await
+            Ok(goal_answer(service, result.item, result.attention).await)
         }
         "meta/workgraph/attention/pause" => {
             reject_non_default_namespace(service, &object)?;

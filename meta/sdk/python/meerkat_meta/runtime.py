@@ -5840,8 +5840,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/claim", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_release(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5853,8 +5852,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/release", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_close(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5866,8 +5864,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/close", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_block(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5879,8 +5876,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/block", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_link(
         self, kind: str, from_id: str, to_id: str, **kwargs: Any
@@ -5911,8 +5907,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/evidence/add", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_escalate_policy(
         self,
@@ -5935,8 +5930,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/policy/escalate", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_goal_create(
         self, title: str, target: dict[str, Any], **kwargs: Any

@@ -5569,6 +5569,12 @@ runtime_internal_inputs!(
         BeginMemberRotation,
         CommitMemberRotation,
         ClassifyMemberRelease,
+        // The close of a member's release: the actor marks it in the step
+        // that starts the close, and the close's commit reports its end.
+        // None is a surface command.
+        BeginMemberReleaseClose,
+        ResolveMemberReleaseClosed,
+        EndMemberReleaseClose,
         // Identity entries: the handle's legacy adoption and the actor's
         // agent-lane member admission. Neither is a surface command.
         AdoptLegacyIdentityEntry,

@@ -1,0 +1,3401 @@
+//! The fixture of the rows for a wait a member opens on a work item, and the
+//! row of the fixture itself.
+//!
+//! A launch here is composed as a gateway composes it over a state directory
+//! that outlives it: the WorkGraph store scoped to the launch mob, the
+//! WorkGraph tools and the schedule tools of the launch's session builder,
+//! the admission's lock beside the store, and the schedule firing host a
+//! gateway spawns, handed the launch's WorkGraph service as a gateway hands
+//! it. Its members' model is [`Scripted`]: it makes the calls a row queued
+//! for it and keeps every request it was sent, with the tools the request
+//! offered, so a row counts the turns a member ran and reads what each was
+//! shown and offered.
+//!
+//! What a row of a wait needs beyond this (the call that opens the wait,
+//! what its wake shows the member, how an owed wake reads) is the wait's own
+//! and is in no helper here.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use super::super::mob_entries_tests::{Sessions, transcript_showing};
+use super::*;
+use crate::gateway_composition::{
+    GatewayScheduleHostInputs, ScheduleFiringRole, adopt_schedule_mob_targets,
+    attach_gateway_schedule_tools, spawn_gateway_schedule_host,
+};
+use crate::mob_composition_manifest::CompositionAuthority;
+
+/// How long a row waits for a turn the host starts on its own tasks.
+const STARTS_WITHIN: Duration = Duration::from_mins(1);
+/// How long the members' model is sent nothing before a row takes the
+/// requests it was sent as all of them.
+const QUIET_FOR: Duration = Duration::from_secs(3);
+
+/// What `mutex` holds, also after a task that held it panicked.
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One request the members' model was sent.
+#[derive(Clone, Debug)]
+struct Sent {
+    /// The request's messages, rendered.
+    messages: String,
+    /// The tools the request offered: each one's name with its input schema.
+    offered: BTreeMap<String, Value>,
+}
+
+/// A call a row queued for the members' model.
+struct QueuedCall {
+    said: String,
+    call_id: String,
+    tool: String,
+    args: Value,
+}
+
+/// The model of every member of a launch of this fixture.
+///
+/// It answers a request with text, except a request whose session was sent
+/// the words of a queued call and has not made that call yet: there it makes
+/// the call, once. It keeps every request it was sent, in order.
+#[derive(Default)]
+struct Scripted {
+    queued: Mutex<Vec<QueuedCall>>,
+    sent: Mutex<Vec<Sent>>,
+}
+
+impl Scripted {
+    /// Queue the call of `tool` with `args` under the id `call_id`, for the
+    /// session that is sent `said`.
+    fn on(&self, said: &str, call_id: &str, tool: &str, args: Value) {
+        held(&self.queued).push(QueuedCall {
+            said: said.to_string(),
+            call_id: call_id.to_string(),
+            tool: tool.to_string(),
+            args,
+        });
+    }
+
+    /// How many requests the model was sent so far.
+    fn count(&self) -> usize {
+        held(&self.sent).len()
+    }
+
+    /// The first request that shows `word`, once one does or a minute
+    /// passed: the request that carries the result of the call `word` is the
+    /// id of, or the request of the turn `word` is the input of.
+    async fn first_showing(&self, word: &str) -> Option<Sent> {
+        let deadline = tokio::time::Instant::now() + STARTS_WITHIN;
+        loop {
+            let found = held(&self.sent)
+                .iter()
+                .find(|sent| sent.messages.contains(word))
+                .cloned();
+            if found.is_some() || tokio::time::Instant::now() >= deadline {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The requests the model was sent after its first `mark`: read once one
+    /// arrived within `within` and none followed for [`QUIET_FOR`], or, when
+    /// none arrived within `within`, as none.
+    async fn sent_after(&self, mark: usize, within: Duration) -> Vec<Sent> {
+        let deadline = tokio::time::Instant::now() + within;
+        while self.count() <= mark && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        loop {
+            let before = self.count();
+            if before <= mark {
+                return Vec::new();
+            }
+            tokio::time::sleep(QUIET_FOR).await;
+            if self.count() == before {
+                return held(&self.sent).iter().skip(mark).cloned().collect();
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient for Scripted {
+    fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+        let messages = format!("{:?}", request.messages);
+        let offered = request
+            .tools
+            .iter()
+            .map(|tool| (tool.name.as_str().to_string(), tool.input_schema.clone()))
+            .collect();
+        let call = {
+            let mut queued = held(&self.queued);
+            queued
+                .iter()
+                .position(|call| messages.contains(&call.said) && !messages.contains(&call.call_id))
+                .map(|at| queued.remove(at))
+        };
+        held(&self.sent).push(Sent { messages, offered });
+        let (lead, stop_reason) = match call {
+            Some(call) => (
+                LlmEvent::ToolCallComplete {
+                    id: call.call_id,
+                    name: call.tool,
+                    args: call.args,
+                    meta: None,
+                },
+                StopReason::ToolUse,
+            ),
+            None => (
+                LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                },
+                StopReason::EndTurn,
+            ),
+        };
+        let events = vec![
+            Ok(lead),
+            Ok(crate::mob_handle_runtime::test_llm_usage::usage_event(
+                request,
+                Provider::OpenAI,
+            )),
+            Ok(LlmEvent::Done {
+                outcome: LlmDoneOutcome::success(stop_reason),
+            }),
+        ];
+        Box::pin(futures::stream::iter(events))
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::OpenAI
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// How a launch of the fixture stands to its composition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Speaks {
+    /// The launch speaks for its composition, as a gateway's own launch does.
+    ForTheComposition,
+    /// A candidate launch over the same state directory.
+    AsACandidate,
+}
+
+impl Speaks {
+    fn authority(self) -> CompositionAuthority {
+        match self {
+            Self::ForTheComposition => CompositionAuthority::Authoritative,
+            Self::AsACandidate => CompositionAuthority::NonAuthoritative,
+        }
+    }
+}
+
+/// One launch of the fixture over a stored host.
+struct Launched {
+    host: UnifiedRuntime,
+    sessions: Sessions,
+    /// The launch mob's WorkGraph service: the one the launch's schedule
+    /// firing host was handed.
+    workgraph: WorkGraphService,
+    /// The launch's schedule tools, with their service.
+    schedules: crate::schedule_wiring::AttachedScheduleTools,
+    /// The schedule firing host, when the launch spawned one.
+    schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
+    watchdog: tokio::task::JoinHandle<()>,
+}
+
+impl Launched {
+    /// Close the launch's schedule firing host as a gateway closes it at its
+    /// shutdown, and leave the runtime up: its members still take turns.
+    async fn schedule_host_closed(&mut self) {
+        if let Some(schedule_host) = self.schedule_host.take() {
+            schedule_host.shutdown().await;
+        }
+    }
+
+    /// End the launch: its schedule firing host, then each of `others`
+    /// through the mob set, then the runtime. A row that launches again over
+    /// the same state directory names no other mob: the runtime's own
+    /// shutdown asks every mob of the host.
+    async fn ended(mut self, others: &[&MobId]) {
+        self.schedule_host_closed().await;
+        self.watchdog.abort();
+        let _ = self.watchdog.await;
+        shut_down(&self.host, others).await;
+    }
+}
+
+/// A launch of the fixture whose schedule firing host has not started: what
+/// a gateway holds between the bootstrap of its runtime and the spawn of its
+/// schedule host. Its members can be seated and take turns.
+struct LaunchedBeforeItsScheduleHost {
+    host: UnifiedRuntime,
+    sessions: Sessions,
+    machine: Arc<meerkat_runtime::MeerkatMachine>,
+    workgraph: WorkGraphService,
+    schedules: crate::schedule_wiring::AttachedScheduleTools,
+    schedule_state: std::path::PathBuf,
+}
+
+/// What a launch hands its schedule firing host of its WorkGraph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    /// The launch's WorkGraph service, as both gateways hand it.
+    TheWorkGraphService,
+    /// Nothing: a schedule firing host that knows no WorkGraph.
+    NoWorkGraph,
+}
+
+impl LaunchedBeforeItsScheduleHost {
+    /// Spawn the gateway's schedule firing host over the launch's sessions,
+    /// handed `handed` of the launch's WorkGraph. A candidate launch spawns
+    /// none, as a gateway's does not.
+    async fn with_its_schedule_host(self, handed: Handed) -> Launched {
+        let Self {
+            host,
+            sessions,
+            machine,
+            workgraph,
+            schedules,
+            schedule_state,
+        } = self;
+        let mob_state =
+            adopt_schedule_mob_targets(&host, &schedules.service, &schedules.mob_target_registry)
+                .await;
+        let (schedule_host, watchdog) = spawn_gateway_schedule_host(
+            &host,
+            mob_state,
+            GatewayScheduleHostInputs {
+                schedule_service: schedules.service.clone(),
+                session_service: Arc::clone(&sessions),
+                runtime_adapter: machine,
+                schedule_store_path: schedule_state
+                    .join(crate::schedule_wiring::SCHEDULE_STORE_FILE),
+                firing_host_binding: schedules.firing_host_binding.clone(),
+                runnable_host: None,
+                workgraph_service: match handed {
+                    Handed::TheWorkGraphService => Some(workgraph.clone()),
+                    Handed::NoWorkGraph => None,
+                },
+                owner_id: format!("workgraph-wait-{}", uuid::Uuid::new_v4().simple()),
+            },
+        )
+        .await;
+        Launched {
+            host,
+            sessions,
+            workgraph,
+            schedules,
+            schedule_host,
+            watchdog,
+        }
+    }
+}
+
+/// A launch over the state directory of `stored`, whose launch mob is
+/// `launch_id`, composed as a gateway composes it up to the spawn of its
+/// schedule firing host: the WorkGraph store under the directory scoped to
+/// the launch mob, the WorkGraph tools and the schedule tools of the
+/// launch's session builder, and the admission's lock beside the store. Its
+/// members' model is `model`. A candidate launch gets what a gateway gives
+/// one: its schedule tools quiesced.
+async fn launched_before_its_schedule_host(
+    stored: &StoredHost,
+    launch_id: &MobId,
+    model: &Arc<Scripted>,
+    speaks: Speaks,
+) -> LaunchedBeforeItsScheduleHost {
+    let workgraph =
+        crate::workgraph_wiring::open_workgraph_service(stored.state_dir(), launch_id.as_str())
+            .expect("the WorkGraph store opens under the state directory");
+    let schedule_state = stored.state_dir().join("schedule-state");
+    std::fs::create_dir_all(&schedule_state).expect("the schedule state directory");
+    let (spec, sessions, machine, (admission_slot, schedules)) = stored.spec_over(|builder| {
+        (
+            crate::workgraph_wiring::install_workgraph_tools(builder, &workgraph),
+            attach_gateway_schedule_tools(
+                builder,
+                &schedule_state,
+                ScheduleFiringRole::for_composition_authority(speaks.authority()),
+            )
+            .expect("the schedule tools attach"),
+        )
+    });
+    let members_model: Arc<Scripted> = Arc::clone(model);
+    let members_model: Arc<dyn LlmClient> = members_model;
+    let host = stored
+        .bootstrap(
+            spec.with_workgraph_service(Some(workgraph.clone()))
+                .with_workgraph_admission_slot(admission_slot)
+                .with_workgraph_admission_sidecar(stored.state_dir())
+                .with_composition_authority(speaks.authority())
+                .with_options(MobBootstrapOptions {
+                    allow_ephemeral_sessions: false,
+                    notify_orchestrator_on_resume: true,
+                    default_llm_client: Some(members_model),
+                }),
+        )
+        .await;
+    LaunchedBeforeItsScheduleHost {
+        host,
+        sessions,
+        machine,
+        workgraph,
+        schedules,
+        schedule_state,
+    }
+}
+
+/// [`launched_before_its_schedule_host`], with the gateway's schedule firing
+/// host spawned over the launch's sessions and handed the launch's WorkGraph
+/// service. A candidate launch has no firing host.
+async fn launched(
+    stored: &StoredHost,
+    launch_id: &MobId,
+    model: &Arc<Scripted>,
+    speaks: Speaks,
+) -> Launched {
+    launched_before_its_schedule_host(stored, launch_id, model, speaks)
+        .await
+        .with_its_schedule_host(Handed::TheWorkGraphService)
+        .await
+}
+
+/// The session of the member `name` of the mob `mob_id`, as its mob binds
+/// it now.
+async fn session_of(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+) -> meerkat_core::types::SessionId {
+    set_of(host)
+        .handle_for(mob_id)
+        .await
+        .expect("the mob of the host")
+        .resolve_bridge_session_id(&meerkat_mob::AgentIdentity::from(name))
+        .await
+        .expect("the member's session")
+}
+
+/// Seat the member `name` in the mob `mob_id` on the fixture's profile,
+/// which has the WorkGraph tools, and answer its session. It is seated
+/// turn-driven: it runs no turn of its own at its spawn, so its mob is idle
+/// for the unload as soon as it is seated.
+async fn seat(host: &UnifiedRuntime, mob_id: &MobId, name: &str) -> meerkat_core::types::SessionId {
+    set_of(host)
+        .mob_spawn(
+            mob_id,
+            meerkat_mob::ProfileName::from("worker"),
+            meerkat_mob::AgentIdentity::from(name),
+            Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+            None,
+            None,
+        )
+        .await
+        .expect("the member is seated");
+    session_of(host, mob_id, name).await
+}
+
+/// Ask the mob `mob_id` for one turn of its member `name`, with `said` as
+/// the turn's input, and answer the turn the mob started, with the bound its
+/// result is read under, or the mob's refusal.
+async fn turn_asked(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+    said: &str,
+) -> Result<(meerkat_mob::WorkTurnHandle, meerkat_mob::BoundedResultSpec), meerkat_mob::MobError> {
+    use meerkat_core::types::{ContentInput, HandlingMode};
+    use meerkat_mob::{BoundedResultSpec, WorkOrigin, WorkSpec};
+
+    let handle = set_of(host)
+        .handle_for(mob_id)
+        .await
+        .expect("the mob of the host");
+    let spec = BoundedResultSpec::new("turn", 4096).expect("a bounded result spec");
+    handle
+        .start_work_for_identity_bounded(
+            meerkat_mob::AgentIdentity::from(name),
+            WorkSpec::new(ContentInput::Text(said.to_string()), WorkOrigin::Internal),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .map(|work| (work, spec))
+}
+
+/// One turn of the member `name` of the mob `mob_id`, with `said` as its
+/// input, to its end: a call the model makes in it is answered before this
+/// returns.
+async fn told(host: &UnifiedRuntime, mob_id: &MobId, name: &str, said: &str) {
+    let (work, spec) = turn_asked(host, mob_id, name, said)
+        .await
+        .expect("the member's turn starts");
+    tokio::time::timeout(STARTS_WITHIN, work.wait_bounded(spec))
+        .await
+        .expect("the turn ends within a minute")
+        .expect("the turn succeeds");
+}
+
+/// Respawn the member `name` of the mob `mob_id` and answer the session its
+/// mob binds it in then. A member seated by [`seat`] is a worker of its
+/// mob, and a worker's successor gets a session of its own.
+async fn respawned(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+) -> meerkat_core::types::SessionId {
+    set_of(host)
+        .mob_respawn(mob_id, meerkat_mob::AgentIdentity::from(name), None)
+        .await
+        .expect("the member is respawned");
+    session_of(host, mob_id, name).await
+}
+
+/// Close the work item `id` of `service`'s realm as the host closes it, at
+/// the revision it has.
+async fn closed(service: &WorkGraphService, id: &str) {
+    let item = service
+        .get(
+            None,
+            None,
+            serde_json::from_value(json!(id)).expect("an item id"),
+        )
+        .await
+        .expect("the item is read");
+    service
+        .close(
+            serde_json::from_value(json!({"id": id, "expected_revision": item.revision}))
+                .expect("a close request"),
+        )
+        .await
+        .expect("the item is closed");
+}
+
+/// The words that have the launch mob's desk write its item.
+const WRITE_IN_THE_LAUNCH: &str = "write the item of the launch mob's desk";
+/// The words that have the second mob's desk write its item.
+const WRITE_IN_THE_SECOND: &str = "write the item of the second mob's desk";
+const WRITTEN_IN_THE_LAUNCH: &str = "an item the launch mob's desk wrote";
+const WRITTEN_IN_THE_SECOND: &str = "an item the second mob's desk wrote";
+const CALL_OF_THE_LAUNCH_DESK: &str = "call-of-the-launch-mobs-desk";
+const CALL_OF_THE_SECOND_DESK: &str = "call-of-the-second-mobs-desk";
+/// The word a schedule sends the desk of the second mob while its mob is not
+/// loaded.
+const WORD_FOR_THE_SLEEPING_DESK: &str =
+    "a scheduled word for the desk of a mob that is not loaded";
+
+/// The fixture does what the rows of a wait stand on. A member of the
+/// launch mob and a member of a second mob each make the call queued for
+/// them with their own WorkGraph tools, and each item is in its own mob's
+/// realm of the launch's store. The host closes an item of the launch realm.
+/// With the second mob not loaded, a word the schedule firing host delivers
+/// to its member loads the mob and is exactly one more request to the
+/// members' model, which shows the word. A respawned member is in a session
+/// of its own. After the launch ended, a candidate launch over the same
+/// state directory spawns no schedule firing host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixtures_members_call_their_own_tools_and_a_word_for_a_sleeping_mob_is_one_request() {
+    use meerkat::{
+        CreateScheduleRequest, MobTargetBinding, ScheduledMobAction, TargetBinding, TriggerSpec,
+    };
+
+    let launch_definition = definition("wait-host");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    assert!(
+        launch.schedule_host.is_some(),
+        "the schedule firing host spawns over the launch"
+    );
+    let second = second_mob(&launch.host, definition("wait-second")).await;
+
+    model.on(
+        WRITE_IN_THE_LAUNCH,
+        CALL_OF_THE_LAUNCH_DESK,
+        "workgraph_create",
+        json!({ "title": WRITTEN_IN_THE_LAUNCH }),
+    );
+    model.on(
+        WRITE_IN_THE_SECOND,
+        CALL_OF_THE_SECOND_DESK,
+        "workgraph_create",
+        json!({ "title": WRITTEN_IN_THE_SECOND }),
+    );
+    let launch_desk = seat(&launch.host, &launch_id, "desk").await;
+    let second_desk = seat(&launch.host, &second, "desk").await;
+    told(&launch.host, &launch_id, "desk", WRITE_IN_THE_LAUNCH).await;
+    told(&launch.host, &second, "desk", WRITE_IN_THE_SECOND).await;
+    for call in [CALL_OF_THE_LAUNCH_DESK, CALL_OF_THE_SECOND_DESK] {
+        let answered = model.first_showing(call).await;
+        assert!(
+            answered
+                .as_ref()
+                .is_some_and(|sent| sent.offered.contains_key("workgraph_create")),
+            "the model is shown the answer of {call} in a request that offers the tool it \
+             called: {answered:?}"
+        );
+    }
+
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let in_the_launch = listed(&launch.workgraph).await;
+    let in_the_second = listed(&of_the_second).await;
+    assert!(
+        in_the_launch.contains(WRITTEN_IN_THE_LAUNCH)
+            && !in_the_launch.contains(WRITTEN_IN_THE_SECOND),
+        "the launch mob's realm holds its own desk's item alone: {in_the_launch}"
+    );
+    assert!(
+        in_the_second.contains(WRITTEN_IN_THE_SECOND)
+            && !in_the_second.contains(WRITTEN_IN_THE_LAUNCH),
+        "the second mob's realm holds its own desk's item alone: {in_the_second}"
+    );
+    let of_the_host = item(&launch.workgraph, "an item the host closes").await;
+    closed(&launch.workgraph, &of_the_host).await;
+
+    put_to_sleep(&launch.host, &second).await;
+    let mark = model.count();
+    launch
+        .schedules
+        .service
+        .create(CreateScheduleRequest {
+            name: Some("a word for the desk of a mob that is not loaded".to_string()),
+            description: None,
+            trigger: TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now() + chrono::Duration::seconds(1),
+            },
+            target: TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+                mob_id: second.to_string(),
+                member_id: "desk".to_string(),
+                action: ScheduledMobAction::Send {
+                    content: meerkat_core::ContentInput::Text(
+                        WORD_FOR_THE_SLEEPING_DESK.to_string(),
+                    ),
+                    render_metadata: None,
+                },
+            })),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: BTreeMap::new(),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .await
+        .expect("the schedule is created");
+    let woken = model.sent_after(mark, STARTS_WITHIN).await;
+    assert_eq!(
+        woken.len(),
+        1,
+        "the word for the desk of the mob that was not loaded is one request to the members' \
+         model: {woken:?}"
+    );
+    assert!(
+        woken
+            .first()
+            .is_some_and(|sent| sent.messages.contains(WORD_FOR_THE_SLEEPING_DESK)),
+        "that request shows the scheduled word: {woken:?}"
+    );
+    assert!(
+        transcript_showing(&launch.sessions, &second_desk, WORD_FOR_THE_SLEEPING_DESK)
+            .await
+            .contains(WORD_FOR_THE_SLEEPING_DESK),
+        "the desk of the second mob holds the scheduled word in the session it was seated in"
+    );
+    assert!(
+        known(&launch.host).await.loaded.contains(&second),
+        "the word loaded the desk's mob"
+    );
+
+    let after_the_respawn = respawned(&launch.host, &launch_id, "desk").await;
+    assert_ne!(
+        after_the_respawn, launch_desk,
+        "a respawned worker is in a session of its own"
+    );
+
+    launch.ended(&[]).await;
+    let candidate = launched(&stored, &launch_id, &model, Speaks::AsACandidate).await;
+    assert!(
+        candidate.schedule_host.is_none(),
+        "a candidate launch spawns no schedule firing host"
+    );
+    candidate.ended(&[]).await;
+}
+
+// ---- When a member is offered the wait ----
+
+/// The tool that opens a wait on a work item.
+const WAIT_TOOL: &str = "workgraph_wait";
+/// A WorkGraph tool every member of the fixture's profile is offered,
+/// whatever its launch's schedule firing host does.
+const CREATE_TOOL: &str = "workgraph_create";
+
+/// Whether a request offered the WorkGraph tool every member has, and the
+/// wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Offered {
+    create: bool,
+    wait: bool,
+}
+
+/// What the request of the turn whose input was `word` offered, or nothing
+/// when the model was sent no such request within a minute.
+async fn offered_in_the_turn_of(model: &Scripted, word: &str) -> Option<Offered> {
+    model.first_showing(word).await.map(|sent| Offered {
+        create: sent.offered.contains_key(CREATE_TOOL),
+        wait: sent.offered.contains_key(WAIT_TOOL),
+    })
+}
+
+const BEFORE_THE_HOST_STARTED: &str = "before the schedule host started";
+const WHILE_THE_HOST_RUNS: &str = "while the schedule host runs";
+const AFTER_THE_HOST_CLOSED: &str = "after the schedule host closed";
+
+/// The input of a turn of the desk of the mob called `mob`, taken `when`.
+fn a_word_for_the_desk(mob: &str, when: &str) -> String {
+    format!("a word for the desk of the {mob} mob {when}")
+}
+
+/// A member is offered the wait while its gateway's schedule firing host
+/// runs, and only then. A gateway bootstraps its runtime before it spawns
+/// that host, so a member can be built before the host exists: such a member
+/// of the launch mob, and one of a mob the host serves beside it, are
+/// offered the other WorkGraph tools and no wait in a turn they take before
+/// the host started, the wait too in a turn they take while it runs, and no
+/// wait again in a turn they take after the host closed. Nothing ends a
+/// wait opened while no host runs, so none is offered then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_built_before_the_schedule_host_starts_is_offered_the_wait_only_while_it_runs() {
+    let launch_definition = definition("offer-host");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let before =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&before.host, definition("offer-second")).await;
+    let mobs = [("launch", &launch_id), ("second", &second)];
+    for (mob, mob_id) in mobs {
+        seat(&before.host, mob_id, "desk").await;
+        told(
+            &before.host,
+            mob_id,
+            "desk",
+            &a_word_for_the_desk(mob, BEFORE_THE_HOST_STARTED),
+        )
+        .await;
+    }
+    let mut launch = before
+        .with_its_schedule_host(Handed::TheWorkGraphService)
+        .await;
+    let host_started = launch.schedule_host.is_some();
+    for (mob, mob_id) in mobs {
+        told(
+            &launch.host,
+            mob_id,
+            "desk",
+            &a_word_for_the_desk(mob, WHILE_THE_HOST_RUNS),
+        )
+        .await;
+    }
+    launch.schedule_host_closed().await;
+    for (mob, mob_id) in mobs {
+        told(
+            &launch.host,
+            mob_id,
+            "desk",
+            &a_word_for_the_desk(mob, AFTER_THE_HOST_CLOSED),
+        )
+        .await;
+    }
+    let mut offered = Vec::new();
+    let mut expected = Vec::new();
+    for (mob, _) in mobs {
+        for when in [
+            BEFORE_THE_HOST_STARTED,
+            WHILE_THE_HOST_RUNS,
+            AFTER_THE_HOST_CLOSED,
+        ] {
+            offered.push((
+                mob,
+                when,
+                offered_in_the_turn_of(&model, &a_word_for_the_desk(mob, when)).await,
+            ));
+            expected.push((
+                mob,
+                when,
+                Some(Offered {
+                    create: true,
+                    wait: when == WHILE_THE_HOST_RUNS,
+                }),
+            ));
+        }
+    }
+    launch.ended(&[&second]).await;
+
+    assert!(
+        host_started,
+        "the schedule firing host spawns over the launch"
+    );
+    assert_eq!(
+        offered, expected,
+        "each desk is offered the wait in the turn it takes while the schedule firing host runs, \
+         and in no other"
+    );
+}
+
+/// A candidate launch offers its members no wait, because on it they take
+/// no turn, and it opens none. The launch that speaks for the composition
+/// lends its store the timer of its schedule firing host and offers its desk
+/// the wait. A candidate launch over the same state directory spawns no
+/// schedule firing host, so its store has no timer and a wait asked of it is
+/// not opened; and it leaves the mob as that launch's end left it: a turn
+/// asked of the same desk there is refused by its stopped mob, and the
+/// members' model is sent no request, so nothing is offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_offers_its_members_no_wait() {
+    const ON_THE_LAUNCH_THAT_SPEAKS: &str =
+        "a word for the desk on the launch that speaks for the composition";
+    const ON_THE_CANDIDATE: &str = "a word for the desk on the candidate launch";
+
+    let launch_definition = definition("offer-candidate");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let desk = seat(&launch.host, &launch_id, "desk").await;
+    told(&launch.host, &launch_id, "desk", ON_THE_LAUNCH_THAT_SPEAKS).await;
+    let on_the_launch_that_speaks = offered_in_the_turn_of(&model, ON_THE_LAUNCH_THAT_SPEAKS).await;
+    let timer_on_the_launch_that_speaks = launch.workgraph.wait_timer().is_some();
+    let waited_for = item(
+        &launch.workgraph,
+        "an item of the launch realm that stays open",
+    )
+    .await;
+    launch.ended(&[]).await;
+
+    let candidate = launched(&stored, &launch_id, &model, Speaks::AsACandidate).await;
+    let candidate_has_a_host = candidate.schedule_host.is_some();
+    let timer_on_the_candidate = candidate.workgraph.wait_timer().is_some();
+    let wait_on_the_candidate =
+        wait_opened_for_the_session(&candidate.workgraph, &waited_for, &desk).await;
+    let sent_before_the_candidates_turn = model.count();
+    let turn_on_the_candidate = turn_asked(&candidate.host, &launch_id, "desk", ON_THE_CANDIDATE)
+        .await
+        .map(|_| "a turn started")
+        .map_err(|refusal| format!("{refusal:?}"));
+    let sent_on_the_candidate: Vec<String> = model
+        .sent_after(sent_before_the_candidates_turn, QUIET_FOR)
+        .await
+        .into_iter()
+        .map(|sent| sent.messages)
+        .collect();
+    candidate.ended(&[]).await;
+
+    assert_eq!(
+        on_the_launch_that_speaks,
+        Some(Offered {
+            create: true,
+            wait: true,
+        }),
+        "the launch that speaks for the composition offers the desk the wait"
+    );
+    assert!(
+        timer_on_the_launch_that_speaks,
+        "the store of the launch that speaks for the composition has its schedule firing host's \
+         timer"
+    );
+    assert!(
+        !candidate_has_a_host,
+        "a candidate launch spawns no schedule firing host"
+    );
+    assert!(
+        !timer_on_the_candidate,
+        "the store of a candidate launch has no timer"
+    );
+    assert_eq!(
+        wait_on_the_candidate,
+        Err(NO_TIMER.to_string()),
+        "a wait asked of the candidate launch's store is not opened"
+    );
+    assert_eq!(
+        turn_on_the_candidate,
+        Err("InvalidTransition { from: Stopped, to: Running }".to_string()),
+        "a turn asked of the desk on the candidate launch is refused by its stopped mob"
+    );
+    assert_eq!(
+        sent_on_the_candidate,
+        Vec::<String>::new(),
+        "the members' model is sent no request on the candidate launch, so it is offered nothing"
+    );
+}
+
+/// A schedule firing host that is handed no WorkGraph ends no wait, so its
+/// launch offers none: a member takes a turn while that host runs and is
+/// offered the other WorkGraph tools and no wait. Both gateways hand their
+/// host the launch's WorkGraph service; this is the launch that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_host_that_is_handed_no_workgraph_offers_no_wait() {
+    const WHILE_THAT_HOST_RUNS: &str =
+        "a word for the desk while a schedule host that knows no WorkGraph runs";
+
+    let launch_definition = definition("offer-no-workgraph");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await
+            .with_its_schedule_host(Handed::NoWorkGraph)
+            .await;
+    let host_started = launch.schedule_host.is_some();
+    seat(&launch.host, &launch_id, "desk").await;
+    told(&launch.host, &launch_id, "desk", WHILE_THAT_HOST_RUNS).await;
+    let offered = offered_in_the_turn_of(&model, WHILE_THAT_HOST_RUNS).await;
+    launch.ended(&[]).await;
+
+    assert!(
+        host_started,
+        "the schedule firing host spawns over the launch"
+    );
+    assert_eq!(
+        offered,
+        Some(Offered {
+            create: true,
+            wait: false,
+        }),
+        "the desk is offered the other WorkGraph tools and no wait"
+    );
+}
+
+// ---- A wait in a realm the schedule firing host was not handed ----
+
+/// How long after a row opens its wait the wait's deadline passes.
+const DEADLINE_AFTER_SECONDS: i64 = 2;
+/// What a store answers a wait asked of it while no host lent it a timer.
+const NO_TIMER: &str = "no host arms wait deadlines for this store; no wait was opened";
+
+/// Open a wait on the item `id` of `service`'s realm for the session
+/// `waiter`, until the item closes, with a deadline
+/// [`DEADLINE_AFTER_SECONDS`] from now, the way the wait tool opens it: its
+/// deadline armed on the timer a host lent the store. Answers a refusal in
+/// the refusal's own words.
+async fn wait_opened_for_the_session(
+    service: &WorkGraphService,
+    id: &str,
+    waiter: &meerkat_core::types::SessionId,
+) -> Result<(), String> {
+    let deadline = chrono::Utc::now() + chrono::Duration::seconds(DEADLINE_AFTER_SECONDS);
+    service
+        .open_wait_with_timer(
+            serde_json::from_value(json!({
+                "id": id,
+                "until": "closed",
+                "deadline_at": deadline.to_rfc3339(),
+                "waiter": { "kind": "session", "session_id": waiter.to_string() },
+            }))
+            .expect("a wait request"),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|refusal| refusal.to_string())
+}
+
+/// What the turn of a wait that ended at its deadline tells its waiter of
+/// the item `id`.
+fn told_the_deadline_passed(id: &str) -> String {
+    format!("Your wait on work item {id} ended: its deadline passed and the item is still open.")
+}
+
+/// The schedule firing host ends a wait of any realm of its launch's store,
+/// not only of the realm it was handed. Both gateways hand that host the
+/// WorkGraph service of the launch mob. A wait is opened in the realm of a
+/// second mob the host serves, for the session of that mob's desk, on an
+/// item that stays open. When its deadline passes the desk takes exactly one
+/// more turn, in the session it was seated in, and the turn tells it which
+/// item's wait ended and that the deadline passed, with the wake's facts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_in_the_realm_of_a_second_mob_ends_as_one_turn_of_its_waiter() {
+    const WAITED_FOR: &str = "an item of the second mob's realm that stays open";
+
+    let launch_definition = definition("wait-realm");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let host_started = launch.schedule_host.is_some();
+    let second = second_mob(&launch.host, definition("wait-realm-second")).await;
+    let second_desk = seat(&launch.host, &second, "desk").await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let waited_for = item(&of_the_second, WAITED_FOR).await;
+    let in_the_launch_realm = listed(&launch.workgraph).await;
+    let in_the_second_realm = listed(&of_the_second).await;
+    let wake_words = told_the_deadline_passed(&waited_for);
+
+    let mark = model.count();
+    let opened = wait_opened_for_the_session(&of_the_second, &waited_for, &second_desk).await;
+    let woken = model.sent_after(mark, STARTS_WITHIN).await;
+    let in_the_desks_session =
+        transcript_showing(&launch.sessions, &second_desk, &wake_words).await;
+    launch.ended(&[&second]).await;
+
+    assert!(
+        host_started,
+        "the schedule firing host spawns over the launch"
+    );
+    assert!(
+        in_the_second_realm.contains(WAITED_FOR) && !in_the_launch_realm.contains(WAITED_FOR),
+        "the item waited for is in the second mob's realm and not in the realm the schedule \
+         firing host was handed: {in_the_second_realm} / {in_the_launch_realm}"
+    );
+    assert_eq!(
+        opened,
+        Ok(()),
+        "the wait is opened in the second mob's realm"
+    );
+    assert_eq!(
+        woken.len(),
+        1,
+        "the wait's end at its deadline is one request to the members' model: {woken:?}"
+    );
+    let shown: Vec<&str> = [wake_words.as_str(), "Work wait wake: "]
+        .into_iter()
+        .filter(|words| woken.iter().any(|sent| sent.messages.contains(*words)))
+        .collect();
+    assert_eq!(
+        shown,
+        [wake_words.as_str(), "Work wait wake: "],
+        "that request tells the desk which item's wait ended and why, with the wake's facts: \
+         {woken:?}"
+    );
+    assert!(
+        in_the_desks_session.contains(&wake_words),
+        "the desk of the second mob holds the wake in the session it was seated in"
+    );
+}
+
+/// The control of the row above. A launch whose schedule firing host was
+/// handed no WorkGraph lends the store no timer: the same wait, asked of the
+/// second mob's realm for the same desk, is not opened, and after the time
+/// its deadline would have passed the desk has taken no turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_whose_schedule_host_knows_no_workgraph_opens_no_wait_in_any_realm() {
+    let launch_definition = definition("wait-realm-control");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await
+            .with_its_schedule_host(Handed::NoWorkGraph)
+            .await;
+    let host_started = launch.schedule_host.is_some();
+    let second = second_mob(&launch.host, definition("wait-realm-control-second")).await;
+    let second_desk = seat(&launch.host, &second, "desk").await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let waited_for = item(
+        &of_the_second,
+        "an item of the second mob's realm that stays open",
+    )
+    .await;
+
+    let mark = model.count();
+    let opened = wait_opened_for_the_session(&of_the_second, &waited_for, &second_desk).await;
+    let past_the_deadline = Duration::from_secs(DEADLINE_AFTER_SECONDS.unsigned_abs()) + QUIET_FOR;
+    let woken: Vec<String> = model
+        .sent_after(mark, past_the_deadline)
+        .await
+        .into_iter()
+        .map(|sent| sent.messages)
+        .collect();
+    launch.ended(&[&second]).await;
+
+    assert!(
+        host_started,
+        "the schedule firing host spawns over the launch"
+    );
+    assert_eq!(
+        opened,
+        Err(NO_TIMER.to_string()),
+        "the wait is not opened: no host lent the store a timer"
+    );
+    assert_eq!(
+        woken,
+        Vec::<String>::new(),
+        "the desk takes no turn after the time the deadline would have passed"
+    );
+}
+
+// ---- A wait a member opens with its own tool ----
+
+/// The words that have the desk of the mob called `mob` wait for its item.
+fn wait_words(mob: &str) -> String {
+    format!("wait for the item of the {mob} mob's desk")
+}
+
+/// The id of the call the desk of the mob called `mob` waits with.
+fn wait_call(mob: &str) -> String {
+    format!("wait-call-of-the-{mob}-mobs-desk")
+}
+
+/// What the turn of a wait whose item closed tells its waiter of the item
+/// `id`.
+fn told_the_item_closed(id: &str) -> String {
+    format!("Your wait on work item {id} ended: the item closed.")
+}
+
+/// The line that opens the facts of a wake in the prompt a member is sent.
+const WAKE_FACTS: &str = "Work wait wake: ";
+/// The label of the one-off schedule the wait host arms to carry the wakes
+/// it owes members when no fired occurrence is in hand.
+const CARRIER_LABEL: &str = "meerkat.workgraph.wait_wake_carrier";
+
+/// The carriers still listed in the launch's schedule store: a carrier is the
+/// host's own one-off schedule for one wait's wake to a member, and the host
+/// deletes it once its occurrence delivered or the wake ended. A carrier's
+/// own run ends after the delivery it made, so this reads until none is
+/// listed or a minute passed, and answers the ones still there with the
+/// phases of their occurrences.
+async fn carriers_that_could_still_fire(launch: &Launched) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + STARTS_WITHIN;
+    loop {
+        let mut left = Vec::new();
+        let schedules = launch
+            .schedules
+            .service
+            .list()
+            .await
+            .expect("the schedules are listed");
+        for schedule in schedules
+            .iter()
+            .filter(|schedule| schedule.config.labels.contains_key(CARRIER_LABEL))
+        {
+            let phases: Vec<String> = launch
+                .schedules
+                .service
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("a carrier's occurrences are listed")
+                .iter()
+                .map(|occurrence| format!("{:?}", occurrence.phase))
+                .collect();
+            left.push(format!("{}: {phases:?}", schedule.schedule_id));
+        }
+        if left.is_empty() || tokio::time::Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What one desk's wait came to, for the rows of a member's own wait.
+#[derive(Debug, PartialEq, Eq)]
+struct MembersWait {
+    mob: &'static str,
+    /// The wait the desk's call opened has the desk as its waiter, as a
+    /// member and not as a session.
+    waiter_is_the_member: bool,
+    /// How many requests the members' model was sent for the wait's end.
+    turns_for_the_wake: usize,
+    /// One of them tells the desk which item's wait ended and how.
+    tells_how_the_wait_ended: bool,
+    /// The wake's facts are in the prompt the desk was sent and in its
+    /// session.
+    carries_the_wakes_facts: bool,
+    /// The desk holds the wake in the session it is in.
+    in_the_desks_session: bool,
+    /// The carriers that could still fire once the wake was delivered.
+    carriers_left: Vec<String>,
+}
+
+impl MembersWait {
+    /// What a desk's wait comes to when the member is woken once.
+    fn woken_once(mob: &'static str) -> Self {
+        Self {
+            mob,
+            waiter_is_the_member: true,
+            turns_for_the_wake: 1,
+            tells_how_the_wait_ended: true,
+            carries_the_wakes_facts: true,
+            in_the_desks_session: true,
+            carriers_left: Vec::new(),
+        }
+    }
+}
+
+/// Have the desk of `mob_id` (called `mob` in the row) wait with its own
+/// tool on a new open item of `service`'s realm, with a deadline
+/// `deadline_after` away, naming no waiter. Answers the item's id and
+/// whether the wait the call opened has the desk as its waiter in owner
+/// form.
+async fn desk_waits_with_its_own_tool(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    mob_id: &MobId,
+    mob: &str,
+    deadline_after: chrono::Duration,
+) -> (String, bool) {
+    let id = item(service, &format!("an item the {mob} mob's desk waits for")).await;
+    let deadline = chrono::Utc::now() + deadline_after;
+    model.on(
+        &wait_words(mob),
+        &wait_call(mob),
+        WAIT_TOOL,
+        json!({ "id": id, "until": "closed", "deadline_at": deadline.to_rfc3339() }),
+    );
+    told(&launch.host, mob_id, "desk", &wait_words(mob)).await;
+    // The call's answer as the model was shown it, without the escapes and
+    // the spacing of its rendering: it names the waiter as an owner, which
+    // is how a member waits, and names no session as one.
+    let waiter_is_the_member = model
+        .first_showing(&wait_call(mob))
+        .await
+        .is_some_and(|sent| {
+            let answer: String = sent
+                .messages
+                .chars()
+                .filter(|shown| *shown != '\\' && !shown.is_whitespace())
+                .collect();
+            answer.contains(r#""kind":"owner""#) && !answer.contains(r#""kind":"session""#)
+        });
+    (id, waiter_is_the_member)
+}
+
+/// What the desk of the mob called `mob`, in `session`, was sent after the
+/// model's request `mark` for a wait's end that tells it `words`.
+async fn desk_woken(
+    launch: &Launched,
+    model: &Scripted,
+    mark: usize,
+    words: &str,
+    session: &meerkat_core::types::SessionId,
+    mob: &'static str,
+    waiter_is_the_member: bool,
+) -> MembersWait {
+    let woken = model.sent_after(mark, STARTS_WITHIN).await;
+    let in_the_desks_session = !woken.is_empty()
+        && transcript_showing(&launch.sessions, session, words)
+            .await
+            .contains(words);
+    // The facts are part of the prompt the desk was sent, so the session
+    // keeps them: a context sent with the request alone would not be there.
+    let carries_the_wakes_facts = in_the_desks_session
+        && transcript_showing(&launch.sessions, session, WAKE_FACTS)
+            .await
+            .contains(WAKE_FACTS)
+        && woken.iter().any(|sent| sent.messages.contains(WAKE_FACTS));
+    MembersWait {
+        mob,
+        waiter_is_the_member,
+        turns_for_the_wake: woken.len(),
+        tells_how_the_wait_ended: woken.iter().any(|sent| sent.messages.contains(words)),
+        carries_the_wakes_facts,
+        in_the_desks_session,
+        carriers_left: carriers_that_could_still_fire(launch).await,
+    }
+}
+
+/// Close the item `id` of `service`'s realm as the host closes it and read
+/// what the desk of the mob called `mob`, in `session`, is sent then.
+async fn desks_wait_after_the_close(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    mob: &'static str,
+    id: &str,
+    session: &meerkat_core::types::SessionId,
+    waiter_is_the_member: bool,
+) -> MembersWait {
+    let mark = model.count();
+    closed(service, id).await;
+    desk_woken(
+        launch,
+        model,
+        mark,
+        &told_the_item_closed(id),
+        session,
+        mob,
+        waiter_is_the_member,
+    )
+    .await
+}
+
+/// A member waits on a work item with its own tool and is woken once when
+/// the item closes. The desk of the launch mob and the desk of a second mob
+/// the host serves each call the wait tool on an open item of their own
+/// mob's realm and name no waiter: the wait is recorded with the member as
+/// its waiter. The host closes each item. Each desk then takes exactly one
+/// more turn, in the session it is in, and the turn's prompt tells it which
+/// item's wait ended and that the item closed, with the wake's facts. No
+/// carrier of the wake is left that could fire again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_waits_with_its_own_tool_takes_one_turn_when_the_item_closes() {
+    let launch_definition = definition("member-wait");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("member-wait-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut waits = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        let session = seat(&launch.host, mob_id, "desk").await;
+        let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+            &launch,
+            &model,
+            service,
+            mob_id,
+            mob,
+            chrono::Duration::hours(1),
+        )
+        .await;
+        waits.push(
+            desks_wait_after_the_close(
+                &launch,
+                &model,
+                service,
+                mob,
+                &id,
+                &session,
+                waiter_is_the_member,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        waits,
+        [
+            MembersWait::woken_once("launch"),
+            MembersWait::woken_once("second"),
+        ],
+        "each desk is woken once when the item it waits for closes"
+    );
+}
+
+/// A member whose mob is not loaded when the item it waits for closes is
+/// woken all the same, and only its mob is loaded for it. The desk of a
+/// second mob waits with its own tool; its mob and a third mob, in which
+/// nobody waits, are then unloaded. The host closes the item. The desk takes
+/// exactly one more turn that tells it the item closed, its mob is loaded
+/// again, and the third mob stays not loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_a_mob_that_is_not_loaded_is_woken_and_only_its_mob_is_loaded() {
+    let launch_definition = definition("member-wait-asleep");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("member-wait-asleep-second")).await;
+    let third = second_mob(&launch.host, definition("member-wait-asleep-third")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let session = seat(&launch.host, &second, "desk").await;
+    seat(&launch.host, &third, "desk").await;
+    let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        chrono::Duration::hours(1),
+    )
+    .await;
+
+    put_to_sleep(&launch.host, &second).await;
+    put_to_sleep(&launch.host, &third).await;
+    let loaded_before_the_close = known(&launch.host).await.loaded;
+    let wait = desks_wait_after_the_close(
+        &launch,
+        &model,
+        &of_the_second,
+        "second",
+        &id,
+        &session,
+        waiter_is_the_member,
+    )
+    .await;
+    let loaded_after_the_wake = known(&launch.host).await.loaded;
+    launch.ended(&[]).await;
+
+    assert!(
+        !loaded_before_the_close.contains(&second) && !loaded_before_the_close.contains(&third),
+        "neither mob is loaded when the item closes: {loaded_before_the_close:?}"
+    );
+    assert_eq!(
+        wait,
+        MembersWait::woken_once("second"),
+        "the desk of the mob that was not loaded is woken once"
+    );
+    assert!(
+        loaded_after_the_wake.contains(&second) && !loaded_after_the_wake.contains(&third),
+        "the wake loaded the desk's mob and no other: {loaded_after_the_wake:?}"
+    );
+}
+
+/// A member whose session was replaced between its wait and the wake is
+/// woken in the session it is in now. The desk of a second mob waits with
+/// its own tool and is then respawned, which gives it a session of its own.
+/// The host closes the item. The desk takes exactly one more turn, the wake
+/// is in its new session, and the session it waited in holds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_session_was_replaced_is_woken_in_the_session_it_is_in() {
+    let launch_definition = definition("member-wait-replaced");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("member-wait-replaced-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let waited_in = seat(&launch.host, &second, "desk").await;
+    let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        chrono::Duration::hours(1),
+    )
+    .await;
+    let is_in = respawned(&launch.host, &second, "desk").await;
+
+    let wait = desks_wait_after_the_close(
+        &launch,
+        &model,
+        &of_the_second,
+        "second",
+        &id,
+        &is_in,
+        waiter_is_the_member,
+    )
+    .await;
+    let in_the_session_it_waited_in =
+        super::super::mob_entries_tests::transcript(&launch.sessions, &waited_in)
+            .await
+            .contains(&told_the_item_closed(&id));
+    launch.ended(&[&second]).await;
+
+    assert_ne!(
+        is_in, waited_in,
+        "the respawned desk is in a session of its own"
+    );
+    assert_eq!(
+        wait,
+        MembersWait::woken_once("second"),
+        "the respawned desk is woken once, in the session it is in"
+    );
+    assert!(
+        !in_the_session_it_waited_in,
+        "the session the desk waited in holds no wake"
+    );
+}
+
+/// A wait whose deadline passes while no launch runs is ended by the next
+/// launch, once, and only its waiter's mob is loaded for it. The desk of a
+/// second mob waits with its own tool on an item that stays open, with a
+/// deadline a few seconds away; a third mob holds a desk that waits for
+/// nothing. The launch ends before the deadline. The next launch over the
+/// same state directory starts after it: the model is sent exactly one
+/// request, the desk's turn that tells it the deadline passed, the second
+/// mob is loaded, and the third is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_whose_deadline_passed_between_launches_is_one_turn_of_its_member() {
+    const DEADLINE_AFTER_SECONDS: u64 = 8;
+    // The next launch starts this long after the wait was opened: past the
+    // deadline, which is counted from the desk's call a moment later.
+    const NEXT_LAUNCH_AFTER_SECONDS: u64 = 11;
+
+    let launch_definition = definition("member-wait-relaunch");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("member-wait-relaunch-second")).await;
+    let third = second_mob(&launch.host, definition("member-wait-relaunch-third")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let session = seat(&launch.host, &second, "desk").await;
+    seat(&launch.host, &third, "desk").await;
+    let opened_at = tokio::time::Instant::now();
+    let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        chrono::Duration::seconds(DEADLINE_AFTER_SECONDS.cast_signed()),
+    )
+    .await;
+    launch.ended(&[]).await;
+    let ended_before_the_deadline =
+        opened_at.elapsed() < Duration::from_secs(DEADLINE_AFTER_SECONDS);
+
+    tokio::time::sleep_until(opened_at + Duration::from_secs(NEXT_LAUNCH_AFTER_SECONDS)).await;
+    let mark = model.count();
+    let next = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let wait = desk_woken(
+        &next,
+        &model,
+        mark,
+        &told_the_deadline_passed(&id),
+        &session,
+        "second",
+        waiter_is_the_member,
+    )
+    .await;
+    let loaded_after_the_wake = known(&next.host).await.loaded;
+    next.ended(&[]).await;
+
+    assert!(
+        ended_before_the_deadline,
+        "the first launch ended before the wait's deadline"
+    );
+    assert_eq!(
+        wait,
+        MembersWait::woken_once("second"),
+        "the next launch ends the wait as one turn of its member"
+    );
+    assert!(
+        loaded_after_the_wake.contains(&second) && !loaded_after_the_wake.contains(&third),
+        "the wake loaded the desk's mob and no other: {loaded_after_the_wake:?}"
+    );
+}
+
+/// The label that names the wait a carrier carries the wakes of.
+const CARRIER_WAIT_LABEL: &str = "meerkat.workgraph.wait_id";
+
+/// One schedule tool call `name` with `args` in a turn of the session
+/// `caller`, through `tools`: the text it answers, or its refusal.
+async fn schedule_tool_call(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    caller: &meerkat_core::types::SessionId,
+    name: &str,
+    args: Value,
+) -> String {
+    let args = serde_json::value::RawValue::from_string(args.to_string())
+        .expect("the arguments of a schedule tool call");
+    let answer = tools
+        .dispatch_with_context(
+            meerkat_core::types::ToolCallView {
+                id: "schedule-tool-call",
+                name,
+                args: &args,
+            },
+            &meerkat_core::ToolDispatchContext::default()
+                .with_runtime_identity(caller.clone(), None),
+        )
+        .await;
+    match answer {
+        Ok(outcome) => format!("ok: {}", outcome.result.text_content()),
+        Err(error) => format!("error: {error:?}"),
+    }
+}
+
+/// A carrier of a wait's wake is the host's own schedule, and it is on no
+/// member's schedule tools. The launch's schedule firing host, handed the
+/// launch's WorkGraph, keeps the carrier's runnable as the host's own on the
+/// launch's schedule service. A schedule on that runnable with a carrier's
+/// labels is then written with host authority, as the host arms one (no wait
+/// stands behind it and it is due a day on, so nothing fires in the row),
+/// beside an ordinary schedule aimed at the launch mob's desk. Through the
+/// agents' schedule tools the composition installs over that service (without
+/// the firing host's gate), in a turn of the desk: the list shows the
+/// ordinary schedule and not the carrier, and every verb that reads, changes
+/// or ends a schedule by its id answers the carrier's id exactly as it
+/// answers an id no schedule holds. Read with host authority afterwards, the
+/// carrier is as it was.
+///
+/// The desk is a member of the launch mob, to which a schedule that names no
+/// mob is shown: nothing of Meta's own keeps the carrier from it, so what the
+/// row holds is the host's class reaching a member's tools through this
+/// composition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
+    let launch_definition = definition("carrier-hidden");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let desk = seat(&launch.host, &launch_id, "desk").await;
+    let service = &launch.schedules.service;
+
+    let a_day_on = chrono::Utc::now() + chrono::Duration::days(1);
+    let wait_id = uuid::Uuid::new_v4();
+    let carrier = service
+        .create(meerkat::CreateScheduleRequest {
+            name: Some(format!("workgraph wait wake {wait_id}")),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: a_day_on,
+            },
+            target: meerkat::TargetBinding::host_runnable(meerkat::HostRunnableTargetBinding {
+                runnable: meerkat::HostRunnableName::parse(
+                    meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+                )
+                .expect("the carrier's runnable"),
+                params: None,
+            }),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: BTreeMap::from([
+                (CARRIER_LABEL.to_string(), "true".to_string()),
+                (CARRIER_WAIT_LABEL.to_string(), wait_id.to_string()),
+            ]),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .await
+        .expect("the host writes a schedule on the carrier's runnable");
+    let beside = service
+        .create(meerkat::CreateScheduleRequest {
+            name: Some("a word for the desk".to_string()),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: a_day_on,
+            },
+            target: meerkat::TargetBinding::Mob(Box::new(meerkat::MobTargetBinding::Member {
+                mob_id: launch_id.to_string(),
+                member_id: "desk".to_string(),
+                action: meerkat::ScheduledMobAction::Send {
+                    content: meerkat_core::ContentInput::Text("Check in.".into()),
+                    render_metadata: None,
+                },
+            })),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: BTreeMap::new(),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .await
+        .expect("the host writes a schedule aimed at the desk");
+    let carrier_id = carrier.schedule_id.to_string();
+    let beside_id = beside.schedule_id.to_string();
+    let no_schedule = meerkat::ScheduleId::new().to_string();
+
+    let tools = crate::schedule_wiring::agent_schedule_tools_over_registry_for_test(
+        service.clone(),
+        launch.schedules.mob_target_registry.clone(),
+    );
+    let listed = schedule_tool_call(&tools, &desk, "meerkat_schedule_list", json!({})).await;
+    let mut answered_apart = Vec::new();
+    for verb in [
+        "meerkat_schedule_get",
+        "meerkat_schedule_occurrences",
+        "meerkat_schedule_update",
+        "meerkat_schedule_pause",
+        "meerkat_schedule_resume",
+        "meerkat_schedule_delete",
+    ] {
+        let asked = |id: &str| {
+            if verb == "meerkat_schedule_update" {
+                json!({ "schedule_id": id, "name": "renamed by its id" })
+            } else {
+                json!({ "schedule_id": id })
+            }
+        };
+        let of_the_carrier = schedule_tool_call(&tools, &desk, verb, asked(&carrier_id))
+            .await
+            .replace(&carrier_id, "<schedule>");
+        let of_no_schedule = schedule_tool_call(&tools, &desk, verb, asked(&no_schedule))
+            .await
+            .replace(&no_schedule, "<schedule>");
+        if of_the_carrier != of_no_schedule {
+            answered_apart.push(format!(
+                "{verb}: the carrier [{of_the_carrier}], an id no schedule holds [{of_no_schedule}]"
+            ));
+        }
+    }
+    let after = service
+        .get(&carrier.schedule_id)
+        .await
+        .expect("the host reads its carrier");
+    launch.ended(&[]).await;
+
+    assert!(
+        listed.contains(&beside_id),
+        "the desk's list shows the schedule aimed at it: {listed}"
+    );
+    assert!(
+        !listed.contains(&carrier_id),
+        "the desk's list shows the host's carrier: {listed}"
+    );
+    assert_eq!(
+        answered_apart,
+        Vec::<String>::new(),
+        "a verb answers the carrier's id apart from an id no schedule holds"
+    );
+    assert_eq!(
+        (after.phase, after.revision),
+        (carrier.phase, carrier.revision),
+        "no call of the desk's tools changed or ended the carrier"
+    );
+}
+
+// What the launch's schedule mob host answers when the wait host asks whether
+// it holds the mob of a member: the launch mob's lane and the lanes of the
+// host's other mobs, as a launch composes them, over a host that stands in
+// for the host of the mob set.
+
+use meerkat::surface::MobIdentityHolding;
+
+/// The host under the launch's wrappers in the rows of that question: it
+/// answers `answer` and counts the questions it was asked. It takes no
+/// delivery: it counts the mob targets and the identity targets it was
+/// asked to deliver, refuses the first and answers the second as not its
+/// identity. Asked to resolve an identity it answers its own session, and
+/// asked to redeliver a recorded dispatch it answers that it found the
+/// earlier admission; it counts each of those too.
+struct HostUnderTheWrappers {
+    answer: MobIdentityHolding,
+    asked: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to deliver a mob target.
+    asked_to_deliver: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to deliver an identity target.
+    asked_to_deliver_an_identity: std::sync::atomic::AtomicUsize,
+    /// The session this host resolves every identity to.
+    session: meerkat_core::types::SessionId,
+    /// How often the wrappers asked this host to resolve an identity.
+    resolved: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to redeliver a mob target.
+    redelivered_mob_targets: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to redeliver an identity
+    /// target.
+    redelivered_identity_targets: std::sync::atomic::AtomicUsize,
+}
+
+impl HostUnderTheWrappers {
+    fn answering(answer: MobIdentityHolding) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            asked_to_deliver: std::sync::atomic::AtomicUsize::new(0),
+            asked_to_deliver_an_identity: std::sync::atomic::AtomicUsize::new(0),
+            session: meerkat_core::types::SessionId::new(),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            redelivered_mob_targets: std::sync::atomic::AtomicUsize::new(0),
+            redelivered_identity_targets: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// How often the wrappers asked this host.
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How often the wrappers asked this host to deliver a mob target and
+    /// an identity target.
+    fn asked_to_deliver(&self) -> (usize, usize) {
+        (
+            self.asked_to_deliver
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.asked_to_deliver_an_identity
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// How often the wrappers asked this host to resolve an identity, to
+    /// redeliver a mob target and to redeliver an identity target.
+    fn handed_on(&self) -> (usize, usize, usize) {
+        let read = |count: &std::sync::atomic::AtomicUsize| {
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        (
+            read(&self.resolved),
+            read(&self.redelivered_mob_targets),
+            read(&self.redelivered_identity_targets),
+        )
+    }
+}
+
+#[async_trait]
+impl meerkat::surface::SurfaceScheduleMobHost for HostUnderTheWrappers {
+    async fn probe_mob_target(
+        &self,
+        _binding: &meerkat::MobTargetBinding,
+    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+        Err(meerkat::ScheduleDomainError::InvalidSchedule(
+            "the rows ask this host for no probe".to_string(),
+        ))
+    }
+
+    async fn deliver_mob_target(
+        &self,
+        _occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::MobTargetBinding,
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        self.asked_to_deliver
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(meerkat::ScheduleDomainError::InvalidSchedule(
+            "the rows ask this host for no delivery".to_string(),
+        ))
+    }
+
+    async fn deliver_identity_target(
+        &self,
+        _occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        self.asked_to_deliver_an_identity
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
+    }
+
+    async fn identity_holding(
+        &self,
+        _binding: &meerkat::IdentityTargetBinding,
+    ) -> MobIdentityHolding {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.answer
+    }
+
+    async fn resolve_identity_target(
+        &self,
+        _binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError> {
+        self.resolved
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(self.session.clone()))
+    }
+
+    async fn deliver_existing_mob_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::MobTargetBinding,
+        _existing: meerkat::ExistingDelivery,
+    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
+        self.redelivered_mob_targets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(meerkat::ExistingDeliveryAnswer::Dispatch(
+            meerkat::surface::immediate_completed_dispatch(occurrence, None),
+        ))
+    }
+
+    async fn deliver_existing_identity_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::IdentityTargetBinding,
+        _existing: meerkat::ExistingDelivery,
+    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
+        self.redelivered_identity_targets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(meerkat::ExistingDeliveryAnswer::Dispatch(
+            meerkat::surface::immediate_completed_dispatch(occurrence, None),
+        )))
+    }
+}
+
+/// A wake addressed to `identity`, as the wait host addresses one.
+fn wake_addressed_to(identity: String) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        identity,
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text("a wait ended".to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// A wake addressed to the desk of the mob `mob_id`.
+fn wake_of_the_desk_of(mob_id: &str) -> meerkat::IdentityTargetBinding {
+    wake_addressed_to(meerkat::surface::mob_member_schedule_identity(
+        &meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: "desk".to_string(),
+        },
+    ))
+}
+
+/// The schedule mob host of `host`'s launch, as the launch composes it, over
+/// `under` in place of the host of the mob set.
+fn launch_mob_host(
+    host: &UnifiedRuntime,
+    under: &Arc<HostUnderTheWrappers>,
+) -> Arc<dyn meerkat::surface::SurfaceScheduleMobHost> {
+    let under: Arc<HostUnderTheWrappers> = Arc::clone(under);
+    crate::schedule_wiring::launch_mob_host_over(
+        under,
+        host.mob_handle(),
+        None,
+        Some(host.mob_resolver()),
+    )
+}
+
+/// The launch's schedule mob host answers that it holds the mob of a member
+/// of the launch mob and of a member of a second mob the host serves, and
+/// asks the host under it about neither: a wrapper answers from its own set
+/// first.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_holds_the_mobs_its_own_set_serves() {
+    let launch_definition = definition("holding-held");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&launch.host, definition("holding-held-second")).await;
+    seat(&launch.host, &launch_id, "desk").await;
+    seat(&launch.host, &second, "desk").await;
+    let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
+    let mob_host = launch_mob_host(&launch.host, &under);
+
+    let of_the_launch_mob = mob_host
+        .identity_holding(&wake_of_the_desk_of(launch_id.as_str()))
+        .await;
+    let of_the_second_mob = mob_host
+        .identity_holding(&wake_of_the_desk_of(second.as_str()))
+        .await;
+    let asked_under = under.asked();
+    shut_down(&launch.host, &[&second]).await;
+
+    assert_eq!(
+        (of_the_launch_mob, of_the_second_mob, asked_under),
+        (
+            MobIdentityHolding::HeldHere,
+            MobIdentityHolding::HeldHere,
+            0
+        ),
+        "the launch's mob host holds the launch mob and the second mob, and asks no other host"
+    );
+}
+
+/// A mob the host holds stored and has not loaded is held, and the question
+/// loads nothing: the second mob is unloaded, the launch's schedule mob host
+/// answers that it holds it, the mob is still not loaded afterwards, and the
+/// host under the wrappers was not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_holds_a_mob_that_is_not_loaded_and_loads_nothing() {
+    let launch_definition = definition("holding-asleep");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&launch.host, definition("holding-asleep-second")).await;
+    seat(&launch.host, &second, "desk").await;
+    put_to_sleep(&launch.host, &second).await;
+    let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
+    let mob_host = launch_mob_host(&launch.host, &under);
+
+    let loaded_before = known(&launch.host).await.loaded;
+    let of_the_sleeping_mob = mob_host
+        .identity_holding(&wake_of_the_desk_of(second.as_str()))
+        .await;
+    let loaded_after = known(&launch.host).await.loaded;
+    let asked_under = under.asked();
+    shut_down(&launch.host, &[]).await;
+
+    assert!(
+        !loaded_before.contains(&second),
+        "the second mob is not loaded when the question is asked: {loaded_before:?}"
+    );
+    assert_eq!(
+        (of_the_sleeping_mob, asked_under),
+        (MobIdentityHolding::HeldHere, 0),
+        "the launch's mob host holds the mob that is not loaded, and asks no other host"
+    );
+    assert_eq!(
+        loaded_after, loaded_before,
+        "the question loaded a mob: {loaded_after:?}"
+    );
+}
+
+/// A mob the launch's own set does not know is the host's under the
+/// wrappers to answer, and its answer is passed on as it is: held here, not
+/// held here, cannot say. So is its answer for an identity that names no
+/// member of a mob. Each question is asked of that host once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_passes_on_the_answer_for_a_mob_its_own_set_does_not_know() {
+    let launch_definition = definition("holding-unknown");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&launch.host, definition("holding-unknown-second")).await;
+    let no_mob_of_the_host = format!("mob-workgraph-no-mob-{}", uuid::Uuid::new_v4().simple());
+
+    let mut passed_on = Vec::new();
+    for answer in [
+        MobIdentityHolding::HeldHere,
+        MobIdentityHolding::NotHeldHere,
+        MobIdentityHolding::CannotSay,
+    ] {
+        let under = HostUnderTheWrappers::answering(answer);
+        let mob_host = launch_mob_host(&launch.host, &under);
+        let of_a_mob_no_one_knows = mob_host
+            .identity_holding(&wake_of_the_desk_of(&no_mob_of_the_host))
+            .await;
+        let of_no_mob_member = mob_host
+            .identity_holding(&wake_addressed_to("desk".to_string()))
+            .await;
+        passed_on.push((of_a_mob_no_one_knows, of_no_mob_member, under.asked()));
+    }
+    shut_down(&launch.host, &[&second]).await;
+
+    assert_eq!(
+        passed_on,
+        [
+            (
+                MobIdentityHolding::HeldHere,
+                MobIdentityHolding::HeldHere,
+                2
+            ),
+            (
+                MobIdentityHolding::NotHeldHere,
+                MobIdentityHolding::NotHeldHere,
+                2
+            ),
+            (
+                MobIdentityHolding::CannotSay,
+                MobIdentityHolding::CannotSay,
+                2
+            ),
+        ],
+        "the answer of the host under the wrappers is passed on as it is, asked once each"
+    );
+}
+
+/// Where the launch's own set cannot be read, its schedule mob host never
+/// answers that a mob is not held here. With the runtime's table of the
+/// host's other mobs gone, a second mob's member is answered "cannot say"
+/// when the host under the wrappers says not held here or cannot say, and
+/// "held here" when that host holds the mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_cannot_say_where_its_own_set_cannot_be_read() {
+    let launch_definition = definition("holding-unread");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&launch.host, definition("holding-unread-second")).await;
+
+    let mut answered = Vec::new();
+    for answer in [
+        MobIdentityHolding::NotHeldHere,
+        MobIdentityHolding::CannotSay,
+        MobIdentityHolding::HeldHere,
+    ] {
+        let under = HostUnderTheWrappers::answering(answer);
+        let unread: Arc<HostUnderTheWrappers> = Arc::clone(&under);
+        let mob_host = crate::schedule_wiring::launch_mob_host_over(
+            unread,
+            launch.host.mob_handle(),
+            None,
+            Some(launch.host.mob_resolver().whose_runtime_is_gone_in_tests()),
+        );
+        answered.push(
+            mob_host
+                .identity_holding(&wake_of_the_desk_of(second.as_str()))
+                .await,
+        );
+    }
+    shut_down(&launch.host, &[&second]).await;
+
+    assert_eq!(
+        answered,
+        [
+            MobIdentityHolding::CannotSay,
+            MobIdentityHolding::CannotSay,
+            MobIdentityHolding::HeldHere,
+        ],
+        "a set that cannot be read is never answered as a mob that is not held here"
+    );
+}
+
+/// The carriers the launch's schedule store lists, each with the time its
+/// one-off trigger is due.
+async fn carriers_with_their_due_times(
+    launch: &Launched,
+) -> Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    launch
+        .schedules
+        .service
+        .list()
+        .await
+        .expect("the schedules are listed")
+        .iter()
+        .filter(|schedule| schedule.config.labels.contains_key(CARRIER_LABEL))
+        .map(|schedule| {
+            let due = match &schedule.trigger {
+                meerkat::TriggerSpec::Once { due_at_utc } => Some(*due_at_utc),
+                _ => None,
+            };
+            (schedule.schedule_id.to_string(), due)
+        })
+        .collect()
+}
+
+/// Whether a row reads the host's mobs once before a wait ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostsMobs {
+    /// The host's quarantined mobs are read, as `meta/status` reads them:
+    /// the first read of the mobs' stores, after which the mob host under
+    /// the launch's wrappers knows every mob it has from before.
+    ReadOnce,
+    /// The row makes no read of them before the wait ends.
+    NotRead,
+}
+
+/// What a wait for the desk of a mob no host holds left behind.
+struct WaitForNoMobOfTheHost {
+    opened: Result<(), String>,
+    /// The quarantined mobs the read named, when the row made it.
+    quarantined: Option<Result<usize, String>>,
+    turns: usize,
+    deadline: chrono::DateTime<chrono::Utc>,
+    carriers: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>,
+}
+
+impl WaitForNoMobOfTheHost {
+    /// Whether the wait's one carrier is due more than a day after the
+    /// wait's deadline: armed for the wake's age, not for a redelivery.
+    fn left_to_age(&self) -> bool {
+        let long_after = self.deadline + chrono::Duration::days(1);
+        self.carriers.len() == 1 && self.carriers[0].1.is_some_and(|due| due > long_after)
+    }
+}
+
+/// A launch that serves a second mob. A wait is opened in the launch mob's
+/// realm for the desk of a mob id no record names, with a deadline an hour
+/// away, and the host closes the item: the wake is owed to a member of a mob
+/// no host holds. Read until the wait's one carrier is due long after the
+/// deadline, or a minute passed.
+async fn a_wait_for_the_desk_of_no_mob_of_the_host(
+    slug: &str,
+    hosts_mobs: HostsMobs,
+) -> WaitForNoMobOfTheHost {
+    let launch_definition = definition(slug);
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition(&format!("{slug}-second"))).await;
+    seat(&launch.host, &second, "desk").await;
+    let no_mob_of_the_host = format!("mob-workgraph-no-mob-{}", uuid::Uuid::new_v4().simple());
+    let quarantined = match hosts_mobs {
+        HostsMobs::ReadOnce => Some(
+            launch
+                .host
+                .quarantined_mobs()
+                .await
+                .map(|mobs| mobs.len())
+                .map_err(|refusal| refusal.to_string()),
+        ),
+        HostsMobs::NotRead => None,
+    };
+
+    let id = item(
+        &launch.workgraph,
+        "an item a member of no mob of the host waits for",
+    )
+    .await;
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mark = model.count();
+    let opened = launch
+        .workgraph
+        .open_wait_with_timer(
+            serde_json::from_value(json!({
+                "id": id,
+                "until": "closed",
+                "deadline_at": deadline.to_rfc3339(),
+                "waiter": {
+                    "kind": "owner",
+                    "owner_key": {
+                        "kind": "agent",
+                        "id": format!("mob/{no_mob_of_the_host}/agent/desk"),
+                    },
+                },
+            }))
+            .expect("a wait request"),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|refusal| refusal.to_string());
+    closed(&launch.workgraph, &id).await;
+
+    let mut left = WaitForNoMobOfTheHost {
+        opened,
+        quarantined,
+        turns: 0,
+        deadline,
+        carriers: Vec::new(),
+    };
+    let until = tokio::time::Instant::now() + STARTS_WITHIN;
+    loop {
+        left.carriers = carriers_with_their_due_times(&launch).await;
+        if left.left_to_age() || tokio::time::Instant::now() >= until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    left.turns = model.sent_after(mark, QUIET_FOR).await.len();
+    launch.ended(&[&second]).await;
+    left
+}
+
+/// A wait whose waiter is a member of a mob no host holds is not delivered
+/// and is left to age. The host's mobs were read once (the read
+/// `meta/status` makes), so the mob host under the launch's wrappers knows
+/// every mob it has from before. The launch's schedule mob host then answers
+/// the wait host that the mob is not held here: no member takes a turn, and
+/// the wait's carrier is armed once more for a time long after the wait's
+/// deadline (the host's own age for an owner no host finds), not for the
+/// next redelivery. The end of the wake at that age is Core's row: no clock
+/// of a Meta row reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_of_a_member_whose_mob_no_host_holds_is_left_to_age() {
+    let left =
+        a_wait_for_the_desk_of_no_mob_of_the_host("holding-nowhere", HostsMobs::ReadOnce).await;
+
+    assert_eq!(left.opened, Ok(()), "the wait is opened");
+    assert_eq!(
+        left.quarantined,
+        Some(Ok(0)),
+        "the host's mobs are read once, and none is quarantined"
+    );
+    assert_eq!(left.turns, 0, "a member took a turn for the wake");
+    assert!(
+        left.left_to_age(),
+        "the wait's one carrier is armed for the wake's age, long after the deadline {}: {:?}",
+        left.deadline,
+        left.carriers
+    );
+}
+
+/// The row above without the row's own read of the host's mobs before the
+/// wait ends: whatever else of the launch read them is the launch's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_of_a_member_whose_mob_no_host_holds_is_left_to_age_before_the_hosts_mobs_are_read()
+{
+    let left =
+        a_wait_for_the_desk_of_no_mob_of_the_host("holding-nowhere-unread", HostsMobs::NotRead)
+            .await;
+
+    assert_eq!(left.opened, Ok(()), "the wait is opened");
+    assert_eq!(left.turns, 0, "a member took a turn for the wake");
+    assert!(
+        left.left_to_age(),
+        "the wait's one carrier is armed for the wake's age, long after the deadline {}: {:?}",
+        left.deadline,
+        left.carriers
+    );
+}
+
+/// The timer of the wait on the item `id`, read with host authority: the
+/// one schedule on the wait runnable whose description names the item. Its
+/// id, or what was found in its place.
+async fn timer_of_the_wait_on(launch: &Launched, id: &str) -> Result<String, String> {
+    let timers: Vec<String> = launch
+        .schedules
+        .service
+        .list()
+        .await
+        .expect("the schedules are listed")
+        .iter()
+        .filter(|schedule| {
+            matches!(
+                &schedule.target,
+                meerkat::TargetBinding::HostRunnable(binding)
+                    if binding.runnable.as_str() == meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+            ) && schedule
+                .config
+                .description
+                .as_deref()
+                .is_some_and(|description| description.contains(id))
+        })
+        .map(|schedule| schedule.schedule_id.to_string())
+        .collect();
+    match timers.as_slice() {
+        [timer] => Ok(timer.clone()),
+        other => Err(format!("{} timers name the item {id}", other.len())),
+    }
+}
+
+/// What one desk's schedule tools show of two waits' timers: its own mob's
+/// and another mob's.
+#[derive(Debug, PartialEq, Eq)]
+struct TimersOnADesksTools {
+    mob: &'static str,
+    /// The desk's list holds the timer of its own wait.
+    lists_its_own: bool,
+    /// The desk reads the timer of its own wait by its id.
+    reads_its_own: bool,
+    /// The desk's list holds the timer of the other mob's wait.
+    lists_the_others: bool,
+    /// The verbs that answered the other mob's timer's id apart from an id
+    /// no schedule holds.
+    answers_the_others_apart: Vec<String>,
+}
+
+impl TimersOnADesksTools {
+    /// A desk that is shown its own mob's timer and nothing of the other's.
+    fn its_own_alone(mob: &'static str) -> Self {
+        Self {
+            mob,
+            lists_its_own: true,
+            reads_its_own: true,
+            lists_the_others: false,
+            answers_the_others_apart: Vec::new(),
+        }
+    }
+}
+
+/// What the schedule tools show the desk in `session` of the timer `own` of
+/// its own mob's wait and of the timer `others` of another mob's wait.
+async fn timers_on_the_tools_of(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    mob: &'static str,
+    session: &meerkat_core::types::SessionId,
+    own: &str,
+    others: &str,
+) -> TimersOnADesksTools {
+    let no_schedule = meerkat::ScheduleId::new().to_string();
+    let listed = schedule_tool_call(tools, session, "meerkat_schedule_list", json!({})).await;
+    let read = schedule_tool_call(
+        tools,
+        session,
+        "meerkat_schedule_get",
+        json!({ "schedule_id": own }),
+    )
+    .await;
+    let mut answers_the_others_apart = Vec::new();
+    for verb in [
+        "meerkat_schedule_get",
+        "meerkat_schedule_occurrences",
+        "meerkat_schedule_pause",
+        "meerkat_schedule_resume",
+    ] {
+        let of_the_others =
+            schedule_tool_call(tools, session, verb, json!({ "schedule_id": others }))
+                .await
+                .replace(others, "<schedule>");
+        let of_no_schedule =
+            schedule_tool_call(tools, session, verb, json!({ "schedule_id": no_schedule }))
+                .await
+                .replace(&no_schedule, "<schedule>");
+        if of_the_others != of_no_schedule {
+            answers_the_others_apart.push(format!(
+                "{verb}: the other mob's timer [{of_the_others}], an id no schedule holds \
+                 [{of_no_schedule}]"
+            ));
+        }
+    }
+    TimersOnADesksTools {
+        mob,
+        lists_its_own: listed.contains(own),
+        reads_its_own: read.starts_with("ok: ") && read.contains(own),
+        lists_the_others: listed.contains(others),
+        answers_the_others_apart,
+    }
+}
+
+/// The timer of a work item wait is on the schedule tools of the members of
+/// the wait's own mob, and of no other mob's. The desk of the launch mob and
+/// the desk of a second mob the host serves each wait with their own tool on
+/// an item of their own mob's realm, with a deadline an hour away, so each
+/// wait has its timer and nothing fires in the row. Through the agents'
+/// schedule tools the composition installs over the launch's schedule
+/// service, in a turn of each desk: the desk's list holds the timer of its
+/// own wait and the desk reads it by its id; the list does not hold the
+/// timer of the other mob's wait, and each verb that names a schedule by its
+/// id answers that timer's id exactly as an id no schedule holds. A timer
+/// names its wait and the item waited for, which a member of another mob is
+/// told nothing of.
+///
+/// The host writes a timer's mob nowhere by name: the timer carries its
+/// wait's WorkGraph realm in its params (the member `realm_id`), and the
+/// schedule tools compare that realm with the caller's mob's. The params'
+/// shape is the wait host's own and no public type, so this row is what
+/// holds the two together: a timer that stops carrying its realm under that
+/// name is on no member's tools, and the row's two desks then do not list
+/// their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() {
+    let launch_definition = definition("timer-audience");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("timer-audience-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut desks = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        let session = seat(&launch.host, mob_id, "desk").await;
+        let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+            &launch,
+            &model,
+            service,
+            mob_id,
+            mob,
+            chrono::Duration::hours(1),
+        )
+        .await;
+        let timer = timer_of_the_wait_on(&launch, &id).await;
+        desks.push((mob, session, waiter_is_the_member, timer));
+    }
+    let tools = crate::schedule_wiring::agent_schedule_tools_over_registry_for_test(
+        launch.schedules.service.clone(),
+        launch.schedules.mob_target_registry.clone(),
+    );
+    let waited: Vec<(&str, bool, bool)> = desks
+        .iter()
+        .map(|(mob, _, waiter_is_the_member, timer)| (*mob, *waiter_is_the_member, timer.is_ok()))
+        .collect();
+    let mut shown = Vec::new();
+    if let [
+        (first, first_desk, _, Ok(first_timer)),
+        (other, other_desk, _, Ok(other_timer)),
+    ] = desks.as_slice()
+    {
+        shown.push(
+            timers_on_the_tools_of(&tools, first, first_desk, first_timer, other_timer).await,
+        );
+        shown.push(
+            timers_on_the_tools_of(&tools, other, other_desk, other_timer, first_timer).await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        waited,
+        [("launch", true, true), ("second", true, true)],
+        "each desk waits as a member, and each wait has its one timer: {desks:?}"
+    );
+    assert_eq!(
+        shown,
+        [
+            TimersOnADesksTools::its_own_alone("launch"),
+            TimersOnADesksTools::its_own_alone("second"),
+        ],
+        "a desk's schedule tools show the timer of its own mob's wait and nothing of another \
+         mob's"
+    );
+}
+
+/// A timer of a work item wait that cannot be tied to a mob is on no
+/// member's schedule tools. The host writes, with its own authority, two
+/// schedules on the wait runnable that are due a day on (no wait stands
+/// behind either, so nothing fires in the row): one whose params carry a
+/// realm that is no mob's, and one whose params carry no realm. Through the
+/// agents' schedule tools the composition installs over the launch's
+/// schedule service, in a turn of the launch mob's desk and of a second
+/// mob's desk: neither desk's list holds either, and each verb that names a
+/// schedule by its id answers each of the two ids exactly as an id no
+/// schedule holds. Read with host authority afterwards, both are as they
+/// were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waits_timer_that_names_no_mobs_realm_is_on_no_members_schedule_tools() {
+    let launch_definition = definition("timer-of-no-mob");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("timer-of-no-mob-second")).await;
+    let desks = [
+        ("launch", seat(&launch.host, &launch_id, "desk").await),
+        ("second", seat(&launch.host, &second, "desk").await),
+    ];
+    let service = &launch.schedules.service;
+
+    let a_day_on = chrono::Utc::now() + chrono::Duration::days(1);
+    let mut written = Vec::new();
+    for (what, params) in [
+        (
+            "a realm that is no mob's",
+            json!({
+                "realm_id": "a-realm-of-no-mob",
+                "namespace": "default",
+                "wait_id": format!("wait_{}", uuid::Uuid::new_v4()),
+            }),
+        ),
+        (
+            "no realm",
+            json!({ "wait_id": format!("wait_{}", uuid::Uuid::new_v4()) }),
+        ),
+    ] {
+        let timer = service
+            .create(meerkat::CreateScheduleRequest {
+                name: Some(format!("workgraph wait with {what}")),
+                description: None,
+                trigger: meerkat::TriggerSpec::Once {
+                    due_at_utc: a_day_on,
+                },
+                target: meerkat::TargetBinding::host_runnable(meerkat::HostRunnableTargetBinding {
+                    runnable: meerkat::HostRunnableName::parse(
+                        meerkat::surface::WORKGRAPH_WAIT_RUNNABLE,
+                    )
+                    .expect("the wait runnable"),
+                    params: Some(
+                        meerkat::HostRunnableParams::try_from(params)
+                            .expect("the params of a timer"),
+                    ),
+                }),
+                misfire_policy: meerkat::MisfirePolicy::default(),
+                overlap_policy: meerkat::OverlapPolicy::default(),
+                missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                labels: BTreeMap::new(),
+                planning_horizon_days: None,
+                planning_horizon_occurrences: None,
+            })
+            .await
+            .expect("the host writes a schedule on the wait runnable");
+        written.push((what, timer));
+    }
+
+    let tools = crate::schedule_wiring::agent_schedule_tools_over_registry_for_test(
+        service.clone(),
+        launch.schedules.mob_target_registry.clone(),
+    );
+    let no_schedule = meerkat::ScheduleId::new().to_string();
+    let mut shown = Vec::new();
+    for (mob, desk) in &desks {
+        let listed = schedule_tool_call(&tools, desk, "meerkat_schedule_list", json!({})).await;
+        for (what, timer) in &written {
+            let id = timer.schedule_id.to_string();
+            if listed.contains(&id) {
+                shown.push(format!("the {mob} mob's desk lists the timer with {what}"));
+            }
+            for verb in [
+                "meerkat_schedule_get",
+                "meerkat_schedule_occurrences",
+                "meerkat_schedule_pause",
+                "meerkat_schedule_resume",
+            ] {
+                let of_the_timer =
+                    schedule_tool_call(&tools, desk, verb, json!({ "schedule_id": id }))
+                        .await
+                        .replace(&id, "<schedule>");
+                let of_no_schedule =
+                    schedule_tool_call(&tools, desk, verb, json!({ "schedule_id": no_schedule }))
+                        .await
+                        .replace(&no_schedule, "<schedule>");
+                if of_the_timer != of_no_schedule {
+                    shown.push(format!(
+                        "{verb} of the {mob} mob's desk answers the timer with {what} \
+                         [{of_the_timer}] apart from an id no schedule holds [{of_no_schedule}]"
+                    ));
+                }
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (what, timer) in &written {
+        let after = service
+            .get(&timer.schedule_id)
+            .await
+            .expect("the host reads its timer");
+        if (&after.phase, &after.revision) != (&timer.phase, &timer.revision) {
+            changed.push(format!("the timer with {what}: {:?}", after.phase));
+        }
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        shown,
+        Vec::<String>::new(),
+        "a member's schedule tools show a wait's timer that names no mob's realm"
+    );
+    assert_eq!(
+        changed,
+        Vec::<String>::new(),
+        "a call of a desk's tools changed or ended a timer the host still reads"
+    );
+}
+
+// What the launch's schedule mob host does with the three questions a
+// schedule host asks beside a delivery: the session an identity is in, and
+// the redelivery of a mob target and of an identity target whose earlier
+// attempt recorded its dispatch. A lane keeps the session answer for its own
+// mob, keeps a redelivery of what it delivers itself to its own mob (a
+// member's message, a plain prompt), and hands on everything else.
+
+/// How a redelivery was answered, for a row to compare.
+#[derive(Debug, PartialEq, Eq)]
+enum Redelivered {
+    /// A dispatch: of the earlier admission, or of the delivery made again.
+    Dispatch,
+    /// Never admitted, and nothing admitted now.
+    NotAdmitted,
+    /// Not this host's identity: the session host's to deliver.
+    NotOwned,
+    /// Deferred, with the refusal's detail: the occurrence stays owed and is
+    /// claimed again.
+    Deferred(String),
+    /// The redelivery was refused, or answered in a way the rows do not know.
+    Refused(String),
+}
+
+impl Redelivered {
+    fn of_a_mob_target(
+        answer: Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>,
+    ) -> Self {
+        match answer {
+            Ok(meerkat::ExistingDeliveryAnswer::Dispatch(_)) => Self::Dispatch,
+            Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline) => Self::NotAdmitted,
+            Ok(other) => Self::Refused(format!("{other:?}")),
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
+                Self::Deferred(detail)
+            }
+            Err(refusal) => Self::Refused(refusal.to_string()),
+        }
+    }
+
+    fn of_an_identity_target(
+        answer: Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>,
+    ) -> Self {
+        match answer {
+            Ok(None) => Self::NotOwned,
+            Ok(Some(answer)) => Self::of_a_mob_target(Ok(answer)),
+            Err(refusal) => Self::of_a_mob_target(Err(refusal)),
+        }
+    }
+}
+
+/// Which of the launch's two lanes a row goes through: the launch mob's own,
+/// or the lane of another mob the host serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    OfTheLaunchMob,
+    OfAServedMob,
+}
+
+/// A launch that serves a second mob, the desk of each seated, with the
+/// launch's schedule mob host composed as the launch composes it over a
+/// stand-in for the host of the mob set.
+struct TwoLanes {
+    /// Kept for the state directory the launch runs over.
+    _stored: StoredHost,
+    launch: LaunchedBeforeItsScheduleHost,
+    second: MobId,
+    /// The mob whose lane the row goes through.
+    own: MobId,
+    /// A mob id no record of the host names.
+    of_no_mob: String,
+    model: Arc<Scripted>,
+    under: Arc<HostUnderTheWrappers>,
+    mob_host: Arc<dyn meerkat::surface::SurfaceScheduleMobHost>,
+}
+
+impl TwoLanes {
+    async fn over(slug: &str, lane: Lane) -> Self {
+        let launch_definition = definition(slug);
+        let launch_id = launch_definition.id.clone();
+        let stored = StoredHost::of(launch_definition);
+        let model = Arc::new(Scripted::default());
+        let launch = launched_before_its_schedule_host(
+            &stored,
+            &launch_id,
+            &model,
+            Speaks::ForTheComposition,
+        )
+        .await;
+        let second = second_mob(&launch.host, definition(&format!("{slug}-second"))).await;
+        seat(&launch.host, &launch_id, "desk").await;
+        seat(&launch.host, &second, "desk").await;
+        let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
+        let mob_host = launch_mob_host(&launch.host, &under);
+        Self {
+            _stored: stored,
+            own: match lane {
+                Lane::OfTheLaunchMob => launch_id,
+                Lane::OfAServedMob => second.clone(),
+            },
+            of_no_mob: format!("mob-workgraph-no-mob-{}", uuid::Uuid::new_v4().simple()),
+            launch,
+            second,
+            model,
+            under,
+            mob_host,
+        }
+    }
+
+    async fn ended(self) {
+        shut_down(&self.launch.host, &[&self.second]).await;
+    }
+}
+
+/// An occurrence of a schedule aimed at `target`, with its delivery identity:
+/// what a redelivery is asked with.
+fn an_occurrence_of(
+    target: meerkat::TargetBinding,
+) -> (meerkat::Occurrence, meerkat::ScheduleDeliveryIdentity) {
+    let schedule = meerkat::Schedule::new(meerkat::CreateScheduleRequest {
+        name: Some("a schedule whose fire is redelivered".to_string()),
+        description: None,
+        trigger: meerkat::TriggerSpec::Once {
+            due_at_utc: chrono::Utc::now(),
+        },
+        target,
+        misfire_policy: meerkat::MisfirePolicy::default(),
+        overlap_policy: meerkat::OverlapPolicy::default(),
+        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+        labels: BTreeMap::new(),
+        planning_horizon_days: None,
+        planning_horizon_occurrences: None,
+    })
+    .expect("a schedule");
+    let occurrence = meerkat::Occurrence::planned_from_schedule(
+        &schedule,
+        meerkat::OccurrenceOrdinal(0),
+        chrono::Utc::now(),
+    )
+    .expect("an occurrence");
+    let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+    (occurrence, identity)
+}
+
+/// A message `word` for the desk of the mob `mob_id`, as a schedule's mob
+/// target.
+fn a_word_for_the_desk_of(mob_id: &str, word: &str) -> meerkat::MobTargetBinding {
+    meerkat::MobTargetBinding::Member {
+        mob_id: mob_id.to_string(),
+        member_id: "desk".to_string(),
+        action: meerkat::ScheduledMobAction::Send {
+            content: meerkat_core::ContentInput::Text(word.to_string()),
+            render_metadata: None,
+        },
+    }
+}
+
+/// A prompt `word` for the desk of the mob `mob_id`, as a schedule's identity
+/// target.
+fn a_prompt_for_the_desk_of(mob_id: &str, word: &str) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: "desk".to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text(word.to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// A run of a flow of the mob `mob_id`, as a schedule's mob target: a target
+/// no lane delivers itself.
+fn a_flow_of(mob_id: &str) -> meerkat::MobTargetBinding {
+    serde_json::from_value(json!({
+        "type": "flow",
+        "mob_id": mob_id,
+        "flow_id": "a-flow",
+        "params": null,
+    }))
+    .expect("a flow target")
+}
+
+/// A prompt `word` for the desk of the mob `mob_id` that brings a system
+/// prompt of its own, as a schedule's identity target: a target no lane
+/// delivers itself.
+fn a_prompt_with_its_own_system_prompt_for_the_desk_of(
+    mob_id: &str,
+    word: &str,
+) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: "desk".to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text(word.to_string()),
+            system_prompt: Some("a system prompt of the schedule's own".to_string()),
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// What a lane's mob host answers when it is asked which session an identity
+/// is in.
+#[derive(Debug, PartialEq, Eq)]
+struct Resolutions {
+    /// For the desk of the lane's own mob: the session it answered, and how
+    /// often the host under the wrappers was asked by then.
+    of_its_own_mob: (Option<String>, usize),
+    /// For the desk of a mob no record names.
+    of_no_mob_of_the_host: (Option<String>, usize),
+    /// For an identity that names no member of a mob.
+    of_a_name_alone: (Option<String>, usize),
+}
+
+/// Ask the launch's schedule mob host, through `lane`, which session three
+/// identities are in. A lane resolves no session for a member of its own mob
+/// (the session host does, as before) and asks the host under it nothing; an
+/// identity of a mob the host does not serve, and one that names no member
+/// of a mob, are the wrapped host's to resolve.
+async fn resolutions_through(slug: &str, lane: Lane) -> (Resolutions, Resolutions) {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let session = |answer: Result<
+        Option<meerkat_core::types::SessionId>,
+        meerkat::ScheduleDomainError,
+    >| match answer {
+        Ok(session) => session.map(|session| session.to_string()),
+        Err(refusal) => Some(format!("refused: {refusal}")),
+    };
+    let of_its_own_mob = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_of_the_desk_of(lanes.own.as_str()))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let of_no_mob_of_the_host = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_of_the_desk_of(&lanes.of_no_mob))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let of_a_name_alone = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_addressed_to("desk".to_string()))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let wrapped = lanes.under.session.to_string();
+    lanes.ended().await;
+    (
+        Resolutions {
+            of_its_own_mob,
+            of_no_mob_of_the_host,
+            of_a_name_alone,
+        },
+        Resolutions {
+            of_its_own_mob: (None, 0),
+            of_no_mob_of_the_host: (Some(wrapped.clone()), 1),
+            of_a_name_alone: (Some(wrapped), 2),
+        },
+    )
+}
+
+/// The launch mob's lane resolves no session for the desk of the launch mob
+/// and asks the wrapped host nothing; the desk of a mob no record names and
+/// an identity that names no mob's member are resolved by the wrapped host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_resolves_no_member_of_its_own_and_hands_on_another_mobs() {
+    let (answered, wanted) = resolutions_through("lane-resolve", Lane::OfTheLaunchMob).await;
+    assert_eq!(
+        answered, wanted,
+        "the launch mob's lane resolves a member of its own mob, or keeps another mob's \
+         identity from the wrapped host"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_resolves_no_member_of_its_own_and_hands_on_another_mobs() {
+    let (answered, wanted) = resolutions_through("lanes-resolve", Lane::OfAServedMob).await;
+    assert_eq!(
+        answered, wanted,
+        "a served mob's lane resolves a member of its own mob, or keeps another mob's identity \
+         from the wrapped host"
+    );
+}
+
+/// What a lane's mob host does with the redeliveries a row asks of it.
+#[derive(Debug, PartialEq, Eq)]
+struct Redeliveries {
+    /// A late redelivery nothing proves was admitted, for the desk of the
+    /// lane's own mob: the answer, how often the host under the wrappers was
+    /// asked to redeliver by then, and how many requests the members' model
+    /// was sent in the quiet window after it (a window, not the proof that
+    /// none is ever sent).
+    late_and_unproven_for_its_own_mob: (Redelivered, usize, usize),
+    /// A redelivery of an admitted fire for the desk of the lane's own mob:
+    /// the answer, the count, and whether the desk was sent the fire's words.
+    admitted_for_its_own_mob: (Redelivered, usize, bool),
+    /// A late unproven redelivery for the desk of a mob no record names.
+    late_and_unproven_for_no_mob_of_the_host: (Redelivered, usize),
+    /// A redelivery of an admitted fire for the desk of that mob.
+    admitted_for_no_mob_of_the_host: (Redelivered, usize),
+    /// A late unproven redelivery, for the lane's own mob, of a target the
+    /// lane does not deliver itself (a flow's run; a prompt that brings its
+    /// own system prompt): the wrapped host delivers those, so it is the one
+    /// asked.
+    late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere: (Redelivered, usize),
+    /// A late unproven redelivery and one of an admitted fire for an
+    /// identity that names no member of a mob. Empty in the rows of a mob
+    /// target, which always names a mob.
+    for_a_name_alone: Vec<(Redelivered, usize)>,
+}
+
+impl Redeliveries {
+    /// A lane keeps the redelivery of what it delivers itself to its own mob
+    /// (a late unproven one is not delivered, an admitted one is delivered
+    /// through the lane again). The wrapped host answers for a mob the host
+    /// does not serve, for a target of the lane's own mob that the lane does
+    /// not deliver itself, and (`with_a_name_alone`, the rows of an identity
+    /// target) for an identity that names no member of a mob.
+    fn split_by_what_the_lane_delivers(with_a_name_alone: bool) -> Self {
+        Self {
+            late_and_unproven_for_its_own_mob: (Redelivered::NotAdmitted, 0, 0),
+            admitted_for_its_own_mob: (Redelivered::Dispatch, 0, true),
+            late_and_unproven_for_no_mob_of_the_host: (Redelivered::Dispatch, 1),
+            admitted_for_no_mob_of_the_host: (Redelivered::Dispatch, 2),
+            late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere: (
+                Redelivered::Dispatch,
+                3,
+            ),
+            for_a_name_alone: if with_a_name_alone {
+                vec![(Redelivered::Dispatch, 4), (Redelivered::Dispatch, 5)]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+const LATE_FOR_ITS_OWN_MOB: &str = "a late fire for the lane's own desk";
+const ADMITTED_FOR_ITS_OWN_MOB: &str = "an admitted fire for the lane's own desk";
+const LATE_FOR_NO_MOB: &str = "a late fire for the desk of no mob of the host";
+const ADMITTED_FOR_NO_MOB: &str = "an admitted fire for the desk of no mob of the host";
+const LATE_WITH_ITS_OWN_SYSTEM_PROMPT: &str = "a late fire that brings its own system prompt";
+
+/// Ask the launch's schedule mob host, through `lane`, to redeliver five
+/// fires whose target is a mob target: four messages for a desk, and the run
+/// of a flow of the lane's own mob.
+async fn mob_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.to_string();
+    let redeliver = |binding: meerkat::MobTargetBinding, existing: meerkat::ExistingDelivery| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+            Redelivered::of_a_mob_target(
+                mob_host
+                    .deliver_existing_mob_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let mark = lanes.model.count();
+    let late_own = redeliver(
+        a_word_for_the_desk_of(&own, LATE_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::UnprovenLate,
+    )
+    .await;
+    let late_and_unproven_for_its_own_mob = (
+        late_own,
+        lanes.under.handed_on().1,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted_own = redeliver(
+        a_word_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::Admitted,
+    )
+    .await;
+    let admitted_for_its_own_mob = (
+        admitted_own,
+        lanes.under.handed_on().1,
+        lanes
+            .model
+            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+            .await
+            .is_some(),
+    );
+    let late_and_unproven_for_no_mob_of_the_host = (
+        redeliver(
+            a_word_for_the_desk_of(&lanes.of_no_mob, LATE_FOR_NO_MOB),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().1,
+    );
+    let admitted_for_no_mob_of_the_host = (
+        redeliver(
+            a_word_for_the_desk_of(&lanes.of_no_mob, ADMITTED_FOR_NO_MOB),
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+        lanes.under.handed_on().1,
+    );
+    let late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere = (
+        redeliver(a_flow_of(&own), meerkat::ExistingDelivery::UnprovenLate).await,
+        lanes.under.handed_on().1,
+    );
+    lanes.ended().await;
+    Redeliveries {
+        late_and_unproven_for_its_own_mob,
+        admitted_for_its_own_mob,
+        late_and_unproven_for_no_mob_of_the_host,
+        admitted_for_no_mob_of_the_host,
+        late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere,
+        for_a_name_alone: Vec::new(),
+    }
+}
+
+/// The launch mob's lane keeps the redelivery of a message for its own desk:
+/// a late one nothing proves was admitted is answered as never admitted, the
+/// wrapped host is not asked, and the members' model is sent no request in
+/// the quiet window after it; an admitted one is delivered through the lane
+/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the host does not serve is the wrapped host's, late or admitted: its own
+/// record is what can prove an earlier admission. So is the late redelivery
+/// of a flow's run of the lane's own mob: the wrapped host delivers a flow,
+/// so its record is the one that can prove that admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_keeps_its_own_mob_targets_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        mob_target_redeliveries_through("lane-redeliver-mob", Lane::OfTheLaunchMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(false),
+        "the launch mob's lane redelivers its own desk's message through the wrapped host, or \
+         keeps another mob's target or its own mob's flow from it"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_keeps_its_own_mob_targets_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        mob_target_redeliveries_through("lanes-redeliver-mob", Lane::OfAServedMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(false),
+        "a served mob's lane redelivers its own desk's message through the wrapped host, or \
+         keeps another mob's target or its own mob's flow from it"
+    );
+}
+
+/// Ask the launch's schedule mob host, through `lane`, to redeliver seven
+/// fires whose target is an identity: four plain prompts for a desk, a
+/// prompt for the lane's own desk that brings its own system prompt, and two
+/// for an identity that names no member of a mob.
+async fn identity_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.to_string();
+    let redeliver = |binding: meerkat::IdentityTargetBinding,
+                     existing: meerkat::ExistingDelivery| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            Redelivered::of_an_identity_target(
+                mob_host
+                    .deliver_existing_identity_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let mark = lanes.model.count();
+    let late_own = redeliver(
+        a_prompt_for_the_desk_of(&own, LATE_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::UnprovenLate,
+    )
+    .await;
+    let late_and_unproven_for_its_own_mob = (
+        late_own,
+        lanes.under.handed_on().2,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted_own = redeliver(
+        a_prompt_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::Admitted,
+    )
+    .await;
+    let admitted_for_its_own_mob = (
+        admitted_own,
+        lanes.under.handed_on().2,
+        lanes
+            .model
+            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+            .await
+            .is_some(),
+    );
+    let late_and_unproven_for_no_mob_of_the_host = (
+        redeliver(
+            a_prompt_for_the_desk_of(&lanes.of_no_mob, LATE_FOR_NO_MOB),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let admitted_for_no_mob_of_the_host = (
+        redeliver(
+            a_prompt_for_the_desk_of(&lanes.of_no_mob, ADMITTED_FOR_NO_MOB),
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere = (
+        redeliver(
+            a_prompt_with_its_own_system_prompt_for_the_desk_of(
+                &own,
+                LATE_WITH_ITS_OWN_SYSTEM_PROMPT,
+            ),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let mut for_a_name_alone = Vec::new();
+    for existing in [
+        meerkat::ExistingDelivery::UnprovenLate,
+        meerkat::ExistingDelivery::Admitted,
+    ] {
+        for_a_name_alone.push((
+            redeliver(wake_addressed_to("desk".to_string()), existing).await,
+            lanes.under.handed_on().2,
+        ));
+    }
+    lanes.ended().await;
+    Redeliveries {
+        late_and_unproven_for_its_own_mob,
+        admitted_for_its_own_mob,
+        late_and_unproven_for_no_mob_of_the_host,
+        admitted_for_no_mob_of_the_host,
+        late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere,
+        for_a_name_alone,
+    }
+}
+
+/// The launch mob's lane keeps the redelivery of a plain prompt for its own
+/// desk's identity: a late one nothing proves was admitted is answered as
+/// never admitted, by the lane itself and without a word of the wrapped host,
+/// which may not know the mob, and the members' model is sent no request in
+/// the quiet window after it; an admitted one is delivered through the lane
+/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the host does not serve is the wrapped host's, late or admitted. So is the
+/// late redelivery of a prompt for the lane's own desk that brings its own
+/// system prompt (the wrapped host delivers that one), and so are both
+/// redeliveries for an identity that names no member of a mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_keeps_its_own_identitys_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        identity_target_redeliveries_through("lane-redeliver-identity", Lane::OfTheLaunchMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(true),
+        "the launch mob's lane redelivers its own desk's plain prompt through the wrapped host, \
+         or keeps from it another mob's identity, a name alone, or a prompt of its own mob that \
+         the wrapped host delivers"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_keeps_its_own_identitys_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        identity_target_redeliveries_through("lanes-redeliver-identity", Lane::OfAServedMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(true),
+        "a served mob's lane redelivers its own desk's plain prompt through the wrapped host, or \
+         keeps from it another mob's identity, a name alone, or a prompt of its own mob that the \
+         wrapped host delivers"
+    );
+}
+
+/// The one sentence a redelivery is deferred with where the host's mobs
+/// cannot be read. It is the same for every mob, so it names none.
+const DEFERRED_WHERE_THE_MOBS_CANNOT_BE_READ: &str =
+    "schedule redelivery deferred: the mobs this host serves could not be read";
+
+/// What the lanes of the host's other mobs answer about a mob while the
+/// host's mobs cannot be read.
+#[derive(Debug, PartialEq, Eq)]
+struct WhereTheMobsCannotBeRead {
+    /// The session the desk of a served mob is in, and how often the host
+    /// under the wrappers was asked to resolve one.
+    session_of_a_served_mobs_desk: (Option<String>, usize),
+    /// Late unproven redeliveries, in order: a message for the desk of a
+    /// served mob, a plain prompt for it, and a message for the desk of a
+    /// mob no record names.
+    late_and_unproven: Vec<Redelivered>,
+    /// How often the host under the wrappers was asked to redeliver a mob
+    /// target and an identity target by then, and how many requests the
+    /// members' model was sent in the quiet window after them.
+    asked_to_redeliver_and_sent: (usize, usize, usize),
+    /// Redeliveries of an admitted fire, in order: a message for the desk
+    /// of the served mob, and a plain prompt for it.
+    admitted: Vec<Redelivered>,
+    /// What the host under the wrappers was asked by the end: to deliver a
+    /// mob target and an identity target, and to redeliver one of each.
+    asked_of_the_wrapped_host: ((usize, usize), (usize, usize)),
+}
+
+/// Where the host's mobs cannot be read (the runtime's table of the host's
+/// other mobs is gone, so the mob resolves no lane either), the lanes of
+/// those mobs cannot say whose a fire is, and say nothing final about it. A
+/// redelivery of a message or a plain prompt for the desk of a mob the host
+/// serves is deferred, late and unproven or admitted: the occurrence stays
+/// owed, the wrapped host is asked neither to redeliver nor to deliver (it
+/// holds no record of an admission the lane made, so its fresh delivery
+/// could deliver a second time), the members' model is sent no request in
+/// the quiet window after the late ones, and the detail is one fixed
+/// sentence that names no mob, the same for a mob no record names. The
+/// session question keeps its answer (none).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_defers_a_redelivery_where_the_hosts_mobs_cannot_be_read() {
+    let lanes = TwoLanes::over("lanes-redeliver-unread", Lane::OfAServedMob).await;
+    let own = lanes.own.to_string();
+    let unread: Arc<HostUnderTheWrappers> = Arc::clone(&lanes.under);
+    let mob_host = crate::schedule_wiring::launch_mob_host_over(
+        unread,
+        lanes.launch.host.mob_handle(),
+        None,
+        Some(
+            lanes
+                .launch
+                .host
+                .mob_resolver()
+                .whose_runtime_is_gone_in_tests(),
+        ),
+    );
+    let redeliver_a_message = |mob_id: &str, word: &str, existing: meerkat::ExistingDelivery| {
+        let binding = a_word_for_the_desk_of(mob_id, word);
+        let mob_host = Arc::clone(&mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+            mob_host
+                .deliver_existing_mob_target(&occurrence, &identity, &binding, existing)
+                .await
+        }
+    };
+    let redeliver_a_prompt = |mob_id: &str, word: &str, existing: meerkat::ExistingDelivery| {
+        let binding = a_prompt_for_the_desk_of(mob_id, word);
+        let mob_host = Arc::clone(&mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            Redelivered::of_an_identity_target(
+                mob_host
+                    .deliver_existing_identity_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let session_of_a_served_mobs_desk = (
+        match mob_host
+            .resolve_identity_target(&wake_of_the_desk_of(&own))
+            .await
+        {
+            Ok(session) => session.map(|session| session.to_string()),
+            Err(refusal) => Some(format!("refused: {refusal}")),
+        },
+        lanes.under.handed_on().0,
+    );
+    let mark = lanes.model.count();
+    let late_and_unproven = vec![
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &own,
+                LATE_FOR_ITS_OWN_MOB,
+                meerkat::ExistingDelivery::UnprovenLate,
+            )
+            .await,
+        ),
+        redeliver_a_prompt(
+            &own,
+            LATE_FOR_ITS_OWN_MOB,
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &lanes.of_no_mob,
+                LATE_FOR_NO_MOB,
+                meerkat::ExistingDelivery::UnprovenLate,
+            )
+            .await,
+        ),
+    ];
+    let (_, mob_targets, identity_targets) = lanes.under.handed_on();
+    let asked_to_redeliver_and_sent = (
+        mob_targets,
+        identity_targets,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted = vec![
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &own,
+                ADMITTED_FOR_ITS_OWN_MOB,
+                meerkat::ExistingDelivery::Admitted,
+            )
+            .await,
+        ),
+        redeliver_a_prompt(
+            &own,
+            ADMITTED_FOR_ITS_OWN_MOB,
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+    ];
+    let (_, mob_targets, identity_targets) = lanes.under.handed_on();
+    let asked_of_the_wrapped_host = (
+        lanes.under.asked_to_deliver(),
+        (mob_targets, identity_targets),
+    );
+    lanes.ended().await;
+
+    let deferred = || Redelivered::Deferred(DEFERRED_WHERE_THE_MOBS_CANNOT_BE_READ.to_string());
+    assert_eq!(
+        WhereTheMobsCannotBeRead {
+            session_of_a_served_mobs_desk,
+            late_and_unproven,
+            asked_to_redeliver_and_sent,
+            admitted,
+            asked_of_the_wrapped_host,
+        },
+        WhereTheMobsCannotBeRead {
+            session_of_a_served_mobs_desk: (None, 0),
+            late_and_unproven: vec![deferred(), deferred(), deferred()],
+            asked_to_redeliver_and_sent: (0, 0, 0),
+            admitted: vec![deferred(), deferred()],
+            asked_of_the_wrapped_host: ((0, 0), (0, 0)),
+        },
+        "a redelivery is answered finally, or handed to the wrapped host, where the host's mobs \
+         cannot be read; or the session question is answered another way than before"
+    );
+}
+
+const FOR_A_SLEEPING_MOBS_DESK: &str = "a plain prompt for the desk of a mob that is not loaded";
+
+/// What the lanes of the host's other mobs load for two fires addressed to
+/// the desk of a served mob that is not loaded.
+#[derive(Debug, PartialEq, Eq)]
+struct LoadedForAFire {
+    /// A prompt that brings its own system prompt, which the wrapped host
+    /// delivers: how it was answered, whether the mob was loaded for it, and
+    /// how often the host under the wrappers was asked to deliver an
+    /// identity target.
+    handed_on: (&'static str, bool, usize),
+    /// A plain prompt, which the mob's lane delivers: how it was answered,
+    /// whether the mob was loaded for it, whether the desk was sent its
+    /// words, and the same count.
+    delivered_by_the_lane: (&'static str, bool, bool, usize),
+}
+
+/// The lanes of the host's other mobs load no mob for a fire of a form they
+/// do not deliver. The desk's mob is served and not loaded. A prompt for the
+/// desk that brings its own system prompt is handed to the wrapped host (the
+/// host under the wrappers answers it as not its identity and loads
+/// nothing, so the row shows the lanes alone: what a real wrapped host
+/// loads for such a fire is its own) and the mob is still not loaded. A
+/// plain prompt for the same desk is the lane's: the fire loads the mob and
+/// the desk is sent its words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_loads_no_mob_for_a_fire_it_hands_on() {
+    let lanes = TwoLanes::over("lanes-deliver-asleep", Lane::OfAServedMob).await;
+    let own = lanes.own.to_string();
+    put_to_sleep(&lanes.launch.host, &lanes.second).await;
+    let deliver = |binding: meerkat::IdentityTargetBinding| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            match mob_host
+                .deliver_identity_target(&occurrence, &identity, &binding)
+                .await
+            {
+                Ok(None) => "not this host's identity",
+                Ok(Some(_)) => "a dispatch",
+                Err(_) => "refused",
+            }
+        }
+    };
+
+    let answer = deliver(a_prompt_with_its_own_system_prompt_for_the_desk_of(
+        &own,
+        LATE_WITH_ITS_OWN_SYSTEM_PROMPT,
+    ))
+    .await;
+    let handed_on = (
+        answer,
+        known(&lanes.launch.host)
+            .await
+            .loaded
+            .contains(&lanes.second),
+        lanes.under.asked_to_deliver().1,
+    );
+    let answer = deliver(a_prompt_for_the_desk_of(&own, FOR_A_SLEEPING_MOBS_DESK)).await;
+    let delivered_by_the_lane = (
+        answer,
+        known(&lanes.launch.host)
+            .await
+            .loaded
+            .contains(&lanes.second),
+        lanes
+            .model
+            .first_showing(FOR_A_SLEEPING_MOBS_DESK)
+            .await
+            .is_some(),
+        lanes.under.asked_to_deliver().1,
+    );
+    lanes.ended().await;
+
+    assert_eq!(
+        LoadedForAFire {
+            handed_on,
+            delivered_by_the_lane,
+        },
+        LoadedForAFire {
+            handed_on: ("not this host's identity", false, 1),
+            delivered_by_the_lane: ("a dispatch", true, true, 1),
+        },
+        "a fire handed on to the wrapped host loaded the mob it names, or a plain prompt did not"
+    );
+}

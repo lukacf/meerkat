@@ -12055,7 +12055,6 @@ impl IdentityRuntime {
             GovernedBindError, GovernedBindRefusal, GovernedDoor, GovernedHold, GovernedInputError,
             GovernedWaitBudget,
         };
-        let budget = binder.wait_budget();
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row, as at the other delivery doors.
@@ -12066,7 +12065,12 @@ impl IdentityRuntime {
             .await;
         // One deadline and one set of free rebinds for the whole send, armed
         // by its first wait and never re-armed (Core's owner-change churn),
-        // taken at the send's first "not now".
+        // taken at the send's first "not now". The door's budget is read
+        // there too, once: a door that answers what is left of a deadline of
+        // its own is asked when the wait begins, not at the send's start, so
+        // the time this send spent before its first bind answered is not
+        // waited a second time past that deadline.
+        let mut door_budget = None;
         let mut churn = None;
         let mut waited = std::time::Duration::ZERO;
         let mut binds: u32 = 0;
@@ -12226,6 +12230,9 @@ impl IdentityRuntime {
                     idempotency_key: input.header().idempotency_key.clone(),
                 }))
             };
+            // No await stands between this read and the first poll of the
+            // wait below, which arms the churn's deadline from it.
+            let budget = *door_budget.get_or_insert_with(|| binder.wait_budget());
             let GovernedWaitBudget::Bounded(within) = budget else {
                 return Err(held(waited));
             };

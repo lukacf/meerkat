@@ -1873,7 +1873,13 @@ run_machine_verify() {
 # pace of those shards' slowest runs (298 s locally with 4 TLC
 # workers), and the live close replay audit with --mutants (twenty small
 # runs, 223 s locally with 4 TLC workers on a loaded host, not yet measured
-# hosted);
+# hosted). The four audits together: 449-517 s locally with 8 TLC workers
+# on a loaded host. An estimate, not a measurement: about 495-955 s at
+# 1.1-1.85x. The top of that range is above the 720 s a shard is sized
+# to; they are short runs, none near the 900 s per-run cap: the shard
+# stays one, and if its first hosted run passes 720 s the live close
+# replay audit moves to a shard of its own; that run replaces the
+# estimate;
 # audits-ab = the created identity runner's downgrade cycle run, from
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about

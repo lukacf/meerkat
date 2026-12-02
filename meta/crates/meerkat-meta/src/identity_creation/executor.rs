@@ -657,24 +657,6 @@ impl InTheWay {
         }
     }
 
-    /// The cause, as the refusal's sentence says it of a count of mobs.
-    fn of_some(self) -> String {
-        match self {
-            Self::NotKnown(OwnedMobNotKnownCause::Quarantined { class }) => {
-                format!("whose store is quarantined ({class})")
-            }
-            Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) => {
-                "whose store is not one this build reads".to_owned()
-            }
-            Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => {
-                "whose store could not be read".to_owned()
-            }
-            Self::OwnQuarantined(class) => {
-                format!("of the agent's own whose store is quarantined ({class})")
-            }
-        }
-    }
-
     /// Whether the cause stays until an operator resolves it: asking the
     /// same request again does not help before that. An owner that could
     /// not be read is read again by every ask, from the store's file and
@@ -700,7 +682,11 @@ const NOT_KNOWN_MOBS_NAMED: usize = 5;
 /// asked by `requester`, while the session its member runs on owns mobs
 /// (`owned`): `owns_mobs`, about `name`, with how many they are. The mobs
 /// are named to the host and to a person, and not to an agent that asks:
-/// they are another agent's. `None` for an agent no member is seated for
+/// they are another agent's. An agent that asks is told no count and no
+/// cause either of the mobs that could not be read or reached, and by an
+/// `owns_mobs` not that there are any
+/// ([`IdentityRefusal::without_mob_list`]). `None` for an
+/// agent no member is seated for
 /// (an archived one, one that waits for its host) and for one whose session
 /// owns no such mob: the change is Core's to answer.
 ///
@@ -751,7 +737,9 @@ pub(crate) enum OwnedMobsJudgement {
 
 impl OwnedMobsJudgement {
     /// The judgement as `requester` is answered it: an agent that asks is
-    /// given no mob's name ([`IdentityRefusal::without_mob_list`]).
+    /// given no mob's name, and no count and no cause of the mobs that
+    /// could not be read or reached
+    /// ([`IdentityRefusal::without_mob_list`]).
     fn shown_to(self, requester: &ChangeRequester) -> Self {
         let shown = |refusal: IdentityRefusal| match requester {
             ChangeRequester::Agent { .. } => refusal.without_mob_list(),
@@ -850,34 +838,29 @@ pub(crate) fn judgement_of(read: OwnedMobsRead) -> OwnedMobsJudgement {
                 String::new()
             };
             // "Does not cover", not "leaves out": a mob whose owner could
-            // not be read may be nobody's of this session.
-            refusal
-                .with_detail(format!(
-                    "{said} The list does not cover {others} that could not be read or \
-                     reached: {}.{operator}",
-                    in_the_way.named
-                ))
-                .with_unlisted_detail(format!(
-                    "{said} The count does not cover {others} that could not be read or \
-                     reached: {}.{operator}",
-                    in_the_way.counted
-                ))
+            // not be read may be nobody's of this session. A caller that is
+            // not given lists reads none of this sentence: its `owns_mobs`
+            // is the same whatever stands in the way beside the mobs the
+            // agent can destroy ([`IdentityRefusal::without_mob_list`]).
+            refusal.with_detail(format!(
+                "{said} The list does not cover {others} that could not be read or \
+                 reached: {}.{operator}",
+                in_the_way.named
+            ))
         }
     })
 }
 
 /// How a refusal says the mobs that stand in the way of a change without
-/// the agent's own destroy settling them: by name, for a caller that is
-/// given lists, and by count, for one that is not. No sentence holds where
-/// the host keeps a store.
+/// the agent's own destroy settling them, to a caller that is given lists:
+/// by name, each with its cause. A caller that is not given lists is told
+/// none of it. No sentence holds where the host keeps a store.
 struct InTheWaySaid {
     /// How many mobs they are.
     mobs: usize,
     /// Each mob with its cause, in mob order: the first
     /// [`NOT_KNOWN_MOBS_NAMED`] of them, and how many more there are.
     named: String,
-    /// How many mobs there are of each cause, and no name.
-    counted: String,
     /// Whether a cause among them stays until an operator resolves it.
     needs_an_operator: bool,
 }
@@ -912,25 +895,9 @@ impl InTheWaySaid {
         } else {
             format!("{named}; and {more} more")
         };
-        let mut causes: Vec<(InTheWay, usize)> = Vec::new();
-        for (_, cause) in &in_the_way {
-            match causes.iter_mut().find(|(counted, _)| counted == cause) {
-                Some((_, count)) => *count += 1,
-                None => causes.push((*cause, 1)),
-            }
-        }
-        let counted = causes
-            .iter()
-            .map(|(cause, count)| {
-                let mobs = if *count == 1 { "mob" } else { "mobs" };
-                format!("{count} {mobs} {}", cause.of_some())
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
         Some(Self {
             mobs: in_the_way.len(),
             named,
-            counted,
             needs_an_operator: in_the_way
                 .iter()
                 .any(|(_, cause)| cause.needs_an_operator()),
@@ -961,37 +928,41 @@ impl InTheWaySaid {
 /// `retryable` says the same: it is false when a cause among them stays
 /// until an operator resolves it
 /// ([`IdentityRefusal::needing_an_operator`]), and true when each of them
-/// can pass by itself. A caller that is not given lists is told how many
-/// mobs there are of each cause and no name
+/// can pass by itself. A caller that is not given lists is told no mob, no
+/// count and no cause: only that the change was not made, and, as
+/// `retryable` says, whether to ask again or that an operator must act
 /// ([`IdentityRefusal::without_mob_list`]). No sentence holds where the
 /// host keeps a store.
 pub(crate) fn owned_mobs_not_settled(
     not_known: &[OwnedMobNotKnown],
     quarantined: &[OwnedMobQuarantined],
 ) -> Option<IdentityRefusal> {
+    const NOT_SETTLED: &str = "The mobs the agent owns could not all be read or reached, so the \
+                               agent was not archived or removed: nothing was changed.";
+    const ASK_AGAIN: &str = "Ask the same request again later; if it is refused so again, an \
+                             operator must look at the stores.";
     let in_the_way = InTheWaySaid::of(not_known, quarantined)?;
-    let next = if in_the_way.needs_an_operator {
-        format!(
-            "An operator must resolve {} before the request can pass: asking it again does not \
-             help until then.",
-            what_an_operator_resolves()
+    let (next, unlisted_next) = if in_the_way.needs_an_operator {
+        (
+            format!(
+                "An operator must resolve {} before the request can pass: asking it again does \
+                 not help until then.",
+                what_an_operator_resolves()
+            ),
+            "An operator must act before the request can pass: asking it again does not help \
+             until then.",
         )
     } else {
-        "Ask the same request again later; if it is refused so again, an operator must look at \
-         the stores."
-            .to_owned()
-    };
-    let sentence = |mobs: &str| {
-        format!(
-            "The mobs the agent owns could not all be read or reached, so the agent was not \
-             archived or removed: nothing was changed. In the way: {mobs}. {next}"
-        )
+        (ASK_AGAIN.to_owned(), ASK_AGAIN)
     };
     let refusal = IdentityRefusal::new(IdentityRefusalKind::AdmissionUnsettled {
         correlation: OWNED_MOBS_UNREAD.to_owned(),
     })
-    .with_detail(sentence(&in_the_way.named))
-    .with_unlisted_detail(sentence(&in_the_way.counted));
+    .with_detail(format!(
+        "{NOT_SETTLED} In the way: {}. {next}",
+        in_the_way.named
+    ))
+    .with_unlisted_detail(format!("{NOT_SETTLED} {unlisted_next}"));
     Some(if in_the_way.needs_an_operator {
         refusal.needing_an_operator()
     } else {

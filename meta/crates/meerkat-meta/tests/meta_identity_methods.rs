@@ -9619,10 +9619,11 @@ async fn a_caller_is_shown_no_agent_whose_record_its_view_refuses() {
 // ---------------------------------------------------------------------------
 // An archive of an agent whose session still owns mobs. A mob an agent
 // creates with its own `mob_create` is owned by the agent's session and ends
-// with that session's archive: at the host's next start it is removed with
-// its store, and an unarchive does not bring it back. So the family refuses
-// the archive of an agent while its session owns such a mob, `owns_mobs`,
-// and writes nothing; the agent destroys its mobs first.
+// with that session's archive: it is removed with its store at its next
+// load, at the latest the next start of the host, and an unarchive does not
+// bring it back. So the family refuses the archive of an agent while its
+// session owns such a mob, `owns_mobs`, and writes nothing; the agent
+// destroys its mobs first.
 // ---------------------------------------------------------------------------
 
 /// The host turn marker of the rows whose agent uses its own mob tools: a

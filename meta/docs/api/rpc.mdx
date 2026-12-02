@@ -2247,7 +2247,9 @@ An archive and a removal both retire the agent's member, and the mobs the
 agent created end with that. So each is refused while the agent still owns
 one, and nothing is changed: error `-32058` whose `data` is `{"kind":
 "owns_mobs", "field": "name", "count", "mobs", "retryable": false,
-"detail"}`. `count` is how many mobs the agent owns, among every mob the
+"detail"}`, with `"may_be_incomplete": true` in the place of `mobs` for a
+caller that is not given the list. `count` is how many mobs the agent
+owns, among every mob the
 gateway knows: a stored mob that is not loaded counts as a loaded one does
 (one the gateway unloaded once it was idle, and one it has not loaded since
 its start). Its owner is read from its store, and the mob stays not loaded.
@@ -2255,7 +2257,11 @@ One kind of the agent's own mobs is not counted and is answered apart
 (below): a mob whose store is quarantined as `store_unreadable` or
 `resume_refused`. `mobs` is the ids of the counted mobs:
 the stdio host and a Console caller with `runtime.admin` are given it, and
-every other caller is not. Have the agent destroy its mobs (its
+every other caller is not. A caller that is not given `mobs` (an agent that
+asks with its own tools, a signed-in person without `runtime.admin`) is
+given `"may_be_incomplete": true` in its place, every time: its `count` is
+of the mobs the agent can be told to destroy, and the answer does not say
+whether there are others (below). Have the agent destroy its mobs (its
 `mob_destroy` tool) and send the change again, or keep the agent. A plan of
 the change answers the same refusal, and a change that would wait for a
 decision is refused before one is held. An agent whose grant does not admit
@@ -2278,9 +2284,10 @@ the agent's `mob_destroy` does not settle:
 No archive or removal is made past such a mob, and the answer says so:
 
 - When the agent also owns mobs that count, the answer is `owns_mobs`,
-  and `count` and `mobs` are of those mobs alone. `detail` adds how many
-  other mobs they do not cover and why, and which stores an operator must
-  resolve when one of the causes stays until then.
+  and `count` and `mobs` are of those mobs alone. To a caller that is
+  given `mobs`, `detail` adds how many other mobs they do not cover and
+  why, and which stores an operator must resolve when one of the causes
+  stays until then.
 - When the agent owns no mob that counts, the answer is
   `admission_unsettled` with `correlation` `owned_mobs`, and nothing is
   changed. `retryable` is `false` when one of the causes stays until an
@@ -2292,10 +2299,23 @@ No archive or removal is made past such a mob, and the answer says so:
   ask the same request again later.
 
 In both answers `detail` names each such mob with its cause to a caller
-that is given `mobs`, the first five of them and a count of the rest, and
-gives every other caller a count by cause and no mob's id. A quarantined
-mob is listed with its `class` under `quarantined_mobs` in `meta/status`;
-see there how one is resolved.
+that is given `mobs`, the first five of them and a count of the rest. A
+quarantined mob is listed with its `class` under `quarantined_mobs` in
+`meta/status`; see there how one is resolved.
+
+A caller that is not given `mobs` is told no id, no count and no cause of
+such mobs. Its `owns_mobs` is the same answer, byte for
+byte, whether or not such mobs stand in the way: `count`,
+`"may_be_incomplete": true`, and a `detail` that ends with one sentence
+that is the same every time, `The count may be incomplete: this answer does
+not say whether other mobs could not be read or reached.` Its
+`admission_unsettled` says that the mobs the agent owns could not all be
+read or reached and that nothing was changed, with no mob, no count and no
+cause, and then either to ask the same request again later or that an
+operator must act. `retryable` is typed there as it is for every caller,
+and is the one thing these answers tell such a caller about the mobs in
+the way beyond those constant sentences: whether asking the same request
+again can help.
 
 When the gateway cannot read which mobs it hosts at the moment the change
 is asked, the change is refused `admission_unsettled` with `correlation`

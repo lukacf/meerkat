@@ -5271,6 +5271,29 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Give back a sender that [`Self::interaction_subscriber`] took, for a
+    /// delivery that was not admitted and is kept.
+    ///
+    /// The lookup removes the sender. A caller that takes it and then cannot
+    /// admit the delivery would leave the admission of the kept delivery
+    /// without one, and the stream would end without the terminal event of a
+    /// run that completed. A runtime that keeps interaction streams puts the
+    /// sender back while the stream still stands, so the lookup made for the
+    /// kept delivery finds it; a stream that ended meanwhile gets nothing
+    /// back. The default drops the sender, which is right for a runtime that
+    /// keeps no streams. A runtime that hands out stream senders from the
+    /// lookup implements this method: with the default the sender is
+    /// dropped, and nothing in the drain then ends the stream of a kept
+    /// delivery, since a completion that arrives with no sender to carry it
+    /// ends no stream; how that stream ends is the runtime's own. A runtime
+    /// that wraps another forwards this method as it forwards the lookup.
+    fn return_interaction_subscriber(
+        &self,
+        _id: &crate::interaction::InteractionId,
+        _subscriber: tokio::sync::mpsc::Sender<crate::event::AgentEvent>,
+    ) {
+    }
+
     /// Take and clear the one-shot sender for an interaction-scoped stream.
     fn take_interaction_stream_sender(
         &self,

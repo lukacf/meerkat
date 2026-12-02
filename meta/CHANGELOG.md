@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Unchanged for a request by `memory_id`: an update answers a new `memory_id` and the named `supersedes`; an update that names a version a later one replaced is refused invalid params (not active); a forget of such a version withdraws that version only and the record stays recalled.
   - SDKs: the Python and TypeScript models read `record_id` (`recordId`); `update_agent_memory`, `forget_agent_memory` and `recall_agent_memory` (`updateAgentMemory`, `forgetAgentMemory`, `recallAgentMemory`) take it, with `None` (`null`) as the `memory_id` argument to name the record by it alone.
 
+- **A Meta blob store can state a blob's size without its bytes, and its base64 face refuses a blob over a bound from that size.** `BinaryBlobStore::stored_size(blob_id)` is a new provided method: `Some(size)`, the number of bytes `get_bytes` returns, where the store knows it without reading the blob, and `None` where it does not. Its provided body answers `None`, so a store written against the trait before is read exactly as before. `ObjectStoreBlobStore` overrides it: an object store backend reads the blob's small metadata object and asks for the bytes object by head, the memory backend counts the bytes it holds, and a blob that lacks either object (a blob in the old one-file layout, for one) gets `None`. A store that wraps another `BinaryBlobStore` should forward the method. `Base64BlobStoreAdapter`, the face through which the runtime reads Meta's store, now has a bounded read of its own (`BlobStore::get_with_encoded_limit`): where the store states a size, it computes the base64 length from it and refuses a blob over the bound without its bytes; a blob the size allows, and a blob of a store that states no size, is read once and judged by what was read. The answers are the ones the face gave before, when it read and encoded every blob whole to answer; what is read to answer changed, and on an object store backend the lookups went up: a bounded read the bound allows now costs four lookups where there were two (the metadata object and a head of the bytes object for the size, then the read, which reads the metadata object again), and a blob the store states no size for costs the lookups of the size question before its one read (the metadata object is looked for twice where it was looked for once, for a blob the store does not hold and for a blob in the old layout; a blob with a metadata object and no bytes object costs four lookups where there were two). The receiving host of a peer message asks for each attachment reference it is to name within a size of nothing (see "Attachments" in the Core comms guide), so naming an attachment reads no blob bytes where the store states the blob's size. A blob in the old layout, and a blob of a `BinaryBlobStore` that keeps the provided body, is still read to be named. `BinaryBlobStoreAdapter`, the binary face over a meerkat `BlobStore`, keeps the provided body.
+  - Shown by a row on one persistent gateway process (`rpc_gateway --persistent`): an image uploaded through the Console's upload door (`meta/blob/upload`) is attached by a member's own `send_message` call and arrives at a second member of the same mob as the host's line with its name, media type, size and blob id; a send that names a blob the store does not hold is refused as `attachment_not_readable`, and the receiving member's conversation at a later delivered message holds nothing of it.
+  - Both members of one gateway ask the same blob store. No row on a gateway shows a message between two gateways, or a receiver whose store lacks a blob its sender's store held.
+  - See "Attachments between members of one gateway" in the deployment guide.
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
@@ -537,6 +542,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.
+
+- Governed sends: a door's wait budget is read when the send's first bind
+  answered "not now", not at the send's start.
+  `GovernedInputBinder::wait_budget` was read once, before the send
+  registered, seated and woke its target and ran its first bind. A door
+  that answers what is left of a deadline of its own (a host's preparation
+  with one deadline, for one) was then waited for by the time left at the
+  send's start, counted from the first "not now": the send could wait, and
+  bind again, past the door's deadline by the time it had spent before its
+  first bind answered. The budget is now read once, at the first "not now",
+  in the step that arms the wait; a send whose first bind binds or refuses
+  never reads it. A door with a fixed budget, or with none, waits as
+  before, and the default is unchanged. A held send answers the same
+  `governed_input_held` with the same fields; its `waited_ms` can only be
+  smaller. Shown with a binder whose first bind is slow (the budget is read
+  after that bind, and the reported wait stays within what it left), and
+  in Meerkat Connect's helper preparation, which is refused at its
+  deadline where it bound again after the hold on its source ended. Not
+  shown: a limit on the wall clock at which a hold is answered.
 
 ### Security
 

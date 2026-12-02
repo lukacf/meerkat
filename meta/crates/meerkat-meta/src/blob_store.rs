@@ -79,6 +79,21 @@ pub trait BinaryBlobStore: Send + Sync {
     async fn get_bytes(&self, blob_id: &BlobId) -> Result<BinaryBlobPayload, BlobStoreError>;
     async fn delete(&self, blob_id: &BlobId) -> Result<(), BlobStoreError>;
     fn is_persistent(&self) -> bool;
+    /// The number of bytes [`Self::get_bytes`] returns for `blob_id`, where
+    /// the store can say it without reading the blob.
+    ///
+    /// `Ok(Some(size))` says that the store holds the blob and how large it
+    /// is. `Ok(None)` says that the store does not know without reading: it
+    /// says nothing of whether the blob is held, and a caller that needs to
+    /// know reads the blob. The provided body answers `Ok(None)`, so a
+    /// store written against the trait before is read exactly as before. A
+    /// store that knows a blob's size without its bytes overrides it, and
+    /// never states a size for a blob `get_bytes` would not return. A store
+    /// that wraps another forwards this method to the store it wraps.
+    async fn stored_size(&self, blob_id: &BlobId) -> Result<Option<u64>, BlobStoreError> {
+        let _ = blob_id;
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +205,25 @@ impl ObjectStoreBlobStore {
 }
 
 impl ObjectStoreBlobStore {
+    /// The metadata object of `blob_id`, or `None` when the store has none:
+    /// such a blob can only be in the old layout.
+    async fn read_metadata(
+        store: &dyn ObjectStore,
+        blob_id: &BlobId,
+    ) -> Result<Option<BlobMetadata>, BlobStoreError> {
+        let meta_bytes = match store.get(&Self::meta_path(blob_id)).await {
+            Ok(result) => result
+                .bytes()
+                .await
+                .map_err(|err| BlobStoreError::ReadFailed(err.to_string()))?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(BlobStoreError::ReadFailed(err.to_string())),
+        };
+        serde_json::from_slice(&meta_bytes)
+            .map(Some)
+            .map_err(|err| BlobStoreError::ReadFailed(err.to_string()))
+    }
+
     async fn store_bytes(
         &self,
         blob_id: BlobId,
@@ -258,18 +292,9 @@ impl BinaryBlobStore for ObjectStoreBlobStore {
         }
         match &self.backend {
             BlobObjectBackend::ObjectStore { store, .. } => {
-                let meta_bytes = match store.get(&Self::meta_path(blob_id)).await {
-                    Ok(result) => result
-                        .bytes()
-                        .await
-                        .map_err(|err| BlobStoreError::ReadFailed(err.to_string()))?,
-                    Err(object_store::Error::NotFound { .. }) => {
-                        return self.read_legacy(blob_id).await;
-                    }
-                    Err(err) => return Err(BlobStoreError::ReadFailed(err.to_string())),
+                let Some(meta) = Self::read_metadata(store.as_ref(), blob_id).await? else {
+                    return self.read_legacy(blob_id).await;
                 };
-                let meta: BlobMetadata = serde_json::from_slice(&meta_bytes)
-                    .map_err(|err| BlobStoreError::ReadFailed(err.to_string()))?;
                 let data = match store.get(&Self::object_path(blob_id)).await {
                     Ok(result) => result
                         .bytes()
@@ -329,6 +354,40 @@ impl BinaryBlobStore for ObjectStoreBlobStore {
             BlobObjectBackend::Memory { .. } => false,
         }
     }
+
+    /// The size without the bytes, where both of the blob's objects are
+    /// there. An object store backend makes the two lookups
+    /// [`Self::get_bytes`] makes, in its order: it reads the blob's
+    /// metadata object, which is small, and asks for the bytes object by
+    /// head, whose answer holds the size. A blob that lacks either object
+    /// may be in the old layout, which only a read tells: the answer is
+    /// `None`. The memory backend counts the bytes it holds.
+    async fn stored_size(&self, blob_id: &BlobId) -> Result<Option<u64>, BlobStoreError> {
+        if !is_valid_blob_id(blob_id) {
+            return Err(BlobStoreError::NotFound(blob_id.clone()));
+        }
+        match &self.backend {
+            BlobObjectBackend::ObjectStore { store, .. } => {
+                if Self::read_metadata(store.as_ref(), blob_id)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                match store.head(&Self::object_path(blob_id)).await {
+                    Ok(object) => Ok(Some(object.size)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(BlobStoreError::ReadFailed(err.to_string())),
+                }
+            }
+            BlobObjectBackend::Memory { blobs } => blobs
+                .read()
+                .await
+                .get(blob_id)
+                .map(|(_, data)| Some(data.len() as u64))
+                .ok_or_else(|| BlobStoreError::NotFound(blob_id.clone())),
+        }
+    }
 }
 
 pub struct Base64BlobStoreAdapter {
@@ -371,6 +430,40 @@ impl BlobStore for Base64BlobStoreAdapter {
             media_type: payload.media_type,
             data: base64::engine::general_purpose::STANDARD.encode(payload.data.as_ref()),
         })
+    }
+
+    /// Where the wrapped store states the blob's size without its bytes
+    /// ([`BinaryBlobStore::stored_size`]), a blob over the bound is refused
+    /// from that size, unread: the base64 length is computed from it. A
+    /// blob the size allows, and a blob of a store that states no size, is
+    /// read once and judged by what was read, as the provided bounded read
+    /// does.
+    async fn get_with_encoded_limit(
+        &self,
+        blob_id: &BlobId,
+        max_encoded_bytes: usize,
+    ) -> Result<BlobPayload, BlobStoreError> {
+        if let Some(size) = self.inner.stored_size(blob_id).await? {
+            let encoded = usize::try_from(size)
+                .ok()
+                .and_then(|size| base64::encoded_len(size, true));
+            if encoded.is_none_or(|encoded| encoded > max_encoded_bytes) {
+                return Err(BlobStoreError::ReadLimitExceeded {
+                    blob_id: blob_id.clone(),
+                    max_encoded_bytes,
+                    actual_encoded_bytes: encoded,
+                });
+            }
+        }
+        let payload = self.get(blob_id).await?;
+        if payload.data.len() > max_encoded_bytes {
+            return Err(BlobStoreError::ReadLimitExceeded {
+                blob_id: blob_id.clone(),
+                max_encoded_bytes,
+                actual_encoded_bytes: Some(payload.data.len()),
+            });
+        }
+        Ok(payload)
     }
 
     /// Attest Meta's pre-0.8.41 image address for exactly this payload.
@@ -957,6 +1050,582 @@ mod tests {
             .await
             .expect("the source's legacy object is kept");
         assert_eq!(source_object.data.as_ref(), PNG_SIGNATURE_BYTES);
+    }
+
+    // -----------------------------------------------------------------
+    // The bounded read of the base64 face
+    // -----------------------------------------------------------------
+
+    /// An object store that counts the reads of blob bytes: every get of a
+    /// path under `objects/` that is not a head request.
+    #[derive(Debug)]
+    struct CountingObjectStore {
+        inner: object_store::memory::InMemory,
+        byte_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingObjectStore {
+        fn byte_reads(&self) -> usize {
+            self.byte_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for CountingObjectStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "CountingObjectStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingObjectStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if !options.head && AsRef::<str>::as_ref(location).starts_with("objects/") {
+                self.byte_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A blob store over an object store that counts the reads of blob
+    /// bytes, and that object store.
+    fn counted_store() -> (Arc<CountingObjectStore>, Arc<dyn BinaryBlobStore>) {
+        let objects = Arc::new(CountingObjectStore {
+            inner: object_store::memory::InMemory::new(),
+            byte_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let store = ObjectStoreBlobStore {
+            backend: BlobObjectBackend::ObjectStore {
+                store: objects.clone(),
+                persistent: false,
+            },
+            legacy_root: None,
+        };
+        (objects, Arc::new(store))
+    }
+
+    fn base64_len(data: &[u8]) -> usize {
+        base64::engine::general_purpose::STANDARD.encode(data).len()
+    }
+
+    /// Whether `answer` refuses a bounded read at `limit` and states
+    /// `encoded` as the blob's encoded length.
+    fn refused_over(
+        answer: &Result<BlobPayload, BlobStoreError>,
+        limit: usize,
+        encoded: usize,
+    ) -> bool {
+        matches!(
+            answer,
+            Err(BlobStoreError::ReadLimitExceeded {
+                max_encoded_bytes,
+                actual_encoded_bytes: Some(actual),
+                ..
+            }) if *max_encoded_bytes == limit && *actual == encoded
+        )
+    }
+
+    /// A caller that asks the base64 face for a blob under a bound the blob
+    /// exceeds is refused without the blob's bytes being read: the size is
+    /// the object store's own answer to a head request for the bytes
+    /// object. The receiving side of a peer message asks so, with a bound
+    /// of zero, for each attachment it is to name. A read the bound allows
+    /// reads the bytes once.
+    #[tokio::test]
+    async fn a_bounded_read_over_the_bound_reads_no_blob_bytes() {
+        let (objects, binary) = counted_store();
+        let adapter = Base64BlobStoreAdapter::new(binary.clone());
+        let data = Bytes::from(vec![7_u8; 4096]);
+        let encoded = base64_len(&data);
+        let blob = binary
+            .put_bytes("application/octet-stream", data)
+            .await
+            .expect("put");
+
+        let at_zero = adapter.get_with_encoded_limit(&blob.blob_id, 0).await;
+        assert!(
+            refused_over(&at_zero, 0, encoded),
+            "a bound of zero refuses the blob and states its encoded length: {at_zero:?}"
+        );
+        assert_eq!(
+            objects.byte_reads(),
+            0,
+            "the blob's bytes are not read to say it is over a bound of zero"
+        );
+
+        let one_under = adapter
+            .get_with_encoded_limit(&blob.blob_id, encoded - 1)
+            .await;
+        assert!(
+            refused_over(&one_under, encoded - 1, encoded),
+            "a bound one under the encoded length refuses the blob: {one_under:?}"
+        );
+        assert_eq!(
+            objects.byte_reads(),
+            0,
+            "the blob's bytes are not read to say it is one over the bound"
+        );
+
+        let payload = adapter
+            .get_with_encoded_limit(&blob.blob_id, encoded)
+            .await
+            .expect("a bound of the encoded length allows the read");
+        assert_eq!(payload.data.len(), encoded);
+        assert_eq!(payload.media_type, "application/octet-stream");
+        assert_eq!(
+            objects.byte_reads(),
+            1,
+            "an allowed read reads the blob's bytes once"
+        );
+    }
+
+    /// The encoded length a refused bounded read states is the base64
+    /// length of the blob, for every remainder of its size, and the bound
+    /// is inclusive: a blob of exactly the bound is read. An empty blob is
+    /// within every bound.
+    #[tokio::test]
+    async fn a_bounded_read_judges_the_exact_encoded_length() {
+        let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        let adapter = Base64BlobStoreAdapter::new(binary.clone());
+        for size in 1_usize..=7 {
+            let data = Bytes::from(vec![b'x'; size]);
+            let encoded = base64_len(&data);
+            let blob = binary
+                .put_bytes("application/octet-stream", data)
+                .await
+                .expect("put");
+            let under = adapter
+                .get_with_encoded_limit(&blob.blob_id, encoded - 1)
+                .await;
+            assert!(
+                refused_over(&under, encoded - 1, encoded),
+                "{size} bytes are {encoded} encoded bytes, over a bound of one less: {under:?}"
+            );
+            let payload = adapter
+                .get_with_encoded_limit(&blob.blob_id, encoded)
+                .await
+                .expect("a blob of exactly the bound is read");
+            assert_eq!(payload.data.len(), encoded, "{size} bytes");
+        }
+
+        let empty = binary
+            .put_bytes("application/octet-stream", Bytes::new())
+            .await
+            .expect("put empty");
+        let payload = adapter
+            .get_with_encoded_limit(&empty.blob_id, 0)
+            .await
+            .expect("an empty blob is within a bound of zero");
+        assert_eq!(payload.data, "");
+    }
+
+    /// A blob the store does not hold, and an id that is no blob id, are
+    /// not found by a bounded read, on a store of either form and at any
+    /// bound.
+    #[tokio::test]
+    async fn a_bounded_read_does_not_find_a_blob_the_store_does_not_hold() {
+        let absent = BlobId::new(format!("sha256:{}", "0".repeat(64)));
+        let malformed = BlobId::new("not-a-blob-id");
+        let (_objects, counted) = counted_store();
+        let memory: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        for (form, binary) in [("object store", counted), ("memory", memory)] {
+            let adapter = Base64BlobStoreAdapter::new(binary);
+            for blob_id in [&absent, &malformed] {
+                for limit in [0, 1 << 20] {
+                    let answer = adapter.get_with_encoded_limit(blob_id, limit).await;
+                    assert!(
+                        matches!(answer, Err(BlobStoreError::NotFound(_))),
+                        "{form}: {blob_id} at a bound of {limit} is not found: {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A blob of a local store whose bytes are gone is not found by a
+    /// bounded read, though the record of its size is still there: the
+    /// answer to "is it held here" is never read from that record alone.
+    #[tokio::test]
+    async fn a_bounded_read_does_not_find_a_local_blob_whose_bytes_are_gone() {
+        let root = tempfile::tempdir().expect("blob root");
+        let store = Arc::new(ObjectStoreBlobStore::local(root.path().to_path_buf()).expect("open"));
+        let binary: Arc<dyn BinaryBlobStore> = store.clone();
+        let adapter = Base64BlobStoreAdapter::new(binary.clone());
+        let data = Bytes::from_static(b"held and then gone");
+        let encoded = base64_len(&data);
+        let blob = binary
+            .put_bytes("application/octet-stream", data)
+            .await
+            .expect("put");
+
+        let held = adapter.get_with_encoded_limit(&blob.blob_id, 0).await;
+        assert!(
+            refused_over(&held, 0, encoded),
+            "a held local blob is over a bound of zero: {held:?}"
+        );
+
+        let [bytes_file, size_record] = store
+            .local_files(&blob.blob_id)
+            .expect("a local store names its files");
+        std::fs::remove_file(&bytes_file).expect("remove the blob's bytes");
+        assert!(
+            size_record.exists(),
+            "the record of the size is still there"
+        );
+
+        for limit in [0, 1 << 20] {
+            let answer = adapter.get_with_encoded_limit(&blob.blob_id, limit).await;
+            assert!(
+                matches!(answer, Err(BlobStoreError::NotFound(_))),
+                "a blob without its bytes is not found at a bound of {limit}: {answer:?}"
+            );
+        }
+    }
+
+    /// A blob in the layout of the old store (one JSON file holding base64
+    /// text) is judged by a bounded read as any other.
+    #[tokio::test]
+    async fn a_bounded_read_judges_a_blob_in_the_old_layout() {
+        let root = tempfile::tempdir().expect("blob root");
+        let store = ObjectStoreBlobStore::local(root.path().to_path_buf()).expect("open");
+        let text = base64::engine::general_purpose::STANDARD.encode(b"an old blob");
+        let blob_id = compute_legacy_blob_id("image/png", &text);
+        let file = store.legacy_path(&blob_id).expect("a local store");
+        std::fs::create_dir_all(file.parent().expect("a prefix directory")).expect("prefix");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&LegacyStoredBlob {
+                media_type: "image/png".to_string(),
+                data: text.clone(),
+            })
+            .expect("encode the old record"),
+        )
+        .expect("write the old record");
+        let adapter = Base64BlobStoreAdapter::new(Arc::new(store));
+
+        let over = adapter.get_with_encoded_limit(&blob_id, 0).await;
+        assert!(
+            refused_over(&over, 0, text.len()),
+            "an old blob is over a bound of zero: {over:?}"
+        );
+        let payload = adapter
+            .get_with_encoded_limit(&blob_id, text.len())
+            .await
+            .expect("an old blob of exactly the bound is read");
+        assert_eq!(payload.data, text);
+        assert_eq!(payload.media_type, "image/png");
+    }
+
+    // -----------------------------------------------------------------
+    // The stored size
+    // -----------------------------------------------------------------
+
+    /// Write `bytes` into a local store in the layout of the old store; the
+    /// blob's id.
+    fn put_in_the_old_layout(store: &ObjectStoreBlobStore, bytes: &[u8]) -> BlobId {
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let blob_id = compute_legacy_blob_id("image/png", &text);
+        let file = store.legacy_path(&blob_id).expect("a local store");
+        std::fs::create_dir_all(file.parent().expect("a prefix directory")).expect("prefix");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&LegacyStoredBlob {
+                media_type: "image/png".to_string(),
+                data: text,
+            })
+            .expect("encode the old record"),
+        )
+        .expect("write the old record");
+        blob_id
+    }
+
+    /// The binary face over a meerkat `BlobStore`: the wrapper that keeps
+    /// the provided `stored_size`.
+    fn binary_face_over_a_core_store() -> BinaryBlobStoreAdapter {
+        let core: Arc<dyn BlobStore> = Arc::new(Base64BlobStoreAdapter::new(Arc::new(
+            ObjectStoreBlobStore::memory(),
+        )));
+        BinaryBlobStoreAdapter::new(core)
+    }
+
+    /// `stored_size` states a size only where the store knows it without
+    /// the blob's bytes, and then it is the number of bytes `get_bytes`
+    /// returns: on the object store form, which answers without a read of
+    /// the bytes object, on a local store and on the memory form. For a
+    /// blob in the old layout the store does not know without reading, and
+    /// the binary face over a meerkat `BlobStore` keeps the provided body:
+    /// both state no size.
+    #[tokio::test]
+    async fn stored_size_states_a_size_where_the_store_knows_it_without_the_bytes() {
+        let data = Bytes::from(vec![3_u8; 1000]);
+
+        let (objects, counted) = counted_store();
+        let blob = counted
+            .put_bytes("application/octet-stream", data.clone())
+            .await
+            .expect("put");
+        assert_eq!(
+            counted
+                .stored_size(&blob.blob_id)
+                .await
+                .expect("the object store form"),
+            Some(1000)
+        );
+        assert_eq!(
+            objects.byte_reads(),
+            0,
+            "the object store form answers without a read of the blob's bytes"
+        );
+
+        let memory = ObjectStoreBlobStore::memory();
+        let blob = memory
+            .put_bytes("application/octet-stream", data)
+            .await
+            .expect("put");
+        assert_eq!(
+            memory
+                .stored_size(&blob.blob_id)
+                .await
+                .expect("the memory form"),
+            Some(1000)
+        );
+
+        let root = tempfile::tempdir().expect("blob root");
+        let local = ObjectStoreBlobStore::local(root.path().to_path_buf()).expect("open");
+        let blob = local
+            .put_bytes(
+                "application/octet-stream",
+                Bytes::from_static(b"a local blob"),
+            )
+            .await
+            .expect("put");
+        assert_eq!(
+            local
+                .stored_size(&blob.blob_id)
+                .await
+                .expect("the local form"),
+            Some(b"a local blob".len() as u64)
+        );
+        let old = put_in_the_old_layout(&local, b"an old blob");
+        assert_eq!(
+            local.stored_size(&old).await.expect("the old layout"),
+            None,
+            "only a read tells what the old layout holds"
+        );
+        assert_eq!(
+            local
+                .get_bytes(&old)
+                .await
+                .expect("the old blob is held")
+                .data
+                .as_ref(),
+            b"an old blob"
+        );
+
+        let over_core = binary_face_over_a_core_store();
+        let blob = over_core
+            .put_bytes("image/png", Bytes::from_static(PNG_SIGNATURE_BYTES))
+            .await
+            .expect("put through the binary face");
+        assert_eq!(
+            over_core
+                .stored_size(&blob.blob_id)
+                .await
+                .expect("the binary face over a meerkat store"),
+            None,
+            "the binary face over a meerkat store keeps the provided body"
+        );
+    }
+
+    /// `stored_size` states no size for a blob `get_bytes` would not
+    /// return: a blob the store does not hold, an id that is no blob id,
+    /// and a local blob whose bytes are gone. For the first two each answer
+    /// is no size or not found, and which of the two a form gives is not
+    /// pinned here; a local blob whose bytes are gone is pinned to no size.
+    #[tokio::test]
+    async fn stored_size_states_no_size_for_a_blob_the_store_does_not_hold() {
+        let absent = BlobId::new(format!("sha256:{}", "0".repeat(64)));
+        let malformed = BlobId::new("not-a-blob-id");
+        let (_objects, counted) = counted_store();
+        let root = tempfile::tempdir().expect("blob root");
+        let local = Arc::new(ObjectStoreBlobStore::local(root.path().to_path_buf()).expect("open"));
+        let stores: [(&str, Arc<dyn BinaryBlobStore>); 4] = [
+            ("object store", counted),
+            ("memory", Arc::new(ObjectStoreBlobStore::memory())),
+            ("local", local.clone()),
+            (
+                "binary face over a meerkat store",
+                Arc::new(binary_face_over_a_core_store()),
+            ),
+        ];
+        for (form, store) in stores {
+            for blob_id in [&absent, &malformed] {
+                let answer = store.stored_size(blob_id).await;
+                assert!(
+                    matches!(answer, Ok(None) | Err(BlobStoreError::NotFound(_))),
+                    "{form}: no size is stated for {blob_id}: {answer:?}"
+                );
+                let read = store.get_bytes(blob_id).await;
+                assert!(
+                    matches!(read, Err(BlobStoreError::NotFound(_))),
+                    "{form}: {blob_id} is not held: {read:?}"
+                );
+            }
+        }
+
+        let blob = local
+            .put_bytes(
+                "application/octet-stream",
+                Bytes::from_static(b"held and then gone"),
+            )
+            .await
+            .expect("put");
+        let [bytes_file, _size_record] = local
+            .local_files(&blob.blob_id)
+            .expect("a local store names its files");
+        std::fs::remove_file(&bytes_file).expect("remove the blob's bytes");
+        let answer = local.stored_size(&blob.blob_id).await;
+        assert!(
+            matches!(answer, Ok(None)),
+            "no size is stated for a local blob without its bytes: {answer:?}"
+        );
+    }
+
+    /// A store that keeps the provided `stored_size`, and counts the reads
+    /// of its blobs.
+    struct ProvidedSizeStore {
+        inner: ObjectStoreBlobStore,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BinaryBlobStore for ProvidedSizeStore {
+        async fn put_bytes(
+            &self,
+            media_type: &str,
+            data: Bytes,
+        ) -> Result<BlobRef, BlobStoreError> {
+            self.inner.put_bytes(media_type, data).await
+        }
+
+        async fn put_bytes_addressed(
+            &self,
+            blob_id: BlobId,
+            media_type: &str,
+            data: Bytes,
+        ) -> Result<BlobRef, BlobStoreError> {
+            self.inner
+                .put_bytes_addressed(blob_id, media_type, data)
+                .await
+        }
+
+        async fn get_bytes(&self, blob_id: &BlobId) -> Result<BinaryBlobPayload, BlobStoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_bytes(blob_id).await
+        }
+
+        async fn delete(&self, blob_id: &BlobId) -> Result<(), BlobStoreError> {
+            self.inner.delete(blob_id).await
+        }
+
+        fn is_persistent(&self) -> bool {
+            self.inner.is_persistent()
+        }
+    }
+
+    /// A store that states no size is read by a bounded read as it was
+    /// before the size question existed: once for a read the bound allows,
+    /// and once for a blob over the bound, which is judged by what was
+    /// read.
+    #[tokio::test]
+    async fn a_store_that_states_no_size_is_read_once_by_a_bounded_read() {
+        let store = Arc::new(ProvidedSizeStore {
+            inner: ObjectStoreBlobStore::memory(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let reads = || store.reads.load(std::sync::atomic::Ordering::SeqCst);
+        let adapter = Base64BlobStoreAdapter::new(store.clone());
+        let data = Bytes::from(vec![5_u8; 300]);
+        let encoded = base64_len(&data);
+        let blob = store
+            .put_bytes("application/octet-stream", data)
+            .await
+            .expect("put");
+        assert_eq!(reads(), 0, "a put reads nothing");
+
+        let payload = adapter
+            .get_with_encoded_limit(&blob.blob_id, encoded)
+            .await
+            .expect("a bound of the encoded length allows the read");
+        assert_eq!(payload.data.len(), encoded);
+        assert_eq!(
+            reads(),
+            1,
+            "a read the bound allows reads the blob once, not once for its size and once more"
+        );
+
+        let over = adapter.get_with_encoded_limit(&blob.blob_id, 0).await;
+        assert!(
+            refused_over(&over, 0, encoded),
+            "a blob over the bound is refused with its encoded length: {over:?}"
+        );
+        assert_eq!(
+            reads(),
+            2,
+            "a blob over the bound is read once to be judged"
+        );
     }
 
     fn compute_legacy_blob_id(media_type: &str, data: &str) -> BlobId {

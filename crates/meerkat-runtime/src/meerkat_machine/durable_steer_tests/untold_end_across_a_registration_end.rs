@@ -8,13 +8,17 @@
 //! same store is read.
 //!
 //! - After a crash (the runtime is abandoned and writes no unregister): the
-//!   next start's feed holds the end's entry above the agent's applied
-//!   cursor, and its registry holds the operation. The runtime's injected
-//!   cursor comes back with them, so the next start is not woken a second
-//!   time.
+//!   store keeps the session's operations snapshot. The next start's feed
+//!   holds the end's entry above the agent's applied cursor, and its
+//!   registry holds the operation. The runtime's injected cursor comes back
+//!   with them, so the next start is not woken a second time.
 //! - After a graceful stop that requeues: the same must hold. An end the
 //!   agent was not told must not leave with the registration that received
 //!   it.
+//!
+//! Between the registration's end and the next start, the store's boot scan
+//! does not list the runtime as holding recovery work: the session was
+//! woken for the end, so the kept snapshot owes none.
 //!
 //! Each row reads its scene for an operation the session's own agent
 //! started (its wake is a job-end turn) and for any other operation (its
@@ -141,6 +145,11 @@ struct AcrossARegistrationEnd {
     /// Whether the store's snapshot of the session's operations came to
     /// hold the end's entry and the injected cursor before the end.
     snapshot_stored_before_the_end: bool,
+    /// Once the registration has ended and before the next start: whether
+    /// the store's snapshot still holds the end's entry, and whether the
+    /// store's boot scan lists the runtime as holding recovery work.
+    snapshot_kept_after_the_end: bool,
+    listed_for_recovery_after_the_end: Option<bool>,
     held_at_the_next_start: Held,
     /// How many dispatches the next start's executor received.
     dispatched_at_the_next_start: usize,
@@ -225,6 +234,26 @@ async fn an_operation_ends_then(
         }
     }
 
+    // What the store holds once the registration has ended: the session's
+    // operations snapshot with the end's entry, and whether a boot scan
+    // lists the runtime as holding recovery work.
+    let snapshot_kept_after_the_end = store
+        .load_ops_lifecycle(&runtime_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|snapshot| {
+            snapshot
+                .completion_entries
+                .iter()
+                .any(|entry| entry.operation_id == operation)
+        });
+    let listed_for_recovery_after_the_end = store
+        .list_runtimes_with_recovery_work()
+        .await
+        .ok()
+        .map(|listed| listed.contains(&runtime_id));
+
     // The next start, in a new process, over the same store.
     let next_machine = Arc::new(
         MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
@@ -239,6 +268,8 @@ async fn an_operation_ends_then(
         wake_dispatched,
         held_before_the_end,
         snapshot_stored_before_the_end,
+        snapshot_kept_after_the_end,
+        listed_for_recovery_after_the_end,
         held_at_the_next_start: held(&next_machine, &session_id, &operation).await,
         dispatched_at_the_next_start: dispatches(&next).len(),
     }
@@ -247,7 +278,9 @@ async fn an_operation_ends_then(
 /// What must be read across the registration's end, whichever way it ends:
 /// before it and at the next start the feed holds the end's entry above the
 /// agent's applied cursor, the registry holds the operation, and the next
-/// start is not woken again for an end the runtime already injected.
+/// start is not woken again for an end the runtime already injected. In
+/// between, the store keeps the snapshot, and a boot scan does not list the
+/// runtime: the session was woken for the end, so the snapshot owes no work.
 fn kept(wake: RuntimeExecutionKind) -> AcrossARegistrationEnd {
     let untold = || Held {
         feed_entry: Some(1),
@@ -259,6 +292,8 @@ fn kept(wake: RuntimeExecutionKind) -> AcrossARegistrationEnd {
         wake_dispatched: vec![Some(wake)],
         held_before_the_end: untold(),
         snapshot_stored_before_the_end: true,
+        snapshot_kept_after_the_end: true,
+        listed_for_recovery_after_the_end: Some(false),
         held_at_the_next_start: untold(),
         dispatched_at_the_next_start: 0,
     }

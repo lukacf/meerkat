@@ -151,7 +151,7 @@ impl MobActor {
             // this session (`ReleaseHeldMember`).
             let current_run = adapter.current_run(&session_id).await;
             let command_tx = self.command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("host_preparation_run_start_hold", async move {
                 if let Some(run_id) = current_run {
                     adapter.wait_run_settled(&session_id, &run_id).await;
                 }

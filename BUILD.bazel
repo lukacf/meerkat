@@ -811,6 +811,7 @@ test_suite(
         "//crates/meerkat-mob-mcp:child_member_registration_hook_test",
         "//crates/meerkat-mob-mcp:child_tool_bundles_test",
         "//crates/meerkat-mob-mcp:child_tool_policy_test",
+        "//crates/meerkat-mob-mcp:composed_mob_standing_test",
         "//crates/meerkat-mob-mcp:council_mob_id_test",
         "//crates/meerkat-mob-mcp:council_relink_test",
         "//crates/meerkat-mob-mcp:creator_successor_management_test",

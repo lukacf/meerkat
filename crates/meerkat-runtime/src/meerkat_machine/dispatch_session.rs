@@ -1614,6 +1614,8 @@ impl MeerkatMachine {
         post_commit_hooks: Arc<meerkat_core::PostCommitHookDispatcher>,
         tool_visibility_owner: Arc<MachineToolVisibilityOwner>,
         dsl_authority_shared: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        // The entry's quiescence counter, created with `dsl_authority_shared`.
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         handle_teardown_gate: Arc<crate::handles::HandleTeardownGate>,
         durability_health: Option<super::DurabilityHealthHandle>,
         compaction_runtime_binding: Option<(
@@ -1634,6 +1636,7 @@ impl MeerkatMachine {
         let shared_handle_authority = Arc::new(
             crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                 Arc::clone(&dsl_authority_shared),
+                quiescence,
                 Arc::clone(&handle_teardown_gate),
                 durability_health,
             ),
@@ -1742,6 +1745,7 @@ impl MeerkatMachine {
     ) -> Result<meerkat_core::SessionRuntimeBindings, RuntimeDriverError> {
         let (
             cached,
+            quiescence,
             durability_health,
             post_commit_hooks,
             registration,
@@ -1771,6 +1775,10 @@ impl MeerkatMachine {
             }
             (
                 entry.canonical_runtime_bindings.clone(),
+                // The quiescence counter of the entry that holds
+                // `dsl_authority_shared` (matched just above, both held): the
+                // handles built over that authority bump this one.
+                entry.quiescence.clone(),
                 entry.durability_health.clone(),
                 Arc::clone(&entry.post_commit_hooks),
                 // The exact registration these bindings are assembled for:
@@ -1806,6 +1814,7 @@ impl MeerkatMachine {
             post_commit_hooks,
             Arc::clone(&tool_visibility_owner),
             Arc::clone(&dsl_authority_shared),
+            quiescence,
             Arc::clone(&handle_teardown_gate),
             durability_health,
             compaction_runtime_binding,
@@ -1986,7 +1995,8 @@ impl MeerkatMachine {
             }
         };
 
-        let Ok(authority) = self.session_dsl_authority(session_id).await else {
+        let Ok((authority, quiescence)) = self.session_counted_dsl_authority(session_id).await
+        else {
             return Ok(false);
         };
         let (phase, current_run_id) = {
@@ -2021,6 +2031,7 @@ impl MeerkatMachine {
             && expected_run_id.is_none_or(|expected| expected == &resumable)
             && Self::stage_dsl_transition_on_authority(
                 &authority,
+                &quiescence,
                 crate::meerkat_machine::dsl::MeerkatMachineInput::StopCurrentRunForRun {
                     run_id: crate::meerkat_machine::dsl::RunId::from_domain(&resumable),
                 },
@@ -2074,6 +2085,7 @@ impl MeerkatMachine {
         let (
             captured_gate,
             captured_authority,
+            captured_quiescence,
             attachment_id,
             provisional_claim_id,
             handle,
@@ -2090,6 +2102,7 @@ impl MeerkatMachine {
             (
                 entry.mutation_gate.clone(),
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 entry.live_attachment_id(),
                 entry.provisional_materialization_claim_id,
                 handle,
@@ -2120,6 +2133,7 @@ impl MeerkatMachine {
             // unretained joins and failed-attempt contributors terminalize.
             if Self::stage_dsl_transition_on_authority(
                 &captured_authority,
+                &captured_quiescence,
                 crate::meerkat_machine::dsl::MeerkatMachineInput::StopCurrentRunForRun {
                     run_id: crate::meerkat_machine::dsl::RunId::from_domain(&expected_run_id),
                 },
@@ -2174,6 +2188,7 @@ impl MeerkatMachine {
             && (stop.is_some()
                 || Self::stage_dsl_transition_on_authority(
                     &captured_authority,
+                    &captured_quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::StopCurrentRunForRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(&expected_run_id),
                     },
@@ -2211,6 +2226,7 @@ impl MeerkatMachine {
         } else if run_fenced {
             Self::stage_dsl_transition_on_authority(
                 &captured_authority,
+                &captured_quiescence,
                 crate::meerkat_machine::dsl::MeerkatMachineInput::InterruptCurrentRunForRun {
                     run_id: crate::meerkat_machine::dsl::RunId::from_domain(&expected_run_id),
                 },
@@ -2592,6 +2608,7 @@ impl MeerkatMachine {
             cursor_state,
             tool_visibility_owner,
             dsl_authority_shared,
+            quiescence,
             handle_teardown_gate,
             live_attachment,
             materialization_claim_state,
@@ -2609,6 +2626,7 @@ impl MeerkatMachine {
                 Arc::clone(&entry.cursor_state),
                 Arc::clone(&entry.tool_visibility_owner),
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.handle_teardown_gate),
                 entry.has_live_attachment(),
                 Arc::clone(&entry.materialization_claim_state),
@@ -2843,6 +2861,7 @@ impl MeerkatMachine {
                     if let Err(err) = persistence_result {
                         let restored = Self::restore_dsl_authority_snapshot_if_current(
                             &dsl_authority_shared,
+                            &quiescence,
                             staged.committed_snapshot,
                             staged.previous_snapshot,
                         );

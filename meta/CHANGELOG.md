@@ -52,6 +52,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Both members of one gateway ask the same blob store. No row on a gateway shows a message between two gateways, or a receiver whose store lacks a blob its sender's store held.
   - See "Attachments between members of one gateway" in the deployment guide.
 
+- `meta/mobs/standing {mob_id}`: an operator of a gateway can read whether a
+  mob of the host is idle, busy, or not known to be either. Until now only an
+  agent with mob scope was told, in the result of its own `mob_list_members`
+  with `include_standing: true`; no method of the gateway carried it. The
+  answer is Meerkat's own standing of the mob (its `mob/standing` result),
+  handed on unchanged: `standing` (`idle`, `busy`, `unknown`, `finished`,
+  `closed`, `stopped`, or the word for a mob that has no actor to ask, such as
+  `dormant`), `reason` with `finished` and `closed`, `causes` with `unknown`
+  (never empty there), and the four `counts` when the mob's actor answered.
+  Only `idle` means idle. A mob whose member created or owns another mob with
+  members says `unknown` with `owned_mob_members_unread` by itself: its own
+  read does not read the members of a mob its members own. A mob that a
+  member created stays below this mob after that member was retired, for as
+  long as it exists. The host serves
+  those mobs too and reads them together: when it could read every one, the
+  answer is composed, `idle` when all are quiet and `busy` when one of them
+  is working, and carries `composed` (`own_standing`, `own_causes`) with
+  what the mob's own observation said (`unknown` with the cause, or `idle`
+  where its own read named none: a mob that was loaded again, or one whose
+  member that created the mob below was retired), no `causes`, and the
+  asked mob's own `counts`. A mob below that has finished, was destroyed or
+  is no longer held by the host's mob set is left out. When the host could
+  not read them all (a mob below that is not loaded, stopped, closed or
+  unknown for another reason), the answer is `unknown` with that cause and
+  no `composed`. The method is one of
+  the hosting family (`meta/mobs/*`): it is served where the family is, on
+  the stdio gateway and on `/console/rpc`, it loads no mob, and an id the
+  host does not have is refused as on `get`. A gateway that serves it lists
+  the feature capability `mob_standing`; the stdio gateway lists it beside
+  `hosted_mobs`.
+
+  On the stdio gateway the host reads Meerkat's verdict. On the Console the
+  method needs no grant, unlike the other six of the family
+  (`runtime.admin`): a caller reads it for a mob the caller may address, and
+  what the caller reads follows what the caller is entitled to and nothing
+  the mob holds. An administrator of the access configuration reads what
+  the host reads, the composed answer included. Every other caller reads,
+  for a loaded mob, `unknown` with the one cause `members_not_visible`, no
+  reason and no counts: no mob is asked, and the answer is the same whether
+  the mob has a member, whether the Console shows the caller each of its
+  members, whatever its members are doing and whether one of them owns a
+  mob. Holding `runtime.admin` does not change what a caller reads of a
+  loaded mob. An administrator is a signed-in person the access
+  configuration lists under `admins`, whether its rules are enforced or
+  not: a Console without a sign-in, and a Console whose configuration names
+  no administrator, have no caller who reads a
+  loaded mob's verdict. `meta/capabilities` lists the method and
+  `mob_standing` to a Console caller without `runtime.admin`, who is listed
+  no other method of the family and not `hosted_mobs`.
+
+  For a mob that is not loaded, a mob an agent created too, the word of the
+  host's records (`dormant`, `stopped` and the others) goes to a caller
+  whose `meta/mobs/get` of the mob the Console's access check lets through
+  (an administrator, `runtime.admin` where access is enforced, every caller
+  where it is not), and every other caller reads the `members_not_visible`
+  answer. Only a word of the records is handed on so: an answer the mob's
+  actor gave goes to an administrator alone.
+
+  Not shown by a test: the
+  decisions for a mob an agent created are tested with the caller's two
+  facts set by the test, and on a Console with a sign-in for an
+  administrator and for one caller who is none. Python:
+  `runtime.mobs.standing(mob_id)` returns `MobStanding`
+  (`supports_mob_standing`, `MOB_STANDINGS`, `MOB_STANDING_REASONS`,
+  `MOB_UNKNOWN_CAUSES`, `MobStandingCounts`). TypeScript:
+  `rt.mobs.standing(mobId)` resolves `MobStanding` (`supportsMobStanding`,
+  `parseMobStanding`, and the same vocabularies). See
+  [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.

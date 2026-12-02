@@ -6660,6 +6660,12 @@ macro_rules! delegate_mob_session_service {
             async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
                 self.inner.await_removed_actor_exit(session_id).await;
             }
+            // The trait default answers "cannot say". Forwarded, so the read
+            // of the removed actors that have not finished is the inner
+            // service's, which retains them.
+            fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+                self.inner.removed_actor_exits_read()
+            }
             async fn await_event_projection_drain(
                 &self,
                 session_id: &meerkat_core::types::SessionId,
@@ -8023,6 +8029,11 @@ impl MobSessionService for AfterCreateMobSessionService {
     // `delegate_mob_session_service!`).
     async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
         self.inner.await_removed_actor_exit(session_id).await;
+    }
+    // Default answers "cannot say" (see the same seam in
+    // `delegate_mob_session_service!`).
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        self.inner.removed_actor_exits_read()
     }
     async fn await_event_projection_drain(
         &self,
@@ -23069,6 +23080,11 @@ comms = true
             self.record("await_removed_actor_exit");
         }
 
+        fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+            self.record("removed_actor_exits_read");
+            Some(meerkat_mob::RemovedActorExitsRead::default())
+        }
+
         async fn load_persisted_session_metadata(
             &self,
             session_id: &meerkat_core::SessionId,
@@ -25087,9 +25103,10 @@ comms = true
     }
 
     /// Both decorators, alone and stacked, forward the removed-actor exit
-    /// wait and the durable MCP attachment intent change to the inner
-    /// service instead of answering their trait defaults (an immediate
-    /// return and a typed `Unsupported`).
+    /// wait, the read of the removed actors that have not finished and the
+    /// durable MCP attachment intent change to the inner service instead of
+    /// answering their trait defaults (an immediate return, "cannot say"
+    /// and a typed `Unsupported`).
     #[tokio::test]
     async fn mob_session_wrappers_forward_removed_actor_exit_and_mcp_attachment_intent() {
         let session_id = meerkat_core::types::SessionId::new();
@@ -25097,6 +25114,11 @@ comms = true
         for (shape, wrapper) in decorated_shapes(&probe) {
             probe.calls.lock().expect("probe calls").clear();
             wrapper.await_removed_actor_exit(&session_id).await;
+            assert_eq!(
+                wrapper.removed_actor_exits_read(),
+                Some(meerkat_mob::RemovedActorExitsRead::default()),
+                "{shape}: the inner service's read, not the default"
+            );
             let recorded = wrapper
                 .update_session_mcp_attachment_intent(
                     &session_id,
@@ -25119,6 +25141,7 @@ comms = true
                 probe.calls(),
                 vec![
                     "await_removed_actor_exit",
+                    "removed_actor_exits_read",
                     "update_session_mcp_attachment_intent"
                 ],
                 "{shape}: each reaches the inner service exactly once"

@@ -2,7 +2,7 @@
 //!
 //! A persistent gateway is launched with its mob. Its requests resolve the
 //! mobs its host creates beside the launch mob, so the gateway serves the
-//! six methods and says so. The row is an operator's whole way with a
+//! seven methods and says so. The row is an operator's whole way with a
 //! second mob: it asks a real gateway, over its own stdio as an SDK host
 //! does, to create the mob, stop it, redefine it, resume it and destroy
 //! it, reads it in between by the methods and by another method that names
@@ -285,7 +285,7 @@ fn listed_ids(gateway: &mut Gateway) -> Vec<String> {
 
 /// An operator's whole way with a second mob, through a real gateway. The
 /// gateway says that it serves the methods over the mobs of its host:
-/// `meta/capabilities` names `hosted_mobs` and lists the six. It lists its
+/// `meta/capabilities` names `hosted_mobs` and lists the seven. It lists its
 /// launch mob alone, creates a second mob and lists both, the launch mob
 /// first; another method that names the second mob resolves it. The second
 /// mob is stopped, redefined at the revision the gateway read, resumed with
@@ -339,8 +339,17 @@ fn an_operator_creates_stops_redefines_resumes_and_destroys_a_second_mob_through
             "meta/mobs/lifecycle",
             "meta/mobs/list",
             "meta/mobs/redefine",
+            "meta/mobs/standing",
         ],
-        "and lists the six methods"
+        "and lists the seven methods"
+    );
+    assert_eq!(
+        features
+            .iter()
+            .filter(|name| name.as_str() == "mob_standing")
+            .count(),
+        1,
+        "with `meta/mobs/standing` it names `mob_standing`, once: {features:?}"
     );
 
     // A gateway of one mob lists its launch mob.

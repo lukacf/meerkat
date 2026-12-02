@@ -3356,6 +3356,7 @@ export interface MobRestoreRetryResult {
 
 export interface MobStandingResult {
   causes?: WireMobUnknownCause[];
+  composed?: WireMobStandingComposed | null;
   counts?: WireMobStandingCounts | null;
   mob_id: string;
   reason?: WireMobStandingReason | null;
@@ -3367,6 +3368,11 @@ export interface WireMobStandingCounts {
   parked_admission: number;
   roster_transitions: number;
   runs: number;
+}
+
+export interface WireMobStandingComposed {
+  own_causes?: WireMobUnknownCause[];
+  own_standing: WireMobStanding;
 }
 
 export interface MobClaimCallbackRouteParams {
@@ -5133,11 +5139,11 @@ export type WireMobQuarantineClass = "store_unavailable" | "store_unreadable" | 
 
 export type WireMobRestoreRetryOutcome = "restored" | "held" | "settled" | "not_quarantined";
 
-export type WireMobStanding = "busy" | "finished" | "closed" | "stopped" | "unknown" | "unloading" | "held" | "quarantined" | "dormant" | "loading" | "changed" | "set_incomplete" | "absent" | string;
+export type WireMobStanding = "busy" | "idle" | "finished" | "closed" | "stopped" | "unknown" | "unloading" | "held" | "quarantined" | "dormant" | "loading" | "changed" | "set_incomplete" | "absent" | string;
 
 export type WireMobStandingReason = "completed" | "destroyed" | "idle_close" | "last_owner_released" | "stand_down" | "shutdown" | "durability_fail_stop" | "actor_lost" | "dispatch_failed" | string;
 
-export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "peer_delivery_not_traced" | "handoffs_not_tracked" | "observation_timed_out" | "observation_failed" | string;
+export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "member_inbox_unread" | "peer_delivery_unconfirmed" | "unstable" | "member_work_unvalidated" | "detached_work_lost" | "aborted_task_left_work" | "session_exit_unread" | "live_channel_unread" | "remote_turn_intents_unread" | "previous_attachment_cleanup" | "inputs_owed_to_no_registration" | "scan_not_run" | "owned_mob_members_unread" | "member_operation_missing" | "observation_timed_out" | "observation_failed" | "members_not_visible" | string;
 
 export type WireMemberInboxCompleteness = "complete" | "may_be_incomplete" | string;
 

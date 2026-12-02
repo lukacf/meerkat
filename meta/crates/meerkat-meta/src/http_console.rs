@@ -2921,7 +2921,10 @@ async fn console_attention_rpc(
 /// ([`crate::rpc::mob_hosting`]). This branch answers before the runtime
 /// dispatch, and the route has no entry gate, so it asks the door's access
 /// check itself, first, with the caller's view: every method of the family
-/// needs the admin grant, the reads too. A create, a stop, a resume, a
+/// but the standing needs the admin grant, the reads too. A mob's standing
+/// (`meta/mobs/standing`) needs no grant: its caller addresses the mob, and
+/// what it reads of the standing follows what the caller is entitled to
+/// ([`crate::rpc::mob_hosting::StandingCaller`]). A create, a stop, a resume, a
 /// redefinition and a destroy are console changes: a read-only console
 /// refuses them, and right before the change is made the caller is checked
 /// again (its login is still current) and its grants are read again under
@@ -3021,6 +3024,33 @@ async fn console_mob_hosting_rpc(
         && let Err(refusal) = may_address(&named)
     {
         return response_value(response_id, None, Some(refusal));
+    }
+    // A mob's standing is read by what its caller is entitled to: the
+    // family is told whether the caller is an administrator of the access
+    // configuration (a caller no member of any mob is kept from) and
+    // whether `meta/mobs/get` would answer it the mob's entry. Nothing of
+    // the mob's roster is read for the decision.
+    if request.method == crate::rpc::mob_hosting::MOBS_STANDING {
+        let standing_caller = crate::rpc::mob_hosting::StandingCaller {
+            administrator: caller.is_admin(),
+            told_the_mobs_state: console_rpc_access_violation(
+                Some(caller),
+                crate::rpc::mob_hosting::MOBS_GET,
+                &request.params,
+            )
+            .is_none(),
+        };
+        return match crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
+            resolver,
+            crate::rpc::mob_addressing::MobRefusalDoor::Callers,
+            &request.params,
+            standing_caller,
+        )
+        .await
+        {
+            Ok(result) => response_value(response_id, Some(result), None),
+            Err(error) => response_value(response_id, None, Some(error)),
+        };
     }
     match crate::rpc::mob_hosting::handle_mob_hosting_method_listing(
         resolver,
@@ -10412,8 +10442,14 @@ fn console_rpc_access_requirements(
         method if crate::mob_announcements::rpc::is_announcement_method(method) => {
             one(ACTION_RUNTIME_ADMIN, None)
         }
-        // The mobs of the host: every method needs the admin grant, the
-        // reads too. They list the mobs of the host and change which mobs
+        // A mob's standing is no administration of the host's mobs: it
+        // needs no grant at the entry, as the member list needs none. The
+        // mob it names is judged with the caller by the family's door, and
+        // what the caller reads of it follows what the caller is entitled
+        // to ([`crate::rpc::mob_hosting::StandingCaller`]).
+        crate::rpc::mob_hosting::MOBS_STANDING => None,
+        // The mobs of the host: every other method needs the admin grant,
+        // the reads too. They list the mobs of the host and change which mobs
         // it has, which no grant on an agent covers. The grant names no
         // mob: the mob a request names is judged with the caller by the
         // family's door ([`console_mob_hosting_rpc`]).
@@ -19121,6 +19157,10 @@ async fn handle_console_runtime_rpc_with_visibility(
             // list of the host's mobs.
             if methods.contains(&crate::rpc::mob_hosting::MOBS_LIST) {
                 feature_capabilities.push(crate::rpc::mob_hosting::HOSTED_MOBS_FEATURE);
+            }
+            // And that the family it serves has `meta/mobs/standing`.
+            if methods.contains(&crate::rpc::mob_hosting::MOBS_STANDING) {
+                feature_capabilities.push(crate::rpc::mob_hosting::MOB_STANDING_FEATURE);
             }
             response_value(
                 response_id,
@@ -44298,14 +44338,21 @@ mod mob_hosting_console_access_tests {
 
     /// The console takes the methods over the mobs of the host and their
     /// split into reads and changes from the family's own module, and
-    /// every method, the reads included, needs the runtime admin grant
-    /// with no resource.
+    /// every method but the standing, the other reads included, needs the
+    /// runtime admin grant with no resource. A mob's standing needs no
+    /// grant at the entry, as the member list needs none.
     #[test]
-    fn every_method_over_the_mobs_of_the_host_needs_runtime_admin_on_the_console() {
+    fn every_method_over_the_mobs_of_the_host_but_the_standing_needs_runtime_admin_on_the_console()
+    {
         for method in crate::rpc::mob_hosting::MOB_HOSTING_METHODS {
+            let required = if *method == crate::rpc::mob_hosting::MOBS_STANDING {
+                None
+            } else {
+                Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            };
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({"mob_id": "b"})),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                required,
                 "{method}"
             );
             assert_eq!(

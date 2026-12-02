@@ -14984,6 +14984,13 @@ impl meerkat_mob::MobSessionService for RunMobSessionService {
             .await;
     }
 
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        meerkat_mob::MobSessionService::removed_actor_exits_read(self.inner.as_ref())
+    }
+
     async fn subscribe_session_events(
         &self,
         session_id: &SessionId,
@@ -20086,6 +20093,13 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     async fn await_removed_actor_exit(&self, session_id: &SessionId) {
         meerkat_mob::MobSessionService::await_removed_actor_exit(self.inner.as_ref(), session_id)
             .await;
+    }
+
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        meerkat_mob::MobSessionService::removed_actor_exits_read(self.inner.as_ref())
     }
 
     async fn subscribe_session_events(

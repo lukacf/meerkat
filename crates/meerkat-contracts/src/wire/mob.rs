@@ -1644,6 +1644,7 @@ tolerant_wire_vocabulary! {
 /// answer. All four at zero is not by itself idle: `standing` says.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMobStandingCounts {
     /// Roster changes in flight: spawns, retirements, respawns.
     pub roster_transitions: u64,
@@ -1653,6 +1654,25 @@ pub struct WireMobStandingCounts {
     pub parked_admission: u64,
     /// Foreground owners of the mob.
     pub foreground_owners: u64,
+}
+
+impl WireMobStandingCounts {
+    /// The four counts, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        roster_transitions: u64,
+        runs: u64,
+        parked_admission: u64,
+        foreground_owners: u64,
+    ) -> Self {
+        Self {
+            roster_transitions,
+            runs,
+            parked_admission,
+            foreground_owners,
+        }
+    }
 }
 
 /// The mark of a standing the host composed, and the mob's own answer
@@ -1671,6 +1691,7 @@ pub struct WireMobStandingCounts {
 /// only beside a composed `idle` or `busy`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMobStandingComposed {
     /// Where the mob stands by its own actor's observation alone.
     pub own_standing: WireMobStanding,
@@ -1680,9 +1701,22 @@ pub struct WireMobStandingComposed {
     pub own_causes: Vec<WireMobUnknownCause>,
 }
 
+impl WireMobStandingComposed {
+    /// The mark, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(own_standing: WireMobStanding, own_causes: Vec<WireMobUnknownCause>) -> Self {
+        Self {
+            own_standing,
+            own_causes,
+        }
+    }
+}
+
 /// Response payload for `mob/standing`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct MobStandingResult {
     pub mob_id: String,
     /// Where the mob stands.
@@ -1710,6 +1744,29 @@ pub struct MobStandingResult {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composed: Option<WireMobStandingComposed>,
+}
+
+impl MobStandingResult {
+    /// The answer, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        mob_id: String,
+        standing: WireMobStanding,
+        reason: Option<WireMobStandingReason>,
+        causes: Vec<WireMobUnknownCause>,
+        counts: Option<WireMobStandingCounts>,
+        composed: Option<WireMobStandingComposed>,
+    ) -> Self {
+        Self {
+            mob_id,
+            standing,
+            reason,
+            causes,
+            counts,
+            composed,
+        }
+    }
 }
 
 /// Request payload for `mob/spawn`.

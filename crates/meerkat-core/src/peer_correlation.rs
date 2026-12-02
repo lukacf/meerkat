@@ -338,11 +338,14 @@ pub enum InboundIdClaim {
 /// just before a retirement.
 ///
 /// - The pass of a stop, of an unregister, of a destroy and of the sweep of
-///   a retired runtime is bounded and ends its sends at its bound. An answer
-///   whose send is in flight when that bound
-///   is reached is already claimed: it is not owed any more and its send is
-///   not repeated. The send is cut where it stands, and the runtime that
-///   owed the answer does not learn whether it reached the peer. An answer
+///   a retired runtime sends in work the runtime owns as well, and its
+///   sends are not cut. The end waits for them for up to the bound of a pass
+///   and goes on. An answer whose send is in flight then is already claimed:
+///   it is not owed any more, its send is not repeated, and the end does not
+///   learn whether it reached the peer. Such a send stays with its transport
+///   until the transport answers: a send to a peer in the same process whose
+///   queue is full waits for room in that queue or for the peer to go, and
+///   the end is not held by it. An answer
 ///   the pass had not reached stays owed and is sent at the next end of the
 ///   same registration, if one comes. The wait for a change to the session
 ///   that is under way when the pass starts counts in the bound: a pass

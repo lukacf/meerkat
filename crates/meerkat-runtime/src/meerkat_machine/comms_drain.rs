@@ -372,14 +372,18 @@ impl DrainAuthorityState {
     }
 }
 
-/// How long a registration's teardown may spend sending the answers it owes
-/// for peer inputs it ended unfinished. An answer not handed to the
-/// transport within it is not sent.
-/// The same bound holds for the pass of a retire, a destroy, a stop and the
+/// How long a pass that sends the answers a session owes for peer inputs
+/// that ended unfinished keeps its caller: the wait for the session's
+/// mutation gate, the reading of the list and the wait for the sends count
+/// in it. The same bound holds for the pass of every end: the exact cancel
+/// of a queued input, a retire, a stop, an unregister, a destroy and the
 /// sweep of a retired runtime.
-/// At the bound an answer the pass had not reached stays owed, and one whose
-/// send is in flight is already claimed: it is not owed any more, and this
-/// runtime does not learn whether it reached the peer.
+/// At the bound the caller goes on. An answer the pass had not claimed by
+/// then stays owed. One whose send is in flight is already claimed: it is
+/// not owed any more, its send is not cut, and the caller does not learn
+/// whether it reached the peer. One exception: where the machine's cleanup
+/// runtime could not be started, the sends run in the caller, to their end
+/// ([`send_owed_answers_in_owned_work`]).
 const OWED_PEER_END_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The sends of answers owed for ended peer inputs that work of the
@@ -460,12 +464,9 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) {
-        // The pass of a retire and of the exact cancel of a queued input.
-        // Its list is read under the session's mutation gate, as every
-        // pass reads it; the wait for the gate counts in the bound. Its
-        // sends run in work the cleanup runtime owns and are not cut
-        // ([`send_owed_answers_in_owned_work`]).
-        let pass_began = meerkat_core::time_compat::Instant::now();
+        // The pass of a retire and of the exact cancel of a queued input:
+        // the one pass every end runs ([`send_owed_peer_end_answers_of`]),
+        // through the runtime the session's drain serves.
         let (runtime, authority, mutation_gate) = {
             let sessions = self.sessions.read().await;
             let Some(entry) = sessions.get(session_id) else {
@@ -480,33 +481,7 @@ impl MeerkatMachine {
                 entry.mutation_gate.clone(),
             )
         };
-        let listed = crate::tokio::time::timeout(OWED_PEER_END_ANSWER_SEND_BOUND, async {
-            let Ok(_gate) = mutation_gate.lock_for_owed_peer_end_answers().await else {
-                tracing::debug!(
-                    %session_id,
-                    "the session needs a durability reload under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
-                );
-                return Vec::new();
-            };
-            let authority = authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            authority
-                .state()
-                .peer_end_answers_owed
-                .keys()
-                .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
-                .collect::<Vec<uuid::Uuid>>()
-        })
-        .await;
-        let Ok(owed) = listed else {
-            tracing::warn!(
-                %session_id,
-                "a pass waited for the session's mutation gate to its bound; it sends nothing and everything owed stays owed"
-            );
-            return;
-        };
-        send_owed_answers_in_owned_work(session_id, owed, runtime, pass_began).await;
+        send_owed_peer_end_answers_of(session_id, &authority, &mutation_gate, &runtime).await;
     }
 
     /// Wait until no send of an answer owed for an ended peer input of
@@ -623,8 +598,10 @@ impl MeerkatMachine {
     /// first
     /// ([`meerkat_core::agent::CommsRuntime::send_peer_input_end_answer`]),
     /// so an entry a completion bridge already answered is skipped by the
-    /// machine, and a send the transport refuses is not repeated. The whole
-    /// pass is bounded; without a runtime nothing is sent.
+    /// machine, and a send the transport refuses is not repeated. The pass
+    /// waits for its sends for its bound and cuts none
+    /// ([`send_owed_peer_end_answers_of`]); without a runtime nothing is
+    /// sent.
     pub(super) async fn send_owed_peer_end_answers(
         &self,
         session_id: &SessionId,
@@ -751,8 +728,17 @@ async fn send_owed_answers_in_owned_work(
 }
 
 /// Send, through `runtime`, every answer `authority` holds as owed for an
-/// accepted peer input that ended before a run finished with it, within
-/// [`OWED_PEER_END_ANSWER_SEND_BOUND`].
+/// accepted peer input that ended before a run finished with it: the one
+/// pass of every end (the exact cancel of a queued input, a retire, a stop,
+/// an unregister, a destroy, the sweep of a retired runtime). Its caller
+/// goes on after [`OWED_PEER_END_ANSWER_SEND_BOUND`] at the latest, where
+/// the machine's cleanup runtime runs the sends.
+///
+/// The sends run in work the machine's cleanup runtime owns and are not cut
+/// ([`send_owed_answers_in_owned_work`]). A send the pass has started has no
+/// bound of the pass's own: a send to a peer in the same process whose
+/// queue is full waits for room in that queue or for the peer to go, and
+/// the end that ran the pass is not held by it.
 ///
 /// The pass takes its list under the session's mutation gate and sends it
 /// after it has let the gate go. Every end makes its answers owed in memory
@@ -769,55 +755,42 @@ async fn send_owed_answers_in_owned_work(
 /// it, since that is the state in which its claims still apply; where
 /// another holder keeps it on a session degraded in any other way, the
 /// pass ends at once and sends nothing, since every claim would be
-/// refused. The wait for the gate counts in the bound.
+/// refused. The wait for the gate counts in the bound: a pass that waits
+/// for the gate to its bound sends nothing and leaves everything owed.
 async fn send_owed_peer_end_answers_of(
     session_id: &SessionId,
     authority: &Arc<std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>>,
     mutation_gate: &SessionMutationGate,
     runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
 ) {
-    let send_all = async {
-        let owed: Vec<uuid::Uuid> = {
-            let Ok(_gate) = mutation_gate.lock_for_owed_peer_end_answers().await else {
-                tracing::debug!(
-                    %session_id,
-                    "the session needs a durability reload under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
-                );
-                return;
-            };
-            let authority = authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            authority
-                .state()
-                .peer_end_answers_owed
-                .keys()
-                .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
-                .collect()
+    let pass_began = meerkat_core::time_compat::Instant::now();
+    let listed = crate::tokio::time::timeout(OWED_PEER_END_ANSWER_SEND_BOUND, async {
+        let Ok(_gate) = mutation_gate.lock_for_owed_peer_end_answers().await else {
+            tracing::debug!(
+                %session_id,
+                "the session needs a durability reload under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
+            );
+            return Vec::new();
         };
-        for interaction in owed {
-            if let Err(error) = runtime
-                .send_peer_input_end_answer(meerkat_core::InteractionId(interaction))
-                .await
-            {
-                tracing::debug!(
-                    %session_id,
-                    %interaction,
-                    error = %error,
-                    "teardown did not send the answer for a peer input that ended unfinished"
-                );
-            }
-        }
-    };
-    if crate::tokio::time::timeout(OWED_PEER_END_ANSWER_SEND_BOUND, send_all)
-        .await
-        .is_err()
-    {
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        authority
+            .state()
+            .peer_end_answers_owed
+            .keys()
+            .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
+            .collect::<Vec<uuid::Uuid>>()
+    })
+    .await;
+    let Ok(owed) = listed else {
         tracing::warn!(
             %session_id,
-            "teardown stopped sending the answers for peer inputs that ended unfinished at its bound"
+            "a pass waited for the session's mutation gate to its bound; it sends nothing and everything owed stays owed"
         );
-    }
+        return;
+    };
+    send_owed_answers_in_owned_work(session_id, owed, Arc::clone(runtime), pass_began).await;
 }
 
 /// One pass over the answers a session's machine holds as owed for peer

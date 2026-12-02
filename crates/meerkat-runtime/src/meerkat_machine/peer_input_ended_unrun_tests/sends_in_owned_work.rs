@@ -377,6 +377,91 @@ async fn a_comms_runtime_of_another_session_sends_nothing_before_the_wire_goes()
     );
 }
 
+/// AN END IN FLIGHT WHEN THE WIRE IS ABOUT TO GO. Another holder keeps the
+/// session's mutation gate, as an end does while it makes its answers owed;
+/// nothing is owed yet when the caller has the runtime send what the session
+/// still owes. The holder then ends a queued message, which makes its answer
+/// owed, and lets the gate go.
+///
+/// - The call does not return while the gate is held: it decides nothing by
+///   a read made without the gate.
+/// - Once the gate is free it sends the answer that end made owed.
+#[tokio::test]
+async fn the_send_before_the_wire_goes_waits_for_an_end_that_holds_the_gate() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = ParkedTransport::installed(&machine, &session_id, &handle).await;
+    let comms: Arc<dyn meerkat_core::agent::CommsRuntime> = runtime.clone();
+    // The transport answers the one send as soon as it is handed over.
+    runtime.answer();
+    let interaction = PeerCorrelationId::new();
+    let sender = PeerId::new();
+    let (input_id, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        interaction,
+        sender,
+    )
+    .await;
+
+    let gate = machine
+        .session_mutation_gate(&session_id)
+        .await
+        .expect("the session's mutation gate");
+    let held = gate
+        .lock_settled(crate::meerkat_machine::session_mutation_gate::SettledGateWait::TestFixture)
+        .await;
+    let mut sending = tokio::spawn({
+        let machine = Arc::clone(&machine);
+        let session_id = session_id.clone();
+        async move {
+            machine
+                .send_owed_peer_end_answers_before_wire_removal(&session_id, &comms)
+                .await;
+        }
+    });
+    let returned_while_the_gate_was_held =
+        tokio::time::timeout(Duration::from_millis(500), &mut sending)
+            .await
+            .is_ok();
+    abandon_through_the_driver(
+        &machine,
+        &session_id,
+        std::slice::from_ref(&input_id),
+        InputAbandonReason::Cancelled,
+    )
+    .await;
+    let owed_under_the_gate = handle.end_answer_owed(interaction).is_some();
+    drop(held);
+    if !returned_while_the_gate_was_held {
+        tokio::time::timeout(BOUND, sending)
+            .await
+            .expect("the call returns once the gate is free")
+            .expect("the call's task is not dropped");
+    }
+    tokio::time::timeout(BOUND, machine.wait_owed_peer_end_answer_sends(&session_id))
+        .await
+        .expect("no send is left in flight");
+    assert_eq!(
+        (
+            returned_while_the_gate_was_held,
+            owed_under_the_gate,
+            runtime.sent(),
+            handle.end_answer_owed(interaction).is_some(),
+        ),
+        (
+            false,
+            true,
+            vec![(interaction, sender, PeerInputEndOutcome::EndedWithoutRun)],
+            false
+        ),
+        "(the call returned while the gate was held, the answer was made owed under the gate, \
+         answers sent once the gate was free, the answer still owed)"
+    );
+}
+
 /// A REGISTRATION REMOVED WHILE A SEND IS IN FLIGHT. The exact cancel of a
 /// queued peer message claims its answer and goes on at the bound of its
 /// pass while the transport has not answered; the session is then

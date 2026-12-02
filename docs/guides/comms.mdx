@@ -1057,9 +1057,17 @@ learned nothing about its input.
   owed and sent while the wire stands; the retire that follows finds no
   marked record left to end. It is for a retirement that ends the session: a
   retirement that keeps the member's session for its next incarnation runs
-  neither it nor the wait. A host that detaches a session's peer ingress
-  itself, ends the session and then takes the wire away is to call it the
-  same way, with the session's comms runtime, and then wait.
+  neither it nor the wait. The function claims a send only where it can run
+  to its end: it sends in work the runtime's cleanup runtime owns and never
+  in its caller, so a caller's bound drops no claimed send; where that
+  cleanup runtime cannot be started it does nothing (no marked record is
+  ended, nothing is claimed), the answers the session owes stay owed, and
+  the retirement does not send them at this stage. It decides nothing by a
+  read made without the session's mutation gate, so an end that is still
+  making its answers owed when it is called is waited for. A host that
+  detaches a session's peer ingress itself, ends the session and then takes
+  the wire away is to call it the same way, with the session's comms
+  runtime, and then wait.
 - The pass of a stop, of an unregister, of a destroy and of the sweep of a
   retired runtime sends in work the runtime owns as well, and its sends are
   not cut. The end waits for them for up to 5 seconds and goes on; the 5

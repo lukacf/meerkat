@@ -322,8 +322,10 @@ pub enum InboundIdClaim {
 /// session's gate. Every one of these ends
 /// answers its caller at the bound of its pass (where the runtime's
 /// cleanup runtime could not be started at all, the sends of a pass run in
-/// its caller, to their end, and the exact cancel, which needs that
-/// runtime, fails before any pass), and a caller that is
+/// its caller, to their end; the exact cancel, which needs that runtime,
+/// fails before any pass, and the send a caller asks for before it takes
+/// the wire away does nothing: it ends no marked record and claims no
+/// answer, so what is owed stays owed), and a caller that is
 /// about to take the wire to the session's peers away has the runtime send
 /// what the session still owes and waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
@@ -343,10 +345,11 @@ pub enum InboundIdClaim {
 /// end is a task nothing waits for, and it claims before it sends. Its send
 /// is counted for the session from before its claim until it returns, as
 /// the sends of a pass are, so a caller's wait for the sends in flight
-/// covers it. It is the only sender for an input that a run had taken when
-/// that run was cancelled and for a recalled input (the run's terminal and
-/// the recall end them, no pass does), and it may not have got to them when
-/// a caller is about to take the wire away. Such a caller therefore has the
+/// covers it. No pass of an end sends the answer for an input that a run
+/// had taken when that run was cancelled, or for a recalled input (the
+/// run's terminal and the recall end them): the observer does, and it may
+/// not have got to them when a caller is about to take the wire away. Such
+/// a caller therefore has the
 /// runtime send what the session still owes first, through the session's
 /// comms runtime, which the caller hands it: the pass of an exact cancel and
 /// of a retire sends through the comms runtime the session's comms drain
@@ -356,7 +359,10 @@ pub enum InboundIdClaim {
 /// has claimed is waited for. The same call first ends the session for the
 /// records held marked, so that their answers are owed and sent while the
 /// wire stands; it is for a caller that ends the session, and the retire
-/// that follows finds no marked record left to end.
+/// that follows finds no marked record left to end. It decides nothing by a
+/// read made without the session's gate, and its sends run in work the
+/// runtime owns, never in the caller, so a caller's bound drops no claimed
+/// send.
 ///
 /// - The pass of a stop, of an unregister, of a destroy and of the sweep of
 ///   a retired runtime sends in work the runtime owns as well, and its

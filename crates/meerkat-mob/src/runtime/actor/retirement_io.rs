@@ -504,7 +504,10 @@ enum RetirementQuiesce {
 /// history while the session lived on), so that their answers are owed and
 /// sent here and not at the runtime's retire, which the archive runs after
 /// the member is gone from its peers' trust. It is therefore made only for
-/// a retirement that ends the session.
+/// a retirement that ends the session. Its sends run in work the runtime's
+/// cleanup runtime owns, so the bound here drops the wait and never a
+/// claimed send; where that cleanup runtime cannot be started the call does
+/// nothing, the answers stay owed, and the stage only waits.
 ///
 /// It is private to the retirement's stages and has one call, in the quiesce
 /// after the detach, for a retirement that ends the session: the earlier

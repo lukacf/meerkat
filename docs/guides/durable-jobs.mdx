@@ -117,8 +117,17 @@ A notice does not need a loaded session. When an end that starts no turn
 reaches a session that is idle, the idle session is unloaded with the end
 still untold. The end is kept with the session's stored operations, and the
 first model request of the session's next prompt carries it, once. No turn
-starts for it at that prompt either. An operation that was still running
-when its session was unloaded is not kept this way.
+starts for it at that prompt either. The kept end is no work for a host's
+start: a start that finds only such an end does not load the session for it.
+If the host process died before its runtime had woken for the end, the next
+start wakes the session once for it; after that the end is kept in the same
+way and no later start wakes the session for it again. An operation that was
+still running when its session was unloaded is not kept this way.
+
+After a host crash an agent may be told of the same job's end once more: a
+turn that was running when the host died can be run again, and a notice it
+had already carried is then carried a second time. The notice names the same
+job, so the agent can tell.
 
 This is a bounded behaviour, not automatic continuation without end: at most
 eight such turns in a row, then the ordinary notice. The count starts again

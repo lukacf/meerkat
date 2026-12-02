@@ -7826,7 +7826,10 @@ mod tests {
             ("dispatch_mob_check_member", ".map_err(", 3),
             ("dispatch_mob_member_inbox", "Self::map_mob_refusal(", 1),
             ("dispatch_mob_member_inbox", "Self::map_mob_error(", 0),
-            ("dispatch_mob_member_inbox", ".map_err(", 2),
+            // The third is the tool's own refusal to write a read with a
+            // part in a state this build does not name: its own fixed text,
+            // no refusal of a mob, so it asks no mapper.
+            ("dispatch_mob_member_inbox", ".map_err(", 3),
             // Its admission answers every refusal; the three reads after it
             // cannot be refused.
             ("dispatch_mob_member_load", "Self::map_mob_error(", 0),

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -2684,8 +2684,41 @@ class ErrorEvent:
 
 
 @dataclass(frozen=True)
+class WorkGraphTargetsNotRead:
+    """Stands beside the item a WorkGraph write returns when the write
+    committed and the item's targets could not be read after it.
+
+    The item then names no ``finish_by``, and that does not say the item has
+    none: read the item with ``workgraph_get``, and do not repeat the write.
+    ``cause`` is one word (``read_failed_after_write``); the presence of this
+    value is the fact, and a ``cause`` you do not know is read past.
+    """
+    cause: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkGraphTargetsNotRead:
+        return cls(cause=str(data.get("cause", "")))
+
+
+def _targets_not_read(raw: Any) -> WorkGraphTargetsNotRead | None:
+    """The ``targets_not_read`` member of a write's answer, when it is there."""
+    if not isinstance(raw, dict):
+        return None
+    member = raw.get("targets_not_read")
+    if not isinstance(member, dict):
+        return None
+    return WorkGraphTargetsNotRead.from_dict(member)
+
+
+@dataclass(frozen=True)
 class WorkGraphItem:
-    """A WorkGraph work item (verbatim serde of upstream `WorkItem`)."""
+    """A WorkGraph work item (verbatim serde of upstream `WorkItem`).
+
+    ``targets_not_read`` is not a member of the item: it is set only on the
+    item a write returns (claim, release, close, block, add evidence, policy
+    escalation), when that write committed and the item's targets could not be
+    read after it. See :class:`WorkGraphTargetsNotRead`.
+    """
     id: str
     realm_id: str
     namespace: str
@@ -2708,6 +2741,18 @@ class WorkGraphItem:
     external_refs: list[Any]
     evidence_refs: list[Any]
     finish_by: str | None = None
+    targets_not_read: WorkGraphTargetsNotRead | None = None
+
+    @classmethod
+    def written(cls, raw: Any) -> WorkGraphItem:
+        """The item of a write's answer ``{"item": ..., "targets_not_read"?}``,
+        with ``targets_not_read`` carried onto it when the answer has it."""
+        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        item = cls.from_dict(item_data)
+        not_read = _targets_not_read(raw)
+        if not_read is None:
+            return item
+        return replace(item, targets_not_read=not_read)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkGraphItem:
@@ -2834,15 +2879,23 @@ class WorkGraphItemsResult:
 
 @dataclass(frozen=True)
 class WorkGraphGoalResult:
-    """Result of a goal mutation: the goal work item + its attention binding."""
+    """Result of a goal mutation: the goal work item + its attention binding.
+
+    ``targets_not_read`` is set when the goal's write committed and its item's
+    targets could not be read after it (a confirmation, a close request): the
+    item and the binding are whole, the item names no ``finish_by``, and the
+    goal is read again for it. See :class:`WorkGraphTargetsNotRead`.
+    """
     item: WorkGraphItem
     attention: WorkGraphAttentionBinding
+    targets_not_read: WorkGraphTargetsNotRead | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkGraphGoalResult:
         return cls(
             item=WorkGraphItem.from_dict(data.get("item") or {}),
             attention=WorkGraphAttentionBinding.from_dict(data.get("attention") or {}),
+            targets_not_read=_targets_not_read(data),
         )
 
 

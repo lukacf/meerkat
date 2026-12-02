@@ -23,8 +23,9 @@ pub use realm_profile::{RealmProfileStore, StoredRealmProfile};
 #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use sqlite::{
-    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, ParkedStoreReadForTest,
-    StoreReadReleaseForTest, park_next_store_read_for_test, seed_identity_census_rows_for_test,
+    HeldStoreOpenForTest, IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB,
+    ParkedStoreReadForTest, StoreReadReleaseForTest, hold_next_store_open_for_test,
+    park_next_store_read_for_test, seed_identity_census_rows_for_test,
     seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(all(test, feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -41,7 +42,7 @@ pub use sqlite::{
     SqliteMobIdentityStore, SqliteMobObserverDrain, SqliteMobObserverDrainRefused,
     SqliteMobObserverDrainReport, SqliteMobRunStore, SqliteMobRuntimeMetadataStore,
     SqliteMobSpecStore, SqliteMobStores, SqliteRealmProfileStore, SqliteTemporaryCouncilStore,
-    with_busy_wait,
+    StoreWorkOwner, run_store_file_work, with_busy_wait, with_store_work_owner,
 };
 pub use temporary_council::{
     TemporaryCouncilRecord, TemporaryCouncilRecoveryVerdict, TemporaryCouncilStore,

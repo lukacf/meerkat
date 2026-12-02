@@ -7,6 +7,10 @@ use meerkat_core::SessionId;
 use meerkat_core::service::WorkGraphNamespaceGrant;
 use serde_json::json;
 
+use crate::attention_start_pass::{AttentionStartPass, AttentionStartPassSource};
+use crate::attention_weighing_view::{
+    AttentionIncompleteEndsView, AttentionWeighingReading, GoalAttentionStatus,
+};
 use crate::feed::{
     WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage, event_passes_feed,
 };
@@ -17,7 +21,7 @@ use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
     WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
 };
-use crate::targets::WorkItemTargets;
+use crate::targets::{WorkItemTargets, WorkItemView};
 use crate::types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionListRequest, AttentionListResult, AttentionPauseRequest,
@@ -164,6 +168,13 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
+    /// The host's start-time passes, when the host reports them
+    /// (`crate::attention_start_pass`). Asked by the goal status read only.
+    attention_start_pass_source: Option<Arc<dyn AttentionStartPassSource>>,
+    /// The host's opt-in to the attention weighing ledger beside the durable
+    /// store the host opened, as the host put them here
+    /// (`crate::attention_ledger_opt_in`). Carried, never judged here.
+    pub(crate) attention_ledger_host: crate::AttentionLedgerHost,
     /// The session one call was dispatched in, as the host's dispatch names
     /// it. Set only by [`Self::for_session_caller`], on the copy it makes
     /// for that one call; no request carries it, and a copy made by
@@ -228,6 +239,8 @@ impl WorkGraphService {
                 namespace: default_namespace.as_str().to_string(),
             },
             attention_realm_resolver: None,
+            attention_start_pass_source: None,
+            attention_ledger_host: crate::AttentionLedgerHost::default(),
             call_session: None,
         }
     }
@@ -247,6 +260,25 @@ impl WorkGraphService {
 
     pub fn attention_realm_resolver(&self) -> Option<Arc<dyn AttentionTargetRealmResolver>> {
         self.attention_realm_resolver.clone()
+    }
+
+    /// Install the host's source of start-time passes, so the goal status
+    /// read can say where the host's newest pass stands for a binding and
+    /// what it decided. Without one the read answers `unanswered` for the
+    /// pass. A rescoped copy of this service (see
+    /// `meerkat_mob::mob_scoped_workgraph_service`) should carry the source
+    /// along with [`Self::attention_start_pass_source`].
+    #[must_use]
+    pub fn with_attention_start_pass_source(
+        mut self,
+        source: Arc<dyn AttentionStartPassSource>,
+    ) -> Self {
+        self.attention_start_pass_source = Some(source);
+        self
+    }
+
+    pub fn attention_start_pass_source(&self) -> Option<Arc<dyn AttentionStartPassSource>> {
+        self.attention_start_pass_source.clone()
     }
 
     /// A copy of this service bound to `caller`, the host's key of the
@@ -338,6 +370,8 @@ impl WorkGraphService {
             default_namespace,
             namespace_grant,
             attention_realm_resolver: None,
+            attention_start_pass_source: None,
+            attention_ledger_host: crate::AttentionLedgerHost::default(),
             call_session: None,
         })
     }
@@ -763,6 +797,80 @@ impl WorkGraphService {
         Ok((GoalStatusResult { item, attention }, targets))
     }
 
+    /// The goal status with what the attention weighing ledger holds for
+    /// the binding: the goal's item with its targets, its binding, the
+    /// lifecycle machine's answer to the host's switch, the ledger's record,
+    /// whether the host's witness carries the ledger, and where the host's
+    /// newest start-time pass stands. [`Self::goal_status`] answers the item
+    /// and the binding alone, as it always did.
+    ///
+    /// The four attention members are always answered, each as a typed
+    /// answer of its own where there is nothing to show. The read has the
+    /// goal status read's authorization and no other, and writes nothing.
+    pub async fn goal_attention_status(
+        &self,
+        request: GoalStatusRequest,
+    ) -> Result<GoalAttentionStatus, WorkGraphError> {
+        let (GoalStatusResult { item, attention }, targets) = self
+            .read_goal_status(request, ItemTargetsRead::WithItems)
+            .await?;
+        // The ledger is read only after the binding and its item were: a
+        // caller the item read refuses is told nothing of the ledger. The
+        // read writes nothing, and it never fails this read: a ledger that
+        // cannot be read is an answer inside it. The host's opt-in is handed
+        // to the read as it is handed to every decision.
+        let reading = match self
+            .store
+            .read_attention_weighing(
+                &attention.work_ref.realm_id,
+                &attention.work_ref.namespace,
+                &attention.binding_id,
+                self.attention_turn_starts_enabled(),
+            )
+            .await
+        {
+            Ok(reading) => reading,
+            Err(error) => {
+                tracing::warn!(
+                    binding_id = %attention.binding_id,
+                    %error,
+                    "the attention weighing read failed; the goal status answers without it"
+                );
+                AttentionWeighingReading::unanswered()
+            }
+        };
+        // The host's newest start-time pass, for this binding. A host that
+        // reports no passes is answered as such: never as a pass that did
+        // not run, and never as a decision.
+        let attention_start_pass = match self.attention_start_pass_source.as_ref() {
+            Some(source) => {
+                source
+                    .start_pass(
+                        &attention.work_ref.realm_id,
+                        &attention.work_ref.namespace,
+                        &attention.binding_id,
+                    )
+                    .await
+            }
+            None => AttentionStartPass::Unanswered,
+        };
+        Ok(GoalAttentionStatus::new(
+            WorkItemView::new(item, targets),
+            attention,
+            reading,
+            attention_start_pass,
+        ))
+    }
+
+    /// The host's switch for starting attention turns, as the raw value the
+    /// machine takes: `true` when the host opted in. It is the opt-in the
+    /// host put on this service ([`Self::attention_ledger_opt_in`]), read
+    /// from the host's configuration; a service whose host put nothing
+    /// there is opted out, which is also the configuration's default.
+    fn attention_turn_starts_enabled(&self) -> bool {
+        self.attention_ledger_opt_in().is_opted_in()
+    }
+
     pub async fn attention_binding(
         &self,
         request: AttentionBindingRequest,
@@ -780,6 +888,27 @@ impl WorkGraphService {
                 )
             })?;
         Ok(AttentionBindingResult { attention })
+    }
+
+    /// The records of this service's realm and namespace that still carry
+    /// the marker of an incomplete end nobody acknowledged: a start whose
+    /// run ended without completing after a model request was staged, with
+    /// effects unknown, whatever the record says now. An operator finds
+    /// them here without knowing their bindings; the goal status read of a
+    /// listed binding says the rest. It has the namespace grant's
+    /// authorization, as every list read of this service has, and writes
+    /// nothing. Unlike the goal status read it does not hide a failed
+    /// read: an operator's list that cannot be read is an error, never an
+    /// empty list.
+    pub async fn attention_incomplete_ends(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        self.store
+            .read_attention_incomplete_ends(&realm_id, &namespace)
+            .await
     }
 
     pub async fn list_attention(

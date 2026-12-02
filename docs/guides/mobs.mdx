@@ -3287,7 +3287,10 @@ does not hold (nothing woke it since its mob was loaded) is read as the
 mob's own observation reads such a member, from what the store holds for
 that one session and without waking it: nothing durable is quiet,
 durable work is `busy`, and a store that does not say is
-`sessions_not_readable`.
+`sessions_not_readable`. For an instant right after one of a named
+member's operations ends, its standing can read `unknown` with
+`member_work_unvalidated`: that answer is "could not be read", not a
+state of the member, and the next read answers.
 
 The answer is the same whether the mob is loaded or not. A mob the host
 holds not loaded is read from its store, without loading it and without

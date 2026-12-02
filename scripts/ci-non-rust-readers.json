@@ -665,6 +665,17 @@
         "sources": [
           "crates/xtask/tests/buildbuddy_static_lanes.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:ci_gate_requires_rmat",
+        "scope": "target",
+        "tests": [
+          "only_a_release_candidate_starts_ci_and_meta_ci"
+        ],
+        "sources": [
+          "crates/xtask/tests/ci_gate_requires_rmat.rs"
+        ]
       }
     ],
     "clippy.toml": [

@@ -133,7 +133,8 @@ jobs:
           set -euo pipefail
           # The commit touches only docs/meta/** and docs/docs.json (staged
           # under the path guard above). The admin-held token bypasses the
-          # ruleset for exactly this commit; main's CI still runs on the push.
+          # ruleset for exactly this commit. A push of these paths alone
+          # starts no CI run: they are not in ci.yml's push filter.
           git push "https://x-access-token:${MOBKIT_DOCS_PR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           echo "published=true" >> "${GITHUB_OUTPUT}"
           echo "Published Meta docs mirror directly to main" >> "${GITHUB_STEP_SUMMARY}"

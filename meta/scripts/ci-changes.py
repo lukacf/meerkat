@@ -60,7 +60,8 @@ knows: a path under meta/ loses that prefix; the root's Cargo.toml,
 Cargo.lock, rust-toolchain.toml and .cargo/, which Meta's builds now read,
 keep their names, the build configuration Meta's own copies were; Meta's
 workflows, moved to the root as meta-*.yml, take their old names; and the
-root files the jobs that build Rust run (MONOREPO_JOB_FILES) reach every
+root files the jobs that build Rust run (MONOREPO_JOB_FILES) and the release
+candidate declaration (MONOREPO_CANDIDATE_FILE) reach every
 lane. No other path is Meta's: a pull request or push none of whose paths is
 Meta's needs no lane and prints `meta=false`, and the workflow exits early.
 Every other run prints `meta=true` and its lanes as above, a push every lane.
@@ -340,6 +341,11 @@ MONOREPO_MARK = "//"
 # keeps its own name: Meta's previous release workflow still sits in
 # meta/.github/workflows/release.yml, which Meta's release contract tests read.
 MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.bazel"})
+# The root file a change edits only to declare its head a release candidate
+# (one of the two paths in meta-ci.yml's and ci.yml's trigger filters). A
+# Meta release requires a green Meta CI run with meta-checks at its commit,
+# so the declaration reaches Meta with every lane, marked like the job files.
+MONOREPO_CANDIDATE_FILE = "ci/release-candidate"
 
 
 def meta_path(path: str) -> str | None:
@@ -349,7 +355,7 @@ def meta_path(path: str) -> str | None:
     names, the build configuration Meta's copies of them were before the
     monorepo; the root files a Meta job reads (MONOREPO_READ_FILES) under
     their own names; Meta's root workflows under their old names; and the
-    root job files, marked."""
+    root job files and the release candidate declaration, marked."""
     if path.startswith(MONOREPO_ROOT):
         return path[len(MONOREPO_ROOT):]
     if path in RUST_INPUT_FILES or path.startswith(BUILD_CONFIGURATION_PREFIXES):
@@ -358,7 +364,7 @@ def meta_path(path: str) -> str | None:
         return path
     if path in MONOREPO_WORKFLOWS:
         return MONOREPO_WORKFLOWS[path]
-    if path in MONOREPO_JOB_FILES:
+    if path in MONOREPO_JOB_FILES or path == MONOREPO_CANDIDATE_FILE:
         return MONOREPO_MARK + path
     return None
 

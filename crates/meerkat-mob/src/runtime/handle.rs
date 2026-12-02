@@ -6884,9 +6884,11 @@ impl MobHandle {
     }
 
     /// Observe whether the mob is idle, and decide nothing. The actor reads,
-    /// on its serialized admission path, the facts an idle close
+    /// on its serialized admission path, the counts an idle close
     /// ([`Self::close_if_idle`]) is decided on: what is in flight, the
     /// foreground owner leases, and why admission is closed when it is.
+    /// (The close also counts the mob's open work guards with its runs; an
+    /// observation carries those as accounted work.)
     /// Nothing is closed and no owner is taken. One read may wait, under a
     /// fixed bound: the scan asks a store about a member whose session the
     /// runtime does not hold, for two seconds at most in one observation. A
@@ -6915,7 +6917,8 @@ impl MobHandle {
     /// idle and the machine holding nothing) and found every member read,
     /// nothing unfinished and nothing moved between its two passes; an
     /// observation whose scan did not run says so. `is_idle()` keeps its
-    /// meaning (what an idle close would have closed), which is true of a
+    /// meaning (what an idle close would have closed, but for a work guard
+    /// open then), which is true of a
     /// Stopped mob and of a Completed one, and does not know what was not
     /// read.
     ///
@@ -6934,7 +6937,10 @@ impl MobHandle {
     /// Close admission if the mob is idle (D67). The actor decides on its
     /// serialized admission path, in the same step that closes: a command it
     /// admitted earlier makes the mob busy, and a mutating command it
-    /// receives later is refused with [`MobError::AdmissionClosed`]. A busy
+    /// receives later is refused with [`MobError::AdmissionClosed`]. Work
+    /// that left its caller under a work guard and has not ended makes the
+    /// mob busy too (it is counted with the runs), so a wake that an
+    /// admitted peer wake ask is about to send is not closed under. A busy
     /// mob is left untouched. Closing does not stop or tear down anything;
     /// use Stop, Shutdown or Destroy afterwards.
     ///

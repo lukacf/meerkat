@@ -22625,6 +22625,26 @@ impl MobActor {
     /// only enters through this actor, so nothing is admitted between the
     /// native observation and the decision; owner acquisition and the close
     /// are decided under the ownership lock.
+    ///
+    /// Guarded work (`work_guard`: work that left its caller and that no
+    /// table of this actor holds) does not enter through this actor: a
+    /// guard is taken on any thread, with no command. So the counter's open
+    /// guards are read inside the decision, under the ownership lock, and
+    /// counted with the runs: an idle close and a last-owner close do not
+    /// close a mob with a guard open. A holder that takes its guard first
+    /// and then reads, under that lock, whether admission is closed sees
+    /// either its guard counted here or this close (the peer wake ask does
+    /// so before it claims its id). The lost guards are not read: that
+    /// count never falls, and a mob that lost work would never close. The
+    /// observation's counts ([`Self::admission_busy`]) do not hold the
+    /// guards; its scan reads them as accounted work. An unconditional
+    /// close (`close_admission`) decides on nothing, and what it answers
+    /// was in flight stays the four counts without the guards.
+    ///
+    /// No command tells this actor that a guard has settled. While a
+    /// last-owner release is latched, the end of a guard is a wake of the
+    /// actor's loop (`WorkGuardCounter::a_guard_ended`), and the release
+    /// is decided again on a new reading.
     async fn decide_admission_close(
         &mut self,
         request: super::admission_close::CloseRequest,
@@ -22632,7 +22652,22 @@ impl MobActor {
     ) -> super::admission_close::CloseDecision {
         let busy = self.admission_in_flight(deferred_commands).await;
         let ownership = Arc::clone(&self.ownership);
-        let decision = ownership.decide(request, || busy);
+        let work_guards = self.work_guards.clone();
+        let counts_guards = matches!(
+            request,
+            super::admission_close::CloseRequest::IfIdle
+                | super::admission_close::CloseRequest::LastOwnerReleased
+        );
+        let decision = ownership.decide(request, || {
+            if !counts_guards {
+                return busy;
+            }
+            let open = usize::try_from(work_guards.reading().open).unwrap_or(usize::MAX);
+            MobBusy {
+                runs: busy.runs.saturating_add(open),
+                ..busy
+            }
+        });
         if let super::admission_close::CloseDecision::Closed { reason, .. } = decision {
             self.enter_admission_closed(reason);
         }
@@ -22651,7 +22686,8 @@ impl MobActor {
     /// idle. Every other observation carries no accounted work and only
     /// what it knows without asking a member: the placed members and a
     /// missing runtime adapter. `command_rx` is the actor's own queue, whose
-    /// length the scan reads last. The idle close reads none of this.
+    /// length the scan reads last. Of all this the idle close reads only
+    /// the open work guards ([`Self::decide_admission_close`]).
     ///
     /// What a read may write: nothing of the mob, its machine or its
     /// members. The scan does keep its own bookkeeping: it ends the marks
@@ -34641,6 +34677,7 @@ impl MobActor {
             IdentityBackoffDeadline,
             IdentitySafetyScan,
             PublicOwnerReleased,
+            WorkGuardEnded,
         }
 
         let actor_io_pending = !self.actor_tasks.is_empty();
@@ -34674,12 +34711,21 @@ impl MobActor {
         // The last owner's release is signalled with a stored permit, so it
         // is observed even when it happened while the actor was busy.
         let public_owner_pending = self.admission_closed.is_none() && !self.public_owner_released;
+        // A latched release that was decided busy may wait on nothing but
+        // open work guards, whose ends come with no command: while it is
+        // latched, the end of a guard is a wake, and the loop decides the
+        // release again at its top. Not waited for otherwise.
+        let latched_release_waits = self.admission_closed.is_none() && self.public_owner_released;
+        let work_guards = self.work_guards.clone();
         let ownership = Arc::clone(&self.ownership);
         let regular_wake = async {
             tokio::select! {
                 routed = command_rx.recv() => RegularActorWake::Routed(routed),
                 _released = ownership.released().notified(), if public_owner_pending => {
                     RegularActorWake::PublicOwnerReleased
+                }
+                () = work_guards.a_guard_ended(), if latched_release_waits => {
+                    RegularActorWake::WorkGuardEnded
                 }
                 _tick = host_status_poll.tick() => RegularActorWake::HostStatusPoll,
                 _ready = std::future::ready(()), if identity_reconcile_pending => {
@@ -34806,6 +34852,9 @@ impl MobActor {
                     RegularActorWake::PublicOwnerReleased => {
                         self.public_owner_released = true;
                         self.public_owner_release_backlog = command_rx.len();
+                        return ActorLoopWakeSelection::Continue;
+                    }
+                    RegularActorWake::WorkGuardEnded => {
                         return ActorLoopWakeSelection::Continue;
                     }
                 }

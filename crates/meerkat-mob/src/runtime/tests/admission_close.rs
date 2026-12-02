@@ -133,6 +133,29 @@ async fn await_closed(handle: &MobHandle) -> MobAdmissionCloseReason {
     }
 }
 
+/// Wait until no work guard of the mob is open. An idle close counts an
+/// open guard, and a reconciler started with a first-scan guard holds it
+/// until its first scan has found nothing owed. Prints the labels it
+/// waited for.
+async fn work_guards_settled(handle: &MobHandle) {
+    let mut waited_for = handle.work_guards.open_labels();
+    let deadline = Instant::now() + STEP;
+    while handle.work_guards.open() != 0 {
+        for label in handle.work_guards.open_labels() {
+            if !waited_for.contains(&label) {
+                waited_for.push(label);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "work guards stayed open: {:?}",
+            handle.work_guards.open_labels()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eprintln!("ROW waited for the work guards: {waited_for:?}");
+}
+
 /// A retired member's last execution observation is not work in flight: a
 /// status read that saw an open run, then the member's retirement, leaves the
 /// mob idle, so an idle close closes.
@@ -435,6 +458,322 @@ async fn a_released_busy_mob_closes_once_its_admitted_work_drains() {
             .expect("read")
             .is_some(),
         "closing never undoes admitted work"
+    );
+}
+
+/// AN OPEN WORK GUARD KEEPS AN IDLE CLOSE FROM CLOSING. Guarded work left
+/// its caller and no table of the actor holds it, so the four counts of the
+/// released read do not show it. The idle close counts the open guards
+/// with the runs: it answers busy by that count, closes nothing, and the
+/// mob still admits work. Once the guard has settled the same close closes.
+#[tokio::test]
+async fn an_open_work_guard_keeps_an_idle_close_from_closing() {
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    work_guards_settled(&handle).await;
+    let guard = handle.work_guards.take("row_guard_beside_an_idle_close");
+    let observed = handle.observe_idle().await.expect("observe");
+    assert!(
+        observed.busy.is_idle(),
+        "the released counts do not hold the guard: {observed:?}"
+    );
+
+    let refused = handle.close_if_idle().await.expect("close if idle");
+    eprintln!("ROW an idle close beside an open work guard: {refused:?}");
+    assert_eq!(
+        refused,
+        CloseIfIdleOutcome::Busy(crate::MobBusy {
+            runs: 1,
+            ..crate::MobBusy::default()
+        }),
+        "an open work guard keeps an idle close from closing"
+    );
+    assert!(
+        handle.admission_closed().borrow().is_none(),
+        "a refused idle close closes nothing"
+    );
+    handle
+        .spawn_spec(worker_spec("d67-beside-a-guard"))
+        .await
+        .expect("the mob still admits work");
+
+    guard.settle();
+    let closed = handle.close_if_idle().await.expect("close if idle");
+    eprintln!("ROW the same close once the guard has settled: {closed:?}");
+    assert_eq!(closed, CloseIfIdleOutcome::Closed);
+}
+
+/// AN OPEN WORK GUARD KEEPS A LAST-OWNER RELEASE FROM CLOSING, AND ITS END
+/// CLOSES THE MOB. The last public owner leaves while a guard is open: the
+/// latched release is decided busy and admission stays open. No command
+/// tells the actor that a guard has settled: while a release is latched
+/// the end of a guard wakes the actor's loop, which decides the release
+/// again. The row sends nothing after the guard settles and measures that
+/// the close did not wait for the actor's host status tick.
+#[tokio::test]
+async fn an_open_work_guard_keeps_a_last_owner_release_from_closing() {
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    work_guards_settled(&handle).await;
+    let observer = handle.observer();
+    let guard = handle.work_guards.take("row_guard_beside_a_release");
+    drop(handle);
+    actor_round_trip(&observer).await;
+    actor_round_trip(&observer).await;
+    let mut closed = observer.admission_closed();
+    let closed_meanwhile =
+        tokio::time::timeout(Duration::from_millis(500), closed.wait_for(Option::is_some))
+            .await
+            .is_ok();
+    eprintln!("ROW a release beside an open work guard, closed meanwhile: {closed_meanwhile}");
+    assert!(
+        !closed_meanwhile,
+        "an open work guard keeps the released mob open"
+    );
+    drop(closed);
+
+    let settled_at = Instant::now();
+    guard.settle();
+    assert_eq!(
+        await_closed(&observer).await,
+        MobAdmissionCloseReason::LastOwnerReleased
+    );
+    let waited = settled_at.elapsed();
+    eprintln!("ROW the released mob closed {waited:?} after its guard settled, with no command");
+    assert!(
+        waited < crate::runtime::handle::HOST_STATUS_POLL_INTERVAL / 2,
+        "the close waited {waited:?}: for a status tick, not for the guard's end"
+    );
+}
+
+/// The label of the remote turn reconciler's work guard.
+const RECONCILER_GUARD: &str = "remote_turn_intent_reconciler";
+
+/// A mob that was created, shut down and resumed over the same stores,
+/// which hold no remote turn row.
+async fn resumed_test_mob(label: &str) -> MobHandle {
+    let storage = MobStorage::in_memory();
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let created = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), label),
+        storage.clone(),
+    )
+    .with_session_service(service)
+    .create()
+    .await
+    .expect("create mob");
+    created.shutdown().await.expect("stop the first runtime");
+    let resumed_service = Arc::new(MockSessionService::new());
+    let _ = resumed_service.enable_runtime_adapter();
+    MobBuilder::for_resume(storage)
+        .with_session_service(resumed_service)
+        .resume()
+        .await
+        .expect("resume the mob")
+}
+
+/// A MOB THAT WAS JUST CREATED HOLDS NO WORK GUARD. It has no remote turn
+/// rows to recover, so its reconciler takes no guard before its first scan
+/// and an idle close closes it at once.
+#[tokio::test]
+async fn a_created_mob_holds_no_work_guard_and_closes_idle_at_once() {
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let reading = handle.work_guards.reading();
+    let taken = handle.work_guards.taken_labels();
+    eprintln!("ROW the work guards of a mob just created: {reading:?}, taken: {taken:?}");
+    assert!(
+        !taken.contains(&RECONCILER_GUARD),
+        "a create takes no first-scan guard: {taken:?}"
+    );
+    assert_eq!(
+        (reading.open, reading.lost),
+        (0, 0),
+        "a mob just created holds no work guard: {:?}",
+        handle.work_guards.open_labels()
+    );
+    assert_eq!(
+        handle.close_if_idle().await.expect("close if idle"),
+        CloseIfIdleOutcome::Closed
+    );
+}
+
+/// A RESUMED MOB THAT RECOVERED NO REMOTE TURN HOLDS NO WORK GUARD. Its
+/// stores hold no remote turn row, so its start recovered none, its
+/// reconciler takes no guard before its first scan and an idle close closes
+/// it at once: a host can unload a mob it has just loaded.
+#[tokio::test]
+async fn a_resumed_mob_that_recovered_no_remote_turn_holds_no_work_guard_and_closes_idle_at_once() {
+    let handle = resumed_test_mob("d67-resumed-no-remote-turn").await;
+    let reading = handle.work_guards.reading();
+    let taken = handle.work_guards.taken_labels();
+    eprintln!("ROW the work guards of a mob just resumed: {reading:?}, taken: {taken:?}");
+    assert!(
+        !taken.contains(&RECONCILER_GUARD),
+        "a resume that recovered no remote turn takes no first-scan guard: {taken:?}"
+    );
+    assert_eq!(
+        (reading.open, reading.lost),
+        (0, 0),
+        "a mob just resumed holds no work guard: {:?}",
+        handle.work_guards.open_labels()
+    );
+    assert_eq!(
+        handle.close_if_idle().await.expect("close if idle"),
+        CloseIfIdleOutcome::Closed
+    );
+}
+
+/// THE FIRST-SCAN GUARD IS TAKEN ONLY BY A START THAT RECOVERED REMOTE
+/// TURNS. The builder decides it on the two values its start is handed: the
+/// runs the recovery left to the reconciler and the private turns still
+/// owed. Both empty (a create, or a resume whose stores held no such row):
+/// no guard. Either one not empty: the guard.
+#[cfg(feature = "runtime-adapter")]
+#[test]
+fn the_first_scan_guard_is_taken_only_by_a_start_that_recovered_remote_turns() {
+    use crate::runtime::remote_turn_reconciler::start_recovered_remote_turns;
+    let run_id = RunId::new();
+    let owed = placed_turn_intent(
+        &MobId::from("d67-recovered"),
+        &run_id,
+        &crate::ids::StepId::from("step"),
+    )
+    .obligation;
+    let no_runs = BTreeSet::new();
+    let one_run = BTreeSet::from([run_id]);
+    assert!(!start_recovered_remote_turns(&no_runs, &[]));
+    assert!(start_recovered_remote_turns(&one_run, &[]));
+    assert!(start_recovered_remote_turns(&no_runs, &[owed.clone()]));
+    assert!(start_recovered_remote_turns(&one_run, &[owed]));
+}
+
+/// A MOB IS NOT CLOSED IDLE BEFORE THE FIRST SCAN OF A RECONCILER THAT
+/// HOLDS ITS FIRST-SCAN GUARD. The reconciler of a start that recovered
+/// remote turn rows is started with a work guard and holds it until its
+/// first scan that finds nothing owed. An idle close decided while that
+/// guard is open answers busy by it and closes nothing; once the scan has
+/// run (it finds nothing here) the same close closes.
+///
+/// The scan runs one debounce after the loop's start, so a slow host can
+/// let it run before the row's close is decided. The row tells that apart
+/// from a close that ignored the guard by the counter's reading after the
+/// answer: a guard still open then was open at the decision. A mob whose
+/// scan ran first shows nothing and the row builds another.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn an_idle_close_before_a_guarded_first_scan_answers_busy() {
+    let mut shown = false;
+    for attempt in 1..=10 {
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition(),
+            "d67-before-first-scan",
+        ))
+        .await;
+        let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+        let answer = handle.close_if_idle().await.expect("close if idle");
+        let held_after = handle.work_guards.open_labels();
+        eprintln!(
+            "ROW attempt {attempt}, an idle close before the reconciler's first scan: {answer:?}, guards open after the answer: {held_after:?}"
+        );
+        if held_after.is_empty() {
+            // The first scan ran before or while the close was decided:
+            // this mob shows nothing either way.
+            driven.task.abort();
+            let _ = handle.shutdown().await;
+            continue;
+        }
+        assert_eq!(held_after, [RECONCILER_GUARD]);
+        assert_eq!(
+            answer,
+            CloseIfIdleOutcome::Busy(crate::MobBusy {
+                runs: 1,
+                ..crate::MobBusy::default()
+            }),
+            "the reconciler's guard was open when the close was decided"
+        );
+        assert!(
+            handle.admission_closed().borrow().is_none(),
+            "a refused idle close closes nothing"
+        );
+
+        work_guards_settled(&handle).await;
+        let closed = handle.close_if_idle().await.expect("close if idle");
+        eprintln!("ROW the same close after the reconciler's first scan: {closed:?}");
+        assert_eq!(closed, CloseIfIdleOutcome::Closed);
+        driven.task.abort();
+        shown = true;
+        break;
+    }
+    assert!(
+        shown,
+        "ten reconcilers scanned before the idle close was decided"
+    );
+}
+
+/// A MOB RELEASED BEFORE THE FIRST SCAN OF A RECONCILER THAT HOLDS ITS
+/// FIRST-SCAN GUARD CLOSES WHEN THAT SCAN ENDS. The last owner leaves
+/// while the reconciler still holds its guard: the release is latched and
+/// decided busy. The end of that guard wakes the actor, which decides the
+/// release again and closes; the row sends nothing meanwhile and measures
+/// that the close did not wait for the actor's host status tick.
+///
+/// A mob whose scan ran before its release was decided closes at once and
+/// shows nothing: the row counts only a mob that is still open, with the
+/// guard open, after the actor has seen the release.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn a_mob_released_before_a_guarded_first_scan_closes_when_the_scan_ends() {
+    let mut shown = false;
+    for attempt in 1..=10 {
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition(),
+            "d67-released-before-first-scan",
+        ))
+        .await;
+        let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+        let observer = handle.observer();
+        let counter = handle.work_guards.clone();
+        drop(handle);
+        actor_round_trip(&observer).await;
+        actor_round_trip(&observer).await;
+        let latched_at = Instant::now();
+        // Read in this order: a guard still open after the mob was seen
+        // closed was open when it closed.
+        let open_after_release = observer.admission_closed().borrow().is_none();
+        let held = counter.open_labels();
+        eprintln!(
+            "ROW attempt {attempt}, a mob released before the reconciler's first scan: still open {open_after_release}, guards open: {held:?}"
+        );
+        assert!(
+            open_after_release || held.is_empty(),
+            "the released mob closed while a work guard was open: {held:?}"
+        );
+        if !open_after_release || held.is_empty() {
+            // The scan ran before the release was decided.
+            assert_eq!(
+                await_closed(&observer).await,
+                MobAdmissionCloseReason::LastOwnerReleased
+            );
+            driven.task.abort();
+            continue;
+        }
+        assert_eq!(held, [RECONCILER_GUARD]);
+        assert_eq!(
+            await_closed(&observer).await,
+            MobAdmissionCloseReason::LastOwnerReleased
+        );
+        let waited = latched_at.elapsed();
+        eprintln!("ROW the released mob closed {waited:?} after the release was latched");
+        assert!(
+            waited < crate::runtime::handle::HOST_STATUS_POLL_INTERVAL / 2,
+            "the close waited {waited:?}: for a status tick, not for the scan's end"
+        );
+        driven.task.abort();
+        shown = true;
+        break;
+    }
+    assert!(
+        shown,
+        "ten reconcilers scanned before the release was decided"
     );
 }
 

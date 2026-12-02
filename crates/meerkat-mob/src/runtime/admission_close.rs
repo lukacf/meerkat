@@ -14,7 +14,11 @@
 //! one lock ([`MobOwnership`]), so an owner acquired before an idle close
 //! keeps that close from closing (an unconditional `close_admission` closes
 //! with owners and admitted work present, by design) and an acquisition after
-//! any close is refused. Closing never stops
+//! any close is refused. Guarded work (`work_guard`) is read under that
+//! same lock in the decision: an idle close and a last-owner close count
+//! the open guards with the runs and close nothing while one is open, and
+//! a holder that takes its guard and then reads the close sees it. Closing
+//! never stops
 //! admitted work: the ordinary Stop, Shutdown and Destroy remain the teardown
 //! path. An admitted Shutdown closes admission itself, before its teardown;
 //! so do an admitted Destroy, a durability fail-stop and a dispatch failure
@@ -106,7 +110,10 @@ pub struct MobBusy {
     pub roster_transitions: usize,
     /// Flow runs, member sessions holding accepted work (queued, held or
     /// running) or an open live channel, peer deliveries and member effects
-    /// in flight.
+    /// in flight. In the answer of a close, also the mob's open work
+    /// guards: work that left its caller and that no table of the actor
+    /// holds (a claimed peer wake ask whose wake is not queued yet, for
+    /// one). An observation carries those as accounted work, not here.
     pub runs: usize,
     /// Work parked or deferred ahead of its admission.
     pub parked_admission: usize,
@@ -513,7 +520,9 @@ impl MobUnread {
 /// actor reads it only on a running mob with admission open and no
 /// foreground lease held, whose released counts are idle and whose machine
 /// holds nothing; otherwise it is the
-/// default, which accounts for nothing. The idle close is not decided on it.
+/// default, which accounts for nothing. The idle close is not decided on
+/// this value: of what it counts, the close reads the open work guards
+/// alone, from the counter itself.
 ///
 /// Provisional: observation-only; not a stable contract; may change or be
 /// removed in any release.
@@ -523,7 +532,9 @@ pub struct MobAccountedWork {
     /// Tasks carrying work of the mob that the actor has spawned and not
     /// yet joined.
     pub work_tasks: usize,
-    /// Work that left its caller under a work guard and has not ended.
+    /// Work that left its caller under a work guard and has not ended. An
+    /// idle close and a last-owner close count the open guards too, with
+    /// their runs.
     pub guarded_work: usize,
     /// Entries of the actor's own tables of work it owes or retries. Two of
     /// them (releases reserved for a host's orphaned member, and members
@@ -586,8 +597,10 @@ pub enum MobFinished {
 /// anything into idle. Evidence that could not be read, could not be
 /// validated or was lost answers [`Self::Unknown`] with each cause as its
 /// own value. The released [`MobIdleObservation::is_idle`] keeps its
-/// meaning (the mob an idle close would have closed at that instant) and
-/// is true wherever the standing is idle.
+/// meaning (nothing in the four counts and admission open: the mob an idle
+/// close would have closed at that instant, but for a work guard open
+/// then, which the close counts and this read does not) and is true
+/// wherever the standing is idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MobStanding {
@@ -635,7 +648,9 @@ impl MobStanding {
 
 /// Answer of [`MobHandle::observe_idle`](super::MobHandle::observe_idle):
 /// what one observation on the actor's serialized admission path found, the
-/// same facts an idle close is decided on. Nothing is decided by it and
+/// counts an idle close is decided on. (The close also counts the mob's
+/// open work guards with its runs; an observation carries those as
+/// accounted work.) Nothing is decided by it and
 /// nothing is closed, held or reserved: the mob may be busy again, or
 /// closed, when the caller next acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -664,7 +679,9 @@ pub struct MobIdleObservation {
 
 impl MobIdleObservation {
     /// Whether the observation found nothing in flight and admission open:
-    /// the mob an idle close would have closed at that instant. It reads
+    /// the mob an idle close would have closed at that instant, but for a
+    /// work guard open then (the close counts the open guards with its
+    /// runs; this read does not). It reads
     /// `busy` and `admission_closed` only, as it always has: it is true of
     /// a Stopped mob and of a Completed one whose admission is open, and it
     /// does not know what the observation did not read. Ask

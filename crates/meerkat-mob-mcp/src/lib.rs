@@ -6623,6 +6623,24 @@ impl MobMcpState {
     ///   with the typed idle close until the next unload pass, which finds
     ///   the admission closed idle and unloads the mob.
     ///
+    /// The actor counts the mob's open work guards as busy for this
+    /// question: work that left its caller and that no table of the actor
+    /// holds (an admitted peer wake ask that was claimed and whose wake is
+    /// not in the actor's queue yet, a fork child under its supervisor, a
+    /// lifecycle signal waiting for room in the actor's queue). So a mob is
+    /// not unloaded under such work, and an ask admitted before the close
+    /// is not refused by it. A mob that runs the remote turn reconciler
+    /// holds one such guard where its start recovered remote turn rows
+    /// from its stores (a mob this host loaded with a remote turn still
+    /// owed): from that start until the reconciler's first scan that finds
+    /// nothing owed. It holds one again whenever a scan finds work or
+    /// cannot read its store. So a mob with an unread store, a mob with a
+    /// live remote turn intent and a mob with a recovered run that has not
+    /// converged answer busy and stay loaded, and the next pass asks
+    /// again. A mob that was just created, and a mob just loaded whose
+    /// stores hold no remote turn row, hold none: such a mob can be
+    /// unloaded at once.
+    ///
     /// `resumed` says the unload is one taken up again. What the actor did
     /// for the attempt before it is read from the mob's own admission
     /// ([`MobHandle::admission_closed`]), not from a second question: a mob

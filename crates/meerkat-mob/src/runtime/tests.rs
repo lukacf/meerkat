@@ -14702,22 +14702,31 @@ fn placed_turn_intent(
     }
 }
 
-// The scan gate reopens with a placement. A reconciler over a mob without a
-// placed member lists no runs per event; once the published machine state
-// places a member on a host, the next event's scan lists the runs again and
-// reads their private rows, so a remote turn recorded after the placement is
-// reconciled.
+/// A remote-turn reconciler that a row drives over a mob: it reads the row's
+/// own run store and the machine state the row publishes, and its work guard
+/// counts into the mob's own counter.
 #[cfg(feature = "runtime-adapter")]
-#[tokio::test]
-async fn a_placement_reopens_the_remote_turn_scan() {
-    let (handle, service) = create_test_mob(sample_definition()).await;
+struct DrivenRemoteTurnReconciler {
+    run_store: Arc<RecordingRunStore>,
+    machine_state_tx: tokio::sync::watch::Sender<crate::machines::mob_machine::MobMachineState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Start a [`DrivenRemoteTurnReconciler`] over `handle`'s mob.
+#[cfg(feature = "runtime-adapter")]
+async fn start_driven_remote_turn_reconciler(
+    handle: &MobHandle,
+    service: &Arc<MockSessionService>,
+) -> DrivenRemoteTurnReconciler {
     let run_store = Arc::new(RecordingRunStore::new());
     let (machine_state_tx, machine_state_rx) =
         tokio::sync::watch::channel(handle.machine_state_watch_rx.borrow().clone());
+    // A handle that owns nothing, as the mob's own reconciler holds: the
+    // row's handle stays the mob's one public owner.
     let reconciled = MobHandle {
         machine_state_watch_rx: machine_state_rx,
         run_store: crate::store::authority_validating_mob_run_store(run_store.clone()),
-        ..handle.clone()
+        ..handle.non_owning()
     };
     let provisioner: Arc<dyn super::provisioner::MobProvisioner> = Arc::new(
         super::provisioner::SessionBackend::new(service.clone(), None, None),
@@ -14735,7 +14744,7 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             .expect("read the latest cursor"),
         epoch_events: Vec::new(),
     };
-    let reconciler = tokio::spawn(
+    let task = tokio::spawn(
         super::remote_turn_reconciler::RemoteTurnIntentReconciler::run_owned(
             handle.mob_id().clone(),
             reconciled,
@@ -14743,23 +14752,28 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             tickets,
             BTreeSet::new(),
             event_seed,
-            handle.work_guards.take("remote_turn_intent_reconciler"),
+            Some(handle.work_guards.take("remote_turn_intent_reconciler")),
             Arc::default(),
         ),
     );
-    let after_first_scan = wait_for_run_listings(&run_store, 1).await;
-    for _ in 0..2 {
-        append_quiet_event(&handle).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    DrivenRemoteTurnReconciler {
+        run_store,
+        machine_state_tx,
+        task,
     }
-    assert_eq!(
-        run_store.list_runs_calls(),
-        after_first_scan,
-        "an event of a mob without a placed member lists no runs"
-    );
+}
 
+/// Place `remote-worker` on a host in the machine state `driven` reads, and
+/// record a remote turn after it: its run, its private intent row and its
+/// dispatch. Answers the run.
+#[cfg(feature = "runtime-adapter")]
+async fn place_a_member_and_record_a_remote_turn(
+    handle: &MobHandle,
+    driven: &DrivenRemoteTurnReconciler,
+) -> RunId {
+    let run_store = &driven.run_store;
     // A member is placed on a host ...
-    machine_state_tx.send_modify(|state| {
+    driven.machine_state_tx.send_modify(|state| {
         state.member_placement.insert(
             crate::machines::mob_machine::AgentIdentity("remote-worker".to_string()),
             crate::machines::mob_machine::HostId("host-b".to_string()),
@@ -14808,16 +14822,102 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             .await
             .expect("append the dispatch");
     }
+    run_id
+}
+
+/// Wait until a scan of `driven` has read the private rows of `run_id`.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_scanned_intents(driven: &DrivenRemoteTurnReconciler, run_id: &RunId) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !run_store.listed_intent_runs().contains(&run_id) {
+    while !driven.run_store.listed_intent_runs().contains(run_id) {
         assert!(
             Instant::now() < deadline,
             "the scan after the placement never read the run's private rows"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// The scan gate reopens with a placement. A reconciler over a mob without a
+// placed member lists no runs per event; once the published machine state
+// places a member on a host, the next event's scan lists the runs again and
+// reads their private rows, so a remote turn recorded after the placement is
+// reconciled.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn a_placement_reopens_the_remote_turn_scan() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+    let run_store = &driven.run_store;
+    let after_first_scan = wait_for_run_listings(run_store, 1).await;
+    for _ in 0..2 {
+        append_quiet_event(&handle).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        run_store.list_runs_calls(),
+        after_first_scan,
+        "an event of a mob without a placed member lists no runs"
+    );
+
+    let run_id = place_a_member_and_record_a_remote_turn(&handle, &driven).await;
+    wait_for_scanned_intents(&driven, &run_id).await;
     assert!(run_store.list_runs_calls() > after_first_scan);
-    reconciler.abort();
+    driven.task.abort();
+}
+
+/// THE REMOTE TURN RECONCILER'S HOLD KEEPS AN IDLE CLOSE FROM CLOSING. The
+/// reconciler settles its work guard after a scan that proves it quiescent
+/// and takes one again after a scan that does not. A remote turn recorded
+/// for a placed member is such work: while a reconciler holds its guard
+/// for it, an idle close answers busy by the open guards and closes
+/// nothing.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn an_idle_close_does_not_close_under_the_remote_turn_reconcilers_hold() {
+    const RECONCILER: &str = "remote_turn_intent_reconciler";
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+    wait_for_run_listings(&driven.run_store, 1).await;
+    // At rest: the first scans found nothing owed and every guard settled.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.work_guards.open() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first scans left guards open: {:?}",
+            handle.work_guards.open_labels()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let run_id = place_a_member_and_record_a_remote_turn(&handle, &driven).await;
+    wait_for_scanned_intents(&driven, &run_id).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.work_guards.open_labels().contains(&RECONCILER) {
+        assert!(
+            Instant::now() < deadline,
+            "the scan that read the remote turn took no guard"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let refused = handle.close_if_idle().await.expect("close if idle");
+    let held = handle.work_guards.open_labels();
+    eprintln!("ROW an idle close under the reconciler's hold: {refused:?}, guards open: {held:?}");
+    let crate::CloseIfIdleOutcome::Busy(busy) = refused else {
+        panic!("the reconciler's hold keeps an idle close from closing, got {refused:?}");
+    };
+    assert!(busy.runs >= 1, "{busy:?}");
+    assert_eq!(
+        crate::MobBusy { runs: 0, ..busy },
+        crate::MobBusy::default(),
+        "only guarded work kept the close: {busy:?}"
+    );
+    assert!(
+        handle.admission_closed().borrow().is_none(),
+        "a refused idle close closes nothing"
+    );
+    driven.task.abort();
 }
 
 struct UnusedFlowTurnExecutor;

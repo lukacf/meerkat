@@ -1671,10 +1671,27 @@ use meerkat::surface::MobIdentityHolding;
 
 /// The host under the launch's wrappers in the rows of that question: it
 /// answers `answer` and counts the questions it was asked. It takes no
-/// delivery.
+/// delivery: it counts the mob targets and the identity targets it was
+/// asked to deliver, refuses the first and answers the second as not its
+/// identity. Asked to resolve an identity it answers its own session, and
+/// asked to redeliver a recorded dispatch it answers that it found the
+/// earlier admission; it counts each of those too.
 struct HostUnderTheWrappers {
     answer: MobIdentityHolding,
     asked: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to deliver a mob target.
+    asked_to_deliver: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to deliver an identity target.
+    asked_to_deliver_an_identity: std::sync::atomic::AtomicUsize,
+    /// The session this host resolves every identity to.
+    session: meerkat_core::types::SessionId,
+    /// How often the wrappers asked this host to resolve an identity.
+    resolved: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to redeliver a mob target.
+    redelivered_mob_targets: std::sync::atomic::AtomicUsize,
+    /// How often the wrappers asked this host to redeliver an identity
+    /// target.
+    redelivered_identity_targets: std::sync::atomic::AtomicUsize,
 }
 
 impl HostUnderTheWrappers {
@@ -1682,12 +1699,42 @@ impl HostUnderTheWrappers {
         Arc::new(Self {
             answer,
             asked: std::sync::atomic::AtomicUsize::new(0),
+            asked_to_deliver: std::sync::atomic::AtomicUsize::new(0),
+            asked_to_deliver_an_identity: std::sync::atomic::AtomicUsize::new(0),
+            session: meerkat_core::types::SessionId::new(),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            redelivered_mob_targets: std::sync::atomic::AtomicUsize::new(0),
+            redelivered_identity_targets: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     /// How often the wrappers asked this host.
     fn asked(&self) -> usize {
         self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How often the wrappers asked this host to deliver a mob target and
+    /// an identity target.
+    fn asked_to_deliver(&self) -> (usize, usize) {
+        (
+            self.asked_to_deliver
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.asked_to_deliver_an_identity
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// How often the wrappers asked this host to resolve an identity, to
+    /// redeliver a mob target and to redeliver an identity target.
+    fn handed_on(&self) -> (usize, usize, usize) {
+        let read = |count: &std::sync::atomic::AtomicUsize| {
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        (
+            read(&self.resolved),
+            read(&self.redelivered_mob_targets),
+            read(&self.redelivered_identity_targets),
+        )
     }
 }
 
@@ -1708,9 +1755,22 @@ impl meerkat::surface::SurfaceScheduleMobHost for HostUnderTheWrappers {
         _identity: &meerkat::ScheduleDeliveryIdentity,
         _binding: &meerkat::MobTargetBinding,
     ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        self.asked_to_deliver
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(meerkat::ScheduleDomainError::InvalidSchedule(
             "the rows ask this host for no delivery".to_string(),
         ))
+    }
+
+    async fn deliver_identity_target(
+        &self,
+        _occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        self.asked_to_deliver_an_identity
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
     }
 
     async fn identity_holding(
@@ -1719,6 +1779,43 @@ impl meerkat::surface::SurfaceScheduleMobHost for HostUnderTheWrappers {
     ) -> MobIdentityHolding {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.answer
+    }
+
+    async fn resolve_identity_target(
+        &self,
+        _binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError> {
+        self.resolved
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(self.session.clone()))
+    }
+
+    async fn deliver_existing_mob_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::MobTargetBinding,
+        _existing: meerkat::ExistingDelivery,
+    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
+        self.redelivered_mob_targets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(meerkat::ExistingDeliveryAnswer::Dispatch(
+            meerkat::surface::immediate_completed_dispatch(occurrence, None),
+        ))
+    }
+
+    async fn deliver_existing_identity_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::IdentityTargetBinding,
+        _existing: meerkat::ExistingDelivery,
+    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
+        self.redelivered_identity_targets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(meerkat::ExistingDeliveryAnswer::Dispatch(
+            meerkat::surface::immediate_completed_dispatch(occurrence, None),
+        )))
     }
 }
 
@@ -2452,5 +2549,853 @@ async fn a_waits_timer_that_names_no_mobs_realm_is_on_no_members_schedule_tools(
         changed,
         Vec::<String>::new(),
         "a call of a desk's tools changed or ended a timer the host still reads"
+    );
+}
+
+// What the launch's schedule mob host does with the three questions a
+// schedule host asks beside a delivery: the session an identity is in, and
+// the redelivery of a mob target and of an identity target whose earlier
+// attempt recorded its dispatch. A lane keeps the session answer for its own
+// mob, keeps a redelivery of what it delivers itself to its own mob (a
+// member's message, a plain prompt), and hands on everything else.
+
+/// How a redelivery was answered, for a row to compare.
+#[derive(Debug, PartialEq, Eq)]
+enum Redelivered {
+    /// A dispatch: of the earlier admission, or of the delivery made again.
+    Dispatch,
+    /// Never admitted, and nothing admitted now.
+    NotAdmitted,
+    /// Not this host's identity: the session host's to deliver.
+    NotOwned,
+    /// Deferred, with the refusal's detail: the occurrence stays owed and is
+    /// claimed again.
+    Deferred(String),
+    /// The redelivery was refused, or answered in a way the rows do not know.
+    Refused(String),
+}
+
+impl Redelivered {
+    fn of_a_mob_target(
+        answer: Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>,
+    ) -> Self {
+        match answer {
+            Ok(meerkat::ExistingDeliveryAnswer::Dispatch(_)) => Self::Dispatch,
+            Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline) => Self::NotAdmitted,
+            Ok(other) => Self::Refused(format!("{other:?}")),
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
+                Self::Deferred(detail)
+            }
+            Err(refusal) => Self::Refused(refusal.to_string()),
+        }
+    }
+
+    fn of_an_identity_target(
+        answer: Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>,
+    ) -> Self {
+        match answer {
+            Ok(None) => Self::NotOwned,
+            Ok(Some(answer)) => Self::of_a_mob_target(Ok(answer)),
+            Err(refusal) => Self::of_a_mob_target(Err(refusal)),
+        }
+    }
+}
+
+/// Which of the launch's two lanes a row goes through: the launch mob's own,
+/// or the lane of another mob the host serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    OfTheLaunchMob,
+    OfAServedMob,
+}
+
+/// A launch that serves a second mob, the desk of each seated, with the
+/// launch's schedule mob host composed as the launch composes it over a
+/// stand-in for the host of the mob set.
+struct TwoLanes {
+    /// Kept for the state directory the launch runs over.
+    _stored: StoredHost,
+    launch: LaunchedBeforeItsScheduleHost,
+    second: MobId,
+    /// The mob whose lane the row goes through.
+    own: MobId,
+    /// A mob id no record of the host names.
+    of_no_mob: String,
+    model: Arc<Scripted>,
+    under: Arc<HostUnderTheWrappers>,
+    mob_host: Arc<dyn meerkat::surface::SurfaceScheduleMobHost>,
+}
+
+impl TwoLanes {
+    async fn over(slug: &str, lane: Lane) -> Self {
+        let launch_definition = definition(slug);
+        let launch_id = launch_definition.id.clone();
+        let stored = StoredHost::of(launch_definition);
+        let model = Arc::new(Scripted::default());
+        let launch = launched_before_its_schedule_host(
+            &stored,
+            &launch_id,
+            &model,
+            Speaks::ForTheComposition,
+        )
+        .await;
+        let second = second_mob(&launch.host, definition(&format!("{slug}-second"))).await;
+        seat(&launch.host, &launch_id, "desk").await;
+        seat(&launch.host, &second, "desk").await;
+        let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
+        let mob_host = launch_mob_host(&launch.host, &under);
+        Self {
+            _stored: stored,
+            own: match lane {
+                Lane::OfTheLaunchMob => launch_id,
+                Lane::OfAServedMob => second.clone(),
+            },
+            of_no_mob: format!("mob-workgraph-no-mob-{}", uuid::Uuid::new_v4().simple()),
+            launch,
+            second,
+            model,
+            under,
+            mob_host,
+        }
+    }
+
+    async fn ended(self) {
+        shut_down(&self.launch.host, &[&self.second]).await;
+    }
+}
+
+/// An occurrence of a schedule aimed at `target`, with its delivery identity:
+/// what a redelivery is asked with.
+fn an_occurrence_of(
+    target: meerkat::TargetBinding,
+) -> (meerkat::Occurrence, meerkat::ScheduleDeliveryIdentity) {
+    let schedule = meerkat::Schedule::new(meerkat::CreateScheduleRequest {
+        name: Some("a schedule whose fire is redelivered".to_string()),
+        description: None,
+        trigger: meerkat::TriggerSpec::Once {
+            due_at_utc: chrono::Utc::now(),
+        },
+        target,
+        misfire_policy: meerkat::MisfirePolicy::default(),
+        overlap_policy: meerkat::OverlapPolicy::default(),
+        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+        labels: BTreeMap::new(),
+        planning_horizon_days: None,
+        planning_horizon_occurrences: None,
+    })
+    .expect("a schedule");
+    let occurrence = meerkat::Occurrence::planned_from_schedule(
+        &schedule,
+        meerkat::OccurrenceOrdinal(0),
+        chrono::Utc::now(),
+    )
+    .expect("an occurrence");
+    let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+    (occurrence, identity)
+}
+
+/// A message `word` for the desk of the mob `mob_id`, as a schedule's mob
+/// target.
+fn a_word_for_the_desk_of(mob_id: &str, word: &str) -> meerkat::MobTargetBinding {
+    meerkat::MobTargetBinding::Member {
+        mob_id: mob_id.to_string(),
+        member_id: "desk".to_string(),
+        action: meerkat::ScheduledMobAction::Send {
+            content: meerkat_core::ContentInput::Text(word.to_string()),
+            render_metadata: None,
+        },
+    }
+}
+
+/// A prompt `word` for the desk of the mob `mob_id`, as a schedule's identity
+/// target.
+fn a_prompt_for_the_desk_of(mob_id: &str, word: &str) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: "desk".to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text(word.to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// A run of a flow of the mob `mob_id`, as a schedule's mob target: a target
+/// no lane delivers itself.
+fn a_flow_of(mob_id: &str) -> meerkat::MobTargetBinding {
+    serde_json::from_value(json!({
+        "type": "flow",
+        "mob_id": mob_id,
+        "flow_id": "a-flow",
+        "params": null,
+    }))
+    .expect("a flow target")
+}
+
+/// A prompt `word` for the desk of the mob `mob_id` that brings a system
+/// prompt of its own, as a schedule's identity target: a target no lane
+/// delivers itself.
+fn a_prompt_with_its_own_system_prompt_for_the_desk_of(
+    mob_id: &str,
+    word: &str,
+) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: "desk".to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text(word.to_string()),
+            system_prompt: Some("a system prompt of the schedule's own".to_string()),
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// What a lane's mob host answers when it is asked which session an identity
+/// is in.
+#[derive(Debug, PartialEq, Eq)]
+struct Resolutions {
+    /// For the desk of the lane's own mob: the session it answered, and how
+    /// often the host under the wrappers was asked by then.
+    of_its_own_mob: (Option<String>, usize),
+    /// For the desk of a mob no record names.
+    of_no_mob_of_the_host: (Option<String>, usize),
+    /// For an identity that names no member of a mob.
+    of_a_name_alone: (Option<String>, usize),
+}
+
+/// Ask the launch's schedule mob host, through `lane`, which session three
+/// identities are in. A lane resolves no session for a member of its own mob
+/// (the session host does, as before) and asks the host under it nothing; an
+/// identity of a mob the host does not serve, and one that names no member
+/// of a mob, are the wrapped host's to resolve.
+async fn resolutions_through(slug: &str, lane: Lane) -> (Resolutions, Resolutions) {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let session = |answer: Result<
+        Option<meerkat_core::types::SessionId>,
+        meerkat::ScheduleDomainError,
+    >| match answer {
+        Ok(session) => session.map(|session| session.to_string()),
+        Err(refusal) => Some(format!("refused: {refusal}")),
+    };
+    let of_its_own_mob = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_of_the_desk_of(lanes.own.as_str()))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let of_no_mob_of_the_host = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_of_the_desk_of(&lanes.of_no_mob))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let of_a_name_alone = (
+        session(
+            lanes
+                .mob_host
+                .resolve_identity_target(&wake_addressed_to("desk".to_string()))
+                .await,
+        ),
+        lanes.under.handed_on().0,
+    );
+    let wrapped = lanes.under.session.to_string();
+    lanes.ended().await;
+    (
+        Resolutions {
+            of_its_own_mob,
+            of_no_mob_of_the_host,
+            of_a_name_alone,
+        },
+        Resolutions {
+            of_its_own_mob: (None, 0),
+            of_no_mob_of_the_host: (Some(wrapped.clone()), 1),
+            of_a_name_alone: (Some(wrapped), 2),
+        },
+    )
+}
+
+/// The launch mob's lane resolves no session for the desk of the launch mob
+/// and asks the wrapped host nothing; the desk of a mob no record names and
+/// an identity that names no mob's member are resolved by the wrapped host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_resolves_no_member_of_its_own_and_hands_on_another_mobs() {
+    let (answered, wanted) = resolutions_through("lane-resolve", Lane::OfTheLaunchMob).await;
+    assert_eq!(
+        answered, wanted,
+        "the launch mob's lane resolves a member of its own mob, or keeps another mob's \
+         identity from the wrapped host"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_resolves_no_member_of_its_own_and_hands_on_another_mobs() {
+    let (answered, wanted) = resolutions_through("lanes-resolve", Lane::OfAServedMob).await;
+    assert_eq!(
+        answered, wanted,
+        "a served mob's lane resolves a member of its own mob, or keeps another mob's identity \
+         from the wrapped host"
+    );
+}
+
+/// What a lane's mob host does with the redeliveries a row asks of it.
+#[derive(Debug, PartialEq, Eq)]
+struct Redeliveries {
+    /// A late redelivery nothing proves was admitted, for the desk of the
+    /// lane's own mob: the answer, how often the host under the wrappers was
+    /// asked to redeliver by then, and how many requests the members' model
+    /// was sent in the quiet window after it (a window, not the proof that
+    /// none is ever sent).
+    late_and_unproven_for_its_own_mob: (Redelivered, usize, usize),
+    /// A redelivery of an admitted fire for the desk of the lane's own mob:
+    /// the answer, the count, and whether the desk was sent the fire's words.
+    admitted_for_its_own_mob: (Redelivered, usize, bool),
+    /// A late unproven redelivery for the desk of a mob no record names.
+    late_and_unproven_for_no_mob_of_the_host: (Redelivered, usize),
+    /// A redelivery of an admitted fire for the desk of that mob.
+    admitted_for_no_mob_of_the_host: (Redelivered, usize),
+    /// A late unproven redelivery, for the lane's own mob, of a target the
+    /// lane does not deliver itself (a flow's run; a prompt that brings its
+    /// own system prompt): the wrapped host delivers those, so it is the one
+    /// asked.
+    late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere: (Redelivered, usize),
+    /// A late unproven redelivery and one of an admitted fire for an
+    /// identity that names no member of a mob. Empty in the rows of a mob
+    /// target, which always names a mob.
+    for_a_name_alone: Vec<(Redelivered, usize)>,
+}
+
+impl Redeliveries {
+    /// A lane keeps the redelivery of what it delivers itself to its own mob
+    /// (a late unproven one is not delivered, an admitted one is delivered
+    /// through the lane again). The wrapped host answers for a mob the host
+    /// does not serve, for a target of the lane's own mob that the lane does
+    /// not deliver itself, and (`with_a_name_alone`, the rows of an identity
+    /// target) for an identity that names no member of a mob.
+    fn split_by_what_the_lane_delivers(with_a_name_alone: bool) -> Self {
+        Self {
+            late_and_unproven_for_its_own_mob: (Redelivered::NotAdmitted, 0, 0),
+            admitted_for_its_own_mob: (Redelivered::Dispatch, 0, true),
+            late_and_unproven_for_no_mob_of_the_host: (Redelivered::Dispatch, 1),
+            admitted_for_no_mob_of_the_host: (Redelivered::Dispatch, 2),
+            late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere: (
+                Redelivered::Dispatch,
+                3,
+            ),
+            for_a_name_alone: if with_a_name_alone {
+                vec![(Redelivered::Dispatch, 4), (Redelivered::Dispatch, 5)]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+const LATE_FOR_ITS_OWN_MOB: &str = "a late fire for the lane's own desk";
+const ADMITTED_FOR_ITS_OWN_MOB: &str = "an admitted fire for the lane's own desk";
+const LATE_FOR_NO_MOB: &str = "a late fire for the desk of no mob of the host";
+const ADMITTED_FOR_NO_MOB: &str = "an admitted fire for the desk of no mob of the host";
+const LATE_WITH_ITS_OWN_SYSTEM_PROMPT: &str = "a late fire that brings its own system prompt";
+
+/// Ask the launch's schedule mob host, through `lane`, to redeliver five
+/// fires whose target is a mob target: four messages for a desk, and the run
+/// of a flow of the lane's own mob.
+async fn mob_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.to_string();
+    let redeliver = |binding: meerkat::MobTargetBinding, existing: meerkat::ExistingDelivery| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+            Redelivered::of_a_mob_target(
+                mob_host
+                    .deliver_existing_mob_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let mark = lanes.model.count();
+    let late_own = redeliver(
+        a_word_for_the_desk_of(&own, LATE_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::UnprovenLate,
+    )
+    .await;
+    let late_and_unproven_for_its_own_mob = (
+        late_own,
+        lanes.under.handed_on().1,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted_own = redeliver(
+        a_word_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::Admitted,
+    )
+    .await;
+    let admitted_for_its_own_mob = (
+        admitted_own,
+        lanes.under.handed_on().1,
+        lanes
+            .model
+            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+            .await
+            .is_some(),
+    );
+    let late_and_unproven_for_no_mob_of_the_host = (
+        redeliver(
+            a_word_for_the_desk_of(&lanes.of_no_mob, LATE_FOR_NO_MOB),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().1,
+    );
+    let admitted_for_no_mob_of_the_host = (
+        redeliver(
+            a_word_for_the_desk_of(&lanes.of_no_mob, ADMITTED_FOR_NO_MOB),
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+        lanes.under.handed_on().1,
+    );
+    let late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere = (
+        redeliver(a_flow_of(&own), meerkat::ExistingDelivery::UnprovenLate).await,
+        lanes.under.handed_on().1,
+    );
+    lanes.ended().await;
+    Redeliveries {
+        late_and_unproven_for_its_own_mob,
+        admitted_for_its_own_mob,
+        late_and_unproven_for_no_mob_of_the_host,
+        admitted_for_no_mob_of_the_host,
+        late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere,
+        for_a_name_alone: Vec::new(),
+    }
+}
+
+/// The launch mob's lane keeps the redelivery of a message for its own desk:
+/// a late one nothing proves was admitted is answered as never admitted, the
+/// wrapped host is not asked, and the members' model is sent no request in
+/// the quiet window after it; an admitted one is delivered through the lane
+/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the host does not serve is the wrapped host's, late or admitted: its own
+/// record is what can prove an earlier admission. So is the late redelivery
+/// of a flow's run of the lane's own mob: the wrapped host delivers a flow,
+/// so its record is the one that can prove that admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_keeps_its_own_mob_targets_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        mob_target_redeliveries_through("lane-redeliver-mob", Lane::OfTheLaunchMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(false),
+        "the launch mob's lane redelivers its own desk's message through the wrapped host, or \
+         keeps another mob's target or its own mob's flow from it"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_keeps_its_own_mob_targets_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        mob_target_redeliveries_through("lanes-redeliver-mob", Lane::OfAServedMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(false),
+        "a served mob's lane redelivers its own desk's message through the wrapped host, or \
+         keeps another mob's target or its own mob's flow from it"
+    );
+}
+
+/// Ask the launch's schedule mob host, through `lane`, to redeliver seven
+/// fires whose target is an identity: four plain prompts for a desk, a
+/// prompt for the lane's own desk that brings its own system prompt, and two
+/// for an identity that names no member of a mob.
+async fn identity_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries {
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.to_string();
+    let redeliver = |binding: meerkat::IdentityTargetBinding,
+                     existing: meerkat::ExistingDelivery| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            Redelivered::of_an_identity_target(
+                mob_host
+                    .deliver_existing_identity_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let mark = lanes.model.count();
+    let late_own = redeliver(
+        a_prompt_for_the_desk_of(&own, LATE_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::UnprovenLate,
+    )
+    .await;
+    let late_and_unproven_for_its_own_mob = (
+        late_own,
+        lanes.under.handed_on().2,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted_own = redeliver(
+        a_prompt_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB),
+        meerkat::ExistingDelivery::Admitted,
+    )
+    .await;
+    let admitted_for_its_own_mob = (
+        admitted_own,
+        lanes.under.handed_on().2,
+        lanes
+            .model
+            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+            .await
+            .is_some(),
+    );
+    let late_and_unproven_for_no_mob_of_the_host = (
+        redeliver(
+            a_prompt_for_the_desk_of(&lanes.of_no_mob, LATE_FOR_NO_MOB),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let admitted_for_no_mob_of_the_host = (
+        redeliver(
+            a_prompt_for_the_desk_of(&lanes.of_no_mob, ADMITTED_FOR_NO_MOB),
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere = (
+        redeliver(
+            a_prompt_with_its_own_system_prompt_for_the_desk_of(
+                &own,
+                LATE_WITH_ITS_OWN_SYSTEM_PROMPT,
+            ),
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        lanes.under.handed_on().2,
+    );
+    let mut for_a_name_alone = Vec::new();
+    for existing in [
+        meerkat::ExistingDelivery::UnprovenLate,
+        meerkat::ExistingDelivery::Admitted,
+    ] {
+        for_a_name_alone.push((
+            redeliver(wake_addressed_to("desk".to_string()), existing).await,
+            lanes.under.handed_on().2,
+        ));
+    }
+    lanes.ended().await;
+    Redeliveries {
+        late_and_unproven_for_its_own_mob,
+        admitted_for_its_own_mob,
+        late_and_unproven_for_no_mob_of_the_host,
+        admitted_for_no_mob_of_the_host,
+        late_and_unproven_for_what_its_own_mob_has_delivered_elsewhere,
+        for_a_name_alone,
+    }
+}
+
+/// The launch mob's lane keeps the redelivery of a plain prompt for its own
+/// desk's identity: a late one nothing proves was admitted is answered as
+/// never admitted, by the lane itself and without a word of the wrapped host,
+/// which may not know the mob, and the members' model is sent no request in
+/// the quiet window after it; an admitted one is delivered through the lane
+/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the host does not serve is the wrapped host's, late or admitted. So is the
+/// late redelivery of a prompt for the lane's own desk that brings its own
+/// system prompt (the wrapped host delivers that one), and so are both
+/// redeliveries for an identity that names no member of a mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_keeps_its_own_identitys_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        identity_target_redeliveries_through("lane-redeliver-identity", Lane::OfTheLaunchMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(true),
+        "the launch mob's lane redelivers its own desk's plain prompt through the wrapped host, \
+         or keeps from it another mob's identity, a name alone, or a prompt of its own mob that \
+         the wrapped host delivers"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_keeps_its_own_identitys_redelivery_and_hands_on_another_mobs() {
+    assert_eq!(
+        identity_target_redeliveries_through("lanes-redeliver-identity", Lane::OfAServedMob).await,
+        Redeliveries::split_by_what_the_lane_delivers(true),
+        "a served mob's lane redelivers its own desk's plain prompt through the wrapped host, or \
+         keeps from it another mob's identity, a name alone, or a prompt of its own mob that the \
+         wrapped host delivers"
+    );
+}
+
+/// The one sentence a redelivery is deferred with where the host's mobs
+/// cannot be read. It is the same for every mob, so it names none.
+const DEFERRED_WHERE_THE_MOBS_CANNOT_BE_READ: &str =
+    "schedule redelivery deferred: the mobs this host serves could not be read";
+
+/// What the lanes of the host's other mobs answer about a mob while the
+/// host's mobs cannot be read.
+#[derive(Debug, PartialEq, Eq)]
+struct WhereTheMobsCannotBeRead {
+    /// The session the desk of a served mob is in, and how often the host
+    /// under the wrappers was asked to resolve one.
+    session_of_a_served_mobs_desk: (Option<String>, usize),
+    /// Late unproven redeliveries, in order: a message for the desk of a
+    /// served mob, a plain prompt for it, and a message for the desk of a
+    /// mob no record names.
+    late_and_unproven: Vec<Redelivered>,
+    /// How often the host under the wrappers was asked to redeliver a mob
+    /// target and an identity target by then, and how many requests the
+    /// members' model was sent in the quiet window after them.
+    asked_to_redeliver_and_sent: (usize, usize, usize),
+    /// Redeliveries of an admitted fire, in order: a message for the desk
+    /// of the served mob, and a plain prompt for it.
+    admitted: Vec<Redelivered>,
+    /// What the host under the wrappers was asked by the end: to deliver a
+    /// mob target and an identity target, and to redeliver one of each.
+    asked_of_the_wrapped_host: ((usize, usize), (usize, usize)),
+}
+
+/// Where the host's mobs cannot be read (the runtime's table of the host's
+/// other mobs is gone, so the mob resolves no lane either), the lanes of
+/// those mobs cannot say whose a fire is, and say nothing final about it. A
+/// redelivery of a message or a plain prompt for the desk of a mob the host
+/// serves is deferred, late and unproven or admitted: the occurrence stays
+/// owed, the wrapped host is asked neither to redeliver nor to deliver (it
+/// holds no record of an admission the lane made, so its fresh delivery
+/// could deliver a second time), the members' model is sent no request in
+/// the quiet window after the late ones, and the detail is one fixed
+/// sentence that names no mob, the same for a mob no record names. The
+/// session question keeps its answer (none).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_defers_a_redelivery_where_the_hosts_mobs_cannot_be_read() {
+    let lanes = TwoLanes::over("lanes-redeliver-unread", Lane::OfAServedMob).await;
+    let own = lanes.own.to_string();
+    let unread: Arc<HostUnderTheWrappers> = Arc::clone(&lanes.under);
+    let mob_host = crate::schedule_wiring::launch_mob_host_over(
+        unread,
+        lanes.launch.host.mob_handle(),
+        None,
+        Some(
+            lanes
+                .launch
+                .host
+                .mob_resolver()
+                .whose_runtime_is_gone_in_tests(),
+        ),
+    );
+    let redeliver_a_message = |mob_id: &str, word: &str, existing: meerkat::ExistingDelivery| {
+        let binding = a_word_for_the_desk_of(mob_id, word);
+        let mob_host = Arc::clone(&mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+            mob_host
+                .deliver_existing_mob_target(&occurrence, &identity, &binding, existing)
+                .await
+        }
+    };
+    let redeliver_a_prompt = |mob_id: &str, word: &str, existing: meerkat::ExistingDelivery| {
+        let binding = a_prompt_for_the_desk_of(mob_id, word);
+        let mob_host = Arc::clone(&mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            Redelivered::of_an_identity_target(
+                mob_host
+                    .deliver_existing_identity_target(&occurrence, &identity, &binding, existing)
+                    .await,
+            )
+        }
+    };
+
+    let session_of_a_served_mobs_desk = (
+        match mob_host
+            .resolve_identity_target(&wake_of_the_desk_of(&own))
+            .await
+        {
+            Ok(session) => session.map(|session| session.to_string()),
+            Err(refusal) => Some(format!("refused: {refusal}")),
+        },
+        lanes.under.handed_on().0,
+    );
+    let mark = lanes.model.count();
+    let late_and_unproven = vec![
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &own,
+                LATE_FOR_ITS_OWN_MOB,
+                meerkat::ExistingDelivery::UnprovenLate,
+            )
+            .await,
+        ),
+        redeliver_a_prompt(
+            &own,
+            LATE_FOR_ITS_OWN_MOB,
+            meerkat::ExistingDelivery::UnprovenLate,
+        )
+        .await,
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &lanes.of_no_mob,
+                LATE_FOR_NO_MOB,
+                meerkat::ExistingDelivery::UnprovenLate,
+            )
+            .await,
+        ),
+    ];
+    let (_, mob_targets, identity_targets) = lanes.under.handed_on();
+    let asked_to_redeliver_and_sent = (
+        mob_targets,
+        identity_targets,
+        lanes.model.sent_after(mark, QUIET_FOR).await.len(),
+    );
+    let admitted = vec![
+        Redelivered::of_a_mob_target(
+            redeliver_a_message(
+                &own,
+                ADMITTED_FOR_ITS_OWN_MOB,
+                meerkat::ExistingDelivery::Admitted,
+            )
+            .await,
+        ),
+        redeliver_a_prompt(
+            &own,
+            ADMITTED_FOR_ITS_OWN_MOB,
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await,
+    ];
+    let (_, mob_targets, identity_targets) = lanes.under.handed_on();
+    let asked_of_the_wrapped_host = (
+        lanes.under.asked_to_deliver(),
+        (mob_targets, identity_targets),
+    );
+    lanes.ended().await;
+
+    let deferred = || Redelivered::Deferred(DEFERRED_WHERE_THE_MOBS_CANNOT_BE_READ.to_string());
+    assert_eq!(
+        WhereTheMobsCannotBeRead {
+            session_of_a_served_mobs_desk,
+            late_and_unproven,
+            asked_to_redeliver_and_sent,
+            admitted,
+            asked_of_the_wrapped_host,
+        },
+        WhereTheMobsCannotBeRead {
+            session_of_a_served_mobs_desk: (None, 0),
+            late_and_unproven: vec![deferred(), deferred(), deferred()],
+            asked_to_redeliver_and_sent: (0, 0, 0),
+            admitted: vec![deferred(), deferred()],
+            asked_of_the_wrapped_host: ((0, 0), (0, 0)),
+        },
+        "a redelivery is answered finally, or handed to the wrapped host, where the host's mobs \
+         cannot be read; or the session question is answered another way than before"
+    );
+}
+
+const FOR_A_SLEEPING_MOBS_DESK: &str = "a plain prompt for the desk of a mob that is not loaded";
+
+/// What the lanes of the host's other mobs load for two fires addressed to
+/// the desk of a served mob that is not loaded.
+#[derive(Debug, PartialEq, Eq)]
+struct LoadedForAFire {
+    /// A prompt that brings its own system prompt, which the wrapped host
+    /// delivers: how it was answered, whether the mob was loaded for it, and
+    /// how often the host under the wrappers was asked to deliver an
+    /// identity target.
+    handed_on: (&'static str, bool, usize),
+    /// A plain prompt, which the mob's lane delivers: how it was answered,
+    /// whether the mob was loaded for it, whether the desk was sent its
+    /// words, and the same count.
+    delivered_by_the_lane: (&'static str, bool, bool, usize),
+}
+
+/// The lanes of the host's other mobs load no mob for a fire of a form they
+/// do not deliver. The desk's mob is served and not loaded. A prompt for the
+/// desk that brings its own system prompt is handed to the wrapped host (the
+/// host under the wrappers answers it as not its identity and loads
+/// nothing, so the row shows the lanes alone: what a real wrapped host
+/// loads for such a fire is its own) and the mob is still not loaded. A
+/// plain prompt for the same desk is the lane's: the fire loads the mob and
+/// the desk is sent its words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_loads_no_mob_for_a_fire_it_hands_on() {
+    let lanes = TwoLanes::over("lanes-deliver-asleep", Lane::OfAServedMob).await;
+    let own = lanes.own.to_string();
+    put_to_sleep(&lanes.launch.host, &lanes.second).await;
+    let deliver = |binding: meerkat::IdentityTargetBinding| {
+        let mob_host = Arc::clone(&lanes.mob_host);
+        async move {
+            let (occurrence, identity) =
+                an_occurrence_of(meerkat::TargetBinding::identity(binding.clone()));
+            match mob_host
+                .deliver_identity_target(&occurrence, &identity, &binding)
+                .await
+            {
+                Ok(None) => "not this host's identity",
+                Ok(Some(_)) => "a dispatch",
+                Err(_) => "refused",
+            }
+        }
+    };
+
+    let answer = deliver(a_prompt_with_its_own_system_prompt_for_the_desk_of(
+        &own,
+        LATE_WITH_ITS_OWN_SYSTEM_PROMPT,
+    ))
+    .await;
+    let handed_on = (
+        answer,
+        known(&lanes.launch.host)
+            .await
+            .loaded
+            .contains(&lanes.second),
+        lanes.under.asked_to_deliver().1,
+    );
+    let answer = deliver(a_prompt_for_the_desk_of(&own, FOR_A_SLEEPING_MOBS_DESK)).await;
+    let delivered_by_the_lane = (
+        answer,
+        known(&lanes.launch.host)
+            .await
+            .loaded
+            .contains(&lanes.second),
+        lanes
+            .model
+            .first_showing(FOR_A_SLEEPING_MOBS_DESK)
+            .await
+            .is_some(),
+        lanes.under.asked_to_deliver().1,
+    );
+    lanes.ended().await;
+
+    assert_eq!(
+        LoadedForAFire {
+            handed_on,
+            delivered_by_the_lane,
+        },
+        LoadedForAFire {
+            handed_on: ("not this host's identity", false, 1),
+            delivered_by_the_lane: ("a dispatch", true, true, 1),
+        },
+        "a fire handed on to the wrapped host loaded the mob it names, or a plain prompt did not"
     );
 }

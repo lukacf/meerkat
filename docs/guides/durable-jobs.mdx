@@ -55,8 +55,8 @@ While one of the agent's own jobs is still running, the session stays loaded
 for it: a notice for something else (a host's job, a monitor) does not unload
 the session the agent is waiting in.
 
-Everything else is reported as a notice at the agent's next model request and
-starts no turn of its own:
+Everything else starts no turn of its own. It is reported as a notice at the
+agent's next model request, with the one exception the list names:
 
 - A job that ends while a turn of the agent is running. That turn's next
   model request carries the notice. If the turn ends before another model
@@ -65,16 +65,20 @@ starts no turn of its own:
   declared delivery decides how its signals arrive.
 - A job whose process could not be started. The `shell` call that asked for
   it returns the failure, in the turn that made the call.
-- A job that waited for a slot and was started after its session was built
-  again. A background command over a limit on running processes waits and
-  is started later. It is the agent's own job from the call that asked for
-  it, like one that starts at once: its end gives the agent a turn, also
-  when its process could not be started in the end. The session stays
-  loaded for it for as long as it waits; behind a mob's or the realm's
-  limit that is as long as other sessions hold the places. A session that
-  was built again took no call: a waiting job its tools start ends as a
-  notice. So does a waiting job that was cancelled before it ran, and one
-  an earlier host process left waiting.
+- A job that a session built again finds or starts: the exception. A
+  background command over a limit on running processes waits and is started
+  later. It is the agent's own job from the call that asked for it, like one
+  that starts at once: its end gives the agent a turn, also when its process
+  could not be started in the end. The session stays loaded for it for as
+  long as it waits; behind a mob's or the realm's limit that is as long as
+  other sessions hold the places. A session that was built again took no
+  call. A waiting job its tools start, and a job of an earlier build of the
+  session that it finds, is not its agent's own: building the session again
+  starts no turn for the job, and the job's end starts none. A notice at the
+  agent's next model request is not guaranteed for such a job. To learn its
+  end, call `shell_job_status` with the job id the original call returned.
+  A waiting job that was cancelled before it ran ends as a notice, and so
+  does one an earlier host process left waiting.
 - A job whose starter is no longer permitted, in a governed realm. There the
   turn is a governed turn: the host's delivery owner starts it as a resume of
   the work the starting run held, and checks again the original invocation,

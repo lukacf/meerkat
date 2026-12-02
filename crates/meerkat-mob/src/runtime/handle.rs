@@ -11262,6 +11262,51 @@ impl MobHandle {
         })?
     }
 
+    /// Where `identity` stands in this mob's member lifecycle, as MobMachine
+    /// holds it now: active, retiring, broken, completed (its retirement is
+    /// recorded and it holds no runtime binding) or unknown (the mob has no
+    /// record of the identity). A completed member is told apart from an
+    /// identity the mob never held. Read as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_lifecycle_status(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MobMemberStatus, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            match state.member_lifecycle_for_identity(&dsl_identity).status {
+                mob_dsl::MobMemberLifecycleStatus::Active => MobMemberStatus::Active,
+                mob_dsl::MobMemberLifecycleStatus::Retiring => MobMemberStatus::Retiring,
+                mob_dsl::MobMemberLifecycleStatus::Broken => MobMemberStatus::Broken,
+                mob_dsl::MobMemberLifecycleStatus::Completed => MobMemberStatus::Completed,
+                mob_dsl::MobMemberLifecycleStatus::Unknown => MobMemberStatus::Unknown,
+            }
+        })
+    }
+
+    /// Whether MobMachine records that `identity`'s life in this mob ended
+    /// and nothing follows it: its retirement is complete, it holds no
+    /// runtime binding, no lifecycle operation of it is in flight (a spawn,
+    /// a wake, a retirement, an entry's removal, archive or construction),
+    /// and no respawn holds a successor owed to it. A worker's respawn is a
+    /// retirement followed by a spawn, and the mob answers other commands
+    /// between the two: in that window the identity reads completed and is
+    /// not ended, because MobMachine holds its respawn. An identity the mob
+    /// never held is not ended either.
+    ///
+    /// One read of one published state, as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_life_ended(&self, identity: &AgentIdentity) -> Result<bool, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            state.member_lifecycle_for_identity(&dsl_identity).status
+                == mob_dsl::MobMemberLifecycleStatus::Completed
+                && !state.identity_to_runtime.contains_key(&dsl_identity)
+                && !state.pending_respawn_topology.contains(&dsl_identity)
+                && !state.member_lifecycle_in_flight_for_identity(&dsl_identity)
+        })
+    }
+
     /// One page of the mob's removed names, of either custody, in identity
     /// order: the names after `after` (from the first with `None`), at most
     /// `limit` of them, clamped to 1..=[`super::IDENTITY_ENTRY_PAGE_MAX`].

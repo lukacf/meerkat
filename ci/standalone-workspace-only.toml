@@ -665,6 +665,7 @@ modules = [
     "plain_listener",
     "runtime::comms_runtime::tests::inbox_read_rows",
     "runtime::comms_runtime::tests::marks_receipt_rows",
+    "runtime::comms_runtime::tests::send_attachment_tests",
     "runtime::comms_runtime::tests::send_size_tests",
 ]
 tests = [
@@ -703,6 +704,7 @@ tests = [
     "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime",
     "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands",
     "host_acceptor::tests::a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks",
+    "host_acceptor::tests::a_reference_to_a_senders_blob_is_taken_through_the_hosts_listener",
     "host_acceptor::tests::a_refusal_that_is_not_about_trust_is_never_followed_by_a_second_admission",
     "host_acceptor::tests::acceptor_accepts_hand_encoded_envelope_bytes",
     "host_acceptor::tests::acceptor_demuxes_by_to_and_acks_per_member",

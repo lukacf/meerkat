@@ -2097,9 +2097,16 @@ Send a fire-and-forget collaboration message to a trusted peer.
   Use `"queue"` for ordinary delivery or `"steer"` for immediate steer processing on runtime-backed sessions.
 </ParamField>
 
+<ParamField body="attachments" type="Array">
+  Optional files of the sender's own blob store, at most 16, with a queued message only. Each entry has `blob_id`, an optional `name` and an optional `inline` (an image only). The media type and the size are read from the store. See [Attachments](/guides/comms#attachments).
+</ParamField>
+
 ```json
 { "status": "sent", "kind": "peer_message", "receipt": { ... } }
 ```
+
+When an inline image was left out as too large, the result also lists it under
+`attachments_left_out`.
 
 **Source:** `crates/meerkat-comms/src/mcp/tools.rs`
 </Accordion>
@@ -2129,6 +2136,10 @@ request/response command authority.
   when the turn holds exactly one peer message. When several arrived, retry
   with one ID listed by `ambiguous_reply`. An id that two senders' messages
   share answers `ambiguous_reply` and sends nothing.
+</ParamField>
+
+<ParamField body="attachments" type="Array">
+  Optional files of the sender's own blob store, as for `send_message`.
 </ParamField>
 
 ```json

@@ -6,6 +6,20 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
+- Agent memory: `record_id`, the id that names a record across its updates
+  (`memory_id` names one version and changes with every update). With a
+  gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,
+  `AgentMemoryRecordMeta`, `AgentMemoryUpdateResult` and
+  `AgentMemoryForgetResult` carry `record_id` (`None` when the gateway does
+  not answer it). `MobHandle.update_agent_memory`, `forget_agent_memory` and
+  `recall_agent_memory` take `record_id=`: an update edits the record's
+  active version and a forget forgets the record, whichever version's id is
+  given; a recall reads that one record. Pass `None` as the `memory_id`
+  argument to name the record by `record_id` alone; a call that names
+  neither raises `ValueError` before anything is sent. A call that names two
+  different records is refused by the gateway (`-32602`, `data.kind`
+  `memory_target_mismatch`), which arrives as the SDK's RPC error. Calls
+  that pass `memory_id` as before are sent and answered as before.
 - `runtime.mobs.standing(mob_id)` (`meta/mobs/standing`): whether a mob of
   the host is idle, busy, or not known to be either, as a `MobStanding`
   (`mob_id`, `standing`, `reason`, `causes`, `counts`, `composed`, and the

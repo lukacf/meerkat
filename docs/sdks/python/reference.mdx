@@ -318,6 +318,54 @@ publishes the `requested_compaction_skipped` event with its `reason` instead
 of `compaction_started`. The request is never persisted, and a session or
 member with no live runtime is refused, never woken.
 
+### `member_inbox`
+
+```python
+inbox = await mob.member_inbox(agent_identity)
+inbox = await mob.member_inbox(agent_identity, ended_tail=4)
+```
+
+Reads what a mob member was sent, without the content of any message
+([`mob/member_inbox`](/api/rpc)). Returns a `MobMemberInboxResult`:
+
+- `queued`: the items the member's comms queue holds and its runtime has not
+  taken yet; `waiting` and `running`: its admitted inputs that wait for a run
+  and the ones a run has taken; `delivered`: the hand-offs the queue keeps;
+  `ended`: the most recently ended inputs (at most `ended_tail`, 16 when left
+  out, never more than 512). `senders` counts per sender.
+- Each of those five parts, and each of a sender's four counts (`queued`,
+  `waiting`, `running`, `delivered_kept`), is a dict in one of three states:
+  `{"state": "observed", "value": ...}`,
+  `{"state": "not_observed", "cause": "..."}` (it could not be read; nothing
+  is said of its value) or `{"state": "hidden"}`. A part that is not observed
+  is never an empty list and never a zero: a sender's count for it is in the
+  part's state, not a number.
+  `meerkat.member_inbox_part_value(part)` returns the value of an observed
+  part and `None` for both other states.
+- `senders` is `None` when nothing a sender is counted in was read (a member
+  that is not built, for one). That is not the empty list, which says senders
+  were looked for and none was seen.
+- The answer holds no total and no count of what it leaves out.
+
+The read is made with no caller member: the mob's member tool audience is
+asked as for any call made by no member of the mob, and the read decides
+nothing about sight. A mob without an audience answers `completeness`
+`complete`. With one, the answer says `may_be_incomplete` unless the host's
+audience says such a call is shown every member; it then withholds
+`delivered`, `ended`, every `admission_sequence` and the inputs no peer sent.
+`may_be_incomplete` is said from who asked alone and does not say whether
+anything was left out; `meerkat.member_inbox_is_complete(inbox)` is true only
+for `complete`. A member the audience hides and a member the mob does not
+hold raise the same `MeerkatError`. This read follows the mob's member
+audience while `members()` and `member_status()` do not, so a member listed
+there can be refused here as not found.
+
+`completeness`, a cause, a row's `kind` and `phase`, an input's `outcome`
+(the runtime's own form, a dict with `outcome_type`) and a sender's or a
+hand-off's kind may gain words: a word the SDK does not know is returned as
+it was sent. An answer whose part names none of the three states raises
+`MeerkatError` with the code `INVALID_RESPONSE`.
+
 ### `send_external_event`
 
 ```python

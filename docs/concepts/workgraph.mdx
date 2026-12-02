@@ -155,6 +155,309 @@ The [reference](/reference/workgraph-reference#activation-and-completion-targets
 describes update semantics and the rollback limit: an older writer ignores
 the new field and loses it when rewriting the item.
 
+## Attention Ledger: What Closes It
+
+A host that opts in to starting attention turns keeps a weighing ledger in
+the WorkGraph store, and a continuity witness outside the data a restore
+puts back. A turn starts, and a turn's end is recorded, only while the
+witness carries the ledger: both name the same ledger and epoch and count
+the same starts and the same resolutions (a completed turn, a withdrawn
+start, a run that ended incomplete, a reconciliation).
+
+Two things close the ledger:
+
+- A put-back: the store's files are replaced by an older copy.
+- A process killed between announcing a resolution to the witness and
+  committing it to the ledger. From outside, that reads the same as a commit
+  followed by a put-back, so it is treated the same way.
+
+While the ledger is closed nothing starts, no turn's end is recorded and no
+turn is handed over again.
+
+An ordinary restart does not close it. A host that stops and starts with
+nothing announced carries on, and so does one killed after the ledger
+committed a resolution and before the witness counted it: the witness takes
+the ledger's count at the next reading.
+
+An operator reopens a closed ledger in two steps, in this order:
+
+1. Declare the restore, with the witness held. This begins a new epoch and
+   binds the witness to the ledger again.
+2. Reconcile the records. Every record written before the restore is of an
+   older epoch and starts nothing until it is reconciled. The store lists
+   the namespaces that hold records and, per namespace, the records that
+   await a reconciliation; each reconciliation is one attributed act that
+   names one record.
+
+Reconciling first does not work: a closed ledger takes no reconciliation.
+
+### A Turn Cut By A Stop Or A Kill
+
+A host that is stopped or killed while an attention turn is running leaves
+that turn's start on record in the attention weighing ledger. What the run
+did before it was cut is not known, and the ledger never reads it as done.
+
+This section describes the ledger's part: what a record reads once the
+ledger is told how the turn's input ended, and what may start after that.
+Telling the ledger is the part of the host's runtime: the ledger acts only
+on an end it is told of, with the facts of the input's receipt. What a
+restarted runtime does with the cut turn's input (whether it is run again,
+sent again or resumed) is not the ledger's and is not described here.
+
+For an end it is told of, the ledger's rows show:
+
+- A request was staged at least once: the record reads "ended incomplete".
+  The ledger starts nothing for that binding until a write by a named
+  writer other than the binding's own target is marked for it (a member,
+  or the host's operator), which owes one new turn, or until an operator
+  acknowledges the end (below). An ordinary reconciliation settles the
+  record and leaves it closed for a write nobody is named for.
+- No request was ever staged, and the receipt says so: the attempt started
+  nothing, and the turn is owed again.
+- No receipt, or a receipt of another input: nothing is recorded and the
+  record stays started. If a receipt never comes, only a reconciliation
+  opens it.
+
+The ledger's own rows hand it the receipt's facts directly: no such row
+cuts a real model request, and none hands a turn over. They hand it the
+writer's name as well. The ledger takes that name from its caller and
+derives it from nothing: which write counts as a named one, a member's or
+the operator's, is the part of the path that marks, not the ledger's.
+
+A store can make that mark in the transaction of the write it stands for.
+Its item-moving methods that end in `_written_by` take who made the write
+from the operation that makes it, and the write and what it does to the
+ledger commit together or not at all: a write that was answered is on
+record even when the process is killed right after the answer, at exactly
+the revision that write made. A path that writes first and marks in a
+commit of its own can lose the mark to a kill between the two. A store
+whose host did not opt in holds no continuity witness and does nothing to
+the ledger this way, and a write made through a method without that suffix
+does nothing to it either. A write made through one of those methods whose
+origin names nobody is nobody's own: no record moves for it, and every
+record that stands at a revision is marked, since the store cannot prove
+whose write it was (a record closed by an unacknowledged incomplete end
+stays closed for it, as above).
+
+A write that names its writer does three things to the records of the item:
+
+- The writer's own records move with the write. A record of a binding
+  whose target is the writer, whatever the binding's mode, stands at the
+  written revision once the write is answered, with no mark: a writer owes
+  itself no weighing of its own write, and a turn start asked for that
+  binding owes nothing for it. The store moves the record itself, inside
+  the write's transaction, once for each revision the write made: a claim
+  or a readiness observation that first refreshes the item makes two, and
+  the record moves over both. A host never infers this after the commit
+  and tells no weighing for it. A record of the writer's own that already
+  owed a turn (it stood behind the item, or was never weighed) is left as
+  it is stored and still owes that turn.
+- A writer whose own attention turn is running keeps its record started.
+  The store records the written revision beside the started record, in
+  the same transaction, as long as every revision since the turn started
+  was the writer's own. When the turn completes, the record is weighed at
+  the last revision so recorded, and the turn's own writes owe no second
+  turn. A completion clears only what the store recorded this way: what
+  the turn's caller says of how far the turn wrote decides nothing. A
+  write made during the turn that the store could not attribute to the
+  writer (a plain write, a write that names nobody, the writer's own write
+  after anybody else's) still owes a turn, and a write by a named other is
+  marked on the started record, keeps its mark and its writer's name
+  through the completion, and owes one more turn.
+- Nobody else's record moves. Every writer that is named is another for
+  every record but its own, whoever it is: a member that pursues the item,
+  a holder of a binding of another mode, a member with no binding of the
+  item, or the host's operator. Another binding's record takes the mark of
+  another's write, a started one included, and is never moved forward: a
+  turn is owed for it. Two writers of one item may so owe each other a
+  turn after each one's write. Whatever the store cannot prove stays "one
+  more turn is owed". A pause stops turn starts and nothing else: while a
+  binding is paused, another's named write is still marked on its record
+  wherever a stored mark is what owes the turn (a started record, a record
+  whose turn ended incomplete, a record under an unacknowledged incomplete
+  end), and the turn starts after the resume.
+
+Members that pursue the same item can so answer each other without end:
+each named write of one owes the others a turn, and a turn that writes
+again owes them one in return. The ledger holds such a chain to a limit.
+A turn that is started for a write made inside another member's turn is
+one link further down the chain than that turn; a turn owed by a write
+that a pursuing member made outside any turn is the chain's first link.
+The store keeps the depth beside each record, and past the limit the next
+start is not made: its caller is told so, with the depth and the limit,
+and the record stays owed exactly as it is. That holds for any number of
+members that pursue the item, and a restart changes none of it: the
+depths and the owed record are stored, and nothing is started by reading
+them again.
+
+A chain ends by itself with a turn that writes nothing. A turn that was
+held starts with the next write of the item that is no link of the chain:
+a pursuing member writing outside any turn (a person or a schedule
+prompted it), a named writer that does not pursue the item (a member with
+no live binding of it, or the host's operator), or a write that names
+nobody, as an operator's write does on a host that does not name its
+operator.
+
+A paused binding takes part in no chain. A write made while it is paused
+never deepens what its record owes, so the turn it catches up with after a
+resume starts at most at the depth it owed before the pause, or in no chain when
+it owed nothing then, and what that turn writes begins from there. A chain
+can so pass a paused binding only by a resume, which is an act of the host
+or of a person and never of a turn: a chain made only of attention turns
+still ends.
+
+Only what the store can tell is counted. A host that opts in names its
+writers: a member by the binding of its session, an operator by the
+principal the host's door authenticated. A write that names nobody is
+never a link, so a host that names no writer has no exchange limit. Two
+things the store does not see. A write that a pursuing member makes for
+another reason while its own turn is outstanding is read as made inside
+that turn, so a chain may be counted one link longer than it was. And a
+member that writes through a helper under the helper's own key is not
+counted through it: the helper is a named writer that does not pursue the
+item, and each of its writes owes every pursuer a fresh turn, the one it
+works for included. The limit is a constant of the implementation, not a
+contract.
+
+A mark records that another wrote, and nothing more. It gives no binding
+a right to act, and it is no proof that a pursuer is still entitled when
+a turn is later asked for: that is decided then, from the binding, the
+item and the record as they stand.
+
+The answer of such a write keeps four things apart. The write was made:
+every record of the item was moved, took the mark, or was left on purpose
+by the ledger's rules. The write was valid and was not made, because what
+it owes the ledger could not be told or recorded: a record of the item, a
+stored binding or the ledger's head does not read, and a write is never
+committed without what it owes the ledger. The write was refused or the
+store failed before the commit, and nothing was committed. Or the commit
+call itself failed: that answer is a type of its own and says that
+whether the write and its part in the ledger were committed is not known.
+They went the same way, and the item read again tells which; a caller
+neither reports the write as not made nor makes it again on that answer.
+
+Those two answers are typed errors of their own, since they ask for
+opposite next steps. A write that was valid and was not made answers the
+WorkGraph error `AttentionMarkNotMade`, and a WorkGraph tool call answers
+the code `attention_mark_not_made`: nothing was committed, and the same
+call may be made again later. A commit call that failed answers
+`CommitNotKnown`, code `commit_not_known`: read the item before asking
+again. The agent tool surface carries the code as a token in the tool
+error's message, as in `(code commit_not_known)`. An MCP client does not
+receive the token: over MCP both arrive under the protocol number a store
+error always had, which does not change, with the error's own sentence as
+the message. Only a host that
+opted in to attention turn starts makes writes that carry a writer for
+the ledger: a host that did not opt in makes the plain write, never
+answers either code, and answers a failed commit call as a store error,
+as before.
+
+One consequence: while the ledger's head does not read, every write made
+through one of those methods, through a store that holds a witness, is
+refused as a mark that could not be made, until the head reads again. The
+caller refuses its operation and may ask again later. The methods without
+the suffix are no way around it: a write made through them is committed
+without what it owes the ledger.
+
+A second one: nothing that is missing or does not read is taken as
+permission. A weighing record of the item that does not read, the
+writer's own included, refuses the write, naming its binding, and so does
+a stored binding that has a weighing record of the item and does not
+decode. The writes made through those methods are refused on that one
+item, each time they are asked, for as long as it stands so, and on no
+other item. The methods without the suffix are no way around the refusal.
+A stored binding with no weighing record is read by no such write,
+whatever it holds: it refuses nothing, and since it has no record no turn
+is ever started for it.
+
+A writer whose own binding has no weighing record has nothing to move:
+its write is made, and no record is made for it. A record whose binding
+was removed after it ended is moved and marked by nothing.
+
+One limit follows from how the first two cases are told apart: the ledger
+reads the count of stage attempts and nothing else. A turn the runtime
+ended as never executed after one counted stage attempt is read as ended
+with unknown effects: closed until a named write or the acknowledgment.
+
+The cost is availability. Once the runtime reports such ends, a deploy, a
+stop or a crash that lands inside an attention turn after a request was
+staged closes that goal until a named writer other than its pursuers
+writes the item or an operator acts, and a goal nobody else writes waits
+for an operator. A write whose commit names no writer (one made through a
+path that sets no origin, or while no host was running) is attributed to
+nobody and starts no turn.
+
+A host's own start has a smaller cost of the same kind. A host that opted
+in asks the ledger at every start whether its witness carries it. When the
+ledger is settled, that start only reads. It takes the store's write lock
+once, and waits for it, when the witness does not carry the ledger, when
+the witness holds a start it was told of and has not settled, or when the
+witness cannot say whether it holds one. Behind a writer that keeps the
+lock longer than the store waits, that start fails.
+
+A commit call of the ledger can fail. The ledger then answers that
+whether the act was committed is not known, never that nothing was
+written, and the record read again tells which it was. A start that was
+not committed costs nothing: the witness rolls its intent back and the
+turn starts at the next offer. A completion, a withdrawal, an end or a
+reconciliation that was not committed costs more: the witness was told to
+expect a resolution the ledger does not hold, which it cannot tell from a
+state put back to an earlier copy, so from the next act on the ledger
+starts nothing until an operator declares a restore, and the records of
+the earlier epoch are then the operator's to reconcile.
+
+The record keeps a marker of the incomplete end until an operator
+acknowledges it: through a reconciliation of the named record, which
+settles it at the item's revision, and through a later turn. While the
+marker stands the ledger stays as cautious as it was at the end itself. A
+record that was reconciled or weighed since still opens only for a write
+by a named writer other than its pursuers; a write nobody is named for,
+and a write made before the record was settled, owe nothing. No turn is
+started without such a named write: a turn that was started for one and
+proved to have started nothing (its hand-over was refused, or its receipt
+shows that no request was staged) puts the record back where it stood, and
+the named write owes its one turn again only while the binding is active
+and the claim the turn was started under still stands. Otherwise the record
+waits for a new named write. What is put back is the mark as it stands
+then: when a second named write was marked while that turn was
+outstanding, it is the later write, under its writer's name.
+
+A binding made for the item while a record of it carries the marker
+begins unresolved, whoever makes it and whatever that record has become
+since: a replacement is no new instruction that lifts the caution. It
+starts nothing until an operator reconciles it. That reconciliation is the
+operator's explicit act on the new binding: it opens that binding whether
+or not the end on the earlier record was acknowledged.
+
+Only a reconciliation that says it acknowledges the end clears the marker.
+It settles the record at the item's revision, so nothing written before it
+and named for nobody owes a turn, and from then on the ordinary rule holds
+again: a write past the revision the record stands at owes one. A write by
+a named writer that is marked when the end is acknowledged stays owed: one
+turn starts for it, and the acknowledgment's receipt names the marked
+revision it kept. The acknowledgment is refused while a later turn of
+that binding is outstanding, and the refusal says so. An acknowledgment
+records who saw the end, never that its effects are known or safe.
+
+An operator therefore has three choices for such a record: wait for the
+next write by a named writer other than the pursuers; make such a write
+as the operator, through a door that names the operator as its writer,
+which is a new instruction (the ledger has no such door of its own: it
+takes the name from the path that marks); or
+reconcile the named record, and acknowledge the end when the ordinary
+rule should hold again.
+
+The order of the operator's two acts decides whether a marked write by a
+named writer gets its turn. An ordinary reconciliation settles the record
+at the item's revision and clears the mark with it, so that turn is
+dropped. The acknowledgment keeps the mark, and the write still owes its
+one turn. To keep the turn, acknowledge the end without reconciling the
+record first.
+
+A store file whose ledger was written by an earlier build is migrated
+once, at the start of a host that opted in. A build that does not know a
+ledger's version neither reads nor writes it, and says so.
+
 ## Surfaces
 
 Agents mutate general WorkGraph items through WorkGraph tools. Host APIs, REST,

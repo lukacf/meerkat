@@ -182,7 +182,12 @@ pub struct HeldTailFacts {
     /// `multiple_run_ids` or `no_run_rows`.
     pub run_rows: &'static str,
     /// The last assistant row's stop: `end_turn`, `tool_use`, `other` or
-    /// `absent`.
+    /// `absent`. A row that holds calls reads `tool_use` under every stop
+    /// label the live loop commits a response with (`end_turn`, `tool_use`,
+    /// `max_tokens`, `stop_sequence`, `cancelled`, `pause_turn`), as the
+    /// loop treats it; under `refusal`, `content_filter` and
+    /// `context_window_exceeded`, which the loop refuses whole, it reads
+    /// `other`.
     pub last_stop: &'static str,
     /// Calls the transcript shows without a result.
     pub dangling_calls: Vec<String>,
@@ -368,16 +373,46 @@ fn observe_durable_tail(authority_len: usize, head: &Session) -> DurableTailObse
                 }
                 open_call_ids.extend(assistant.tool_calls().map(|call| call.id.to_string()));
                 let effective_stop = match assistant.stop_reason {
-                    Some(StopReason::EndTurn) => DurableTailStopReason::EndTurn,
-                    Some(StopReason::ToolUse) if assistant.has_tool_calls() => {
-                        DurableTailStopReason::ToolUse
-                    }
                     // The live agent decides the tool phase from actual call
-                    // blocks, not the provider's stop label. A ToolUse label
-                    // with no calls is operationally terminal and recovery
-                    // must mirror that exact decision.
+                    // blocks, not the provider's stop label: it runs the
+                    // calls of every assistant row it commits. Under these
+                    // six labels it commits the response, so a row with
+                    // calls and one of them is the tool boundary of its
+                    // round whatever the label says (a provider can label a
+                    // turn that holds calls as an ordinary end, or cut it
+                    // off after them), and recovery mirrors that exact
+                    // decision. Whether its calls have results is the
+                    // pairing below, not the label.
+                    Some(
+                        StopReason::EndTurn
+                        | StopReason::ToolUse
+                        | StopReason::MaxTokens
+                        | StopReason::StopSequence
+                        | StopReason::Cancelled
+                        | StopReason::PauseTurn,
+                    ) if assistant.has_tool_calls() => DurableTailStopReason::ToolUse,
+                    Some(StopReason::EndTurn) => DurableTailStopReason::EndTurn,
+                    // The same decision the other way: a ToolUse label with
+                    // no calls is operationally terminal.
                     Some(StopReason::ToolUse) => DurableTailStopReason::EndTurn,
-                    Some(_) => DurableTailStopReason::Other,
+                    Some(
+                        StopReason::MaxTokens
+                        | StopReason::StopSequence
+                        | StopReason::Cancelled
+                        | StopReason::PauseTurn,
+                    ) => DurableTailStopReason::Other,
+                    // The live agent refuses a response under these three
+                    // labels whole: it commits no row of it and runs none of
+                    // its calls, because such a stop can cut a call
+                    // mid-input. A stored row under one of them is no tool
+                    // round of this loop, with calls or without. The match
+                    // names every label, so a new one is decided here before
+                    // it compiles.
+                    Some(
+                        StopReason::Refusal
+                        | StopReason::ContentFilter
+                        | StopReason::ContextWindowExceeded,
+                    ) => DurableTailStopReason::Other,
                     None => DurableTailStopReason::Absent,
                 };
                 last_assistant_stop = Some(effective_stop);

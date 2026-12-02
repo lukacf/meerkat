@@ -2063,7 +2063,13 @@ run_machine_verify() {
 # pace of those shards' slowest runs (298 s locally with 4 TLC
 # workers), and the live close replay audit with --mutants (twenty small
 # runs, 223 s locally with 4 TLC workers on a loaded host, not yet measured
-# hosted);
+# hosted). The four audits together: 449-517 s locally with 8 TLC workers
+# on a loaded host. An estimate, not a measurement: about 495-955 s at
+# 1.1-1.85x. The top of that range is above the 720 s a shard is sized
+# to; they are short runs, none near the 900 s per-run cap: the shard
+# stays one, and if its first hosted run passes 720 s the live close
+# replay audit moves to a shard of its own; that run replaces the
+# estimate;
 # audits-ab = the created identity runner's downgrade cycle run, from
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
@@ -2108,22 +2114,22 @@ run_machine_verify() {
 # the estimate;
 # audits-ba = the durable in-turn steer audit's safety run that admits the
 # late input as a Prompt, with that kind's join run (--part safety-a), alone:
-# 621198 distinct states (8.2 million generated), 112-130 s locally with 8 TLC
+# 621198 distinct states (8.2 million generated), 99-130 s locally with 8 TLC
 # workers on a loaded host. It has not run on a hosted runner. An estimate,
-# not a measurement: about 215-345 s at 1.93-2.66x (audits-b took 878 s
+# not a measurement: about 190-345 s at 1.93-2.66x (audits-b took 878 s
 # hosted and 456 s locally with the Prompt-only safety run in it);
 # audits-bb = its run under a contributor bound of one for a Prompt, with
 # the two contributor bound goal runs (--part capacity-a), alone: 556452
-# distinct states (7.0 million generated), 103 s locally; about
-# 200-275 s at that factor, an estimate, not yet measured on a hosted
+# distinct states (7.0 million generated), 91-116 s locally; about
+# 175-310 s at that factor, an estimate, not yet measured on a hosted
 # runner;
 # audits-bc = its safety run over the four other content kinds, with their
 # join runs (--part safety-b), alone: 621198 distinct states (10.3 million
-# generated), 187-225 s locally; about 360-600 s at that factor, an
+# generated), 160-225 s locally; about 310-600 s at that factor, an
 # estimate, not yet measured on a hosted runner;
 # audits-bd = its run under a contributor bound of one for the four other
 # content kinds (--part capacity-b), alone: 556452 distinct states (8.8
-# million generated), 123 s locally; about 235-325 s at that factor, an
+# million generated), 105-143 s locally; about 205-380 s at that factor, an
 # estimate, not yet measured on a hosted runner. Each of the two pairs was
 # one run over the five kinds (the safety run 1114612 distinct states, the
 # bound-of-one run 985120; with the other runs of their parts 280-338 s and

@@ -14,14 +14,32 @@ use meerkat_core::{KnownNoActionReason, NO_ACTION_TOOL_NAME, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The arguments of the `no_action` tool: one reason, and nothing else. The
-/// word is checked against the reasons this build knows after it is decoded,
-/// so a word it does not know is refused with the list, not with a decoder's
-/// error.
-#[derive(Debug, Deserialize)]
+/// Input arguments for the no_action tool: one reason, and nothing else.
+// The doc line above is the description the derived schema carries. The
+// word is decoded as a string and checked against the reasons this build
+// knows afterwards, so a word it does not know is refused with the list,
+// not with a decoder's error.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoActionArgs {
+    /// Why you take no action.
+    #[schemars(schema_with = "reason_schema")]
     reason: String,
+}
+
+/// The schema of `reason`: a string that is one of the words this build
+/// knows. The words are read from the closed vocabulary, so a word added
+/// there is offered here.
+fn reason_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let reasons: Vec<&'static str> = KnownNoActionReason::ALL
+        .into_iter()
+        .map(KnownNoActionReason::as_str)
+        .collect();
+    schemars::json_schema!({
+        "type": "string",
+        "enum": reasons,
+        "description": "Why you take no action."
+    })
 }
 
 /// The reasons this build's tool accepts, as the agent is told them.
@@ -51,10 +69,6 @@ impl BuiltinTool for NoActionTool {
     }
 
     fn def(&self) -> ToolDef {
-        let reasons: Vec<&'static str> = KnownNoActionReason::ALL
-            .into_iter()
-            .map(KnownNoActionReason::as_str)
-            .collect();
         ToolDef {
             audience: Default::default(),
             name: NO_ACTION_TOOL_NAME.into(),
@@ -68,18 +82,7 @@ impl BuiltinTool for NoActionTool {
                           anything you want on record in the same reply. The reason is recorded as \
                           what you declared, whatever else you did in this turn."
                     .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "reason": {
-                        "type": "string",
-                        "enum": reasons,
-                        "description": "Why you take no action."
-                    }
-                },
-                "required": ["reason"],
-                "additionalProperties": false
-            }),
+            input_schema: crate::schema::schema_for::<NoActionArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,
                 source_id: "builtin".into(),

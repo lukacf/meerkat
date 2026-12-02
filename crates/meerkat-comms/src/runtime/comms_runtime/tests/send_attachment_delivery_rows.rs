@@ -204,3 +204,79 @@ async fn the_sender_is_told_what_the_acknowledgement_says_of_its_attachments() {
         "the result names no blob: {sent}"
     );
 }
+
+/// A reply is a marked message too: its result says what the receiver took
+/// of its attachments, as a send's does.
+#[tokio::test]
+async fn a_reply_that_carries_attachments_is_told_what_its_receiver_took() {
+    let pair = sender_and_listening_receiver(Some(senders_store())).await;
+
+    let received = receive(&pair);
+    let sent = reply(
+        &pair,
+        json!({
+            "body": "the report you asked for",
+            "handling_mode": "queue",
+            "attachments": [{ "blob_id": DOCUMENT, "name": "report.pdf" }],
+        }),
+    )
+    .await
+    .expect("the reply is sent");
+    let (marks, ..) = taken(received).await;
+
+    assert!(
+        marks.attachments.is_some(),
+        "the receiver took the reference"
+    );
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(
+        sent["marks_delivery"],
+        json!({ "taken": ["attachments"] }),
+        "{sent}"
+    );
+}
+
+/// An inline image that fits travels in the message itself and is no mark:
+/// a message whose only attachment is one answers the released result, with
+/// no `marks_delivery`. An inline image that is left out as too large
+/// travels as a typed fact, which is a mark: the result names the
+/// attachments as taken beside `attachments_left_out`.
+#[tokio::test]
+async fn an_inline_image_that_fits_is_no_mark_and_one_that_is_left_out_is_a_mark() {
+    let pair = sender_and_listening_receiver(Some(senders_store())).await;
+
+    let received = receive(&pair);
+    let sent = send(
+        &pair,
+        "here is the small capture",
+        json!({ "attachments": [{ "blob_id": SMALL_IMAGE, "inline": true }] }),
+    )
+    .await
+    .expect("the message is sent with its image");
+    let (marks, _body, image) = taken(received).await;
+    assert!(image.is_some(), "the image travels in the message");
+    assert!(marks.is_empty(), "an inline image is no mark: {marks:?}");
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent.get("marks_delivery"), None, "{sent}");
+
+    let received = receive(&pair);
+    let sent = send(
+        &pair,
+        "here is the big capture",
+        json!({ "attachments": [{ "blob_id": BIG_IMAGE, "name": "capture.png", "inline": true }] }),
+    )
+    .await
+    .expect("the message is sent without the image");
+    let (marks, _body, image) = taken(received).await;
+    assert_eq!(image, None, "the image is left out");
+    assert!(
+        marks.attachments.is_some(),
+        "the fact that it was left out is a mark"
+    );
+    assert_eq!(
+        sent["marks_delivery"],
+        json!({ "taken": ["attachments"] }),
+        "{sent}"
+    );
+    assert!(sent.get("attachments_left_out").is_some(), "{sent}");
+}

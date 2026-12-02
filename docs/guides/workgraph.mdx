@@ -252,7 +252,10 @@ member tries to claim it is closed with that member as its actor, and a
 readiness observation names the caller of the service that observed it. An
 event written with no caller known to the host (a host's own service call, a
 call with no runtime identity, every event an earlier release wrote) has no
-`actor` and is nobody's own.
+`actor` and is nobody's own. An item write that the host marks for the
+attention weighing ledger names the writer the host set in its mark as the
+event's actor: a member's key, or the host operator's principal as a key of
+the kind principal. When the mark names nobody, the caller above is recorded.
 
 `workgraph_events` reads the feed after a sequence number and can narrow it:
 

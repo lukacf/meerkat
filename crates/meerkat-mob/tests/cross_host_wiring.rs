@@ -31,9 +31,9 @@ use meerkat_mob::runtime::bridge_protocol::BridgeRejectionCause;
 use meerkat_mob::{AgentIdentity, MobEventKind, SpawnMemberSpec};
 use support::{
     ControllingMob, HostFixtureOptions, PeerCommsEndpoint, REAL_COMMS_TEST_LOCK, ScriptedHostPeer,
-    create_controlling_mob, member_client_replying_from_file, member_identity_of, send_peer_text,
-    spawn_host_daemon_fixture, spawn_peer_comms_endpoint, spawn_scripted_host_peer,
-    spawn_scripted_member_turn_responder,
+    create_controlling_mob, member_client_replying_from_file, member_identity_of, member_realm,
+    scripted_member_client_calling_tool_then_completing, send_peer_text, spawn_host_daemon_fixture,
+    spawn_peer_comms_endpoint, spawn_scripted_host_peer, spawn_scripted_member_turn_responder,
 };
 
 const WAIT: Duration = Duration::from_mins(1);
@@ -2297,6 +2297,362 @@ async fn placed_member_external_edge_is_reestablished_after_member_host_restart(
     };
     assert_placed_external_delivers_both_ways(&scenario, "after the host restart").await;
     scenario.fixture.shutdown().await;
+}
+
+/// Base64 text of the eight bytes of the file the attachment rows store.
+const ATTACHED_FILE_DATA: &str = "iVBORw0KGgo=";
+
+/// A member client that makes the member's own `send_message` call to the
+/// peer `to` with one attachment, the stored blob `blob_id`, as a reference
+/// or, with `inline`, carried in the message, and then completes.
+/// `requests` holds what the model was asked, call by call.
+fn member_client_sending_one_attachment(
+    to: &str,
+    blob_id: &meerkat_core::BlobId,
+    inline: bool,
+    requests: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::Message>>>>,
+) -> Arc<dyn meerkat_client::LlmClient> {
+    let entry = if inline {
+        serde_json::json!({ "blob_id": blob_id.as_str(), "name": "chart.png", "inline": true })
+    } else {
+        serde_json::json!({ "blob_id": blob_id.as_str(), "name": "chart.png" })
+    };
+    scripted_member_client_calling_tool_then_completing(
+        "send_message",
+        serde_json::json!({
+            "peer_id": to,
+            "body": "the chart is attached",
+            "handling_mode": "queue",
+            "attachments": [entry],
+        }),
+        "attachment-sent",
+        requests,
+    )
+}
+
+/// The result of the one tool call a member's turn made, as its model was
+/// shown it in the request that followed: whether it is an error, and its
+/// text. The request holds the session's whole transcript, so the turn's
+/// results are the last results message of it.
+async fn the_tool_result_the_member_was_shown(
+    requests: &Arc<std::sync::Mutex<Vec<Vec<meerkat_core::Message>>>>,
+) -> (bool, String) {
+    wait_until("the member's model to be shown its tool result", || async {
+        requests.lock().expect("member request log").len() >= 2
+    })
+    .await;
+    let requests = requests.lock().expect("member request log");
+    let results = requests[1]
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            meerkat_core::Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .expect("the request after the tool call holds its results");
+    assert_eq!(results.len(), 1, "the turn made exactly one tool call");
+    (results[0].is_error, results[0].text_content())
+}
+
+/// A placed member's own `send_message` with one attachment was made, not
+/// refused: `sent` is the result the member's model was shown. Returns the
+/// send tool's result.
+fn assert_the_send_was_made(sent: &(bool, String), when: &str) -> serde_json::Value {
+    let (is_error, text) = sent;
+    assert!(
+        !is_error,
+        "{when}: a placed member's send with an attachment is not refused: {text}"
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(text).expect("the send tool's result is JSON");
+    assert_eq!(result["status"], "sent", "{when}: {result}");
+    result
+}
+
+/// A placed member's own `send_message` with one attachment is sent, and
+/// the receiving peer's queue entry holds the reference: `sent` is the
+/// result the member's model was shown, `taken` the marks the peer has
+/// taken so far, of which this message's are entry `nth` (from one).
+fn assert_the_attachment_reached_the_peer(
+    sent: &(bool, String),
+    taken: &[meerkat_core::comms::PeerMessageMarks],
+    nth: usize,
+    blob_id: &meerkat_core::BlobId,
+    when: &str,
+) {
+    assert_the_send_was_made(sent, when);
+    assert_eq!(
+        taken.len(),
+        nth,
+        "{when}: the peer took one marked message per send: {taken:?}"
+    );
+    assert_eq!(
+        taken[nth - 1].attachments,
+        Some(vec![meerkat_core::comms::PeerAttachment::blob(
+            Some("chart.png".to_string()),
+            "image/png",
+            8,
+            blob_id.clone(),
+        )]),
+        "{when}: the peer's queue entry holds the reference"
+    );
+}
+
+/// The member `b2` placed on a member host whose runtime is persistent,
+/// wired to an external peer that trusts it.
+struct PlacedAttachScenario {
+    controlling: ControllingMob,
+    fixture: support::HostDaemonFixture,
+    host_id: String,
+    b2_session: String,
+}
+
+/// Place `b2` on a member host daemon built over `realm`, with
+/// `member_client` as the member's model, and wire it to `external`.
+async fn placed_member_wired_to_an_external_peer(
+    label: &str,
+    realm: &Arc<support::MemberRealm>,
+    external: &PeerCommsEndpoint,
+    member_client: Arc<dyn meerkat_client::LlmClient>,
+) -> PlacedAttachScenario {
+    let mut opts = HostFixtureOptions::named(&format!("{label}-host")).with_member_build();
+    opts.member_realm = Some(Arc::clone(realm));
+    opts.member_llm_client = Some(member_client);
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 materializes on the host");
+    controlling
+        .handle
+        .wire(
+            identity("b2"),
+            meerkat_mob::PeerTarget::External(external.self_descriptor()),
+        )
+        .await
+        .expect("a placed member wires an external peer through its host");
+    assert!(
+        external_route_installs_at_rest(&controlling).await,
+        "the external route install is realized on the host"
+    );
+    external
+        .trust(placed_member_descriptor(&controlling, "b2").await)
+        .await;
+    let b2_session = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row")
+        .session_id;
+    PlacedAttachScenario {
+        controlling,
+        fixture,
+        host_id: report.host_id,
+        b2_session,
+    }
+}
+
+/// Make the placed member `b2` take one turn on `prompt`.
+async fn b2_takes_a_turn(controlling: &ControllingMob, prompt: &str) {
+    controlling
+        .handle
+        .member(&identity("b2"))
+        .await
+        .expect("b2 handle")
+        .send(prompt, HandlingMode::Queue)
+        .await
+        .expect("the turn admits");
+}
+
+/// A member placed on a member host attaches a file of that host realm's
+/// blob store to its own send, as a member built in its mob's own process
+/// does: the send is made and the receiving peer's queue entry holds the
+/// reference. Both paths that build a placed member's comms runtime are
+/// driven: the materialize, and the revival after the host restarts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_member_attaches_a_file_of_its_hosts_store_before_and_after_a_host_restart() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    // The host realm's blob store holds the file before the daemon starts,
+    // and keeps it across the restart.
+    let realm = member_realm();
+    let blob = realm
+        .blob_store
+        .put_image("image/png", ATTACHED_FILE_DATA)
+        .await
+        .expect("the host realm's store takes the file");
+    let external = Arc::new(spawn_peer_comms_endpoint("xhw-attach-ext", true, None).await);
+    let external_peer = external.self_descriptor().peer_id.to_string();
+
+    let first_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let PlacedAttachScenario {
+        controlling,
+        fixture,
+        host_id,
+        b2_session,
+    } = placed_member_wired_to_an_external_peer(
+        "xhw-attach",
+        &realm,
+        &external,
+        member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            false,
+            Arc::clone(&first_requests),
+        ),
+    )
+    .await;
+
+    // The member as the materialize built it.
+    b2_takes_a_turn(&controlling, "attach-turn-one").await;
+    let sent = the_tool_result_the_member_was_shown(&first_requests).await;
+    wait_until("the peer to take the first send", || async {
+        sent.0 || !external.message_marks_taken().is_empty()
+    })
+    .await;
+    assert_the_attachment_reached_the_peer(
+        &sent,
+        &external.message_marks_taken(),
+        1,
+        &blob.blob_id,
+        "the member as the materialize built it",
+    );
+    reply_rows(&controlling, "b2", "attach-turn-one").await;
+
+    // The member as the revival built it, after the host restarted.
+    let b2_events = controlling
+        .handle
+        .subscribe_agent_events(&identity("b2"))
+        .await
+        .expect("subscribe to b2 events through the public API");
+    let second_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fixture = fixture
+        .partition()
+        .await
+        .restore_with_member_llm_client(member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            false,
+            Arc::clone(&second_requests),
+        ))
+        .await;
+    wait_until("public readiness after the member-host restart", || async {
+        public_remote_member_ready(&controlling, "b2", &host_id, &b2_session, &b2_events).await
+    })
+    .await;
+    wait_until(
+        "the host member to trust the external peer again",
+        || async {
+            fixture
+                .member_trusts_peer(&b2_session, &external_peer)
+                .await
+        },
+    )
+    .await;
+    b2_takes_a_turn(&controlling, "attach-turn-two").await;
+    let sent = the_tool_result_the_member_was_shown(&second_requests).await;
+    wait_until("the peer to take the second send", || async {
+        sent.0 || external.message_marks_taken().len() >= 2
+    })
+    .await;
+    assert_the_attachment_reached_the_peer(
+        &sent,
+        &external.message_marks_taken(),
+        2,
+        &blob.blob_id,
+        "the member as the revival built it",
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A member placed on a member host attaches an image of that host realm's
+/// blob store with `"inline": true`: the image travels in the message
+/// itself, read from the host's store before transport, and the receiving
+/// peer takes its bytes. Nothing of it travels as a delivery mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_member_attaches_an_image_inline_from_its_hosts_store() {
+    use meerkat_core::types::{ContentBlock, ImageData};
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let realm = member_realm();
+    let blob = realm
+        .blob_store
+        .put_image("image/png", ATTACHED_FILE_DATA)
+        .await
+        .expect("the host realm's store takes the image");
+    let external = Arc::new(spawn_peer_comms_endpoint("xhw-inline-ext", true, None).await);
+    let external_peer = external.self_descriptor().peer_id.to_string();
+
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let PlacedAttachScenario {
+        controlling,
+        fixture,
+        ..
+    } = placed_member_wired_to_an_external_peer(
+        "xhw-inline",
+        &realm,
+        &external,
+        member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            true,
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+
+    b2_takes_a_turn(&controlling, "attach-inline-turn").await;
+    let sent = the_tool_result_the_member_was_shown(&requests).await;
+    wait_until("the peer to take the message with the image", || async {
+        sent.0 || !external.message_blocks_taken().is_empty()
+    })
+    .await;
+    let result = assert_the_send_was_made(&sent, "an inline image");
+    assert!(
+        result.get("attachments_left_out").is_none(),
+        "an image of eight bytes is not left out: {result}"
+    );
+    let taken = external.message_blocks_taken();
+    assert_eq!(
+        taken.len(),
+        1,
+        "the peer took one message with blocks: {taken:?}"
+    );
+    let images: Vec<_> = taken[0]
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                media_type, data, ..
+            } => Some((media_type.as_str(), data)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        vec![(
+            "image/png",
+            &ImageData::Inline {
+                data: ATTACHED_FILE_DATA.to_string(),
+            },
+        )],
+        "the message the peer took carries the image's bytes"
+    );
+    assert!(
+        external
+            .message_marks_taken()
+            .iter()
+            .all(|marks| marks.attachments.is_none()),
+        "an image carried in the message is no attachment mark"
+    );
+    reply_rows(&controlling, "b2", "attach-inline-turn").await;
+
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -6458,6 +6458,94 @@ async fn a_seat_core_owed_an_identity_reads_the_broken_entry_active_once_made() 
     .await;
 }
 
+/// A seat of a member with no session of its own, on a host that composes a
+/// customizer. There is no session to tell the customizer of, so the seat
+/// owes no `after_create`; it still raises the identity's bootstrap entry,
+/// which a pass had settled broken while Core held no member of it.
+#[tokio::test]
+async fn a_seat_of_a_member_with_no_session_reads_the_broken_entry_active_and_tells_no_customizer()
+{
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let customizer = ToldSeats::answering();
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+
+    lock(&core.unseated).remove(&alice);
+    bind_live(&core.core, &alice, &spec(&alice).profile, 0, None)
+        .expect("Core seats the identity's member with no session of its own");
+    runtime.settle_lifecycle_projection().await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "the entry stays broken although Core seated the identity's member: {status:?}"
+    );
+    assert_eq!(
+        customizer.told(),
+        Vec::new(),
+        "a seat with no session is nothing to tell the customizer of"
+    );
+}
+
+/// A seat reached while an explicit materialization of the identity is
+/// running leaves the warming entry to that materialization, so the
+/// bootstrap does not read ready before its later steps. The seat is not
+/// lost: what the materialization puts back when it then ends refused for a
+/// cause that clears on its own is active, never the broken entry the pass
+/// had settled while Core held no member. No materialization runs on the
+/// Core double: the row makes the two marks a materialization makes itself,
+/// its start and its end refused.
+#[tokio::test]
+async fn a_seat_beside_a_running_materialization_leaves_its_warming_entry_to_it() {
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let (generation, _) = runtime.identity_bootstrap_status_with_generation();
+    runtime.mark_bootstrap_materialization_started(&alice, Some(generation));
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice).0,
+        super::IdentityBootstrapState::Warming,
+        "the materialization holds the entry warming"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            status.identities.get(&alice).map(|entry| entry.state),
+            status.counts.warming,
+            status.ready
+        ),
+        (Some(super::IdentityBootstrapState::Warming), 1, false),
+        "the entry stays the running materialization's: {status:?}"
+    );
+
+    let refused = IdentityRuntimeError::IdentityWakeRetryable {
+        identity: alice.clone(),
+        session_id: None,
+        detail: "Core's wake timed out".to_string(),
+    };
+    runtime
+        .mark_bootstrap_materialization_finished(&alice, Some(&refused), Some(generation))
+        .await;
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "a materialization that ended refused after Core seated the member puts back the \
+         broken entry: {status:?}"
+    );
+}
+
 /// A seat is not a member Core vouches for. After a pass settled an
 /// identity broken because it awaited its preparation, Core seats its
 /// member and holds that member Broken (its restore failed). The lifecycle
@@ -6682,6 +6770,64 @@ async fn a_seat_during_a_pending_pass_raises_nothing() {
         (bootstrap_entry_of(&runtime, &alice), status.complete),
         (pending, false),
         "a seat raised an entry of a pending pass: {status:?}"
+    );
+}
+
+/// A seat during the snapshot a new pass begins with raises nothing. The
+/// begin step rebuilds every entry from Core's entries (under a lazy mode an
+/// identity Core holds no member of starts dormant) and publishes that
+/// snapshot with no journal head: the pass has read no head yet, so a seat
+/// Core makes now is judged against none. The pass settles the identity
+/// itself when it installs its own snapshot.
+#[tokio::test]
+async fn a_seat_during_the_snapshot_a_pass_begins_with_raises_nothing() {
+    use crate::identity_first::orchestrator::RestoreFlowResult;
+
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let mode = super::IdentityBootstrapMode::LazyMaterialize;
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    runtime
+        .begin_identity_bootstrap(generation, mode.clone(), &[spec(&alice)])
+        .await;
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice),
+        (super::IdentityBootstrapState::Dormant, None),
+        "the begin step starts an identity Core holds no member of dormant"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.complete,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Dormant, None), false, false),
+        "a seat raised an entry of the snapshot the pass began with: {status:?}"
+    );
+
+    // The pass declared nothing for the identity (its record is its row):
+    // its install reads Core's entry, which now holds the member.
+    let result = RestoreFlowResult {
+        outcomes: Default::default(),
+        managed_edges: Vec::new(),
+        unlisted: std::collections::BTreeMap::new(),
+        roster_listings_superseded: std::collections::BTreeSet::new(),
+    };
+    runtime
+        .install_identity_bootstrap(generation, mode, &[spec(&alice)], &result)
+        .await;
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "the pass settles the identity Core seated meanwhile: {status:?}"
     );
 }
 

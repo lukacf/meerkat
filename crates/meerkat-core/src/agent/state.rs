@@ -4944,6 +4944,45 @@ where
         }
     }
 
+    /// Tell the model that a compaction is near, once per compaction cycle
+    /// and only when the handover tool is in the session's surface: one
+    /// `Generic` notice whose runtime-notice block (category
+    /// [`crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY`]) records the tool
+    /// and the boundary it was given at. The surface is what the model is
+    /// offered: a tool the session's filters hide, or one no dispatcher of
+    /// the session holds, is not in it, and a notice would name a tool the
+    /// model cannot call. A notice counts for the current cycle when its
+    /// boundary is past the session's last compaction, so the cycle is read
+    /// from the transcript and the cadence and nothing else is stored.
+    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
+        let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
+        if !self
+            .tool_scope
+            .visible_tools()
+            .iter()
+            .any(|tool| tool.name.as_str() == handover_tool)
+        {
+            return;
+        }
+        let last_compaction = self.compaction_cadence.last_compaction_boundary_index;
+        let told_this_cycle = self.session.messages().iter().rev().any(|message| {
+            crate::compact::CompactionNearNotice::of_notice(message).is_some_and(|notice| {
+                last_compaction.is_none_or(|compacted| notice.session_boundary_index > compacted)
+            })
+        });
+        if told_this_cycle {
+            return;
+        }
+        let notice = crate::compact::CompactionNearNotice {
+            handover_tool: handover_tool.to_string(),
+            session_boundary_index,
+        };
+        // A notice that does not encode tells nothing; the check goes on.
+        if let Ok(message) = notice.into_notice() {
+            self.session.push(message);
+        }
+    }
+
     /// [`Self::execute_turn_effects_unboxed`], built and boxed in its own
     /// frame so neither its construction temporaries nor its 12 KB state
     /// (the compaction check's summary call) sit in the poll frames that
@@ -5148,7 +5187,15 @@ where
                             "a compaction request of the session's host was consumed at this check"
                         );
                     }
-                    if compact_on_request || compactor.should_compact(&ctx) {
+                    let compacts = compact_on_request || compactor.should_compact(&ctx);
+                    // A check that does not compact tells the model, once
+                    // per compaction cycle, when a compaction is near: what
+                    // it must not lose it can still write down from the
+                    // turns it has in front of it.
+                    if !compacts && compactor.compaction_is_near(&ctx) {
+                        self.tell_compaction_is_near(current_boundary_index);
+                    }
+                    if compacts {
                         // A writer past its self-fence window sends no
                         // summarization request either. A host's request
                         // this check consumed goes with a refusal here: the

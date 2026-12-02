@@ -182,6 +182,8 @@ import type {
   MobListResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberInboxParams,
+  MobMemberInboxResult,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -462,10 +464,6 @@ export interface RpcMethodContracts {
   "session/instruction_status": {
     params: SessionInstructionStatusParams;
     result: (SessionInstructionStatusResult) & Record<string, unknown>;
-  };
-  "session/no_action_record": {
-    params: SessionNoActionRecordParams;
-    result: (SessionNoActionRecordResult) & Record<string, unknown>;
   };
   "session/transcript_revision": {
     params: ReadSessionTranscriptRevisionParams;
@@ -1126,6 +1124,14 @@ export interface RpcMethodContracts {
   "comms/peers": {
     params: CommsPeersParams;
     result: (CommsPeersResult) & Record<string, unknown>;
+  };
+  "mob/member_inbox": {
+    params: MobMemberInboxParams;
+    result: (MobMemberInboxResult) & Record<string, unknown>;
+  };
+  "session/no_action_record": {
+    params: SessionNoActionRecordParams;
+    result: (SessionNoActionRecordResult) & Record<string, unknown>;
   };
 }
 

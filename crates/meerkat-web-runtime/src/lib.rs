@@ -34,6 +34,7 @@
 //! - `mob_append_system_context(mob_id, agent_identity, request_json)` → JSON
 //! - `mob_member_send(mob_id, agent_identity, request_json)` → JSON delivery receipt
 //! - `mob_member_status(mob_id, agent_identity)` → JSON member snapshot
+//! - `mob_member_inbox(mob_id, agent_identity, ended_tail?)` → JSON `mob/member_inbox` answer
 //! - `mob_respawn(mob_id, agent_identity, initial_message?)` → JSON result envelope
 //! - `mob_force_cancel(mob_id, agent_identity)`
 //! - `mob_stop_member_run(mob_id, agent_identity, run_id, reason)` → JSON run-stop receipt
@@ -2882,6 +2883,36 @@ pub async fn mob_member_status(mob_id: &str, agent_identity: &str) -> Result<JsV
     let result = snapshot
         .to_member_status_result(member_ref)
         .map_err(err_mob)?;
+    let json = serde_json::to_string(&result).map_err(|e| err_str("serialize", e))?;
+    Ok(JsValue::from_str(&json))
+}
+
+/// Read what a mob member was sent: the `mob/member_inbox` answer as JSON.
+///
+/// The read is made with no caller member, and the mob's member tool
+/// audience is asked as for any call made by no member. A member the
+/// audience hides and a member the mob does not hold answer the same error.
+/// `ended_tail` is how many of the most recently ended inputs to read; left
+/// out, it is 16.
+#[wasm_bindgen]
+pub async fn mob_member_inbox(
+    mob_id: &str,
+    agent_identity: &str,
+    ended_tail: Option<u32>,
+) -> Result<JsValue, JsValue> {
+    let mob_state = with_mob_state(Ok)?;
+    let id = MobId::from(mob_id);
+    let mid = AgentIdentity::from(agent_identity);
+    let ended_tail = ended_tail.map_or(
+        meerkat_mob_mcp::member_inbox_wire::MEMBER_INBOX_DEFAULT_ENDED_TAIL,
+        |tail| usize::try_from(tail).unwrap_or(usize::MAX),
+    );
+    let read = mob_state
+        .mob_member_inbox(&id, &mid, ended_tail)
+        .await
+        .map_err(err_mob)?;
+    let result = meerkat_mob_mcp::member_inbox_wire::member_inbox_result(&id, &read)
+        .map_err(|e| err_str("internal_error", e))?;
     let json = serde_json::to_string(&result).map_err(|e| err_str("serialize", e))?;
     Ok(JsValue::from_str(&json))
 }

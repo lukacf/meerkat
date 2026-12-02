@@ -143047,6 +143047,668 @@
     "title": "MobMemberHistoryResult",
     "type": "object"
   },
+  "MobMemberInboxResult": {
+    "$defs": {
+      "WireMemberInboxCompleteness": {
+        "anyOf": [
+          {
+            "const": "complete",
+            "description": "Nothing is left out because of who asked.",
+            "type": "string"
+          },
+          {
+            "const": "may_be_incomplete",
+            "description": "Rows and counts may be left out; the answer does not say whether\nany are.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Whether a `mob/member_inbox` answer may leave something out because\nof who asked. It is said from the caller alone, never from whether\nsomething was left out. The vocabulary may grow: a reader keeps a word\nit does not know and never reads it as `complete`."
+      },
+      "WireMemberInboxCountPart": {
+        "description": "A count of a `mob/member_inbox` answer: observed, not observed with\nits cause, or hidden.",
+        "oneOf": [
+          {
+            "description": "The part was read, and this is its value.",
+            "properties": {
+              "state": {
+                "const": "observed",
+                "type": "string"
+              },
+              "value": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The read did not reach the part.",
+            "properties": {
+              "cause": {
+                "$ref": "#/$defs/WireMemberInboxUnreadCause"
+              },
+              "state": {
+                "const": "not_observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The caller is not shown this part.",
+            "properties": {
+              "state": {
+                "const": "hidden",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxDeliveredOutcome": {
+        "description": "How an item left the member's comms queue. A `by` this version does not\nknow reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "The runtime's admission answered it; `answer` is the runtime's own\nword for how. The answers may grow: a reader keeps a word it does not\nknow.",
+            "properties": {
+              "answer": {
+                "type": "string"
+              },
+              "by": {
+                "const": "runtime",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "answer"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was handed to the control consumer; no runtime admission stands\nbehind it.",
+            "properties": {
+              "by": {
+                "const": "control",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An outcome this version does not name.",
+            "properties": {
+              "by": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxDeliveredPart": {
+        "description": "The kept hand-offs of a `mob/member_inbox` answer: observed, not\nobserved with its cause, or hidden.",
+        "oneOf": [
+          {
+            "description": "The part was read, and this is its value.",
+            "properties": {
+              "state": {
+                "const": "observed",
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "$ref": "#/$defs/WireMemberInboxDeliveredRow"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The read did not reach the part.",
+            "properties": {
+              "cause": {
+                "$ref": "#/$defs/WireMemberInboxUnreadCause"
+              },
+              "state": {
+                "const": "not_observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The caller is not shown this part.",
+            "properties": {
+              "state": {
+                "const": "hidden",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxDeliveredRow": {
+        "description": "An item the member's comms queue handed off, among the most recent ones\nof its sender.",
+        "properties": {
+          "delivered_at": {
+            "description": "When the queue handed the item off (RFC 3339, UTC, milliseconds).\nLeft out where the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "input_id": {
+            "description": "The runtime input the item became, while one is recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interaction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireMemberInboxItemKind"
+          },
+          "outcome": {
+            "$ref": "#/$defs/WireMemberInboxDeliveredOutcome"
+          },
+          "queued_at": {
+            "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "kind",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxInputOutcome": {
+        "additionalProperties": true,
+        "description": "How an admitted input ended, in the runtime's own form: `outcome_type`\nnames the outcome, and the members beside it are that outcome's own (the\ninput that superseded it, the reason it was abandoned). The outcomes may\ngrow: a reader keeps an `outcome_type` it does not know.",
+        "properties": {
+          "outcome_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome_type"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxInputRow": {
+        "description": "One admitted input of the member, as its runtime's ledger holds it.",
+        "properties": {
+          "admission_sequence": {
+            "description": "The session's number of this input among all it admitted. Left out\nof an answer that may be incomplete: the session numbers every\nsender's inputs with one counter.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "admitted_at": {
+            "description": "When the input was admitted (RFC 3339, UTC, milliseconds).",
+            "type": "string"
+          },
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "input_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMemberInboxInputOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the input ended, for an ended input."
+          },
+          "phase": {
+            "description": "The input's lifecycle phase, in the runtime's own word (`queued`,\n`staged`, `applied`, ...). The phases may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the input last changed (RFC 3339, UTC, milliseconds).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "input_id",
+          "from",
+          "phase",
+          "admitted_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxInputsPart": {
+        "description": "A list of admitted inputs of a `mob/member_inbox` answer (waiting,\nrunning or ended): observed, not observed with its cause, or hidden.",
+        "oneOf": [
+          {
+            "description": "The part was read, and this is its value.",
+            "properties": {
+              "state": {
+                "const": "observed",
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "$ref": "#/$defs/WireMemberInboxInputRow"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The read did not reach the part.",
+            "properties": {
+              "cause": {
+                "$ref": "#/$defs/WireMemberInboxUnreadCause"
+              },
+              "state": {
+                "const": "not_observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The caller is not shown this part.",
+            "properties": {
+              "state": {
+                "const": "hidden",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxItemKind": {
+        "anyOf": [
+          {
+            "const": "message",
+            "description": "A message from a peer.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "A request from a peer, which expects a response.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "A response to a request.",
+            "type": "string"
+          },
+          {
+            "const": "ack",
+            "description": "An acknowledgement.",
+            "type": "string"
+          },
+          {
+            "const": "plain_event",
+            "description": "An event that names no sending peer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know."
+      },
+      "WireMemberInboxQueuedPart": {
+        "description": "The queued items of a `mob/member_inbox` answer: observed, not\nobserved with its cause, or hidden.",
+        "oneOf": [
+          {
+            "description": "The part was read, and this is its value.",
+            "properties": {
+              "state": {
+                "const": "observed",
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "$ref": "#/$defs/WireMemberInboxQueuedRow"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The read did not reach the part.",
+            "properties": {
+              "cause": {
+                "$ref": "#/$defs/WireMemberInboxUnreadCause"
+              },
+              "state": {
+                "const": "not_observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The caller is not shown this part.",
+            "properties": {
+              "state": {
+                "const": "hidden",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxQueuedRow": {
+        "description": "An item the member's comms queue holds: arrived, not yet taken by the\nruntime.",
+        "properties": {
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "interaction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireMemberInboxItemKind"
+          },
+          "queued_at": {
+            "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the queue held no clock for it or the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxSenderCounts": {
+        "description": "What one sender has with the member now, counted over the rows the\nanswer shows. Each count is a part: a count of a part that was not read\nis `not_observed` with that part's cause, never a zero.",
+        "properties": {
+          "delivered_kept": {
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "How many of this sender's hand-offs the queue keeps a row of now. It\nis no count of what the sender ever sent."
+          },
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "queued": {
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Items of this sender the comms queue holds now."
+          },
+          "running": {
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Admitted inputs of this sender a run has taken."
+          },
+          "waiting": {
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Admitted inputs of this sender that wait for a run."
+          }
+        },
+        "required": [
+          "from",
+          "queued",
+          "waiting",
+          "running",
+          "delivered_kept"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Response payload for `mob/member_inbox`: one member's inbox as the caller\nis shown it. No row holds the content of a message, and the answer holds\nno total and no count of what it leaves out.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "completeness": {
+        "$ref": "#/$defs/WireMemberInboxCompleteness"
+      },
+      "delivered": {
+        "$ref": "#/$defs/WireMemberInboxDeliveredPart",
+        "description": "The hand-offs the comms queue keeps, oldest first."
+      },
+      "ended": {
+        "$ref": "#/$defs/WireMemberInboxInputsPart",
+        "description": "The inputs that ended most recently, oldest first."
+      },
+      "mob_id": {
+        "type": "string"
+      },
+      "queued": {
+        "$ref": "#/$defs/WireMemberInboxQueuedPart",
+        "description": "The items the member's comms queue holds and the runtime has not\ntaken yet."
+      },
+      "running": {
+        "$ref": "#/$defs/WireMemberInboxInputsPart",
+        "description": "The admitted inputs a run has taken and not consumed yet."
+      },
+      "senders": {
+        "description": "Counts per sender the answer shows, ordered by sender: the senders\nseen in the parts that were read. Left out when none of `queued`,\n`waiting` and `running` was read: such an answer names no senders,\nand an absent list is not an empty one. An empty list says that what\nwas read of them held no sender's item.",
+        "items": {
+          "$ref": "#/$defs/WireMemberInboxSenderCounts"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "waiting": {
+        "$ref": "#/$defs/WireMemberInboxInputsPart",
+        "description": "The admitted inputs that wait for a run, in the backlog's order."
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity",
+      "completeness",
+      "queued",
+      "waiting",
+      "running",
+      "delivered",
+      "ended"
+    ],
+    "title": "MobMemberInboxResult",
+    "type": "object"
+  },
   "MobMemberSendParams": {
     "$defs": {
       "WireContentBlock": {
@@ -205856,6 +206518,1776 @@
     "title": "WireMemberHistoryPageBody",
     "type": "object"
   },
+  "WireMemberInboxCompleteness": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "const": "complete",
+        "description": "Nothing is left out because of who asked.",
+        "type": "string"
+      },
+      {
+        "const": "may_be_incomplete",
+        "description": "Rows and counts may be left out; the answer does not say whether\nany are.",
+        "type": "string"
+      },
+      {
+        "description": "A word this version does not know, as it was sent.",
+        "type": "string"
+      }
+    ],
+    "description": "Whether a `mob/member_inbox` answer may leave something out because\nof who asked. It is said from the caller alone, never from whether\nsomething was left out. The vocabulary may grow: a reader keeps a word\nit does not know and never reads it as `complete`.",
+    "title": "WireMemberInboxCompleteness"
+  },
+  "WireMemberInboxCountPart": {
+    "$defs": {
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A count of a `mob/member_inbox` answer: observed, not observed with\nits cause, or hidden.",
+    "oneOf": [
+      {
+        "description": "The part was read, and this is its value.",
+        "properties": {
+          "state": {
+            "const": "observed",
+            "type": "string"
+          },
+          "value": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The read did not reach the part.",
+        "properties": {
+          "cause": {
+            "$ref": "#/$defs/WireMemberInboxUnreadCause"
+          },
+          "state": {
+            "const": "not_observed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cause"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The caller is not shown this part.",
+        "properties": {
+          "state": {
+            "const": "hidden",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxCountPart"
+  },
+  "WireMemberInboxDeliveredOutcome": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "How an item left the member's comms queue. A `by` this version does not\nknow reads as `not_known`.",
+    "oneOf": [
+      {
+        "description": "The runtime's admission answered it; `answer` is the runtime's own\nword for how. The answers may grow: a reader keeps a word it does not\nknow.",
+        "properties": {
+          "answer": {
+            "type": "string"
+          },
+          "by": {
+            "const": "runtime",
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "answer"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "It was handed to the control consumer; no runtime admission stands\nbehind it.",
+        "properties": {
+          "by": {
+            "const": "control",
+            "type": "string"
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "An outcome this version does not name.",
+        "properties": {
+          "by": {
+            "const": "not_known",
+            "type": "string"
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxDeliveredOutcome"
+  },
+  "WireMemberInboxDeliveredPart": {
+    "$defs": {
+      "WireMemberInboxDeliveredOutcome": {
+        "description": "How an item left the member's comms queue. A `by` this version does not\nknow reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "The runtime's admission answered it; `answer` is the runtime's own\nword for how. The answers may grow: a reader keeps a word it does not\nknow.",
+            "properties": {
+              "answer": {
+                "type": "string"
+              },
+              "by": {
+                "const": "runtime",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "answer"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was handed to the control consumer; no runtime admission stands\nbehind it.",
+            "properties": {
+              "by": {
+                "const": "control",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An outcome this version does not name.",
+            "properties": {
+              "by": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxDeliveredRow": {
+        "description": "An item the member's comms queue handed off, among the most recent ones\nof its sender.",
+        "properties": {
+          "delivered_at": {
+            "description": "When the queue handed the item off (RFC 3339, UTC, milliseconds).\nLeft out where the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "input_id": {
+            "description": "The runtime input the item became, while one is recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interaction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireMemberInboxItemKind"
+          },
+          "outcome": {
+            "$ref": "#/$defs/WireMemberInboxDeliveredOutcome"
+          },
+          "queued_at": {
+            "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "kind",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxItemKind": {
+        "anyOf": [
+          {
+            "const": "message",
+            "description": "A message from a peer.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "A request from a peer, which expects a response.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "A response to a request.",
+            "type": "string"
+          },
+          {
+            "const": "ack",
+            "description": "An acknowledgement.",
+            "type": "string"
+          },
+          {
+            "const": "plain_event",
+            "description": "An event that names no sending peer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know."
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The kept hand-offs of a `mob/member_inbox` answer: observed, not\nobserved with its cause, or hidden.",
+    "oneOf": [
+      {
+        "description": "The part was read, and this is its value.",
+        "properties": {
+          "state": {
+            "const": "observed",
+            "type": "string"
+          },
+          "value": {
+            "items": {
+              "$ref": "#/$defs/WireMemberInboxDeliveredRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "state",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The read did not reach the part.",
+        "properties": {
+          "cause": {
+            "$ref": "#/$defs/WireMemberInboxUnreadCause"
+          },
+          "state": {
+            "const": "not_observed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cause"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The caller is not shown this part.",
+        "properties": {
+          "state": {
+            "const": "hidden",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxDeliveredPart"
+  },
+  "WireMemberInboxDeliveredRow": {
+    "$defs": {
+      "WireMemberInboxDeliveredOutcome": {
+        "description": "How an item left the member's comms queue. A `by` this version does not\nknow reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "The runtime's admission answered it; `answer` is the runtime's own\nword for how. The answers may grow: a reader keeps a word it does not\nknow.",
+            "properties": {
+              "answer": {
+                "type": "string"
+              },
+              "by": {
+                "const": "runtime",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "answer"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was handed to the control consumer; no runtime admission stands\nbehind it.",
+            "properties": {
+              "by": {
+                "const": "control",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An outcome this version does not name.",
+            "properties": {
+              "by": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxItemKind": {
+        "anyOf": [
+          {
+            "const": "message",
+            "description": "A message from a peer.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "A request from a peer, which expects a response.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "A response to a request.",
+            "type": "string"
+          },
+          {
+            "const": "ack",
+            "description": "An acknowledgement.",
+            "type": "string"
+          },
+          {
+            "const": "plain_event",
+            "description": "An event that names no sending peer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know."
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "An item the member's comms queue handed off, among the most recent ones\nof its sender.",
+    "properties": {
+      "delivered_at": {
+        "description": "When the queue handed the item off (RFC 3339, UTC, milliseconds).\nLeft out where the clock is no date.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "from": {
+        "$ref": "#/$defs/WireMemberInboxSender"
+      },
+      "input_id": {
+        "description": "The runtime input the item became, while one is recorded.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "interaction_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "kind": {
+        "$ref": "#/$defs/WireMemberInboxItemKind"
+      },
+      "outcome": {
+        "$ref": "#/$defs/WireMemberInboxDeliveredOutcome"
+      },
+      "queued_at": {
+        "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the clock is no date.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "from",
+      "kind",
+      "outcome"
+    ],
+    "title": "WireMemberInboxDeliveredRow",
+    "type": "object"
+  },
+  "WireMemberInboxInputRow": {
+    "$defs": {
+      "WireMemberInboxInputOutcome": {
+        "additionalProperties": true,
+        "description": "How an admitted input ended, in the runtime's own form: `outcome_type`\nnames the outcome, and the members beside it are that outcome's own (the\ninput that superseded it, the reason it was abandoned). The outcomes may\ngrow: a reader keeps an `outcome_type` it does not know.",
+        "properties": {
+          "outcome_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome_type"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One admitted input of the member, as its runtime's ledger holds it.",
+    "properties": {
+      "admission_sequence": {
+        "description": "The session's number of this input among all it admitted. Left out\nof an answer that may be incomplete: the session numbers every\nsender's inputs with one counter.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "admitted_at": {
+        "description": "When the input was admitted (RFC 3339, UTC, milliseconds).",
+        "type": "string"
+      },
+      "from": {
+        "$ref": "#/$defs/WireMemberInboxSender"
+      },
+      "input_id": {
+        "type": "string"
+      },
+      "outcome": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireMemberInboxInputOutcome"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "How the input ended, for an ended input."
+      },
+      "phase": {
+        "description": "The input's lifecycle phase, in the runtime's own word (`queued`,\n`staged`, `applied`, ...). The phases may grow: a reader keeps a word\nit does not know.",
+        "type": "string"
+      },
+      "updated_at": {
+        "description": "When the input last changed (RFC 3339, UTC, milliseconds).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "input_id",
+      "from",
+      "phase",
+      "admitted_at",
+      "updated_at"
+    ],
+    "title": "WireMemberInboxInputRow",
+    "type": "object"
+  },
+  "WireMemberInboxInputsPart": {
+    "$defs": {
+      "WireMemberInboxInputOutcome": {
+        "additionalProperties": true,
+        "description": "How an admitted input ended, in the runtime's own form: `outcome_type`\nnames the outcome, and the members beside it are that outcome's own (the\ninput that superseded it, the reason it was abandoned). The outcomes may\ngrow: a reader keeps an `outcome_type` it does not know.",
+        "properties": {
+          "outcome_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome_type"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxInputRow": {
+        "description": "One admitted input of the member, as its runtime's ledger holds it.",
+        "properties": {
+          "admission_sequence": {
+            "description": "The session's number of this input among all it admitted. Left out\nof an answer that may be incomplete: the session numbers every\nsender's inputs with one counter.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "admitted_at": {
+            "description": "When the input was admitted (RFC 3339, UTC, milliseconds).",
+            "type": "string"
+          },
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "input_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMemberInboxInputOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the input ended, for an ended input."
+          },
+          "phase": {
+            "description": "The input's lifecycle phase, in the runtime's own word (`queued`,\n`staged`, `applied`, ...). The phases may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the input last changed (RFC 3339, UTC, milliseconds).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "input_id",
+          "from",
+          "phase",
+          "admitted_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A list of admitted inputs of a `mob/member_inbox` answer (waiting,\nrunning or ended): observed, not observed with its cause, or hidden.",
+    "oneOf": [
+      {
+        "description": "The part was read, and this is its value.",
+        "properties": {
+          "state": {
+            "const": "observed",
+            "type": "string"
+          },
+          "value": {
+            "items": {
+              "$ref": "#/$defs/WireMemberInboxInputRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "state",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The read did not reach the part.",
+        "properties": {
+          "cause": {
+            "$ref": "#/$defs/WireMemberInboxUnreadCause"
+          },
+          "state": {
+            "const": "not_observed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cause"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The caller is not shown this part.",
+        "properties": {
+          "state": {
+            "const": "hidden",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxInputsPart"
+  },
+  "WireMemberInboxItemKind": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "const": "message",
+        "description": "A message from a peer.",
+        "type": "string"
+      },
+      {
+        "const": "request",
+        "description": "A request from a peer, which expects a response.",
+        "type": "string"
+      },
+      {
+        "const": "response",
+        "description": "A response to a request.",
+        "type": "string"
+      },
+      {
+        "const": "ack",
+        "description": "An acknowledgement.",
+        "type": "string"
+      },
+      {
+        "const": "plain_event",
+        "description": "An event that names no sending peer.",
+        "type": "string"
+      },
+      {
+        "description": "A word this version does not know, as it was sent.",
+        "type": "string"
+      }
+    ],
+    "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know.",
+    "title": "WireMemberInboxItemKind"
+  },
+  "WireMemberInboxQueuedPart": {
+    "$defs": {
+      "WireMemberInboxItemKind": {
+        "anyOf": [
+          {
+            "const": "message",
+            "description": "A message from a peer.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "A request from a peer, which expects a response.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "A response to a request.",
+            "type": "string"
+          },
+          {
+            "const": "ack",
+            "description": "An acknowledgement.",
+            "type": "string"
+          },
+          {
+            "const": "plain_event",
+            "description": "An event that names no sending peer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know."
+      },
+      "WireMemberInboxQueuedRow": {
+        "description": "An item the member's comms queue holds: arrived, not yet taken by the\nruntime.",
+        "properties": {
+          "from": {
+            "$ref": "#/$defs/WireMemberInboxSender"
+          },
+          "interaction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireMemberInboxItemKind"
+          },
+          "queued_at": {
+            "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the queue held no clock for it or the clock is no date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The queued items of a `mob/member_inbox` answer: observed, not\nobserved with its cause, or hidden.",
+    "oneOf": [
+      {
+        "description": "The part was read, and this is its value.",
+        "properties": {
+          "state": {
+            "const": "observed",
+            "type": "string"
+          },
+          "value": {
+            "items": {
+              "$ref": "#/$defs/WireMemberInboxQueuedRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "state",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The read did not reach the part.",
+        "properties": {
+          "cause": {
+            "$ref": "#/$defs/WireMemberInboxUnreadCause"
+          },
+          "state": {
+            "const": "not_observed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cause"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The caller is not shown this part.",
+        "properties": {
+          "state": {
+            "const": "hidden",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxQueuedPart"
+  },
+  "WireMemberInboxQueuedRow": {
+    "$defs": {
+      "WireMemberInboxItemKind": {
+        "anyOf": [
+          {
+            "const": "message",
+            "description": "A message from a peer.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "A request from a peer, which expects a response.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "A response to a request.",
+            "type": "string"
+          },
+          {
+            "const": "ack",
+            "description": "An acknowledgement.",
+            "type": "string"
+          },
+          {
+            "const": "plain_event",
+            "description": "An event that names no sending peer.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "What kind of item a member's comms queue holds or handed off. The\nvocabulary may grow: a reader keeps a word it does not know."
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "An item the member's comms queue holds: arrived, not yet taken by the\nruntime.",
+    "properties": {
+      "from": {
+        "$ref": "#/$defs/WireMemberInboxSender"
+      },
+      "interaction_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "kind": {
+        "$ref": "#/$defs/WireMemberInboxItemKind"
+      },
+      "queued_at": {
+        "description": "When the queue admitted the item (RFC 3339, UTC, milliseconds). Left\nout where the queue held no clock for it or the clock is no date.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "from",
+      "kind"
+    ],
+    "title": "WireMemberInboxQueuedRow",
+    "type": "object"
+  },
+  "WireMemberInboxSender": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+    "oneOf": [
+      {
+        "description": "A member of the same mob.",
+        "properties": {
+          "agent_identity": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "member",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "agent_identity"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A comms peer that is no member of the mob.",
+        "properties": {
+          "display_name": {
+            "description": "The display name fixed at ingress. Not an identity.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "const": "peer",
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "peer_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+        "properties": {
+          "kind": {
+            "const": "no_peer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The record no longer says who sent it.",
+        "properties": {
+          "kind": {
+            "const": "not_known",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WireMemberInboxSender"
+  },
+  "WireMemberInboxSenderCounts": {
+    "$defs": {
+      "WireMemberInboxCountPart": {
+        "description": "A count of a `mob/member_inbox` answer: observed, not observed with\nits cause, or hidden.",
+        "oneOf": [
+          {
+            "description": "The part was read, and this is its value.",
+            "properties": {
+              "state": {
+                "const": "observed",
+                "type": "string"
+              },
+              "value": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The read did not reach the part.",
+            "properties": {
+              "cause": {
+                "$ref": "#/$defs/WireMemberInboxUnreadCause"
+              },
+              "state": {
+                "const": "not_observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The caller is not shown this part.",
+            "properties": {
+              "state": {
+                "const": "hidden",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxSender": {
+        "description": "Who sent a row of a `mob/member_inbox` answer. A kind this version does\nnot know reads as `not_known`.",
+        "oneOf": [
+          {
+            "description": "A member of the same mob.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "member",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_identity"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A comms peer that is no member of the mob.",
+            "properties": {
+              "display_name": {
+                "description": "The display name fixed at ingress. Not an identity.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "peer",
+                "type": "string"
+              },
+              "peer_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "peer_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No peer sent it: an operator's input, a flow step, an external event\nor the system's own.",
+            "properties": {
+              "kind": {
+                "const": "no_peer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The record no longer says who sent it.",
+            "properties": {
+              "kind": {
+                "const": "not_known",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMemberInboxUnreadCause": {
+        "anyOf": [
+          {
+            "const": "member_not_built",
+            "description": "The member has no session: it is not built.",
+            "type": "string"
+          },
+          {
+            "const": "no_comms_runtime",
+            "description": "The member's session has no comms runtime this host can read.",
+            "type": "string"
+          },
+          {
+            "const": "comms_read_failed",
+            "description": "The comms runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_read_failed",
+            "description": "The runtime refused the read.",
+            "type": "string"
+          },
+          {
+            "const": "not_read",
+            "description": "Not read, for a cause this version does not name.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What one sender has with the member now, counted over the rows the\nanswer shows. Each count is a part: a count of a part that was not read\nis `not_observed` with that part's cause, never a zero.",
+    "properties": {
+      "delivered_kept": {
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "How many of this sender's hand-offs the queue keeps a row of now. It\nis no count of what the sender ever sent."
+      },
+      "from": {
+        "$ref": "#/$defs/WireMemberInboxSender"
+      },
+      "queued": {
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Items of this sender the comms queue holds now."
+      },
+      "running": {
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Admitted inputs of this sender a run has taken."
+      },
+      "waiting": {
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Admitted inputs of this sender that wait for a run."
+      }
+    },
+    "required": [
+      "from",
+      "queued",
+      "waiting",
+      "running",
+      "delivered_kept"
+    ],
+    "title": "WireMemberInboxSenderCounts",
+    "type": "object"
+  },
+  "WireMemberInboxUnreadCause": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "const": "member_not_built",
+        "description": "The member has no session: it is not built.",
+        "type": "string"
+      },
+      {
+        "const": "no_comms_runtime",
+        "description": "The member's session has no comms runtime this host can read.",
+        "type": "string"
+      },
+      {
+        "const": "comms_read_failed",
+        "description": "The comms runtime refused the read.",
+        "type": "string"
+      },
+      {
+        "const": "no_runtime_adapter",
+        "description": "The mob has no runtime adapter: the input ledger is not readable\nhere.",
+        "type": "string"
+      },
+      {
+        "const": "runtime_read_failed",
+        "description": "The runtime refused the read.",
+        "type": "string"
+      },
+      {
+        "const": "not_read",
+        "description": "Not read, for a cause this version does not name.",
+        "type": "string"
+      },
+      {
+        "description": "A word this version does not know, as it was sent.",
+        "type": "string"
+      }
+    ],
+    "description": "Why a part of a `mob/member_inbox` answer was not read. The vocabulary\nmay grow: a reader keeps a word it does not know; the part is still\nnot read.",
+    "title": "WireMemberInboxUnreadCause"
+  },
   "WireMemberInputAdmission": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "The member session's admission of a sent input: the same pair a keyed\nsend's `admitted` status names. `input_id` is the id the runtime\nadmitted, never a requested one.",
@@ -230368,7 +232800,7 @@
                 "type": "null"
               }
             ],
-            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. It comes from the caller the host bound to the\nwriting service, never from a request. Absent on an event written\nwith no caller bound, on every event an earlier release wrote and on\nevery event of a store with no attributed face: such an event is\nnobody's own."
+            "description": "The host's key of whoever wrote this event. For a write that\ncarries no mark it is the caller the host bound to the writing\nservice: a mob member's key for a member's session, a session key\nfor a session that is no member's. For an item write that carries a\nmark for the attention weighing ledger it is the writer the host\nnamed in the mark: a member's key, or the host operator's principal\nas a key of the kind principal. It is never taken from a request.\nAbsent on an event written with no caller bound and no writer\nnamed, on a marked write whose principal is no valid owner key, on\nevery event an earlier release wrote and on every event of a store\nwith no attributed face: such an event is nobody's own."
           },
           "at": {
             "format": "date-time",

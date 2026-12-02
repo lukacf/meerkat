@@ -34,6 +34,23 @@ use crate::tokio::sync::RwLock;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::RwLock;
 
+// The decision whether an owed attention turn may start, and the ledger that
+// remembers it, in both stores. Nothing but the three creating methods
+// calls it yet: the caller of a decision comes with the dispatch of an owed
+// turn, so the module is allowed dead code until then.
+#[allow(dead_code)]
+mod attention_weighing;
+pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
+// The continuity witness the ledger's rows keep in memory and the ledger's
+// own answers, for the rows of other modules of this crate.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use attention_weighing::{
+    AttentionLedgerCreation, AttentionReconciliation, AttentionTurnStartDecision,
+    AttentionTurnStartOffer, ForcedCommitFailure, fail_the_next_ledger_commit_call,
+    forced_ledger_commit_failure_is_spent, tests::KeptWitness,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGraphStoreKind {
     Disabled,
@@ -78,6 +95,85 @@ pub struct WorkGraphNamespaceRead {
     pub items: Vec<WorkItem>,
     pub edges: Vec<WorkEdge>,
     pub attention: Vec<WorkAttentionBinding>,
+}
+
+/// What a host hands its WorkGraph store once in its start, for the
+/// attention weighing ledger: its opt-in as the raw fact it read from its
+/// configuration, and the place it keeps its continuity witness when it
+/// configured one. The default is a host that stated nothing: opted out, no
+/// place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionLedgerHostStart {
+    /// `true` when the host opted in to starting attention turns. The store
+    /// hands the fact on; whether anything starts is the machine's to say.
+    pub opted_in: bool,
+    /// Where the host keeps its continuity witness.
+    pub witness_place: Option<AttentionWitnessPlace>,
+}
+
+/// The place of a host's continuity witness: the host's state root, the
+/// witness's own directory (outside the data a restore puts back) and the
+/// label the host gives this store there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionWitnessPlace {
+    pub state_root: std::path::PathBuf,
+    pub directory: std::path::PathBuf,
+    pub store_label: String,
+}
+
+/// Who made a new attention binding, as the authenticated operation that
+/// made it says: the value belongs to the creating act (a service value
+/// knows who its writes are attributed to), never to a field of a request
+/// or to text. A store that keeps an attention weighing ledger hands it to
+/// the ledger's machine with the binding's first record: a new binding
+/// that pursues its item and was made by another than its target owes its
+/// first turn at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AttentionBindingCreator {
+    /// The creating act did not say. Nothing is owed by the creation. A
+    /// replacement made so, in place of a binding that was owed a turn
+    /// nobody started, begins unresolved.
+    #[default]
+    NotStated,
+    /// The binding's own target made it.
+    Target,
+    /// Somebody other than the binding's target made it: a host, a person
+    /// or another member.
+    AnotherThanTheTarget,
+}
+
+/// Why a host that opted in goes on with attention turns closed: a state of
+/// its ledger, not a failure of its start. Nothing starts until a declared
+/// restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionTurnsClosed {
+    /// The ledger exists and no continuity witness is enrolled for it.
+    LedgerExistsClosed,
+    /// The file held rows of an earlier ledger whose head was lost: the
+    /// head was created closed at this start. The next start finds a ledger
+    /// that exists closed.
+    LedgerCreatedClosedOverEarlierRows,
+    /// A continuity witness is enrolled for the ledger and does not carry
+    /// it now: the settling reading of this start said so.
+    ContinuityNotCarried,
+}
+
+/// What a store answers to a host's start for the attention weighing
+/// ledger: whether it took what the host handed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionLedgerHostStartOutcome {
+    /// The store keeps no attention weighing ledger of its own and took
+    /// nothing: the host's opt-in was not read and no witness is held. A
+    /// host that opted in over such a store starts no attention turn.
+    NotTaken,
+    /// The store took the host's statement and ran its own start step with
+    /// it. For a host that did not opt in that step does nothing.
+    Taken,
+    /// The store took the statement of a host that opted in, and the host
+    /// goes on with attention turns closed, for the reason named. It is not
+    /// a failure of the start and it is not `Taken`: a host says it once,
+    /// from this answer.
+    TakenAttentionTurnsClosed { reason: AttentionTurnsClosed },
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -219,6 +315,180 @@ pub trait WorkGraphStore: Send + Sync {
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
     ) -> Result<WorkItem, WorkGraphError>;
 
+    /// `update_item_cas` with what the write carries for the attention
+    /// weighing ledger: who made it, as the authenticated operation that
+    /// makes it says. A store that keeps a ledger overrides it and makes
+    /// the ledger's mark for that writer in the write's own transaction,
+    /// so the write and its mark commit together or not at all. The
+    /// default is a store with no ledger, for which the mark decides
+    /// nothing: it drops it. A store that wraps a store with a ledger
+    /// must forward this method and its three siblings below, or no write
+    /// through it is marked. That holds for a test double as well: one
+    /// that wraps the durable store and forwards only the plain methods
+    /// drops every mark, and its rows then pin nothing about marks.
+    /// `update_item_cas` itself is this act with no
+    /// mark: nothing is marked for it, and no ledger ever fails it.
+    ///
+    /// The answer keeps four things apart. `Ok` is the write, made: every
+    /// weighing record of the item was moved, took the mark, or was left
+    /// on purpose (see below). `AttentionMarkedWriteError::Write`
+    /// is the write's own refusal or a storage failure before its commit
+    /// call, as the method without the suffix answers it: nothing was
+    /// committed. `AttentionMarkedWriteError::MarkNotMade` is a valid write
+    /// whose part in the ledger could not be told or recorded: it was not
+    /// committed, because a write is never committed without what it owes
+    /// the ledger. A caller refuses
+    /// its operation with that answer and may ask again later through the
+    /// same method; the method without the suffix is no way around it. A
+    /// ledger head that does not read answers so for every write that
+    /// carries a mark through a handle that holds a witness, until it
+    /// reads again.
+    ///
+    /// `AttentionMarkedWriteError::CommitNotKnown` is the transaction's
+    /// commit call failing: whether the write and its mark were committed
+    /// is not known. They went the same way, and the item read again tells
+    /// which; a caller neither reports the write as not made nor makes it
+    /// again on that answer. The default below cannot tell that case
+    /// apart: a store with no ledger answers it as `Write`, as
+    /// `update_item_cas` answers it.
+    ///
+    /// Two of the five have one more answer. `Ok(None)` from the claim and
+    /// from the readiness observation is the answer of the methods they
+    /// are named after: nothing was written, and so nothing was marked.
+    ///
+    /// What a marked write does to the records of the item, in its own
+    /// transaction:
+    ///
+    /// - The writer's own records move with the write. Every record of a
+    ///   binding whose target is the named writer, whatever the binding's
+    ///   mode, stands at the written revision when the write is answered,
+    ///   with no mark, so a turn start offered for that binding owes
+    ///   nothing for the write. A claim or a readiness observation that
+    ///   refreshes the item first makes two revisions in one call; the
+    ///   record is moved over both. The store does this itself and only
+    ///   here: a host never infers it after the commit and tells no
+    ///   weighing for it. A record of the writer's own that already owed a
+    ///   turn (it stood behind the item, or was never weighed) is left as
+    ///   stored and still owes it. A record of the writer's own whose turn
+    ///   is started stays started where it was: the store records the
+    ///   written revision beside it, while every revision since the start
+    ///   was the writer's own, and the completion of that turn leaves the
+    ///   record weighed at the last revision so recorded. A completion
+    ///   clears only that: whatever its caller says of how far the turn
+    ///   wrote, a write the store could not attribute to the writer still
+    ///   owes a turn, and a mark another's write left during the turn is
+    ///   kept, with its writer's name, and owes one more turn.
+    /// - Nobody else's record moves. Every named writer is another for
+    ///   every record but its own, whoever it is: a member that pursues
+    ///   the item, a holder of a binding of another mode, a member with no
+    ///   binding of the item, or the host's operator. Another binding's
+    ///   record takes the mark of another's write where the ledger's
+    ///   machine has an arm for it, a started one included, and is never
+    ///   moved forward: a turn is owed for it. Two writers of one item may
+    ///   so owe each other a turn after each one's write. What the store
+    ///   cannot prove stays owed. A pause stops starts and nothing else:
+    ///   on a paused binding the mark is still taken wherever a stored
+    ///   mark is what owes the turn (a started record, a record whose
+    ///   start ended incomplete, a record that stands at a revision while
+    ///   an incomplete end stands unacknowledged), and the turn starts
+    ///   after the resume.
+    ///
+    /// A mark records that another wrote. It gives nobody a right to act
+    /// and proves nothing about who is entitled when a turn is later
+    /// asked for: that is decided then, from the binding, the item and the
+    /// record as they stand.
+    ///
+    /// Nothing that is missing or does not read is taken as permission. A
+    /// weighing record of the item that does not read, the writer's own
+    /// included, answers `MarkNotMade` naming its binding, and so does a
+    /// stored binding that has a record of the item and does not decode:
+    /// the writes that carry a mark are refused on that one item, each
+    /// time, for as long as it stands so, and on no other item. A stored
+    /// binding with no weighing record is read by no such write, whatever
+    /// it holds: it refuses nothing, and since it has no record no turn is
+    /// ever started for it. A writer whose own binding has no weighing
+    /// record has nothing to move: the write is made and no record is made
+    /// for it. A record whose binding was removed after it ended is moved
+    /// and marked by nothing.
+    ///
+    /// On a store that records who wrote an event
+    /// ([`WorkGraphStore::attributed`]), a mark that names its writer names
+    /// the actor of every event the write appends: a member by its own
+    /// key, the host's operator by the key of its principal (kind
+    /// `Principal`), and nobody when that principal is no valid owner key.
+    /// A write that carries no mark, or whose mark names nobody, is
+    /// recorded for the caller of the store view it is made through.
+    ///
+    /// The remaining item-moving method, `reconcile_child_join_atomically`,
+    /// has no such sibling: its transaction stops every attention binding
+    /// of the item it closes, and a stopped binding takes no mark.
+    async fn update_item_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_cas(item, expected_previous_revision, event)
+            .await
+            .map_err(AttentionMarkedWriteError::Write)
+    }
+
+    /// `claim_item_atomically` with what the write carries for the
+    /// attention weighing ledger: see `update_item_cas_written_by`.
+    /// `Ok(None)` is that method's own answer: nothing was written and
+    /// nothing was marked.
+    async fn claim_item_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        self.claim_item_atomically(realm_id, namespace, request, observed_at)
+            .await
+            .map_err(AttentionMarkedWriteError::Write)
+    }
+
+    /// `observe_readiness_atomically` with what the write carries for the
+    /// attention weighing ledger: see `update_item_cas_written_by`.
+    /// `Ok(None)` is that method's own answer: nothing was written and
+    /// nothing was marked.
+    async fn observe_readiness_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ObserveReadinessRequest,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        self.observe_readiness_atomically(realm_id, namespace, request)
+            .await
+            .map_err(AttentionMarkedWriteError::Write)
+    }
+
+    /// `update_item_and_attention_cas` with what the write carries for the
+    /// attention weighing ledger: see `update_item_cas_written_by`. The
+    /// mark is made after the transaction's own binding updates, so a
+    /// binding it stops takes none.
+    async fn update_item_and_attention_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_and_attention_cas(
+            item,
+            expected_previous_revision,
+            item_event,
+            attention_updates,
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::Write)
+    }
+
     async fn get_item(
         &self,
         realm_id: &str,
@@ -258,6 +528,108 @@ pub trait WorkGraphStore: Send + Sync {
         _attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// `insert_goal` for a goal that re-creates an earlier one, such as the
+    /// copy a realm migration makes. Where the store keeps an attention
+    /// weighing ledger, the new binding's first record is unresolved
+    /// whatever the item's rows say: a re-creation never clears an attempt
+    /// nobody accounted for. A store with no ledger creates the goal as
+    /// `insert_goal` does. A store that does not provide it refuses: a
+    /// re-creation is never made as an ordinary creation.
+    async fn insert_goal_recreated(
+        &self,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// `insert_goal` with who made the binding. A store that keeps an
+    /// attention weighing ledger overrides it and hands the creator to the
+    /// ledger with the binding's first record; the default is a store with
+    /// no ledger, for which the creator decides nothing. `insert_goal`
+    /// itself is this act with the creator not stated. The default drops
+    /// the creator: a store that wraps a store with a ledger must forward
+    /// this method and its two siblings below, or every creation through
+    /// it is recorded as not stated.
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal(item, item_event, attention, attention_event)
+            .await
+    }
+
+    /// `insert_attention_for_existing_item` with who made the binding: see
+    /// `insert_goal_created_by`.
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item(attention, expected_item_revision, event)
+            .await
+    }
+
+    /// `reassign_attention_cas` with who made the replacement: see
+    /// `insert_goal_created_by`. A reassignment is a new instruction: made
+    /// by another than its target, a pursuing replacement owes its first
+    /// turn whatever the replaced binding's record weighed, also for the
+    /// same target on an unchanged item. Made by its own target, or by
+    /// another in a mode that does not pursue, it is baselined at the
+    /// item's revision. When the creating act does not say who made it and
+    /// the replaced binding was owed a turn nobody started (its record was
+    /// marked, or stood behind the item's revision), the replacement
+    /// begins unresolved: it neither starts that work nor clears it, and
+    /// only a reconciliation opens its record. The reconciliation leaves
+    /// the record baselined at the item's revision: that attributed act
+    /// of an operator is what clears the owed turn, and a later write of
+    /// the item owes a turn again. Over nothing owed the
+    /// replacement is baselined. A replaced record that leaves a start
+    /// unresolved makes the replacement begin unresolved, whoever made it.
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+        )
+        .await
+    }
+
+    /// The store's step of a host's start for the attention weighing
+    /// ledger, called once per start, after every step that moves or
+    /// re-creates attention bindings and before anything that can start a
+    /// turn. The default is a store that keeps no ledger of its own: it
+    /// reads nothing, writes nothing and answers `NotTaken`, so a host is
+    /// never told that a store which ignores the call took its opt-in or
+    /// its witness. A store that keeps a durable ledger overrides it and
+    /// answers `Taken`. Nothing reads `opted_in` after the start: every
+    /// decision is handed the host's statement again with its own offer,
+    /// and the machine decides from it.
+    async fn attention_ledger_host_start(
+        &self,
+        _start: &AttentionLedgerHostStart,
+    ) -> Result<AttentionLedgerHostStartOutcome, WorkGraphError> {
+        Ok(AttentionLedgerHostStartOutcome::NotTaken)
     }
 
     /// Insert attention for an existing item after proving its revision and
@@ -535,6 +907,81 @@ pub trait WorkGraphStore: Send + Sync {
         Ok(vec![WorkItemTargets::none(); items.len()])
     }
 
+    /// [`Self::get_item`] with the item's targets, from the same read.
+    ///
+    /// This and the three reads below answer what the released read of the
+    /// same name answers and, beside it, the targets of its items: one entry
+    /// per item, in the items' order. A store that keeps targets answers
+    /// both under one lock or in one transaction, so no write lands between
+    /// an item and its targets, and an item is never answered beside the
+    /// targets of another revision.
+    ///
+    /// The defaults run the released read and then
+    /// [`Self::read_item_targets`]. For a store that keeps no targets that is
+    /// the released read itself. A store that keeps them and leaves these
+    /// defaults reads twice: an item written between the two reads is
+    /// answered with the targets it has at the second.
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+        let Some(item) = self.get_item(realm_id, namespace, id).await? else {
+            return Ok(None);
+        };
+        let targets = self
+            .read_item_targets(&item_refs(std::slice::from_ref(&item)))
+            .await?
+            .pop()
+            .unwrap_or_default();
+        Ok(Some((item, targets)))
+    }
+
+    /// [`Self::list_items`] with the targets of the items it answers, from
+    /// the same read; see [`Self::get_item_with_targets`].
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        let items = self.list_items(filter).await?;
+        let targets = self.read_item_targets(&item_refs(&items)).await?;
+        Ok((items, targets))
+    }
+
+    /// [`Self::read_namespace_graph`] with the targets of its items, from the
+    /// same read: the observation time, the items, their targets and the
+    /// edges; see [`Self::get_item_with_targets`].
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        let (observed_at, items, edges) = self.read_namespace_graph(realm_id, namespace).await?;
+        let targets = self.read_item_targets(&item_refs(&items)).await?;
+        Ok((observed_at, items, targets, edges))
+    }
+
+    /// [`Self::read_namespace_snapshot`] with the targets of its items, from
+    /// the same read; see [`Self::get_item_with_targets`].
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        let read = self.read_namespace_snapshot(realm_id, namespace).await?;
+        let targets = self.read_item_targets(&item_refs(&read.items)).await?;
+        Ok((read, targets))
+    }
+
     /// [`Self::insert_item`] with the targets the new item starts with. The
     /// item, its event and its targets are one write: no read sees the item
     /// without them.
@@ -587,6 +1034,41 @@ pub trait WorkGraphStore: Send + Sync {
     ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
         Err(unsupported(self.kind()))
     }
+
+    /// `update_item_with_targets_cas` with what the write carries for the
+    /// attention weighing ledger: see `update_item_cas_written_by`. In a
+    /// store that keeps the ledger the item, its targets and the ledger's
+    /// mark are one write: a mark that cannot be made leaves all three as
+    /// they were. The default drops what the write carries, as its
+    /// siblings' defaults do.
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+            .await
+            .map_err(AttentionMarkedWriteError::Write)
+    }
+
+    /// `insert_goal_with_targets` with who made the binding: the targets of
+    /// `insert_goal_with_targets` and the creator of `insert_goal_created_by`
+    /// in one write. A store that does not provide it refuses: a goal is
+    /// never created first and given its targets by a second write.
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
+        _targets: WorkItemTargets,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
 }
 
 /// The face of a store that records, in the mutation that appends an event,
@@ -628,6 +1110,13 @@ fn labels_before_change(previous: Option<&WorkItem>, item: &WorkItem) -> Option<
     previous
         .filter(|previous| previous.labels != item.labels)
         .map(|previous| previous.labels.clone())
+}
+
+/// How the first weighing record of a goal's binding begins: whether the
+/// goal re-creates an earlier one, and who created the binding.
+struct GoalRecordStart {
+    recreated: bool,
+    creator: AttentionBindingCreator,
 }
 
 #[derive(Default)]
@@ -917,6 +1406,39 @@ struct MemoryWorkGraphState {
     // (realm, namespace, admission key) -> the one item admitted under it and
     // its recorded request digest.
     item_admissions: BTreeMap<(String, WorkNamespace, String), (WorkItemId, String)>,
+    // (realm, namespace, binding id) -> the binding's row in the attention
+    // weighing ledger. Written by the three creating methods (the first
+    // row) and by `attention_weighing`.
+    attention_weighing: BTreeMap<
+        (String, WorkNamespace, WorkAttentionBindingId),
+        attention_weighing::AttentionLedgerRow,
+    >,
+    // The weighing ledger's epoch; `None` while this store has no ledger,
+    // which is every store that `ensure_attention_weighing_ledger` was not
+    // called on.
+    attention_ledger_epoch: Option<u64>,
+    // What each reconciliation of a weighing record left behind, in order.
+    attention_reconciliations: Vec<attention_weighing::AttentionReconciliationReceipt>,
+    // The ledger's identity, minted when the ledger is created, and its
+    // store-wide count of committed starts.
+    attention_ledger_identity: String,
+    attention_ledger_committed_starts: u64,
+    // The ledger's store-wide count of committed resolutions: every
+    // completion, withdrawal and reconciliation raises it.
+    attention_ledger_committed_resolutions: u64,
+    // Whether a continuity witness was enrolled for the ledger, at its
+    // creation or by a declared restore.
+    attention_ledger_enrolled: bool,
+    // The hand-over target recorded with each start: (binding, the count
+    // the start brought the record to) -> the target.
+    attention_handover_targets:
+        BTreeMap<((String, WorkNamespace, WorkAttentionBindingId), u64), String>,
+    // The host's continuity witness of this store's ledger, when the host
+    // gave this store one.
+    attention_continuity_witness: Option<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
+    // The items that existed when the ledger was created: a binding
+    // created on one of them that has no ledger row begins unresolved.
+    attention_older_items: std::collections::BTreeSet<(String, WorkNamespace, WorkItemId)>,
     edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEventRecord>,
     next_event_seq: i64,
@@ -927,6 +1449,18 @@ impl MemoryWorkGraphStore {
     /// actor as its writer.
     fn recorded(&self, event: WorkGraphEvent) -> WorkGraphEventRecord {
         WorkGraphEventRecord::new(event).written_by(self.actor.as_ref())
+    }
+
+    /// `event` as a write that carries `written_by` records it: with the
+    /// writer its mark names as the event's actor, and with this view's
+    /// actor when the write carries no mark or its mark names nobody.
+    fn recorded_for(
+        &self,
+        event: WorkGraphEvent,
+        written_by: &AttentionItemWriteMark,
+    ) -> WorkGraphEventRecord {
+        WorkGraphEventRecord::new(event)
+            .written_by(written_by.event_actor(self.actor.as_ref()).as_ref())
     }
 }
 
@@ -1001,6 +1535,72 @@ impl MemoryWorkGraphStore {
         })
     }
 
+    /// The goal-creating write. `recreated` says that the goal re-creates
+    /// an earlier one: its binding's first weighing record is then
+    /// unresolved. `targets` are the targets the goal's item starts with,
+    /// written in the same guard as the item, the binding and its record.
+    async fn insert_goal_as(
+        &self,
+        mut item: WorkItem,
+        mut item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        record: GoalRecordStart,
+        targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        let GoalRecordStart { recreated, creator } = record;
+        WorkGraphMachine::validate_item_projection(&item)?;
+        let mut guard = self.inner.write().await;
+        let item_key = item_key(&item.realm_id, &item.namespace, &item.id);
+        if guard.items.contains_key(&item_key) {
+            return Err(WorkGraphError::Conflict(format!(
+                "work item {} already exists",
+                item.id
+            )));
+        }
+        let attention_key = attention_key(
+            &attention.work_ref.realm_id,
+            &attention.work_ref.namespace,
+            &attention.binding_id,
+        );
+        if guard.attention.contains_key(&attention_key) {
+            return Err(WorkGraphError::Conflict(format!(
+                "work attention binding {} already exists",
+                attention.binding_id
+            )));
+        }
+        if let Some(occupant) = active_target_occupant_in(guard.attention.values(), &attention) {
+            return Err(active_target_conflict(&attention, &occupant));
+        }
+        enrich_item_transition_facts(
+            None,
+            &mut item,
+            guard.items.values(),
+            guard.edges.iter(),
+            &mut item_event,
+        )?;
+        // The binding's first weighing record is written with the binding,
+        // and only here.
+        let first_row =
+            guard.first_attention_ledger_row(&attention, &item, recreated, creator, None);
+        if recreated && guard.attention_ledger_epoch.is_some() {
+            // A re-created item is behind the boundary whatever becomes of
+            // its first row.
+            guard.attention_older_items.insert(item_key.clone());
+        }
+        guard.put_item_targets(item_key.clone(), targets);
+        guard.items.insert(item_key, item.clone());
+        guard
+            .attention
+            .insert(attention_key.clone(), attention.clone());
+        if let Some(first_row) = first_row {
+            guard.attention_weighing.insert(attention_key, first_row);
+        }
+        guard.append_event(self.recorded(item_event))?;
+        guard.append_event(self.recorded(attention_event))?;
+        Ok((item, attention))
+    }
+
     /// One plain create under the store write lock: the item, its targets and
     /// its event in the same guard.
     async fn insert_item_row(
@@ -1034,13 +1634,18 @@ impl MemoryWorkGraphStore {
     /// One revision-checked item update under the store write lock. `targets`
     /// absent keeps the row's targets; present, it is applied in the same
     /// guard as the item. A missing item or a stale revision writes neither.
+    /// `written_by` is what the write carries for the attention weighing
+    /// ledger: its marks are read before anything is changed and made in
+    /// the same guard, so a mark that cannot be made leaves the item, its
+    /// targets and the ledger as they were.
     async fn update_item_row(
         &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut event: WorkGraphEvent,
         targets: Option<WorkItemTargetsUpdate>,
-    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        written_by: &AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
@@ -1049,14 +1654,16 @@ impl MemoryWorkGraphStore {
                 item.realm_id.clone(),
                 item.namespace.clone(),
                 item.id.clone(),
-            ));
+            )
+            .into());
         };
         if current.revision != expected_previous_revision {
             return Err(WorkGraphError::StaleRevision {
                 id: item.id.clone(),
                 expected: expected_previous_revision,
                 actual: current.revision,
-            });
+            }
+            .into());
         }
         let previous = current.clone();
         enrich_item_transition_facts(
@@ -1066,6 +1673,9 @@ impl MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, expected_previous_revision, &[], written_by)?;
         let held = guard.item_targets.get(&key).cloned().unwrap_or_default();
         let next = match targets {
             Some(update) => update.applied_to(&held),
@@ -1074,7 +1684,11 @@ impl MemoryWorkGraphStore {
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.put_item_targets(key.clone(), next.clone());
         guard.items.insert(key, item.clone());
-        guard.append_event(self.recorded(event).with_previous_labels(previous_labels))?;
+        guard.append_event(
+            self.recorded_for(event, written_by)
+                .with_previous_labels(previous_labels),
+        )?;
+        guard.apply_item_write_marks(marks);
         Ok((item, next))
     }
 }
@@ -1148,8 +1762,33 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         event: WorkGraphEvent,
         targets: WorkItemTargetsUpdate,
     ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
-        self.update_item_row(item, expected_previous_revision, event, Some(targets))
-            .await
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &written_by,
+        )
+        .await
     }
 
     async fn insert_item_admitted(
@@ -1209,7 +1848,26 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         expected_previous_revision: u64,
         event: WorkGraphEvent,
     ) -> Result<WorkItem, WorkGraphError> {
-        self.update_item_row(item, expected_previous_revision, event, None)
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            None,
+            &AttentionItemWriteMark::none(),
+        )
+        .await
+        .map(|(item, _)| item)
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_row(item, expected_previous_revision, event, None, &written_by)
             .await
             .map(|(item, _)| item)
     }
@@ -1218,9 +1876,28 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
-        mut request: ClaimWorkItemRequest,
+        request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.claim_item_atomically_written_by(
+            realm_id,
+            namespace,
+            request,
+            observed_at,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn claim_item_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        mut request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
         let previous = guard.items.get(&key).cloned().ok_or_else(|| {
@@ -1231,7 +1908,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 id: previous.id.clone(),
                 expected: request.expected_revision,
                 actual: previous.revision,
-            });
+            }
+            .into());
         }
         WorkGraphMachine::validate_claim_request(&request, &observed_at)?;
         let items = guard
@@ -1284,11 +1962,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(self.recorded(refresh_event))?;
+            guard.append_event(self.recorded_for(refresh_event, &written_by))?;
         }
-        guard.append_event(self.recorded(event))?;
+        guard.append_event(self.recorded_for(event, &written_by))?;
+        guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
 
@@ -1296,8 +1978,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
-        mut request: ObserveReadinessRequest,
+        request: ObserveReadinessRequest,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.observe_readiness_atomically_written_by(
+            realm_id,
+            namespace,
+            request,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn observe_readiness_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        mut request: ObserveReadinessRequest,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
         let previous = guard.items.get(&key).cloned().ok_or_else(|| {
@@ -1308,7 +2007,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 id: previous.id.clone(),
                 expected: request.expected_revision,
                 actual: previous.revision,
-            });
+            }
+            .into());
         }
         let items = guard
             .items
@@ -1361,11 +2061,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(self.recorded(refresh_event))?;
+            guard.append_event(self.recorded_for(refresh_event, &written_by))?;
         }
-        guard.append_event(self.recorded(event))?;
+        guard.append_event(self.recorded_for(event, &written_by))?;
+        guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
 
@@ -1476,41 +2180,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 
     async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
-        let guard = self.inner.read().await;
-        // Most recently updated first, so a limit keeps the newest items.
-        let compare = |left: &WorkItem, right: &WorkItem| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| right.id.cmp(&left.id))
-        };
-        if let Some(limit) = filter.limit {
-            let mut items = Vec::with_capacity(limit.min(1024));
-            for item in guard
-                .items
-                .values()
-                .filter(|item| item_matches_filter(item, &filter))
-            {
-                let index = items
-                    .binary_search_by(|existing| compare(existing, item))
-                    .unwrap_or_else(|index| index);
-                if index < limit {
-                    items.insert(index, item.clone());
-                    if items.len() > limit {
-                        items.pop();
-                    }
-                }
-            }
-            return Ok(items);
-        }
-        let mut items = guard
-            .items
-            .values()
-            .filter(|item| item_matches_filter(item, &filter))
-            .cloned()
-            .collect::<Vec<_>>();
-        items.sort_by(compare);
-        Ok(items)
+        Ok(self.inner.read().await.list_items(&filter))
     }
 
     async fn read_namespace_graph(
@@ -1518,21 +2188,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), WorkGraphError> {
-        let guard = self.inner.read().await;
-        let observed_at = Utc::now();
-        let items = guard
-            .items
-            .values()
-            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
-            .cloned()
-            .collect();
-        let edges = guard
-            .edges
-            .iter()
-            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
-            .cloned()
-            .collect();
-        Ok((observed_at, items, edges))
+        Ok(self.inner.read().await.namespace_graph(realm_id, namespace))
     }
 
     async fn read_namespace_snapshot(
@@ -1540,42 +2196,70 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<WorkGraphNamespaceRead, WorkGraphError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .namespace_snapshot(realm_id, namespace))
+    }
+
+    // The four reads with their items' targets: the released read and the
+    // targets under the one read guard.
+
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
         let guard = self.inner.read().await;
-        let captured_at = Utc::now();
-        let items = guard
-            .items
-            .values()
-            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
-            .cloned()
-            .collect();
-        let edges = guard
-            .edges
-            .iter()
-            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
-            .cloned()
-            .collect();
-        let attention = guard
-            .attention
-            .values()
-            .filter(|binding| {
-                binding.work_ref.realm_id == realm_id && &binding.work_ref.namespace == namespace
-            })
-            .cloned()
-            .collect();
-        let event_high_water_mark = guard
-            .events
-            .iter()
-            .map(|record| &record.event)
-            .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
-            .filter_map(|event| event.seq)
-            .max();
-        Ok(WorkGraphNamespaceRead {
-            captured_at,
-            event_high_water_mark,
-            items,
-            edges,
-            attention,
-        })
+        let key = item_key(realm_id, namespace, id);
+        Ok(guard.items.get(&key).map(|item| {
+            (
+                item.clone(),
+                guard.item_targets.get(&key).cloned().unwrap_or_default(),
+            )
+        }))
+    }
+
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        let guard = self.inner.read().await;
+        let items = guard.list_items(&filter);
+        let targets = guard.targets_of(&items);
+        Ok((items, targets))
+    }
+
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        let guard = self.inner.read().await;
+        let (observed_at, items, edges) = guard.namespace_graph(realm_id, namespace);
+        let targets = guard.targets_of(&items);
+        Ok((observed_at, items, targets, edges))
+    }
+
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        let guard = self.inner.read().await;
+        let read = guard.namespace_snapshot(realm_id, namespace);
+        let targets = guard.targets_of(&read.items);
+        Ok((read, targets))
     }
 
     async fn insert_execution_binding(
@@ -1825,48 +2509,90 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn insert_goal_with_targets(
         &self,
-        mut item: WorkItem,
-        mut item_event: WorkGraphEvent,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
         targets: WorkItemTargets,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        let mut guard = self.inner.write().await;
-        let item_key = item_key(&item.realm_id, &item.namespace, &item.id);
-        if guard.items.contains_key(&item_key) {
-            return Err(WorkGraphError::Conflict(format!(
-                "work item {} already exists",
-                item.id
-            )));
-        }
-        let attention_key = attention_key(
-            &attention.work_ref.realm_id,
-            &attention.work_ref.namespace,
-            &attention.binding_id,
-        );
-        if guard.attention.contains_key(&attention_key) {
-            return Err(WorkGraphError::Conflict(format!(
-                "work attention binding {} already exists",
-                attention.binding_id
-            )));
-        }
-        if let Some(occupant) = active_target_occupant_in(guard.attention.values(), &attention) {
-            return Err(active_target_conflict(&attention, &occupant));
-        }
-        enrich_item_transition_facts(
-            None,
-            &mut item,
-            guard.items.values(),
-            guard.edges.iter(),
-            &mut item_event,
-        )?;
-        guard.put_item_targets(item_key.clone(), targets);
-        guard.items.insert(item_key, item.clone());
-        guard.attention.insert(attention_key, attention.clone());
-        guard.append_event(self.recorded(item_event))?;
-        guard.append_event(self.recorded(attention_event))?;
-        Ok((item, attention))
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            targets,
+        )
+        .await
+    }
+
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            targets,
+        )
+        .await
+    }
+
+    async fn insert_goal_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: true,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            WorkItemTargets::none(),
+        )
+        .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -1874,6 +2600,22 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         attention: WorkAttentionBinding,
         expected_item_revision: u64,
         event: WorkGraphEvent,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item_created_by(
+            attention,
+            expected_item_revision,
+            event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
     ) -> Result<WorkAttentionBinding, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let work_key = item_key(
@@ -1915,7 +2657,13 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         if let Some(occupant) = active_target_occupant_in(guard.attention.values(), &attention) {
             return Err(active_target_conflict(&attention, &occupant));
         }
-        guard.attention.insert(key, attention.clone());
+        // The binding's first weighing record is written with the binding,
+        // and only here.
+        let first_row = guard.first_attention_ledger_row(&attention, item, false, creator, None);
+        guard.attention.insert(key.clone(), attention.clone());
+        if let Some(first_row) = first_row {
+            guard.attention_weighing.insert(key, first_row);
+        }
         guard.append_event(self.recorded(event))?;
         Ok(attention)
     }
@@ -1962,6 +2710,26 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         replacement: WorkAttentionBinding,
         replacement_event: WorkGraphEvent,
     ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas_created_by(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
         let mut guard = self.inner.write().await;
         let previous_key = attention_key(
             &previous.work_ref.realm_id,
@@ -2004,8 +2772,36 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         ) {
             return Err(active_target_conflict(&replacement, &occupant));
         }
+        // The replacement's first weighing record is written with the
+        // replacement, and only here. The replaced binding's row stays as
+        // it is. The ledger never fails the reassignment: with no item to
+        // read, the replacement gets no record.
+        let first_row = {
+            let work_ref = &replacement.work_ref;
+            guard
+                .items
+                .get(&item_key(
+                    &work_ref.realm_id,
+                    &work_ref.namespace,
+                    &work_ref.item_id,
+                ))
+                .and_then(|item| {
+                    guard.first_attention_ledger_row(
+                        &replacement,
+                        item,
+                        false,
+                        creator,
+                        Some(&previous.binding_id),
+                    )
+                })
+        };
         guard.attention.insert(previous_key, previous.clone());
-        guard.attention.insert(replacement_key, replacement.clone());
+        guard
+            .attention
+            .insert(replacement_key.clone(), replacement.clone());
+        if let Some(first_row) = first_row {
+            guard.attention_weighing.insert(replacement_key, first_row);
+        }
         guard.append_event(self.recorded(previous_event))?;
         guard.append_event(self.recorded(replacement_event))?;
         Ok((previous, replacement))
@@ -2013,11 +2809,30 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn update_item_and_attention_cas(
         &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.update_item_and_attention_cas_written_by(
+            item,
+            expected_previous_revision,
+            item_event,
+            attention_updates,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_and_attention_cas_written_by(
+        &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
-    ) -> Result<WorkItem, WorkGraphError> {
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
@@ -2026,14 +2841,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 item.realm_id.clone(),
                 item.namespace.clone(),
                 item.id.clone(),
-            ));
+            )
+            .into());
         };
         if current.revision != expected_previous_revision {
             return Err(WorkGraphError::StaleRevision {
                 id: item.id.clone(),
                 expected: expected_previous_revision,
                 actual: current.revision,
-            });
+            }
+            .into());
         }
         for (attention, expected_revision, _) in &attention_updates {
             let key = attention_key(
@@ -2046,14 +2863,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     attention.work_ref.realm_id.clone(),
                     attention.work_ref.namespace.clone(),
                     attention.work_ref.item_id.clone(),
-                ));
+                )
+                .into());
             };
             if current.machine_state.revision != *expected_revision {
                 return Err(WorkGraphError::StaleRevision {
                     id: attention.work_ref.item_id.clone(),
                     expected: *expected_revision,
                     actual: current.machine_state.revision,
-                });
+                }
+                .into());
             }
         }
         // Occupancy over the post-update state: exclude every binding this
@@ -2077,7 +2896,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 attention,
             );
             if let Some(occupant) = occupant {
-                return Err(active_target_conflict(attention, &occupant));
+                return Err(active_target_conflict(attention, &occupant).into());
             }
         }
         let previous = current.clone();
@@ -2088,10 +2907,18 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut item_event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let updated: Vec<&WorkAttentionBinding> = attention_updates
+            .iter()
+            .map(|(attention, _, _)| attention)
+            .collect();
+        let marks =
+            guard.item_write_marks(&item, expected_previous_revision, &updated, &written_by)?;
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
         guard.append_event(
-            self.recorded(item_event)
+            self.recorded_for(item_event, &written_by)
                 .with_previous_labels(previous_labels),
         )?;
         for (attention, _, event) in attention_updates {
@@ -2101,8 +2928,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &attention.binding_id,
             );
             guard.attention.insert(key, attention);
-            guard.append_event(self.recorded(event))?;
+            guard.append_event(self.recorded_for(event, &written_by))?;
         }
+        guard.apply_item_write_marks(marks);
         Ok(item)
     }
 
@@ -2174,7 +3002,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     ) -> Result<u64, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let before = guard.attention.len();
-        guard.attention.retain(|_, binding| {
+        let state = &mut *guard;
+        let (weighing, ledger_epoch) = (&state.attention_weighing, state.attention_ledger_epoch);
+        state.attention.retain(|key, binding| {
+            // A binding whose weighing record still needs it is left.
+            let kept_for_its_record = ledger_epoch.is_some_and(|ledger_epoch| {
+                weighing
+                    .get(key)
+                    .is_some_and(|row| attention_weighing::row_keeps_its_binding(row, ledger_epoch))
+            });
             let in_scope = filter
                 .realm_id
                 .as_ref()
@@ -2186,7 +3022,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 && filter
                     .updated_before
                     .is_none_or(|updated_before| binding.updated_at < updated_before);
-            !(in_scope && binding.status.is_terminal())
+            !(in_scope && binding.status.is_terminal() && !kept_for_its_record)
         });
         Ok((before - guard.attention.len()) as u64)
     }
@@ -2385,6 +3221,125 @@ impl MemoryWorkGraphState {
             self.item_targets.insert(key, targets);
         }
     }
+
+    /// The targets of each item, in the order given: what the same guard
+    /// that read the items holds for them.
+    fn targets_of(&self, items: &[WorkItem]) -> Vec<WorkItemTargets> {
+        items
+            .iter()
+            .map(|item| {
+                self.item_targets
+                    .get(&item_key(&item.realm_id, &item.namespace, &item.id))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The items `filter` selects, most recently updated first, cut at its
+    /// limit.
+    fn list_items(&self, filter: &WorkItemFilter) -> Vec<WorkItem> {
+        // Most recently updated first, so a limit keeps the newest items.
+        let compare = |left: &WorkItem, right: &WorkItem| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        };
+        if let Some(limit) = filter.limit {
+            let mut items = Vec::with_capacity(limit.min(1024));
+            for item in self
+                .items
+                .values()
+                .filter(|item| item_matches_filter(item, filter))
+            {
+                let index = items
+                    .binary_search_by(|existing| compare(existing, item))
+                    .unwrap_or_else(|index| index);
+                if index < limit {
+                    items.insert(index, item.clone());
+                    if items.len() > limit {
+                        items.pop();
+                    }
+                }
+            }
+            return items;
+        }
+        let mut items = self
+            .items
+            .values()
+            .filter(|item| item_matches_filter(item, filter))
+            .cloned()
+            .collect::<Vec<_>>();
+        items.sort_by(compare);
+        items
+    }
+
+    /// One namespace's items and edges, with the time they were observed.
+    fn namespace_graph(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> (DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>) {
+        let observed_at = Utc::now();
+        let items = self
+            .items
+            .values()
+            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
+            .cloned()
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
+            .cloned()
+            .collect();
+        (observed_at, items, edges)
+    }
+
+    /// One namespace's items, edges, attention bindings and event high-water
+    /// mark, with the time they were observed.
+    fn namespace_snapshot(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> WorkGraphNamespaceRead {
+        let captured_at = Utc::now();
+        let items = self
+            .items
+            .values()
+            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
+            .cloned()
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
+            .cloned()
+            .collect();
+        let attention = self
+            .attention
+            .values()
+            .filter(|binding| {
+                binding.work_ref.realm_id == realm_id && &binding.work_ref.namespace == namespace
+            })
+            .cloned()
+            .collect();
+        let event_high_water_mark = self
+            .events
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
+            .filter_map(|event| event.seq)
+            .max();
+        WorkGraphNamespaceRead {
+            captured_at,
+            event_high_water_mark,
+            items,
+            edges,
+            attention,
+        }
+    }
 }
 
 fn item_key(
@@ -2393,6 +3348,18 @@ fn item_key(
     id: &WorkItemId,
 ) -> (String, WorkNamespace, WorkItemId) {
     (realm_id.to_string(), namespace.clone(), id.clone())
+}
+
+/// The reference of each item, in the order given.
+fn item_refs(items: &[WorkItem]) -> Vec<WorkItemRef> {
+    items
+        .iter()
+        .map(|item| WorkItemRef {
+            realm_id: item.realm_id.clone(),
+            namespace: item.namespace.clone(),
+            item_id: item.id.clone(),
+        })
+        .collect()
 }
 
 fn attention_key(
@@ -2875,6 +3842,17 @@ fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SqliteWorkGraphStore {
     path: PathBuf,
+    // The host's continuity witness of this file's attention weighing
+    // ledger, when the host gave this store one. Set at most once.
+    // The store stays unwind safe with it: the witness trait requires the
+    // two unwind auto traits of every implementation.
+    // The cell is shared by the store and every view made from it
+    // (`WorkGraphAttributedStore::for_actor`): a view is the same store to
+    // the ledger, so a marked write through a view marks exactly as the
+    // same write through the store, whichever of the two was given the
+    // witness and whenever.
+    attention_continuity_witness:
+        Arc<std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>>,
     /// The caller this view of the store writes for: the actor recorded
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
@@ -2886,6 +3864,7 @@ impl SqliteWorkGraphStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WorkGraphError> {
         let store = Self {
             path: path.into(),
+            attention_continuity_witness: Arc::new(std::sync::OnceLock::new()),
             actor: None,
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
@@ -3204,16 +4183,23 @@ impl SqliteWorkGraphStore {
     /// One revision-checked item update in an IMMEDIATE transaction.
     /// `targets` absent keeps the row's targets; present, it is applied in the
     /// same transaction as the item. A missing item or a stale revision
-    /// writes neither.
+    /// writes neither. `written_by` is what the write carries for the
+    /// attention weighing ledger: its mark is made in this transaction, and
+    /// a write that owes a mark is never committed without it.
     fn update_item_row(
         &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut event: WorkGraphEvent,
         targets: Option<WorkItemTargetsUpdate>,
-    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        written_by: &AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
+        let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -3257,10 +4243,94 @@ impl SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), previous_labels.as_ref())?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), previous_labels.as_ref())?;
+            // The ledger's mark of this write, in this transaction.
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
+                &tx,
+                self.holds_attention_continuity_witness(),
+                &item,
+                expected_previous_revision,
+                written_by,
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                typed_answer = Some(error);
+                return Err(refused);
+            }
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
+            Ok((item, next))
+        });
+        attention_weighing::marked_write(written, typed_answer)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SqliteWorkGraphStore {
+    /// The goal-creating write. `recreated` says that the goal re-creates
+    /// an earlier one: its binding's first weighing record is then
+    /// unresolved. `targets` are the targets the goal's item starts with,
+    /// written in the same transaction as the item, the binding and its
+    /// record.
+    async fn insert_goal_as(
+        &self,
+        mut item: WorkItem,
+        mut item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        record: GoalRecordStart,
+        targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        let GoalRecordStart { recreated, creator } = record;
+        WorkGraphMachine::validate_item_projection(&item)?;
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
+                return Err(active_target_conflict(&attention, &occupant));
+            }
+            let items = list_sqlite_items(
+                &tx,
+                &WorkItemFilter {
+                    realm_id: Some(item.realm_id.clone()),
+                    namespace: Some(item.namespace.clone()),
+                    include_terminal: true,
+                    ..WorkItemFilter::default()
+                },
+            )?;
+            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
+            enrich_item_transition_facts(
+                None,
+                &mut item,
+                items.iter(),
+                edges.iter(),
+                &mut item_event,
+            )?;
+            insert_item_row_tx(&tx, &item, &targets)?;
+            insert_attention_tx(&tx, &attention)?;
+            // The binding's first weighing record, in this transaction and
+            // only when the file has the ledger.
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &attention,
+                Some(&item),
+                recreated,
+                creator,
+                None,
+            );
+            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
+            insert_event_record_tx(&tx, &attention_event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            Ok((item, next))
+            Ok((item, attention))
         })
     }
 }
@@ -3351,7 +4421,31 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         event: WorkGraphEvent,
         targets: WorkItemTargetsUpdate,
     ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
-        self.update_item_row(item, expected_previous_revision, event, Some(targets))
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &AttentionItemWriteMark::none(),
+        )
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &written_by,
+        )
     }
 
     async fn insert_item_admitted(
@@ -3404,7 +4498,25 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         expected_previous_revision: u64,
         event: WorkGraphEvent,
     ) -> Result<WorkItem, WorkGraphError> {
-        self.update_item_row(item, expected_previous_revision, event, None)
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            None,
+            &AttentionItemWriteMark::none(),
+        )
+        .map(|(item, _)| item)
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_row(item, expected_previous_revision, event, None, &written_by)
             .map(|(item, _)| item)
     }
 
@@ -3412,10 +4524,33 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
-        mut request: ClaimWorkItemRequest,
+        request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.with_connection(|conn| {
+        self.claim_item_atomically_written_by(
+            realm_id,
+            namespace,
+            request,
+            observed_at,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn claim_item_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        mut request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -3496,22 +4631,64 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
-            tx.commit()
-                .map_err(|error| WorkGraphError::Store(error.to_string()))?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
+            // The ledger's mark of this write, in this transaction.
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
+                &tx,
+                self.holds_attention_continuity_witness(),
+                &item,
+                previous.revision,
+                &written_by,
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                typed_answer = Some(error);
+                return Err(refused);
+            }
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(Some(item))
-        })
+        });
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn observe_readiness_atomically(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
-        mut request: ObserveReadinessRequest,
+        request: ObserveReadinessRequest,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.with_connection(|conn| {
+        self.observe_readiness_atomically_written_by(
+            realm_id,
+            namespace,
+            request,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn observe_readiness_atomically_written_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        mut request: ObserveReadinessRequest,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -3590,13 +4767,34 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
-            tx.commit()
-                .map_err(|error| WorkGraphError::Store(error.to_string()))?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
+            // The ledger's mark of this write, in this transaction.
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
+                &tx,
+                self.holds_attention_continuity_witness(),
+                &item,
+                previous.revision,
+                &written_by,
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                typed_answer = Some(error);
+                return Err(refused);
+            }
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(Some(item))
-        })
+        });
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn reconcile_child_join_atomically(
@@ -3788,6 +4986,91 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges,
                 attention,
             })
+        })
+    }
+
+    // The four reads with their items' targets. An item's row holds its
+    // targets, so each answers both from the rows of its one observation.
+
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+        self.with_observation(|conn| select_item_with_targets(conn, realm_id, namespace, id))
+    }
+
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        self.with_observation(|conn| list_sqlite_items_with_targets(conn, &filter))
+    }
+
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        self.with_observation(|conn| {
+            let observed_at = Utc::now();
+            let (items, targets) =
+                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
+            let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
+            Ok((observed_at, items, targets, edges))
+        })
+    }
+
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        self.with_observation(|conn| {
+            let captured_at = Utc::now();
+            let (items, targets) =
+                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
+            let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
+            let attention = list_sqlite_attention(
+                conn,
+                &AttentionListRequest {
+                    realm_id: Some(realm_id.to_string()),
+                    namespace: Some(namespace.clone()),
+                    target: None,
+                    status: None,
+                },
+                None,
+                None,
+            )?;
+            let event_high_water_mark = latest_sqlite_event_seq(
+                conn,
+                &WorkGraphEventFilter {
+                    realm_id: Some(realm_id.to_string()),
+                    namespace: Some(namespace.clone()),
+                    all_namespaces: false,
+                    after_seq: None,
+                    limit: Some(1),
+                },
+            )?;
+            Ok((
+                WorkGraphNamespaceRead {
+                    captured_at,
+                    event_high_water_mark,
+                    items,
+                    edges,
+                    attention,
+                },
+                targets,
+            ))
         })
     }
 
@@ -4036,45 +5319,90 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn insert_goal_with_targets(
         &self,
-        mut item: WorkItem,
-        mut item_event: WorkGraphEvent,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
         targets: WorkItemTargets,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
-                return Err(active_target_conflict(&attention, &occupant));
-            }
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                None,
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut item_event,
-            )?;
-            insert_item_row_tx(&tx, &item, &targets)?;
-            insert_attention_tx(&tx, &attention)?;
-            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
-            insert_event_record_tx(&tx, &attention_event, self.actor.as_ref(), None)?;
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            Ok((item, attention))
-        })
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            targets,
+        )
+        .await
+    }
+
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            targets,
+        )
+        .await
+    }
+
+    async fn insert_goal_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: true,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            WorkItemTargets::none(),
+        )
+        .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -4082,6 +5410,22 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         attention: WorkAttentionBinding,
         expected_item_revision: u64,
         event: WorkGraphEvent,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item_created_by(
+            attention,
+            expected_item_revision,
+            event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
     ) -> Result<WorkAttentionBinding, WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -4117,6 +5461,16 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(active_target_conflict(&attention, &occupant));
             }
             insert_attention_tx(&tx, &attention)?;
+            // The binding's first weighing record, in this transaction and
+            // only when the file has the ledger.
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &attention,
+                Some(&item),
+                false,
+                creator,
+                None,
+            );
             insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -4176,6 +5530,26 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         replacement: WorkAttentionBinding,
         replacement_event: WorkGraphEvent,
     ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas_created_by(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4208,6 +5582,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(active_target_conflict(&replacement, &occupant));
             }
             insert_attention_tx(&tx, &replacement)?;
+            // The replacement's first weighing record, in this transaction
+            // and only when the file has the ledger. The replaced binding's
+            // row stays as it is.
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &replacement,
+                None,
+                false,
+                creator,
+                Some(&previous.binding_id),
+            );
             insert_event_record_tx(&tx, &previous_event, self.actor.as_ref(), None)?;
             insert_event_record_tx(&tx, &replacement_event, self.actor.as_ref(), None)?;
             tx.commit()
@@ -4218,13 +5603,36 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn update_item_and_attention_cas(
         &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.update_item_and_attention_cas_written_by(
+            item,
+            expected_previous_revision,
+            item_event,
+            attention_updates,
+            AttentionItemWriteMark::none(),
+        )
+        .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_and_attention_cas_written_by(
+        &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
-    ) -> Result<WorkItem, WorkGraphError> {
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
+        let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -4263,12 +5671,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(
-                &tx,
-                &item_event,
-                self.actor.as_ref(),
-                previous_labels.as_ref(),
-            )?;
+            insert_event_record_tx(&tx, &item_event, actor.as_ref(), previous_labels.as_ref())?;
             for (attention, expected_revision, event) in &attention_updates {
                 let changed = update_attention_tx(&tx, attention, *expected_revision)?;
                 if changed == 0 {
@@ -4296,12 +5699,34 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 if let Some(occupant) = active_target_occupant_tx(&tx, attention)? {
                     return Err(active_target_conflict(attention, &occupant));
                 }
-                insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, event, actor.as_ref(), None)?;
             }
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            // The ledger's mark of this write, in this transaction and
+            // after its binding updates.
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
+                &tx,
+                self.holds_attention_continuity_witness(),
+                &item,
+                expected_previous_revision,
+                &written_by,
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                typed_answer = Some(error);
+                return Err(refused);
+            }
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(item)
-        })
+        });
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn get_attention(
@@ -4383,7 +5808,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         && filter
                             .updated_before
                             .is_none_or(|updated_before| binding.updated_at < updated_before);
-                    if in_scope && binding.status.is_terminal() {
+                    // A binding whose weighing record still needs it is
+                    // left.
+                    if in_scope
+                        && binding.status.is_terminal()
+                        && !attention_weighing::prune_must_leave(
+                            &tx,
+                            &realm_id,
+                            &namespace,
+                            &binding_id,
+                        )
+                    {
                         candidates.push((realm_id, namespace, binding_id));
                     }
                 }
@@ -4500,6 +5935,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
     fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
         Arc::new(Self {
             path: self.path.clone(),
+            attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
             actor: Some(actor),
         })
     }
@@ -5767,6 +7203,79 @@ fn list_sqlite_items(
     conn: &Connection,
     filter: &WorkItemFilter,
 ) -> Result<Vec<WorkItem>, WorkGraphError> {
+    list_sqlite_item_rows(
+        conn,
+        filter,
+        |row| row_json::<WorkItem>(row, 0),
+        |item| item,
+    )
+}
+
+/// [`list_sqlite_items`] with each item's targets, read from the same rows:
+/// the items and, one per item in the same order, their targets.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_items_with_targets(
+    conn: &Connection,
+    filter: &WorkItemFilter,
+) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+    Ok(
+        list_sqlite_item_rows(conn, filter, row_item_with_targets, |row| &row.0)?
+            .into_iter()
+            .unzip(),
+    )
+}
+
+/// Every item of one namespace, terminal ones included: the selection of a
+/// namespace observation.
+#[cfg(not(target_arch = "wasm32"))]
+fn namespace_items_filter(realm_id: &str, namespace: &WorkNamespace) -> WorkItemFilter {
+    WorkItemFilter {
+        realm_id: Some(realm_id.to_string()),
+        namespace: Some(namespace.clone()),
+        include_terminal: true,
+        ..WorkItemFilter::default()
+    }
+}
+
+/// An item row's two halves, decoded from the one stored text: the released
+/// item, as its own reader decodes it, and the targets beside it.
+#[cfg(not(target_arch = "wasm32"))]
+fn row_item_with_targets(row: &rusqlite::Row<'_>) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
+    let json = row.get::<_, String>(0)?;
+    let decode_error = |err: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    };
+    let item = serde_json::from_str(&json).map_err(decode_error)?;
+    let targets = serde_json::from_str(&json).map_err(decode_error)?;
+    Ok((item, targets))
+}
+
+/// [`select_item`] with the item's targets, read from the same row.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_item_with_targets(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    id: &WorkItemId,
+) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+    conn.query_row(
+        "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
+        params![realm_id, namespace.as_str(), id.as_str()],
+        row_item_with_targets,
+    )
+    .optional()
+    .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// The rows of the items `filter` selects, most recently updated first, cut
+/// at its limit. `read` decodes a row and `item` names the item it holds.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_item_rows<R>(
+    conn: &Connection,
+    filter: &WorkItemFilter,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
+    item: impl Fn(&R) -> &WorkItem,
+) -> Result<Vec<R>, WorkGraphError> {
     // Scope pushdown over the realm/namespace index, so a read decodes only
     // the rows of its own scope. The Rust-side filter remains the final
     // authority over every returned row.
@@ -5798,15 +7307,13 @@ fn list_sqlite_items(
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            row_json::<WorkItem>(row, 0)
-        })
+        .query_map(rusqlite::params_from_iter(params.iter()), read)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let mut items = Vec::new();
     for row in rows {
-        let item = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if item_matches_filter(&item, filter) {
-            items.push(item);
+        let row = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        if item_matches_filter(item(&row), filter) {
+            items.push(row);
             if filter.limit.is_some_and(|limit| items.len() >= limit) {
                 break;
             }

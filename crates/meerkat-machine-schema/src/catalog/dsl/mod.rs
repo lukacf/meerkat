@@ -6437,6 +6437,74 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "CloseIfPolicyAllows",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingRecord",
+                &[
+                    "NoRecord",
+                    "NeverWeighed",
+                    "Baselined",
+                    "Weighed",
+                    "Started",
+                    "Unresolved",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingVerdict",
+                &[
+                    "NoRecord",
+                    "Owed",
+                    "UpToDate",
+                    "NotActive",
+                    "Started",
+                    "ClaimLost",
+                    "ClaimChanged",
+                    "Untrusted",
+                    "Unresolved",
+                    "OptedOut",
+                    "ContinuityNotCarried",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingOrigin",
+                &["BindingCreated", "EarlierStartUnresolved"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationGrant",
+                &["NotGranted", "HostOperator"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionAttemptVerdict",
+                &[
+                    "NotThisAttempt",
+                    "AnotherTarget",
+                    "DoNotResubmit",
+                    "HandOverAgain",
+                    "ClaimLost",
+                    "Closed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationScope",
+                &["NamedRecord", "RecordsBehindTheBoundary"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionBindingCreator",
+                &["NotStated", "Target", "AnotherThanTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionHandoverDeduplication",
+                &["NotStated", "DurableForTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionRunTerminal",
+                &["NoneOnRecord", "Completed", "EndedWithoutCompleting"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWriteAttribution",
+                &["NotStated", "AnotherThanAPursuer"],
+            ),
         ],
         vec![],
     )
@@ -6550,6 +6618,8 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "BackingStoreUnavailable",
                     "UnpairedAdmissionIdentity",
                     "SchemaMismatch",
+                    "AttentionMarkNotMade",
+                    "CommitNotKnown",
                 ],
             ),
             NamedTypeBinding::string_enum(

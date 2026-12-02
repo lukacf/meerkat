@@ -592,3 +592,36 @@ fn the_send_tool_schema_is_the_released_one_and_the_two_optional_marks() {
     let attachments_text = attachments.to_string();
     assert!(attachments_text.contains("blob_id"), "{attachments_text}");
 }
+
+/// The send tools tell a model how to read `marks_delivery`: which messages
+/// answer it, that a mark not listed was not taken, that the empty value
+/// means the receiver named nothing, and that taken is not readable. Without
+/// these sentences a model cannot tell the forms apart.
+#[test]
+fn the_send_tools_say_how_to_read_marks_delivery() {
+    let tools = tools_list();
+    let description = |name: &str| -> String {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .expect("the tool's description")
+            .to_string()
+    };
+
+    let send = description("send_message");
+    for said in [
+        "an attachment that is not an inline image carried in the message itself, answers marks_delivery",
+        "a mark you sent that is not listed was not taken",
+        "{} means the receiver named nothing",
+        "not that it can read the file",
+        "A result without marks_delivery carried no brief and no such attachment",
+    ] {
+        assert!(send.contains(said), "{said}: {send}");
+    }
+    let reply = description("reply_to_peer");
+    assert!(
+        reply.contains("marks_delivery in the result reads as for send_message"),
+        "{reply}"
+    );
+}

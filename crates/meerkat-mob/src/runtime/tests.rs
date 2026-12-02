@@ -39869,9 +39869,17 @@ async fn test_flow_step_tool_overlay_is_step_scoped() {
         Some(TurnToolOverlay {
             allowed_tools: Some(vec!["alpha".into(), "beta".into()]),
             blocked_tools: Some(vec!["beta".into()]),
+            // The step's output is JSON, so the engine also tells the turn
+            // that it owes an answer in that form.
+            dispatch_context: [(
+                meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            )]
+            .into_iter()
+            .collect(),
             ..TurnToolOverlay::default()
         }),
-        "flow step turn should pass flow overlay"
+        "flow step turn should pass flow overlay and the step's output form"
     );
     assert_eq!(
         overlays[1], None,

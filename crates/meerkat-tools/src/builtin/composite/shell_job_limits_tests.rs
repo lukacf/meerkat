@@ -16,7 +16,10 @@ use crate::builtin::MemoryTaskStore;
 use crate::builtin::shell::{
     JobQueueScope, ShellCapacityRefusal, ShellCapacityRefusalCause, ShellJobLimits,
 };
-use meerkat_core::ops_lifecycle::{OperationId, OperationKind, OperationResult, OperationSpec};
+use meerkat_core::ops_lifecycle::{
+    OperationId, OperationKind, OperationResult, OperationSpec, OperationStarterJob,
+    OpsLifecycleRegistry,
+};
 use meerkat_jobs::{
     CapacityClaimOutcome, DetachedJobError, DetachedJobStore, InsertJobOutcome, JobCapacityRequest,
     JobOutboxCommitSignal, JobOutboxEntry, JobSubmissionKey, OriginMemberId,
@@ -1929,4 +1932,786 @@ async fn a_monitor_started_by_a_hosts_route_takes_a_place_of_the_realm() {
     host.release("release");
     let job_status = ended(&dispatcher, &waiting).await;
     assert_eq!(printed(&job_status), "job done", "{job_status}");
+}
+
+/// The ended operation of the shell job `job_id` in `registry`, found by the
+/// name the shell registers a job's operation under.
+async fn ended_operation(registry: &RuntimeOpsLifecycleRegistry, job_id: &str) -> OperationId {
+    let name = format!("shell background job {job_id}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ended = registry
+                .list_operations()
+                .expect("the registry lists its operations")
+                .into_iter()
+                .find(|operation| operation.display_name == name && operation.terminal);
+            if let Some(operation) = ended {
+                break operation.id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the operation of {job_id} never ended"))
+}
+
+/// A background job that waited for a slot is its operation's starter job
+/// like a job that started at once: the session's own call asked for it, and
+/// the tools that took that call start it. When it ends, the registry answers
+/// that its end continues the agent that started it, as it answers for the
+/// job that held the slot.
+#[tokio::test]
+async fn a_queued_jobs_end_wakes_its_starter_as_a_job_that_started_at_once_does() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let dispatcher = host.session(&session, registry.clone(), |config| {
+        config.max_concurrent_processes = 1;
+    });
+
+    let at_once = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&dispatcher, "call-2", "echo queued done").await;
+    assert!(
+        status(&dispatcher, &queued).await.contains(" queued: "),
+        "the second job waits for the session's one place"
+    );
+
+    host.release("release");
+    let at_once_operation = ended_operation(&registry, &at_once).await;
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&at_once_operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: at_once.clone(),
+        }),
+        "the job that started at once continues its starter"
+    );
+
+    let queued_status = ended(&dispatcher, &queued).await;
+    assert_eq!(printed(&queued_status), "queued done", "{queued_status}");
+    let queued_operation = ended_operation(&registry, &queued).await;
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: queued.clone(),
+        }),
+        "the job that waited continues its starter as the job that started at once does"
+    );
+}
+
+/// The session that took a waiting job's call is gone before the job starts,
+/// and the session is built again: new tools over a registry of their own,
+/// as a rebuilt session has. The new tools start the job, and it runs; the
+/// registration that took its call is not theirs, so its end continues
+/// nobody: it stays a report at the agent's next model request.
+#[tokio::test]
+async fn a_queued_job_started_by_a_rebuilt_sessions_tools_wakes_nobody() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let limit_one = |config: &mut Limits| config.max_concurrent_processes = 1;
+    let before = host.session(
+        &session,
+        Arc::new(RuntimeOpsLifecycleRegistry::new()),
+        limit_one,
+    );
+    let _holder = background_job(&before, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&before, "call-2", "echo queued done").await;
+    assert!(status(&before, &queued).await.contains(" queued: "));
+
+    // The tools that took the call are gone, their registry with them.
+    drop(before);
+    let rebuilt_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let after = host.session(&session, rebuilt_registry.clone(), limit_one);
+    let queued_status = ended(&after, &queued).await;
+    assert_eq!(printed(&queued_status), "queued done", "{queued_status}");
+    let queued_operation = ended_operation(&rebuilt_registry, &queued).await;
+    assert_eq!(
+        rebuilt_registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        None,
+        "a registration that did not take the job's call holds no starter for it"
+    );
+    host.release("release");
+}
+
+/// A job that is cancelled while it waits never ran: no attempt observed its
+/// end. The starter its call declared is withdrawn with it, and its end
+/// continues nobody.
+#[tokio::test]
+async fn a_queued_job_cancelled_while_it_waits_wakes_nobody() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let dispatcher = host.session(&session, registry.clone(), |config| {
+        config.max_concurrent_processes = 1;
+    });
+
+    let _holder = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&dispatcher, "call-2", "touch queued-started").await;
+    assert!(status(&dispatcher, &queued).await.contains(" queued: "));
+
+    call(&dispatcher, "shell_job_cancel", json!({ "job_id": queued })).await;
+    let queued_operation = ended_operation(&registry, &queued).await;
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        None,
+        "a job cancelled while it waited continues nobody"
+    );
+    host.release("release");
+    assert!(!host.has("queued-started"), "the cancelled job never ran");
+}
+
+/// A waiting job that another door ends in the store (here the job service's
+/// cancel, as a host's cancel of a job makes it) is in no queue any more,
+/// and no attempt observes its end. The queue's pass closes it with no shell
+/// call: its operation ends, and the starter its call declared is withdrawn,
+/// so the session holds no operation and owes no turn for a job that is
+/// over.
+#[tokio::test]
+async fn a_queued_job_that_another_door_cancels_is_closed_with_no_shell_call() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let dispatcher = host.session(&session, registry.clone(), |config| {
+        config.max_concurrent_processes = 1;
+    });
+
+    let _holder = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&dispatcher, "call-2", "touch queued-started").await;
+    assert!(status(&dispatcher, &queued).await.contains(" queued: "));
+
+    // The host's door: the job service, not the session's shell.
+    meerkat_jobs::DetachedJobService::new(host.jobs.clone())
+        .request_cancel(&meerkat_jobs::JobId::new(queued.clone()).unwrap())
+        .await
+        .expect("the host cancels the waiting job");
+
+    // No shell call is made from here on: the queue's own pass closes it.
+    let queued_operation = ended_operation(&registry, &queued).await;
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        None,
+        "a waiting job that another door cancelled continues nobody"
+    );
+    host.release("release");
+    assert!(!host.has("queued-started"), "the cancelled job never ran");
+}
+
+/// A delivery that takes a moment, once, when it is told to: the step a
+/// shell cancel takes right after its write to the store, with no lock held.
+struct LingeringProjection(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl crate::builtin::shell::ShellJobDeliveryProjector for LingeringProjection {
+    async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+        if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The shell's own cancel of a waiting job and the queue's pass meet. The
+/// cancel's write to the store is what wakes the pass, and the cancel has
+/// more to do after that write, the first of it with no lock held. Here that
+/// step takes a moment, so the pass finds the job ended and closes it first.
+/// The cancel then finds the job's operation over: it answers that the job
+/// is cancelled, with no error, and the end is applied once.
+#[tokio::test]
+async fn a_cancel_of_a_waiting_job_that_the_queues_pass_closes_first_answers_cancelled() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let lingers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The session's tools as `Host::session` builds them, over a delivery
+    // that can linger.
+    let mut config = sh_config(&host.root);
+    config.max_concurrent_processes = 1;
+    let runtime = DurableShellJobRuntime::new(
+        "plain-realm",
+        session.clone(),
+        host.jobs.clone(),
+        host.blobs.clone(),
+        Arc::new(LingeringProjection(lingers.clone())),
+    )
+    .unwrap()
+    .with_job_limits(ShellJobLimits::default());
+    let dispatcher = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+        Arc::new(MemoryTaskStore::new()),
+        &enabling(&[
+            "shell",
+            "shell_job_status",
+            "shell_jobs",
+            "shell_job_cancel",
+        ]),
+        None,
+        Some(config),
+        None,
+        Some(session.to_string()),
+        Some(registry.clone()),
+        Some(runtime),
+    )
+    .expect("composite dispatcher");
+
+    let _holder = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&dispatcher, "call-2", "touch queued-started").await;
+    assert!(status(&dispatcher, &queued).await.contains(" queued: "));
+
+    lingers.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel = try_call_as(
+        &dispatcher,
+        "call-3",
+        "shell_job_cancel",
+        json!({ "job_id": queued }),
+    );
+    tokio::pin!(cancel);
+    // The pass closes the job while the cancel still waits for the store's
+    // answer to its own write.
+    let queued_operation = tokio::select! {
+        answered = &mut cancel => {
+            panic!("the cancel was answered before the pass had closed the job: {answered:?}")
+        }
+        operation = ended_operation(&registry, &queued) => operation,
+    };
+    let answer = cancel.await;
+    lingers.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = answer.expect("the cancel of a waiting job answers with no error");
+    assert!(
+        answer.contains("cancelled"),
+        "the cancel says the job is cancelled: {answer}"
+    );
+
+    let ends = registry
+        .completion_feed()
+        .map(|feed| {
+            feed.list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == queued_operation)
+                .count()
+        })
+        .unwrap_or_default();
+    assert_eq!(ends, 1, "the job's end is on the session's feed once");
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        None,
+        "a job cancelled while it waited continues nobody"
+    );
+    host.release("release");
+    assert!(!host.has("queued-started"), "the cancelled job never ran");
+}
+
+/// A waiting job whose process cannot be started when its turn comes ends as
+/// failed. No call is left to return that failure, as the call of a job that
+/// starts at once returns it: the job keeps the starter its call declared,
+/// and its end continues the agent that asked for it.
+#[tokio::test]
+async fn a_queued_job_whose_process_cannot_be_started_wakes_its_starter() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let dispatcher = host.session(&session, registry.clone(), |config| {
+        config.max_concurrent_processes = 1;
+    });
+    std::fs::create_dir(host.root.join("gone")).unwrap();
+
+    let holder = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = job_of(
+        &try_call_as(
+            &dispatcher,
+            "call-2",
+            "shell",
+            json!({
+                "command": "touch ../queued-started",
+                "background": true,
+                "working_dir": "gone",
+            }),
+        )
+        .await
+        .expect("the second call waits"),
+    );
+    assert!(status(&dispatcher, &queued).await.contains(" queued: "));
+    // The directory the job was to run in is gone when its turn comes.
+    std::fs::remove_dir(host.root.join("gone")).unwrap();
+
+    host.release("release");
+    ended(&dispatcher, &holder).await;
+    let queued_operation = ended_operation(&registry, &queued).await;
+    assert!(!host.has("queued-started"), "the job's command never ran");
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: queued.clone(),
+        }),
+        "a waiting job that failed to start continues its starter"
+    );
+}
+
+/// A step of a job's end that a row can hold. A caller that comes to it
+/// while it is held waits there until the row lets it go on, and the row is
+/// told that a caller has arrived. Nothing here waits on a clock.
+struct Held {
+    /// How many callers are still to be held.
+    callers: std::sync::Mutex<usize>,
+    arrived: tokio::sync::Notify,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Held {
+    fn new() -> Arc<Self> {
+        let (open, _) = tokio::sync::watch::channel(true);
+        Arc::new(Self {
+            callers: std::sync::Mutex::new(0),
+            arrived: tokio::sync::Notify::new(),
+            open,
+        })
+    }
+
+    /// Hold the next `callers` callers that come to the step.
+    fn hold(&self, callers: usize) {
+        *self.callers.lock().unwrap() = callers;
+        self.open.send_replace(false);
+    }
+
+    /// Let every held caller go on, and hold no more.
+    fn release(&self) {
+        *self.callers.lock().unwrap() = 0;
+        self.open.send_replace(true);
+    }
+
+    /// A caller has come to the step and is held there.
+    async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// The step itself.
+    async fn pass(&self) {
+        {
+            let mut callers = self.callers.lock().unwrap();
+            if *callers == 0 {
+                return;
+            }
+            *callers -= 1;
+        }
+        let mut open = self.open.subscribe();
+        self.arrived.notify_one();
+        while !*open.borrow_and_update() {
+            if open.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A delivery a row can hold: the step every party takes before it applies
+/// a job's end to the session's registry.
+struct HeldDelivery(Arc<Held>);
+
+#[async_trait]
+impl crate::builtin::shell::ShellJobDeliveryProjector for HeldDelivery {
+    async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+        self.0.pass().await;
+        Ok(())
+    }
+}
+
+/// A blob store whose reads a row can hold. The read of a job's stored
+/// specification is what the shell awaits when it turns a stored end into
+/// the status it applies.
+struct HeldReads {
+    inner: Arc<dyn BlobStore>,
+    held: Arc<Held>,
+}
+
+#[async_trait]
+impl BlobStore for HeldReads {
+    async fn put_image(
+        &self,
+        media_type: &str,
+        data: &str,
+    ) -> Result<meerkat_core::BlobRef, meerkat_core::BlobStoreError> {
+        self.inner.put_image(media_type, data).await
+    }
+
+    async fn put_artifact(
+        &self,
+        media_type: &str,
+        data: &str,
+    ) -> Result<meerkat_core::BlobRef, meerkat_core::BlobStoreError> {
+        self.inner.put_artifact(media_type, data).await
+    }
+
+    async fn get(
+        &self,
+        blob_id: &meerkat_core::BlobId,
+    ) -> Result<meerkat_core::BlobPayload, meerkat_core::BlobStoreError> {
+        self.held.pass().await;
+        self.inner.get(blob_id).await
+    }
+
+    async fn delete(
+        &self,
+        blob_id: &meerkat_core::BlobId,
+    ) -> Result<(), meerkat_core::BlobStoreError> {
+        self.inner.delete(blob_id).await
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.inner.is_persistent()
+    }
+
+    fn max_blob_bytes(&self) -> Option<u64> {
+        self.inner.max_blob_bytes()
+    }
+}
+
+/// The tools of `session` as `Host::session` builds them, with one place for
+/// a running process, over the blob store and the delivery a row gives them.
+fn tools_over(
+    host: &Host,
+    session: &SessionId,
+    registry: Arc<RuntimeOpsLifecycleRegistry>,
+    blobs: Arc<dyn BlobStore>,
+    delivery: Arc<dyn crate::builtin::shell::ShellJobDeliveryProjector>,
+) -> CompositeDispatcher {
+    let mut config = sh_config(&host.root);
+    config.max_concurrent_processes = 1;
+    let runtime = DurableShellJobRuntime::new(
+        "plain-realm",
+        session.clone(),
+        host.jobs.clone(),
+        blobs,
+        delivery,
+    )
+    .unwrap()
+    .with_job_limits(ShellJobLimits::default());
+    CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+        Arc::new(MemoryTaskStore::new()),
+        &enabling(&[
+            "shell",
+            "shell_job_status",
+            "shell_jobs",
+            "shell_job_cancel",
+        ]),
+        None,
+        Some(config),
+        None,
+        Some(session.to_string()),
+        Some(registry),
+        Some(runtime),
+    )
+    .expect("composite dispatcher")
+}
+
+/// How often the end of `operation` is on the session's feed.
+fn ends_on_the_feed(registry: &RuntimeOpsLifecycleRegistry, operation: &OperationId) -> usize {
+    registry
+        .completion_feed()
+        .map(|feed| {
+            feed.list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == *operation)
+                .count()
+        })
+        .unwrap_or_default()
+}
+
+/// A shell job call meets a job's own end. The job's worker has written the
+/// end to the store and has its delivery still to make; a status call of the
+/// session runs its recovery pass, finds the ended job, reads its operation
+/// as not over and goes to read the job's stored specification. While it
+/// reads, the worker applies the end. The call must then find the operation
+/// over: it answers the job's status, the end is on the feed once, and the
+/// job still continues the agent that started it, as its worker left it.
+#[tokio::test]
+async fn a_status_call_that_meets_a_jobs_own_end_answers_the_status() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let delivery = Held::new();
+    let read = Held::new();
+    let dispatcher = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        Arc::new(HeldReads {
+            inner: host.blobs.clone(),
+            held: read.clone(),
+        }),
+        Arc::new(HeldDelivery(delivery.clone())),
+    );
+
+    let job = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    status_once(&dispatcher, &job, " running (").await;
+
+    // The worker ends the job in the store and is held at its delivery.
+    delivery.hold(1);
+    host.release("release");
+    tokio::time::timeout(Duration::from_secs(20), delivery.arrived())
+        .await
+        .expect("the job's worker comes to its delivery");
+
+    // The status call's pass reads the operation as not over and is held at
+    // the read of the job's specification.
+    read.hold(1);
+    let status_call = try_call_as(
+        &dispatcher,
+        "call-2",
+        "shell_job_status",
+        json!({ "job_id": job }),
+    );
+    tokio::pin!(status_call);
+    tokio::select! {
+        answered = &mut status_call => {
+            panic!("the status call was answered before its pass read the job: {answered:?}")
+        }
+        () = read.arrived() => {}
+    }
+
+    // The worker applies the end, then the pass goes on.
+    delivery.release();
+    let operation = ended_operation(&registry, &job).await;
+    read.release();
+    let answer = status_call
+        .await
+        .expect("a status call that meets the job's own end answers with no error");
+    assert_eq!(printed(&answer), "first done", "{answer}");
+    assert_eq!(
+        ends_on_the_feed(&registry, &operation),
+        1,
+        "the job's end is on the session's feed once"
+    );
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: job.clone(),
+        }),
+        "the end its worker applied continues the agent that started the job"
+    );
+}
+
+/// Two shell job calls of one session meet over one end, through two
+/// managers of the session that share its registry: the session's tools
+/// cancel a waiting job, and a status read through the session's other
+/// manager finds the cancelled job, reads its operation as not over and goes
+/// to read the job's specification. While it reads, the end is applied on
+/// the first manager's side. The read must then find the operation over: it
+/// answers the cancelled job's status and not a refusal, and the end is on
+/// the feed once.
+#[tokio::test]
+async fn a_status_read_through_another_manager_that_meets_a_cancel_answers_the_status() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let delivery = Held::new();
+    let read = Held::new();
+    let one = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(HeldDelivery(delivery.clone())),
+    );
+    let other = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        Arc::new(HeldReads {
+            inner: host.blobs.clone(),
+            held: read.clone(),
+        }),
+        Arc::new(NoProjection),
+    );
+
+    let _holder = background_job(&one, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&one, "call-2", "touch queued-started").await;
+    assert!(status(&one, &queued).await.contains(" queued: "));
+
+    // The cancel writes the job's end to the store. Whoever of the first
+    // manager's side comes to apply it (the cancel itself, or the queue's
+    // pass that the write wakes) is held at its delivery.
+    delivery.hold(usize::MAX);
+    let cancel = try_call_as(
+        &one,
+        "call-3",
+        "shell_job_cancel",
+        json!({ "job_id": queued }),
+    );
+    tokio::pin!(cancel);
+    tokio::select! {
+        answered = &mut cancel => {
+            panic!("the cancel was answered before its end was held: {answered:?}")
+        }
+        () = delivery.arrived() => {}
+    }
+
+    // The other manager's read finds the ended job, reads its operation as
+    // not over and is held at the read of the job's specification.
+    read.hold(1);
+    let status_read = try_call_as(
+        &other,
+        "call-4",
+        "shell_job_status",
+        json!({ "job_id": queued }),
+    );
+    tokio::pin!(status_read);
+    tokio::select! {
+        answered = &mut status_read => {
+            panic!("the status read was answered before its pass read the job: {answered:?}")
+        }
+        () = read.arrived() => {}
+    }
+
+    // The end is applied on the first manager's side, then the read goes on.
+    delivery.release();
+    let cancelled = cancel
+        .await
+        .expect("the cancel of a waiting job answers with no error");
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    let operation = ended_operation(&registry, &queued).await;
+    read.release();
+    let answer = status_read
+        .await
+        .expect("a status read that meets an end another manager applied answers with no error");
+    assert!(
+        answer
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("cancelled"),
+        "the read answers the cancelled job's status: {answer}"
+    );
+    assert_eq!(
+        ends_on_the_feed(&registry, &operation),
+        1,
+        "the job's end is on the session's feed once"
+    );
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&operation)
+            .expect("classify"),
+        None,
+        "a job cancelled while it waited continues nobody"
+    );
+    host.release("release");
+    assert!(!host.has("queued-started"), "the cancelled job never ran");
+}
+
+/// A running job of the agent's own is cancelled. Its attempt commits the
+/// cancellation in the store and has its delivery still to make when a
+/// status read of the session runs its recovery pass, finds the cancelled
+/// job and applies the end first. The end is the attempt's own write (the
+/// stored job says so: an attempt was claimed and its lease had not run
+/// out), so the job continues the agent that started it, exactly as when
+/// its worker applies the end itself. Which of the two comes first decides
+/// nothing. With `through_another_manager` the read is made through a
+/// second job manager of the session over the same registry, which holds
+/// nothing of the attempt.
+async fn a_pass_applies_a_running_jobs_cancelled_end_first(through_another_manager: bool) {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let delivery = Held::new();
+    let tools = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(HeldDelivery(delivery.clone())),
+    );
+    let other = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(NoProjection),
+    );
+    let reader = if through_another_manager {
+        &other
+    } else {
+        &tools
+    };
+
+    let job = background_job(&tools, "call-1", HOLDS_A_SLOT).await;
+    status_once(&tools, &job, " running (").await;
+
+    // The cancel is requested. The job's attempt commits it in the store
+    // and is held at its delivery, before it applies the end.
+    delivery.hold(1);
+    call_as(
+        &tools,
+        "call-2",
+        "shell_job_cancel",
+        json!({ "job_id": job }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), delivery.arrived())
+        .await
+        .expect("the job's attempt comes to its delivery");
+    assert_eq!(
+        stored_job(&host, &job).await.terminal_result,
+        Some(meerkat_jobs::JobTerminalResult::Cancelled),
+        "the attempt committed the cancellation"
+    );
+
+    // A status read's pass finds the cancelled job and applies its end,
+    // while the attempt is still held.
+    let answer = call_as(
+        reader,
+        "call-3",
+        "shell_job_status",
+        json!({ "job_id": job }),
+    )
+    .await;
+    assert!(
+        answer
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("cancelled"),
+        "the read answers the cancelled job's status: {answer}"
+    );
+    let operation = ended_operation(&registry, &job).await;
+    delivery.release();
+
+    assert_eq!(
+        ends_on_the_feed(&registry, &operation),
+        1,
+        "the job's end is on the session's feed once"
+    );
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: job.clone(),
+        }),
+        "a running job's committed cancellation continues the agent that started it, whoever applies it"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_running_job_continues_its_starter_when_a_pass_applies_its_end_first() {
+    a_pass_applies_a_running_jobs_cancelled_end_first(false).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_running_job_continues_its_starter_when_another_managers_pass_applies_its_end_first()
+ {
+    a_pass_applies_a_running_jobs_cancelled_end_first(true).await;
 }

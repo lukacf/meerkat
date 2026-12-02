@@ -2837,15 +2837,24 @@ class CiWorkflowTests(unittest.TestCase):
         commit, and no step fetches or moves to one: reading the base
         commit's classifier (git show) and its first parent's id (git
         rev-parse) are the only git uses. Pushes run on main and the release
-        branches; any other branch gets this workflow through its pull
-        request (or a dispatch), with no path filter, so the required check
-        always reports."""
+        branches. Only a release candidate starts the workflow: the push and
+        the pull request carry one paths filter, the version stamp the
+        release hook moves and the file a change edits to declare its head a
+        candidate. This reverses the earlier rule of this test (no path
+        filter, so that the required check always reported): a pull request
+        that changes neither file now starts no run and gets no check, on
+        purpose. A dispatch is not filtered."""
         workflow = load(CI_WORKFLOW)
         on = triggers(workflow)
-        self.assertEqual(on["push"], {"branches": ["main", "release/**"]})
-        self.assertNotIn("paths", on["pull_request"])
-        self.assertNotIn("paths-ignore", on["pull_request"])
+        candidate_paths = ["artifacts/schemas/version.json", "ci/release-candidate"]
+        self.assertEqual(on["push"], {"branches": ["main", "release/**"], "paths": candidate_paths})
+        self.assertEqual(on["pull_request"], {
+            "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            "paths": candidate_paths,
+        })
         self.assertEqual(on["workflow_dispatch"], {})
+        for path in candidate_paths:
+            self.assertTrue((MONOREPO / path).is_file(), f"{path} names nothing at the monorepo's root")
         source = CI_WORKFLOW.read_text()
         uses = re.findall(r"(?m)^\s*-?\s*uses:\s*actions/checkout@\S+", source)
         checkouts = re.findall(r"(?m)^ *- uses: actions/checkout@\S+(?: #[^\n]*)?\n((?: {8,}.*\n)*)", source)

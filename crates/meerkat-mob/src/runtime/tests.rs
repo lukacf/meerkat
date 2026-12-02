@@ -94635,6 +94635,10 @@ struct MobRuntimeParitySnapshotSummary {
     member_restore_failure_codes: BTreeMap<String, String>,
     member_custody_unrestored: BTreeMap<String, String>,
     member_custody_unrestored_causes: BTreeMap<String, String>,
+    // The close of a member's release: each member whose release is closing
+    // its registration, with the runtime id being closed, read from the
+    // runtime's formal state.
+    member_release_closing: BTreeMap<String, String>,
     runtime_retire_refusal_codes: BTreeMap<String, String>,
     runtime_retire_refusal_reasons: BTreeMap<String, String>,
     runtime_retire_pending_sessions: BTreeMap<String, String>,
@@ -95975,6 +95979,16 @@ async fn mob_runtime_parity_snapshot_summary(
                 .collect::<BTreeMap<_, _>>(),
         )
     };
+    // The close of a member's release, read from the runtime's formal state
+    // as the identity changes are: each marked member with the runtime id
+    // its release is closing.
+    let member_release_closing = handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_release_closing
+        .iter()
+        .map(|(identity, runtime_id)| (format!("{identity:?}"), format!("{runtime_id:?}")))
+        .collect::<BTreeMap<_, _>>();
     let host_binding_generation_highwater = dsl_t2
         .as_ref()
         .map(|snap| {
@@ -96556,6 +96570,7 @@ async fn mob_runtime_parity_snapshot_summary(
         member_restore_failure_codes,
         member_custody_unrestored,
         member_custody_unrestored_causes,
+        member_release_closing,
         runtime_retire_refusal_codes,
         runtime_retire_refusal_reasons,
         runtime_retire_pending_sessions,
@@ -96800,6 +96815,14 @@ fn mob_runtime_parity_field_value(
         "member_custody_unrestored_causes" => Some(MobRuntimeParityExprValue::Map(
             snapshot
                 .member_custody_unrestored_causes
+                .keys()
+                .map(|k| (k.clone(), 0u64))
+                .collect(),
+        )),
+        // The close of a member's release, from the runtime's formal state.
+        "member_release_closing" => Some(MobRuntimeParityExprValue::Map(
+            snapshot
+                .member_release_closing
                 .keys()
                 .map(|k| (k.clone(), 0u64))
                 .collect(),

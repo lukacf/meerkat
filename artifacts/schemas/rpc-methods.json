@@ -967,12 +967,6 @@
       "result_type": "MobRestoreRetryResult"
     },
     {
-      "description": "Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; for a mob whose members own mobs on the same host the answer can be composed over those mobs and then carries `composed`; reads without loading a mob",
-      "name": "mob/standing",
-      "params_type": "MobIdParams",
-      "result_type": "MobStandingResult"
-    },
-    {
       "description": "Bind a mob's member callback route to this connection with the mob's claim token",
       "name": "mob/claim_callback_route",
       "params_type": "MobClaimCallbackRouteParams",
@@ -1186,6 +1180,18 @@
       "name": "session/no_action_record",
       "params_type": "SessionNoActionRecordParams",
       "result_type": "SessionNoActionRecordResult"
+    },
+    {
+      "description": "Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; for a mob whose members own mobs on the same host the answer can be composed over those mobs and then carries `composed`; reads without loading a mob",
+      "name": "mob/standing",
+      "params_type": "MobIdParams",
+      "result_type": "MobStandingResult"
+    },
+    {
+      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
+      "name": "mob/member_job",
+      "params_type": "MobMemberJobParams",
+      "result_type": "JobsGetResult"
     }
   ],
   "notifications": [

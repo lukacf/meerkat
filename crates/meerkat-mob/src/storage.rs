@@ -234,6 +234,50 @@ pub enum MobStoredCreationReadError {
     Read(#[from] crate::store::MobStoreError),
 }
 
+/// Why [`MobStorage::read_stored_owner_bridge_binding`] refused or failed to
+/// read the owner binding of a mob store. The read never creates, migrates
+/// or otherwise writes a store file, whatever the outcome.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MobStoredOwnerReadError {
+    /// No store exists at the path.
+    #[error("no mob store exists at {}", path.display())]
+    StoreMissing { path: std::path::PathBuf },
+    /// The file is not a mob store this build reads: it carries no mob
+    /// schema, a schema from a newer build, or a schema this build does not
+    /// recognize.
+    #[error("{} is not a mob store this build reads: {detail}", path.display())]
+    ForeignSchema {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    /// The store could not be read, or a row of its journal could not be
+    /// decoded.
+    #[error("mob store read failed: {0}")]
+    Read(#[from] crate::store::MobStoreError),
+    /// The journal was read, and its history does not recover an owner
+    /// binding as a cold resume recovers it: its definition epochs are out
+    /// of sequence, or it holds two owner bindings that disagree.
+    #[error("mob store history does not recover an owner binding: {0}")]
+    History(#[source] Box<MobError>),
+}
+
+/// What [`MobStorage::read_stored_owner_bridge_binding`] found in a mob
+/// store file that holds a mob: the mob, and the owner bridge session bound
+/// to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredMobOwner {
+    /// The mob the store holds: the one whose definition is current in its
+    /// journal.
+    pub mob_id: crate::MobId,
+    /// The owner bridge-session binding the mob was created with: the
+    /// session that owns it, whether the mob is destroyed when that session
+    /// is archived, and whether it is the session's implicit delegation
+    /// mob. `None` for a mob no session owns.
+    pub owner: Option<crate::runtime::OwnerBridgeSessionLifecycleAuthority>,
+}
+
 /// What [`MobStorage::read_creation_provenance`] found in a mob store file:
 /// who created its mob, or which of two different facts leaves that
 /// unanswered.
@@ -538,6 +582,64 @@ impl MobStorage {
             .filter(|event| event.mob_id == snapshot.definition.id)
             .collect::<Vec<_>>();
         crate::runtime::owner_bridge_binding_from_history(&mob_events)
+    }
+
+    /// Read the owner bridge-session binding of the persistent mob store at
+    /// `path` with no running mob: the binding
+    /// [`Self::owner_bridge_binding`] reads from an opened storage, recovered
+    /// the same way from the same journal (the mob's whole event history,
+    /// validated as cold resume validates it), read in one read
+    /// transaction. It is the record a restore reads to decide whether the
+    /// mob ends with its owner session's archive, for a caller that must
+    /// know whose a mob is without loading it.
+    ///
+    /// `None` for a store that holds no mob. Otherwise the mob the store
+    /// holds and its binding ([`StoredMobOwner`]); a mob no session owns
+    /// answers a binding of `None`. The binding is written at the mob's
+    /// create and never changes.
+    ///
+    /// It opens the file read-only and never creates, migrates or otherwise
+    /// writes the store file, as [`Self::read_definition_snapshot`] does: no
+    /// store is made for a missing path, a store an older release wrote is
+    /// read as it is, no fence, lease or write lock is taken, and the
+    /// process registers no observer for the path. What that reader says of
+    /// the store's `-wal` and `-shm` files holds here too. A missing file is
+    /// [`MobStoredOwnerReadError::StoreMissing`]; a file that is not a mob
+    /// store this build reads (no mob schema, a schema from a newer build,
+    /// an unrecognized schema) is [`MobStoredOwnerReadError::ForeignSchema`];
+    /// a journal whose history a cold resume would refuse is
+    /// [`MobStoredOwnerReadError::History`]. A failed read is an error,
+    /// never a mob without an owner.
+    ///
+    /// The store may be one a mob runs on, in this process or another: the
+    /// read sees the journal as it was committed when the read began. It
+    /// reads the whole journal.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_stored_owner_bridge_binding(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<StoredMobOwner>, MobStoredOwnerReadError> {
+        let events = crate::store::read_definition_journal_at(path.as_ref().to_path_buf())
+            .await
+            .map_err(|error| match error {
+                MobDefinitionSnapshotReadError::StoreMissing { path } => {
+                    MobStoredOwnerReadError::StoreMissing { path }
+                }
+                MobDefinitionSnapshotReadError::ForeignSchema { path, detail } => {
+                    MobStoredOwnerReadError::ForeignSchema { path, detail }
+                }
+                MobDefinitionSnapshotReadError::Read(error) => MobStoredOwnerReadError::Read(error),
+            })?;
+        let Some(snapshot) = Self::current_definition_snapshot_for_log(&events)? else {
+            return Ok(None);
+        };
+        let mob_id = snapshot.definition.id;
+        let mob_events = events
+            .into_iter()
+            .filter(|event| event.mob_id == mob_id)
+            .collect::<Vec<_>>();
+        let owner = crate::runtime::owner_bridge_binding_from_history(&mob_events)
+            .map_err(|error| MobStoredOwnerReadError::History(Box::new(error)))?;
+        Ok(Some(StoredMobOwner { mob_id, owner }))
     }
 
     /// Whether this persistent mob's history leaves a destroy to recover: a
@@ -2116,6 +2218,202 @@ mod tests {
             facts(&earlier),
             before,
             "the read migrated nothing and left the file as it was"
+        );
+    }
+
+    /// Whose a store's mob is, read by the store's path without opening the
+    /// store for writing: nothing for a store that holds no mob; the mob
+    /// with no owner for a mob no session owns; the binding its create
+    /// recorded once it has one, as the open store reads it, and the file is
+    /// left as it was; the same binding after a reset; nothing again once a
+    /// destroy cleared the journal. A missing file is refused typed and is
+    /// not created.
+    #[tokio::test]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn the_owner_binding_of_a_store_file_is_read_by_its_path_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.db");
+        let refused = MobStorage::read_stored_owner_bridge_binding(&missing).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(MobStoredOwnerReadError::StoreMissing { path }) if path == &missing
+            ),
+            "a missing store is refused typed: {refused:?}"
+        );
+        assert!(!missing.exists(), "the reader never creates a store");
+
+        let database = directory.path().join("mob.db");
+        let storage = MobStorage::persistent(&database).unwrap();
+        assert_eq!(
+            MobStorage::read_stored_owner_bridge_binding(&database)
+                .await
+                .unwrap(),
+            None,
+            "a store that holds no mob"
+        );
+
+        let definition = valid_definition("owner-by-path");
+        storage
+            .events
+            .append_creation(
+                NewMobEvent {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCreated {
+                        definition: Box::new(definition.clone()),
+                    },
+                },
+                meerkat_core::service::MobIncarnationId::mint(),
+                &crate::MobProvenance::Host,
+            )
+            .await
+            .unwrap();
+        let read = MobStorage::read_stored_owner_bridge_binding(&database)
+            .await
+            .unwrap()
+            .expect("the store holds a mob");
+        assert_eq!(
+            (read.mob_id, read.owner),
+            (definition.id.clone(), None),
+            "a mob no session owns"
+        );
+
+        let owner = crate::runtime::OwnerBridgeSessionLifecycleAuthority {
+            bridge_session_id: meerkat_core::SessionId::new(),
+            destroy_on_owner_archive: true,
+            implicit_delegation_mob: false,
+        };
+        let bound = |session: &meerkat_core::SessionId| NewMobEvent {
+            mob_id: definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MobOwnerBridgeSessionBound {
+                bridge_session_id: session.clone(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            },
+        };
+        storage
+            .events
+            .append(bound(&owner.bridge_session_id))
+            .await
+            .unwrap();
+        let facts = |path: &Path| {
+            (
+                std::fs::read(path).unwrap(),
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        };
+        let before = facts(&database);
+        let read = MobStorage::read_stored_owner_bridge_binding(&database)
+            .await
+            .unwrap()
+            .expect("the store holds a mob");
+        assert_eq!(
+            (read.mob_id, read.owner),
+            (definition.id.clone(), Some(owner.clone())),
+            "the binding the mob was created with"
+        );
+        assert_eq!(facts(&database), before, "the read left the file as it was");
+        assert_eq!(
+            storage.owner_bridge_binding().await.unwrap(),
+            Some(owner.clone()),
+            "the open store reads the same"
+        );
+
+        storage
+            .events
+            .append(NewMobEvent {
+                mob_id: definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MobReset,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            MobStorage::read_stored_owner_bridge_binding(&database)
+                .await
+                .unwrap()
+                .and_then(|read| read.owner),
+            Some(owner),
+            "the binding survives a reset"
+        );
+
+        storage.events.clear().await.unwrap();
+        assert_eq!(
+            MobStorage::read_stored_owner_bridge_binding(&database)
+                .await
+                .unwrap(),
+            None,
+            "a destroyed mob's store holds no mob"
+        );
+    }
+
+    /// A read of the owner binding that cannot answer is an error, never a
+    /// mob without an owner: a file that is no mob store is refused typed
+    /// and left as it was, and a journal that holds two owner bindings that
+    /// disagree, which a cold resume refuses, is refused as that history.
+    #[tokio::test]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn an_owner_binding_that_cannot_be_read_is_an_error_and_never_no_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let foreign = directory.path().join("foreign.db");
+        std::fs::write(&foreign, b"this file is not a mob store").unwrap();
+        let refused = MobStorage::read_stored_owner_bridge_binding(&foreign).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(MobStoredOwnerReadError::ForeignSchema { path, .. }) if path == &foreign
+            ),
+            "a file that is no mob store is refused typed: {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"this file is not a mob store",
+            "the read left the file as it was"
+        );
+
+        let database = directory.path().join("mob.db");
+        let storage = MobStorage::persistent(&database).unwrap();
+        let definition = valid_definition("owner-history-refused");
+        storage
+            .events
+            .append_creation(
+                NewMobEvent {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCreated {
+                        definition: Box::new(definition.clone()),
+                    },
+                },
+                meerkat_core::service::MobIncarnationId::mint(),
+                &crate::MobProvenance::Host,
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            storage
+                .events
+                .append(NewMobEvent {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobOwnerBridgeSessionBound {
+                        bridge_session_id: meerkat_core::SessionId::new(),
+                        destroy_on_owner_archive: true,
+                        implicit_delegation_mob: false,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let refused = MobStorage::read_stored_owner_bridge_binding(&database).await;
+        assert!(
+            matches!(&refused, Err(MobStoredOwnerReadError::History(_))),
+            "two bindings that disagree are refused as the history: {refused:?}"
+        );
+        assert!(
+            storage.owner_bridge_binding().await.is_err(),
+            "the open store refuses the same history"
         );
     }
 

@@ -266,6 +266,7 @@ import type {
   MobIdParams as RpcMobIdParams,
   MobMemberHistoryParams as RpcMobMemberHistoryParams,
   MobMemberHistoryResult as RpcMobMemberHistoryResult,
+  MobMemberJobParams as RpcMobMemberJobParams,
   MobMemberLiveChannelParams as RpcMobMemberLiveChannelParams,
   MobMemberLiveControlParams as RpcMobMemberLiveControlParams,
   MobMemberLiveOpenParams as RpcMobMemberLiveOpenParams,
@@ -3886,6 +3887,30 @@ export class MeerkatClient {
       );
     }
     return result as unknown as RpcMobMemberHistoryResult;
+  }
+
+  /**
+   * Read one durable job of a mob member by member (`mob/member_job`).
+   *
+   * `memberRef` is the opaque handle returned by spawn and member-list
+   * responses. A mob member's background shell jobs are recorded under its
+   * mob's realm tag, which {@link jobsGet} does not read; this call reads
+   * one such job, also after the member is retired. It answers only a job
+   * whose origin session the mob's own records hold for that member. Every
+   * other case (an unknown job, a job of another member or another mob, a
+   * member or a mob that does not exist, a caller the mob does not let read
+   * the member's history) rejects with the same `MeerkatError` that
+   * {@link jobsGet} rejects with for an unknown job id. The caller's
+   * principal must hold the mob's `ReadHistory` and `SubscribeEvents`
+   * scopes. A server of an
+   * earlier release answers it as an unknown method.
+   */
+  async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+    const params: RpcMobMemberJobParams = {
+      member_ref: memberRef,
+      job_id: jobId,
+    };
+    return this.request("mob/member_job", params) as Promise<JobsGetResult>;
   }
 
   /** List tracked member hosts with bind phase and declared capabilities. */

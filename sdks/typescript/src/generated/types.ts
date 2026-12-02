@@ -3540,6 +3540,11 @@ export interface MobMemberHistoryResult {
   provenance: WireProjectionProvenance;
 }
 
+export interface MobMemberJobParams {
+  job_id: string;
+  member_ref: WireMemberRef;
+}
+
 export interface WireMemberHistoryPageBody {
   complete: boolean;
   from_index: number;

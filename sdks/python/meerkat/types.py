@@ -115,6 +115,7 @@ from .generated.types import (
     MobMemberListEntryWire as MobMemberListEntryWire,
     MobMemberHistoryParams as MobMemberHistoryParams,
     MobMemberHistoryResult as MobMemberHistoryResult,
+    MobMemberJobParams as MobMemberJobParams,
     MobMemberLiveChannelParams as MobMemberLiveChannelParams,
     MobMemberLiveControlParams as MobMemberLiveControlParams,
     MobMemberLiveOpenParams as MobMemberLiveOpenParams,

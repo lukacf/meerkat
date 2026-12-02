@@ -17,7 +17,8 @@ use meerkat_core::completion_feed::{
 };
 use meerkat_core::ops_lifecycle::{
     OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OperationStatus, OpsLifecycleError, OpsLifecycleRegistry,
+    OperationStatus, OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier,
+    StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -267,6 +268,24 @@ const MONITOR_START_NOT_PERMITTED: &str = "monitor_start_not_permitted";
 /// `v1` for a monitor whoever started it, and the host's route still does,
 /// so `v1` reads as "the host's, or not known".
 const SESSION_TOOL_MONITOR_VERSION: &str = "v2";
+
+/// Who starts a background shell job.
+///
+/// Only for the session's own `shell` tool call does the shell declare the
+/// job as its operation's starter job
+/// (`OpsLifecycleRegistry::declare_operation_starter_job`), the typed fact
+/// from which the operation registry lets the job's end give that agent a
+/// turn of its own. The host's start, every monitor (its declared delivery
+/// governs it) and every registration made for an existing job (recovery, a
+/// re-attached monitor, a cancellation that found no registration) declare
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundJobStarter {
+    /// The session's own `shell` tool call, in a run of its agent.
+    SessionTool,
+    /// The host, or any caller that is not the session's own tool call.
+    Host,
+}
 
 /// Who starts a monitor, as its job records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1174,8 +1193,13 @@ impl JobManager {
                 Ok(hydrated) => hydrated.status,
                 Err(error) => terminal_projection_status(terminal_result, error.to_string()),
             };
-            project_legacy_operation(&*self.ops_registry, &operation_id, &status)
-                .map_err(shell_ops_error)?;
+            project_legacy_operation(
+                &*self.ops_registry,
+                &operation_id,
+                &status,
+                StarterJobEndApplier::RecoveryPass,
+            )
+            .map_err(shell_ops_error)?;
             durable
                 .delivery_projector
                 .acknowledge_applied(public_job_id.as_ref())
@@ -1348,12 +1372,17 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
     ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None)
+        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None, None)
             .await
     }
 
     /// Like [`Self::spawn_job_for_call`], recording the run the call belongs
-    /// to in the job's process custody.
+    /// to in the job's process custody. `stdin` is the text the call gave
+    /// for the command's standard input, if any.
+    ///
+    /// This is the route of every caller that is not the session's own tool
+    /// call (the host, a call without a tool call identity): the job's end is
+    /// a notice for the session and starts no turn of its own.
     pub(crate) async fn spawn_job_for_call_in_run(
         &self,
         command: &str,
@@ -1361,33 +1390,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
-    ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run_entering(
-            command,
-            working_dir,
-            timeout_secs,
-            tool_call_id,
-            run_id,
-            None,
-            None,
-        )
-        .await
-    }
-
-    /// Like [`Self::spawn_job_for_call_in_run`], running the call's single
-    /// native entry step immediately before the durable job handoff. A
-    /// refusal publishes no job and spawns nothing. `stdin` is the text the
-    /// call gave for the command's standard input, if any.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn spawn_job_for_call_in_run_entering(
-        &self,
-        command: &str,
-        working_dir: Option<&Path>,
-        timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
         stdin: Option<&str>,
-        entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
         self.spawn_runner_for_call(
             command,
@@ -1398,6 +1401,43 @@ impl JobManager {
             stdin,
             None,
             None,
+            Some(BackgroundJobStarter::Host),
+            None,
+            RestartClass::NonResumable,
+            None,
+        )
+        .await
+    }
+
+    /// The session's own `shell` tool call starts a background job, running
+    /// the call's single native entry step immediately before the durable job
+    /// handoff. A refusal publishes no job and spawns nothing. `stdin` is the
+    /// text the call gave for the command's standard input, if any. This is
+    /// the only start whose job, when it ends, gives the session's idle agent
+    /// a turn of its own with the result.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_job_for_call_in_run_entering(
+        &self,
+        command: &str,
+        working_dir: Option<&Path>,
+        timeout_secs: u64,
+        tool_call_id: &str,
+        run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
+        entry: super::custody_spawn::EntryHook<'_>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    ) -> Result<JobId, ShellError> {
+        self.spawn_runner_for_call(
+            command,
+            working_dir,
+            timeout_secs,
+            tool_call_id,
+            run_id,
+            stdin,
+            None,
+            None,
+            Some(BackgroundJobStarter::SessionTool),
+            starter_work,
             RestartClass::NonResumable,
             entry,
         )
@@ -1499,6 +1539,8 @@ impl JobManager {
                 delivery: options.delivery,
             }),
             Some(starter),
+            None,
+            None,
             options.restart_class,
             entry,
         )
@@ -1516,6 +1558,8 @@ impl JobManager {
         stdin: Option<&str>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
+        job_starter: Option<BackgroundJobStarter>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
         restart_class: RestartClass,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
@@ -1798,6 +1842,35 @@ impl JobManager {
         };
         let write = AttemptWriteAuthority::from(&claim);
 
+        // The one start that declares the starter fact: a fresh start of a
+        // background shell job (never a monitor) by the session's own tool
+        // call, before the job's process exists. A registry that cannot hold
+        // the fact refuses: the job runs, and its end is a notice only.
+        // The shell states one more raw fact with it: whether the run that
+        // made the call holds retained work (a governed run), read from the
+        // dispatch. It decides nothing from that fact.
+        if monitor.is_none()
+            && job_starter == Some(BackgroundJobStarter::SessionTool)
+            && let Err(error) = match starter_work {
+                Some(retained_work) => self
+                    .ops_registry
+                    .declare_operation_starter_job_with_retained_work(
+                        &operation_id,
+                        public_job_id.as_ref(),
+                        retained_work.clone(),
+                    ),
+                None => self
+                    .ops_registry
+                    .declare_operation_starter_job(&operation_id, public_job_id.as_ref()),
+            }
+        {
+            debug!(
+                job_id = %public_job_id,
+                %error,
+                "the operation registry holds no starter fact for this job; its end will be a notice only"
+            );
+        }
+
         let submission_key = format!("{runner_label}:{}:{stable_call}", durable.origin_session_id);
         let spawner = if monitor.is_some() {
             super::ToolProcessSpawner::Monitor {
@@ -1849,6 +1922,21 @@ impl JobManager {
             Ok(spawned) => spawned,
             Err(error) => {
                 let confinement_code = confinement_spawn_failure_code(&error);
+                // The start call itself reports this failure to the agent, in
+                // the turn that made the call. The shell states that fact
+                // (a failed end, applied by the start call); the registry's
+                // machine withdraws the starter fact for it.
+                if let Err(withdraw_error) = self.ops_registry.settle_operation_starter_job(
+                    &operation_id,
+                    StarterJobEndKind::Failed,
+                    StarterJobEndApplier::StartCall,
+                ) {
+                    warn!(
+                        job_id = %public_job_id,
+                        %withdraw_error,
+                        "the starter fact of a job that failed to spawn could not be withdrawn"
+                    );
+                }
                 terminal_fail(
                     &service,
                     &receipt.job_id,
@@ -2611,8 +2699,15 @@ impl JobManager {
             .await
             .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
         let operation_id = self.register_operation_within(job_id, None)?;
-        project_legacy_operation(&*self.ops_registry, &operation_id, status)
-            .map_err(shell_ops_error)?;
+        // No attempt ran this job, so no attempt observed its end: it is
+        // applied as a recovery pass applies an end it finds in the store.
+        project_legacy_operation(
+            &*self.ops_registry,
+            &operation_id,
+            status,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .map_err(shell_ops_error)?;
         durable
             .delivery_projector
             .acknowledge_applied(job_id.as_ref())
@@ -3243,6 +3338,7 @@ impl JobManager {
                 &*self.ops_registry,
                 &operation_id,
                 &JobStatus::Cancelled { duration_secs: 0.0 },
+                StarterJobEndApplier::CancelEntry,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -4322,9 +4418,12 @@ async fn finalize_attempt_projection(
                 .await
             {
                 Ok(()) => {
-                    if let Err(error) =
-                        project_legacy_operation(ops_registry, operation_id, &view_status)
-                    {
+                    if let Err(error) = project_legacy_operation(
+                        ops_registry,
+                        operation_id,
+                        &view_status,
+                        StarterJobEndApplier::LiveAttempt,
+                    ) {
                         warn!(
                             job_id = %public_job_id,
                             %error,
@@ -4679,7 +4778,21 @@ fn project_legacy_operation(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     status: &JobStatus,
+    applied_by: StarterJobEndApplier,
 ) -> Result<(), OpsLifecycleError> {
+    // The shell states the end it read and who applies it; which end keeps
+    // the starter fact is decided by the registry's machine.
+    let end_kind = match status {
+        JobStatus::Completed { .. } => Some(StarterJobEndKind::Completed),
+        JobStatus::Failed { .. } => Some(StarterJobEndKind::Failed),
+        JobStatus::Cancelled { .. } => Some(StarterJobEndKind::Cancelled),
+        JobStatus::WorkerLost { .. } => Some(StarterJobEndKind::WorkerLost),
+        JobStatus::NeedsAttention { .. } => Some(StarterJobEndKind::NeedsAttention),
+        JobStatus::Queued | JobStatus::Running { .. } => None,
+    };
+    if let Some(end_kind) = end_kind {
+        registry.settle_operation_starter_job(operation_id, end_kind, applied_by)?;
+    }
     match status {
         JobStatus::Completed {
             stdout,
@@ -7313,6 +7426,105 @@ mod durable_tests {
         assert_eq!(told(&registry), 1, "and told once");
     }
 
+    /// Where the job-end wake meets the model call's recovery. A job the
+    /// session's own tool call started holds the starter fact: an end that
+    /// its own attempt observes gives the idle agent a turn of its own. Here
+    /// the job's worker is lost while the process lives, and the first model
+    /// call after the lease end finds it. The recovery states the end as one
+    /// the attempt did not observe, which withdraws the fact before the end
+    /// is applied: the end is told once on the completion feed, for the
+    /// notice of that model call, and it is owed no turn of its own.
+    ///
+    /// The row takes a minute, for the reason of the row above.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_job_the_agent_started_is_told_by_the_model_call_and_owes_no_turn_of_its_own() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call_in_run_entering(
+                "sleep 90",
+                None,
+                1,
+                "the-agents-own-call",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session tool's own start");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+        let operation_id = operation_id_for_job(&started);
+        assert!(
+            registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "staging: the agent's own start holds the starter fact, and its end is owed a turn"
+        );
+
+        // The worker is lost while the process lives.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job the agent started"
+        );
+        let told = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .iter()
+            .filter(|entry| entry.operation_id == operation_id)
+            .count();
+        assert_eq!(told, 1, "the lost job is told once on the completion feed");
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&operation_id)
+                .expect("classify"),
+            None,
+            "an end the attempt did not observe continues no starter"
+        );
+        assert!(
+            !registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "the lost job is owed no turn of its own: its fact was withdrawn before the end"
+        );
+    }
+
     #[tokio::test]
     async fn recovery_terminalizes_persisted_cancel_before_checkpoint_resume() {
         let temp = TempDir::new().expect("tempdir");
@@ -7634,7 +7846,7 @@ mod durable_tests {
         let command = format!("sleep 60; : {marker}");
 
         let job_id = owner
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the run starts the job");
         #[cfg(target_os = "linux")]
@@ -7662,7 +7874,7 @@ mod durable_tests {
             .bind_process_custody(reopened)
             .expect("bind custody");
         let redispatched = resumed
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the re-dispatch joins the job");
 
@@ -7770,6 +7982,7 @@ mod durable_tests {
                 None,
                 None,
                 Some(refuse),
+                None,
             )
             .await
             .expect_err("refused shell entry");
@@ -7816,6 +8029,7 @@ mod durable_tests {
                 None,
                 None,
                 Some(allow),
+                None,
             )
             .await
             .expect("allowed entry publishes the job");
@@ -7915,6 +8129,378 @@ mod durable_tests {
         assert!(
             snapshot.cancel_requested || snapshot.terminal_result.is_some(),
             "the allowed entry requested the cancel"
+        );
+    }
+
+    /// Only the session tool's own fresh start of a background shell job
+    /// declares the job as its operation's starter job, the fact from which
+    /// the registry lets the job's end give its agent a turn; and only an end
+    /// the job's own attempt observed keeps it. The host's start and the
+    /// session tool's own monitor declare none. A recovery pass that finds
+    /// the worker of the agent's own job lost, in the registration that
+    /// started it, withdraws the fact before it applies the failure; so does
+    /// a pass that cancels a lost worker's job, and a cancel entry that ends
+    /// a job no attempt was running. A pass that applies a job's own
+    /// successful settlement before the attempt's projection keeps the fact.
+    /// The registration a second manager's recovery pass makes for the same
+    /// ended job on another registry declares none.
+    #[tokio::test]
+    async fn only_the_session_tools_own_background_start_declares_the_starter_job() {
+        use meerkat_core::ops_lifecycle::{OperationStarterJob, OperationStatus};
+
+        async fn ended(
+            registry: &RuntimeOpsLifecycleRegistry,
+            job_id: &JobId,
+        ) -> OperationLifecycleSnapshot {
+            let operation_id = operation_id_for_job(job_id);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(snapshot) = registry.snapshot(&operation_id).expect("snapshot")
+                        && snapshot.terminal
+                    {
+                        return snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the job's operation ends")
+        }
+        let starter = |registry: &RuntimeOpsLifecycleRegistry, job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        // A background shell job of this session as the job store records
+        // one, under its own submission key.
+        let shell_job = |session_id: &SessionId, key: &str| {
+            JobSpec::new(
+                "test-realm",
+                session_id.clone(),
+                ExecutionIntentId::from_string(format!("intent:{key}")).expect("intent"),
+                InteractionLineageId::from_string(format!("lineage:{key}")).expect("lineage"),
+                ToolIdentity::new("shell", "v1").expect("tool"),
+                RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                RestartClass::NonResumable,
+                CanonicalArgumentsHash::new("sha256:test").expect("hash"),
+                JobSubmissionKey::new(key).expect("submission"),
+            )
+            .with_runner_specification_ref(
+                RunnerSpecificationRef::new("sha256:runner").expect("runner ref"),
+            )
+        };
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = JobManager::new(config.clone())
+            .bind_canonical_async_ops(session_id.clone(), registry.clone())
+            .with_durable_job_runtime(runtime.clone());
+
+        // The session tool's own start, ended by its live attempt.
+        let own = manager
+            .spawn_job_for_call_in_run_entering(
+                "printf own",
+                None,
+                5,
+                "own-call",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session tool's own start");
+        let own_end = ended(&registry, &own).await;
+        assert_eq!(own_end.status, OperationStatus::Completed);
+        assert_eq!(
+            own_end.operation_source, None,
+            "the operation's source is untouched"
+        );
+        assert_eq!(
+            starter(&registry, &own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            })
+        );
+
+        // The host's start of a background job on the same registry.
+        let hosts = manager
+            .spawn_job_for_call("printf host", None, 5, "host-call")
+            .await
+            .expect("the host's start");
+        let hosts_end = ended(&registry, &hosts).await;
+        assert_eq!(hosts_end.status, OperationStatus::Completed);
+        assert_eq!(starter(&registry, &hosts), None);
+
+        // The session tool's own monitor: its declared delivery governs it.
+        let monitor = manager
+            .spawn_monitor_for_call_in_run_entering(
+                "printf '%s\\n' '{\"type\":\"complete\"}'",
+                None,
+                5,
+                "monitor-call",
+                None,
+                MonitorStartOptions::default(),
+                None,
+            )
+            .await
+            .expect("the session tool's own monitor");
+        ended(&registry, &monitor).await;
+        assert_eq!(starter(&registry, &monitor), None);
+
+        // The agent's own job whose worker is lost while the registration
+        // that started it lives: the job as the store holds it after a claim
+        // whose lease ran out, its operation held with the starter fact as
+        // the agent's start left it. The pass withdraws, then fails it.
+        let lost = service
+            .submit(shell_job(&session_id, "lost-worker"))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-loss").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-loss").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_id = JobId::from_string(lost.job_id.as_str());
+        let lost_operation = manager.register_operation(&lost_id).expect("register");
+        registry
+            .declare_operation_starter_job(&lost_operation, lost_id.as_ref())
+            .expect("declare");
+        manager.ensure_recovered().await.expect("recovery pass");
+        assert_eq!(
+            service
+                .get(&lost.job_id)
+                .await
+                .expect("read")
+                .expect("job")
+                .phase,
+            JobPhase::WorkerLost
+        );
+        let lost_end = ended(&registry, &lost_id).await;
+        assert_eq!(lost_end.status, OperationStatus::Failed);
+        assert_eq!(
+            starter(&registry, &lost_id),
+            None,
+            "a lost worker in the registration that started the job continues nothing"
+        );
+
+        // The agent's own job that no attempt is running (still queued),
+        // ended by the cancel entry itself: withdrawn, then cancelled.
+        let queued = service
+            .submit(shell_job(&session_id, "queued-then-cancelled"))
+            .await
+            .expect("submit");
+        let queued_id = JobId::from_string(queued.job_id.as_str());
+        let queued_operation = manager.register_operation(&queued_id).expect("register");
+        registry
+            .declare_operation_starter_job(&queued_operation, queued_id.as_ref())
+            .expect("declare");
+        manager
+            .cancel_job_entering(&queued_id, None)
+            .await
+            .expect("the cancel entry ends the queued job");
+        let queued_end = ended(&registry, &queued_id).await;
+        assert_eq!(queued_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &queued_id),
+            None,
+            "an end applied by the cancel entry continues nothing"
+        );
+
+        // The agent's own job whose worker is lost after a cancel was
+        // requested: the pass cancels it in the store and applies that
+        // cancellation. No attempt observed it: withdrawn, then cancelled.
+        let lost_cancelled = service
+            .submit(shell_job(&session_id, "lost-worker-cancel-requested"))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost_cancelled.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-loss-2").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-loss-2").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_cancelled_id = JobId::from_string(lost_cancelled.job_id.as_str());
+        let lost_cancelled_operation = manager
+            .register_operation(&lost_cancelled_id)
+            .expect("register");
+        registry
+            .declare_operation_starter_job(&lost_cancelled_operation, lost_cancelled_id.as_ref())
+            .expect("declare");
+        service
+            .request_cancel(&lost_cancelled.job_id)
+            .await
+            .expect("request the cancel");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let lost_cancelled_end = ended(&registry, &lost_cancelled_id).await;
+        assert_eq!(lost_cancelled_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &lost_cancelled_id),
+            None,
+            "a cancellation no attempt observed continues nothing"
+        );
+
+        // The window between a live attempt's durable settlement and its own
+        // projection: the agent's own job is durably succeeded, as its
+        // attempt settled it, while its operation, held with the starter
+        // fact, has not been ended yet. A recovery pass that runs in that
+        // window applies the attempt's own end: only the attempt that holds
+        // the job's fence can settle it as succeeded, so the fact stays and
+        // the agent keeps its turn, whichever of the two applies the end.
+        let raced = service
+            .submit(shell_job(&session_id, "settled-not-yet-projected"))
+            .await
+            .expect("submit");
+        let claimed_at_ms = unix_time_ms();
+        let claim = service
+            .claim_attempt(
+                &raced.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("live-attempt").expect("worker"),
+                    claimed_at_ms,
+                    claimed_at_ms + 60_000,
+                    RunnerHandleRef::new("pid-live-attempt").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let raced_id = JobId::from_string(raced.job_id.as_str());
+        let raced_operation = manager.register_operation(&raced_id).expect("register");
+        registry
+            .declare_operation_starter_job(&raced_operation, raced_id.as_ref())
+            .expect("declare");
+        service
+            .complete_attempt(
+                &raced.job_id,
+                AttemptWriteAuthority::from(&claim),
+                unix_time_ms(),
+                None,
+            )
+            .await
+            .expect("the live attempt settles the job durably");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let raced_end = ended(&registry, &raced_id).await;
+        assert_eq!(raced_end.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&registry, &raced_id),
+            Some(OperationStarterJob {
+                job_id: raced_id.to_string(),
+            }),
+            "a pass that applied the attempt's own settlement first keeps the agent's turn"
+        );
+
+        // A replaced registration: another registry, another manager on the
+        // same durable jobs. Its recovery pass registers what it finds ended
+        // and declares nothing.
+        let replaced_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let replaced = JobManager::new(config)
+            .bind_canonical_async_ops(session_id, replaced_registry.clone())
+            .with_durable_job_runtime(runtime);
+        replaced.ensure_recovered().await.expect("recovery pass");
+        let own_again = ended(&replaced_registry, &own).await;
+        assert_eq!(own_again.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&replaced_registry, &own),
+            None,
+            "the recovery pass registered the agent's own ended job without the starter fact"
+        );
+        assert_eq!(starter(&replaced_registry, &lost_id), None);
+    }
+
+    /// The shell tool chooses the start by the call it is given. A call with
+    /// a provider call id is the session tool's own start and declares the
+    /// starter job; a direct call without one takes the host's route under a
+    /// key of its own and declares none. Both run the text given on `stdin`.
+    #[tokio::test]
+    async fn a_direct_shell_call_without_a_call_id_runs_its_text_as_the_hosts_start() {
+        use meerkat_core::ops_lifecycle::OperationStarterJob;
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, _job_store, config) = durable_fixture(&temp, session_id.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = Arc::new(
+            JobManager::new(config.clone())
+                .bind_canonical_async_ops(session_id, registry.clone())
+                .with_durable_job_runtime(runtime),
+        );
+        let tool = crate::builtin::shell::ShellTool::with_job_manager(config, manager.clone());
+        let background =
+            |text: &str| serde_json::json!({ "command": "cat", "stdin": text, "background": true });
+        let job_of = |output: crate::builtin::ToolOutput| {
+            let receipt = output.into_json().expect("a background call answers JSON");
+            JobId::from_string(
+                receipt["job_id"]
+                    .as_str()
+                    .expect("the receipt names the job"),
+            )
+        };
+
+        let direct = job_of(
+            tool.call_with_tool_call_id(background("direct text\n"), None, None)
+                .await
+                .expect("a direct call without a call id starts its job"),
+        );
+        let own = job_of(
+            tool.call_with_tool_call_id(background("own text\n"), Some("own-call"), None)
+                .await
+                .expect("the session tool's own call starts its job"),
+        );
+
+        for (job_id, text) in [(&direct, "direct text\n"), (&own, "own text\n")] {
+            let completed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let status = manager
+                        .get_status(job_id)
+                        .await
+                        .expect("status")
+                        .expect("job");
+                    if matches!(status.status, JobStatus::Completed { .. }) {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the job completes");
+            let JobStatus::Completed { stdout, .. } = &completed.status else {
+                panic!("the job must complete: {completed:?}");
+            };
+            assert_eq!(stdout, text, "the job ran the text its call gave");
+        }
+
+        let starter = |job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        assert_eq!(
+            starter(&direct),
+            None,
+            "a direct call without a call id is the host's start: its job's end wakes nobody"
+        );
+        assert_eq!(
+            starter(&own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            }),
+            "the call with a provider call id is the session tool's own start"
         );
     }
 

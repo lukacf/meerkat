@@ -310,6 +310,16 @@ impl Input {
             _ => ContinuationKind::Ordinary,
         }
     }
+
+    /// Whether this input is the continuation a job's end gives the agent
+    /// that started the job, read from its typed turn append
+    /// ([`ContinuationInput::starter_job_end_appends`]).
+    pub(crate) fn is_starter_job_end(&self) -> bool {
+        match self {
+            Input::Continuation(continuation) => continuation.is_starter_job_end(),
+            _ => false,
+        }
+    }
 }
 
 /// Fail closed on the retired external-event shape that smuggled multimodal
@@ -957,6 +967,11 @@ pub struct ExternalEventInput {
 /// `MeerkatMachine::ResolveAdmissionPlan`, which owns the lane and run-apply
 /// semantics derived from it. No downstream consumer re-classifies continuation
 /// routing from continuation reason strings or overlay dispatch-context keys.
+///
+/// One continuation is told from the others by its typed content and has no
+/// kind of its own: the continuation a job's end gives the agent that started
+/// the job is an ordinary continuation whose runtime-owned turn append is the
+/// jobs' durable completion records ([`ContinuationInput::starter_job_ended`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinuationKind {
@@ -1026,6 +1041,146 @@ impl ContinuationInput {
             turn_tool_overlay: None,
             turn_append: None,
         }
+    }
+
+    /// Build the continuation that gives an idle session a turn for the
+    /// background jobs its own agent started.
+    ///
+    /// `record` and `further_records` are the jobs' durable completion
+    /// records, one per ended job (each a `BackgroundJob` notice whose block
+    /// is `persisted`, as `SystemNoticeMessage::persisted_background_job`
+    /// builds it). They ride the one turn append: a `BackgroundJob` notice
+    /// that holds one persisted block per ended job, in order. That typed
+    /// append is what makes this the job-end continuation: its kind is
+    /// [`ContinuationKind::Ordinary`], and the runtime reads the append, never
+    /// the reason text. When the turn is applied each block becomes a
+    /// transcript record of its own, so the model's next request holds each
+    /// job's id, terminal status and result, and each job has its own record.
+    ///
+    /// It is built on the ordinary detached wake
+    /// ([`Self::detached_background_op_completed`]) with two more
+    /// differences. It asks for the queue lane: admission makes it a queued
+    /// content turn of its own, and past the chain bound admits it with the
+    /// policy and semantics of that ordinary wake. And it is `Ephemeral`,
+    /// not `Derived`: a restart discards it. Recovery keeps a derived input
+    /// and replays its admission stamp, and refuses a continuation stamped
+    /// as a content turn, so a derived job-end continuation left unfinished
+    /// by a stop would keep its session from loading again, on this release
+    /// and on an earlier one. Discarded, it costs only the wake: the job's
+    /// end is told after the restart by the shell's own notice.
+    ///
+    /// Stored, it is an ordinary continuation with a turn append and holds
+    /// no member an earlier release does not know.
+    pub fn starter_job_ended(
+        record: meerkat_core::types::SystemNoticeMessage,
+        further_records: Vec<meerkat_core::types::SystemNoticeMessage>,
+    ) -> Self {
+        let several = !further_records.is_empty();
+        let mut blocks = record.blocks;
+        for further in further_records {
+            blocks.extend(further.blocks);
+        }
+        let mut continuation = Self::detached_background_op_completed();
+        continuation.reason = "starter_job_ended".to_string();
+        continuation.header.durability = InputDurability::Ephemeral;
+        continuation.handling_mode = HandlingMode::Queue;
+        continuation.turn_append = Some(ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::SystemNotice {
+                kind: record.kind,
+                // One job: the append is that job's record as it stands.
+                // Several: each block becomes its own record when the turn
+                // is applied, with the body its record had.
+                body: if several { None } else { record.body },
+                blocks,
+            },
+            identity: None,
+        });
+        continuation
+    }
+
+    /// The transcript appends a job-end continuation carries, one durable
+    /// completion record per ended job, in order; `None` for every other
+    /// continuation.
+    ///
+    /// This is the one place that tells the job-end continuation from the
+    /// others, by typed structure only: an ordinary continuation whose turn
+    /// append is a `BackgroundJob` notice made of persisted job blocks and
+    /// nothing else. A single block is the append as it stands; several are
+    /// one record each, built as the released record constructor builds it.
+    pub(crate) fn starter_job_end_appends(&self) -> Option<Vec<ConversationAppend>> {
+        use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+        if self.continuation_kind != ContinuationKind::Ordinary {
+            return None;
+        }
+        let append = self.turn_append.as_ref()?;
+        if append.role != ConversationAppendRole::SystemNotice {
+            return None;
+        }
+        let CoreRenderable::SystemNotice { kind, blocks, .. } = &append.content else {
+            return None;
+        };
+        if *kind != SystemNoticeKind::BackgroundJob || blocks.is_empty() {
+            return None;
+        }
+        let every_block_is_a_job_record = blocks.iter().all(|block| {
+            matches!(
+                block,
+                SystemNoticeBlock::BackgroundJob {
+                    persisted: true,
+                    ..
+                }
+            )
+        });
+        if !every_block_is_a_job_record {
+            return None;
+        }
+        if blocks.len() == 1 {
+            return Some(vec![append.clone()]);
+        }
+        Some(
+            blocks
+                .iter()
+                .map(|block| {
+                    let record = match block {
+                        SystemNoticeBlock::BackgroundJob {
+                            job_id,
+                            display_name: Some(display_name),
+                            status,
+                            detail: Some(detail),
+                            persisted: true,
+                        } => SystemNoticeMessage::persisted_background_job(
+                            display_name,
+                            job_id,
+                            *status,
+                            detail.clone(),
+                        ),
+                        other => SystemNoticeMessage::with_blocks(
+                            SystemNoticeKind::BackgroundJob,
+                            None,
+                            vec![other.clone()],
+                        ),
+                    };
+                    ConversationAppend {
+                        runtime_source: None,
+                        role: ConversationAppendRole::SystemNotice,
+                        content: CoreRenderable::SystemNotice {
+                            kind: record.kind,
+                            body: record.body,
+                            blocks: record.blocks,
+                        },
+                        identity: None,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether this is the continuation a job's end gives the agent that
+    /// started the job ([`Self::starter_job_end_appends`]).
+    pub(crate) fn is_starter_job_end(&self) -> bool {
+        self.starter_job_end_appends().is_some()
     }
 }
 
@@ -1462,7 +1617,14 @@ fn input_to_append(input: &Input) -> Option<ConversationAppend> {
             ConversationAppendRole::SystemNotice,
             external_event_notice_renderable(e),
         ),
-        Input::Continuation(continuation) => return continuation.turn_append.clone(),
+        // A job-end continuation: its first job's record. The further
+        // records are the projection's additional appends.
+        Input::Continuation(continuation) => {
+            return match continuation.starter_job_end_appends() {
+                Some(records) => records.into_iter().next(),
+                None => continuation.turn_append.clone(),
+            };
+        }
         Input::Operation(_) => return None,
     };
 
@@ -1594,6 +1756,12 @@ pub(crate) fn runtime_input_projection(
         append: input_to_append(input),
         additional_appends: match input {
             Input::Prompt(prompt) => prompt.typed_turn_appends.clone(),
+            // A job-end continuation of several ended jobs: one record per
+            // further job, after the first job's record (`append`).
+            Input::Continuation(continuation) => continuation
+                .starter_job_end_appends()
+                .map(|records| records.into_iter().skip(1).collect())
+                .unwrap_or_default(),
             _ => Vec::new(),
         },
     }
@@ -3539,6 +3707,229 @@ mod tests {
         json["input_type"] = serde_json::Value::String("system_generated".into());
         serde_json::from_value::<Input>(json)
             .expect_err("legacy system_generated input_type tag must be rejected");
+    }
+
+    /// The kind of a stored continuation as the previous release declares
+    /// it: two values and no fallback, so any other string fails the parse.
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleasedContinuationKind {
+        #[default]
+        Ordinary,
+        WorkgraphAttention,
+    }
+
+    /// Every member of a stored continuation the previous release declares,
+    /// with its kind (two values there). That release ignores a member it
+    /// does not declare; this stand-in REFUSES one, so the row below fails
+    /// if the stored form ever holds a member that release does not know.
+    /// The header, the tool overlay and the append are taken as they come:
+    /// their types are unchanged since that release.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReleasedContinuation {
+        input_type: String,
+        header: serde_json::Value,
+        reason: String,
+        #[serde(default)]
+        continuation_kind: ReleasedContinuationKind,
+        #[serde(default)]
+        handling_mode: HandlingMode,
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        turn_tool_overlay: Option<serde_json::Value>,
+        #[serde(default)]
+        turn_append: Option<ConversationAppend>,
+    }
+
+    fn job_end_record(job_id: &str) -> meerkat_core::types::SystemNoticeMessage {
+        meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            job_id,
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            format!("exit code 0 of {job_id}"),
+        )
+    }
+
+    fn record_append(record: meerkat_core::types::SystemNoticeMessage) -> ConversationAppend {
+        ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::SystemNotice {
+                kind: record.kind,
+                body: record.body,
+                blocks: record.blocks,
+            },
+            identity: None,
+        }
+    }
+
+    /// The runtime stores every admitted input until its turn ends, so the
+    /// stored form of a job-end continuation is read by whichever release
+    /// opens the state next. It is an ordinary continuation in the previous
+    /// release's own shape: that release's kind, its queue lane, the
+    /// ephemeral class its recovery discards, the jobs' records in the one
+    /// turn append, and no member that release does not declare, for one
+    /// ended job and for several.
+    #[test]
+    fn a_stored_job_end_continuation_holds_only_what_the_previous_release_declares() {
+        for further in [Vec::new(), vec![job_end_record("job-2")]] {
+            let jobs = 1 + further.len();
+            let input = Input::Continuation(ContinuationInput::starter_job_ended(
+                job_end_record("job-1"),
+                further,
+            ));
+            let stored = serde_json::to_vec(&input).unwrap();
+            let released: ReleasedContinuation = serde_json::from_slice(&stored).expect(
+                "the previous release's members are all the stored job-end continuation holds",
+            );
+            assert_eq!(released.input_type, "continuation");
+            assert_eq!(
+                released.continuation_kind,
+                ReleasedContinuationKind::Ordinary
+            );
+            assert_eq!(released.reason, "starter_job_ended");
+            assert_eq!(released.handling_mode, HandlingMode::Queue);
+            assert_eq!(released.request_id, None);
+            assert_eq!(released.turn_tool_overlay, None);
+            // The class the previous release's recovery discards: it keeps a
+            // durable and a derived input and replays their admission stamps.
+            assert_eq!(released.header["durability"], "ephemeral");
+            let Some(ConversationAppend {
+                content: CoreRenderable::SystemNotice { blocks, .. },
+                ..
+            }) = released.turn_append
+            else {
+                panic!("the jobs' records are carried in the turn append");
+            };
+            assert_eq!(blocks.len(), jobs, "one persisted block per ended job");
+        }
+    }
+
+    /// The job-end continuation has no kind of its own: it is told from the
+    /// others by its typed turn append alone, in memory and read back from
+    /// its stored form.
+    #[test]
+    fn a_job_end_continuation_is_told_by_its_typed_turn_append() {
+        let job_end = ContinuationInput::starter_job_ended(job_end_record("job-1"), Vec::new());
+        assert_eq!(job_end.continuation_kind, ContinuationKind::Ordinary);
+        assert!(job_end.is_starter_job_end());
+        let input = Input::Continuation(job_end.clone());
+        assert!(input.is_starter_job_end());
+        let stored = serde_json::to_value(&input).unwrap();
+        assert_eq!(stored["continuation_kind"], "ordinary");
+        let read = serde_json::from_value::<Input>(stored).unwrap();
+        assert!(
+            read.is_starter_job_end(),
+            "read back from its stored form it is still the job-end continuation"
+        );
+
+        // The ordinary wake carries no append.
+        let wake = ContinuationInput::detached_background_op_completed();
+        assert!(!wake.is_starter_job_end());
+
+        // Another kind with the same append is that kind.
+        let mut attention = job_end.clone();
+        attention.continuation_kind = ContinuationKind::WorkgraphAttention;
+        assert!(!attention.is_starter_job_end());
+
+        // An append that is not made of persisted job blocks is not a job's
+        // durable record: a notice of another kind, a job block that is not
+        // persisted, a job block beside a block of another type.
+        let with_append = |content: CoreRenderable| {
+            let mut continuation = job_end.clone();
+            continuation.turn_append = Some(ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content,
+                identity: None,
+            });
+            continuation
+        };
+        let persisted_block = |persisted: bool| SystemNoticeBlock::BackgroundJob {
+            job_id: "job-1".to_string(),
+            display_name: Some("shell".to_string()),
+            status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            detail: Some("exit code 0".to_string()),
+            persisted,
+        };
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::Generic,
+                body: None,
+                blocks: vec![persisted_block(true)],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: vec![persisted_block(false)],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: vec![
+                    persisted_block(true),
+                    SystemNoticeBlock::RuntimeNotice {
+                        category: "other".to_string(),
+                        detail: None,
+                        payload: None,
+                        content: Vec::new(),
+                    },
+                ],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: Vec::new(),
+            })
+            .is_starter_job_end()
+        );
+    }
+
+    /// A continuation of several ended jobs carries one persisted block per
+    /// job in its one turn append, and the turn it is applied in gets one
+    /// record per job: each equal to the record its producer built for that
+    /// job, the first as the projection's own append and the rest after it,
+    /// in order. One ended job's append is its record as it stands.
+    #[test]
+    fn a_job_end_continuation_gives_each_ended_job_its_own_record() {
+        let one = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            Vec::new(),
+        ));
+        let projection = runtime_input_projection_for_machine_batch(&one);
+        assert_eq!(
+            projection.append,
+            Some(record_append(job_end_record("job-1")))
+        );
+        assert!(projection.additional_appends.is_empty());
+
+        let three = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            vec![job_end_record("job-2"), job_end_record("job-3")],
+        ));
+        let projection = runtime_input_projection_for_machine_batch(&three);
+        assert_eq!(
+            projection.append,
+            Some(record_append(job_end_record("job-1")))
+        );
+        assert_eq!(
+            projection.additional_appends,
+            vec![
+                record_append(job_end_record("job-2")),
+                record_append(job_end_record("job-3")),
+            ]
+        );
     }
 
     #[test]

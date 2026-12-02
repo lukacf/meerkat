@@ -3681,3 +3681,85 @@ async fn a_live_close_replay_that_did_not_end_cleanly_keeps_the_mob_unknown() {
     let settled = idle_on_a_direct_ask(&scene.handle, "after a later clean close", &[]).await;
     assert!(settled.unread.is_none(), "{settled:?}");
 }
+
+/// THE WAKE OF AN ADMITTED PEER WAKE ASK. The mob's responder claims an
+/// admitted ask, which spends its id, and hands the member's wake to a task
+/// of its own. Until that wake's command is in the actor's queue no table
+/// of the actor shows it, so the wake carries a work guard of the mob,
+/// taken BEFORE the claim, on the responder's side, and moved into the
+/// future the task runs: the scan counts the wake as guarded work from
+/// before the id is spent, polled or not, and the wake's end settles the
+/// guard and loses nothing. An ask that was served before wakes nobody and
+/// leaves no guard open.
+#[tokio::test]
+async fn the_wake_of_an_admitted_peer_wake_ask_is_guarded_work_from_before_its_claim() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("wake-ask").await;
+    let at_rest = scene.observed_idle().await;
+    assert_eq!(at_rest.standing(), MobStanding::Idle, "{at_rest:?}");
+    let before = scene.handle.work_guards.reading();
+    assert_eq!(before.open, 0, "nothing is guarded at rest: {before:?}");
+
+    // The claim, where the responder spends the ask's id: it reads what the
+    // scan would count at that moment.
+    let guards = scene.handle.work_guards.clone();
+    let mut at_the_claim = None;
+    let wake = crate::runtime::upcall_responder::wake_for_claimed_ask(
+        &scene.handle,
+        scene.first.clone(),
+        || {
+            at_the_claim = Some((guards.reading(), guards.open_labels()));
+            true
+        },
+    );
+    let (claimed, open) = at_the_claim.expect("the claim ran");
+    eprintln!("ROW at the claim of an admitted ask: {claimed:?}, open {open:?}");
+    assert_eq!(
+        (claimed.total, claimed.open, claimed.lost),
+        (before.total + 1, 1, before.lost),
+        "the guard is taken before the ask is claimed: {claimed:?}"
+    );
+    assert_eq!(open, ["peer_wake_ask_wake"]);
+
+    // What the responder hands to its task, made here and not polled.
+    let wake = wake.expect("a first claim hands the wake over");
+    let held = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW the scan with that wake handed over and not run: {held:?}");
+    assert_eq!(held.accounted.guarded_work, 1, "{held:?}");
+    assert_eq!(held.standing(), MobStanding::Busy, "{held:?}");
+
+    wake.await;
+    let open = scene.handle.work_guards.open_labels();
+    assert!(
+        !open.contains(&"peer_wake_ask_wake"),
+        "the wake's end settles its guard: {open:?}"
+    );
+    let again = scene.observed_idle().await;
+    assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
+    let ended = scene.handle.work_guards.reading();
+    eprintln!("ROW the wake has ended: {ended:?}");
+    assert_eq!(
+        (ended.open, ended.lost),
+        (0, before.lost),
+        "the wake ended as guarded work that was settled, not lost: {ended:?}"
+    );
+
+    // The same ask handed over again: its claim answers that it was served
+    // before. Nobody is woken, and the guard taken for it is settled.
+    let served_before = crate::runtime::upcall_responder::wake_for_claimed_ask(
+        &scene.handle,
+        scene.first.clone(),
+        || false,
+    );
+    assert!(
+        served_before.is_none(),
+        "an ask served before hands no wake over"
+    );
+    let after = scene.handle.work_guards.reading();
+    eprintln!("ROW an ask served before was refused its wake: {after:?}");
+    assert_eq!(
+        (after.total, after.open, after.lost),
+        (ended.total + 1, 0, before.lost),
+        "its guard was taken and settled, and nothing is lost: {after:?}"
+    );
+}

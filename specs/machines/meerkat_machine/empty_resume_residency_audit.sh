@@ -6,14 +6,16 @@
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
-# model values (one session, one runtime id), its invariant, its two action
-# properties and its step bound, and checks them over the whole bounded
+# model values (one session, one runtime id), its two invariants, its three
+# action properties and its step bound, and checks them over the whole bounded
 # space. It then reruns the same space once per reachability witness, with
 # that witness's negation as an extra action property, and requires TLC to
 # report exactly that violation, so the properties are not vacuous. With
-# --mutants it then seeds two defects into a copy of the generated model (the
-# Retire verdict without its owner guard, a placement that records no owner)
-# and requires TLC to refuse each with the property it breaks. An anchor this
+# --mutants it then seeds four defects into a copy of the generated model (the
+# Retire verdict without its owner guard, the starter job's keep input
+# answering only for a Composition-owned registration, that keep input
+# moving the phase, a placement that records no owner) and requires TLC to
+# refuse each with the property it breaks. An anchor this
 # script expects but cannot find fails the run. Each TLC run is held to the
 # canonical lane's per-run cap (tlc_run_cap.sh) and fails closed as TLC
 # INCOMPLETE.
@@ -62,9 +64,11 @@ write_cfg() {
   AuditMaxSteps = ${max_steps}" "${cfg}"
   replace_exact_line "INVARIANTS" "PROPERTIES
   AuditRetireOnlySessionOwned
+  AuditKeepInputsLeaveOwnerAndPhase
   AuditPlacementOwnership${extra}
 INVARIANTS
-  AuditVerdictExactlyOne" "${cfg}"
+  AuditVerdictExactlyOne
+  AuditKeepInputsAnswer" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
   printf 'CHECK_DEADLOCK FALSE\n' >> "${cfg}"
 }
@@ -108,7 +112,7 @@ if [[ "${safety_status}" != "0" ]] \
   exit 1
 fi
 
-for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing CompositionClaimed; do
+for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing StarterJobKeepsServing CompositionClaimed; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"
@@ -161,6 +165,26 @@ def drop_guard(arm, needle):
         return "\n".join(lines)
     _replace_body(arm, edit)
 
+def add_guard(arm, guard):
+    """Give the arm one more guard, after its phase guard."""
+    def edit(body):
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines) if line.startswith("    /\\ phase = ")]
+        assert len(hits) == 1, f"expected one phase guard in {arm}, found {len(hits)}"
+        lines.insert(hits[0] + 1, "    /\\ (" + guard + ")")
+        return "\n".join(lines)
+    _replace_body(arm, edit)
+
+def set_update(arm, var, value):
+    """The arm writes `value` to `var` in place of its own update."""
+    def edit(body):
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines) if line.startswith("    /\\ " + var + "' = ")]
+        assert len(hits) == 1, f"expected one update of {var} in {arm}, found {len(hits)}"
+        lines[hits[0]] = "    /\\ " + var + "' = " + value
+        return "\n".join(lines)
+    _replace_body(arm, edit)
+
 def save():
     open(path, "w").write(text)
 PY
@@ -191,6 +215,18 @@ PY
   mutate verdict_ignores_owner \
     "Error: (Invariant AuditVerdictExactlyOne|Action property AuditRetireOnlySessionOwned) is violated" \
     'drop_guard("ResolveEmptyResumeRetirementRetireAttached", "residency_owner")' "$@"
+  # The starter job's keep input answering only for a Composition-owned
+  # registration: the one input the runtime applies while the agent waits
+  # for its own job would be refused for the Session-owned registration it
+  # exists for.
+  mutate starter_keep_refuses_session_owner \
+    "Error: Invariant AuditKeepInputsAnswer is violated" \
+    'add_guard("KeepEmptyResumeForStarterJobAttached", "residency_owner = \"Composition\"")' "$@"
+  # The starter job's keep input moving the phase: a verdict that keeps the
+  # registration serving would also detach it.
+  mutate starter_keep_moves_the_phase \
+    "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated" \
+    'set_update("KeepEmptyResumeForStarterJobAttached", "phase", "\"Idle\"")' "$@"
   # A Composition placement that records no owner.
   mutate placement_records_no_owner \
     "Error: Action property AuditPlacementOwnership is violated" \

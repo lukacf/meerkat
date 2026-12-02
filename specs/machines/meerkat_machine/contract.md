@@ -505,6 +505,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_close_replay_running_channels`: `Set<String>`
 - `live_close_replay_outcome_by_channel`: `Map<String, LiveCloseReplayOutcome>`
 - `live_close_replay_subject_channel`: `Option<String>`
+- `starter_continuation_chain`: `u64`
+- `starter_turn_reservation_open`: `Bool`
+- `starter_turn_reservation_serial`: `u64`
+- `op_starter_jobs`: `Map<String, String>`
+- `op_starter_work`: `Map<String, StarterWorkKind>`
+- `op_starter_delivery_refused`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -960,6 +966,17 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
 - `BeginLiveCloseReplay`(session_id: String, channel_id: String)
 - `EndLiveCloseReplay`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
+- `ClassifyOperationStarterContinuation`(operation_id: String)
+- `DeclareOperationStarterJob`(operation_id: String, job_id: String, work: StarterWorkKind)
+- `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
+- `ResetStarterContinuationChain`(input_id: String, input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind)
+- `ClassifyOperationStarterOutstanding`(operation_id: String)
+- `ClassifyOperationStarterResume`(operation_id: String)
+- `ReserveStarterJobEndedTurn`(runtime_running: Bool)
+- `SettleStarterJobEndedTurnReservation`(reservation: u64, committed: Bool)
+- `ReleaseOperationStarterDelivery`(operation_id: String)
+- `ResolveStarterJobEndAdmissionPlan`(input_id: String, authority_binding: Option<String>, authority_batch_key: Option<String>, existing_superseded_input_id: Option<String>, runtime_running: Bool, active_turn_boundary_available: Bool, without_wake: Bool)
+- `KeepEmptyResumeForStarterJob`
 
 ## Signals
 - `Initialize`
@@ -1244,6 +1261,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `InboundPeerIdClaimResolved`(verdict: InboundPeerIdClaimVerdict)
 - `LiveCloseReplayBegun`(session_id: String, channel_id: String)
 - `LiveCloseReplayEnded`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
+- `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
+- `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
+- `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
+- `StarterJobEndedTurnReservation`(reserved: Bool, reservation: u64)
+- `CompletedOpEvictionHeld`(operation_id: String)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -1283,8 +1305,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ## Command Plans
 ### `AuthorizedAcceptedInputMaterialization`
 - Authority: `AuthorizedAcceptedInputMaterialization`
-- Source Inputs: `ResolveAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
-- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
+- Source Inputs: `ResolveAdmissionPlan`, `ResolveStarterJobEndAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
+- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
 - Guard Expansion:
   - `ResolveAdmissionPlanRequestedTerminalQueueIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
   - `ResolveAdmissionPlanRequestedTerminalQueueAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
@@ -1316,6 +1338,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
   - `ResolveAdmissionPlanOperationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
@@ -1609,6 +1636,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
 - `no_action_reason_stands_only_at_a_round_end`
+- `starter_continuation_chain_is_within_its_bound`
+- `open_starter_turn_reservation_holds_a_place`
 
 ## Transitions
 ### `Initialize`
@@ -4668,6 +4697,36 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Stopped`
+
+### `KeepEmptyResumeForStarterJobIdle`
+- From: `Idle`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Idle`
+
+### `KeepEmptyResumeForStarterJobAttached`
+- From: `Attached`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Attached`
+
+### `KeepEmptyResumeForStarterJobRunning`
+- From: `Running`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Running`
+
+### `KeepEmptyResumeForStarterJobRetired`
+- From: `Retired`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Retired`
+
+### `KeepEmptyResumeForStarterJobStopped`
+- From: `Stopped`
+- On: `KeepEmptyResumeForStarterJob`()
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
@@ -10951,6 +11010,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AdmissionResolved`
 - To: `Running`
 
+### `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+- From: `Idle`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+- From: `Attached`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+- From: `Idle`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+- From: `Attached`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+- From: `Running`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Running`
+
 ### `ResolveAdmissionPlanOperationIdle`
 - From: `Idle`
 - On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
@@ -15780,6 +15899,639 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `OperationCompletionWakeClassified`
 - To: `Idle`
 
+### `ClassifyOperationStarterContinuationContinuesIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationContinuesAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationContinuesRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationContinuesRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationContinuesStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterContinuationDeclinesIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationDeclinesAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationDeclinesRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationDeclinesRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationDeclinesStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingOwedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingOwedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingOwedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingOwedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingOwedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingSettledIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingSettledAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingSettledRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingSettledRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingSettledStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `DeclareOperationStarterJobIdle`
+- From: `Idle`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Idle`
+
+### `DeclareOperationStarterJobAttached`
+- From: `Attached`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Attached`
+
+### `DeclareOperationStarterJobRunning`
+- From: `Running`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Running`
+
+### `DeclareOperationStarterJobRetired`
+- From: `Retired`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Retired`
+
+### `DeclareOperationStarterJobStopped`
+- From: `Stopped`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeAdmissibleIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeAdmissibleAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeAdmissibleRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeAdmissibleRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeAdmissibleStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeRefusedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeRefusedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeRefusedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeRefusedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeRefusedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Stopped`
+
+### `SettleOperationStarterJobKeepsIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Idle`
+
+### `SettleOperationStarterJobKeepsAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Attached`
+
+### `SettleOperationStarterJobKeepsRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Running`
+
+### `SettleOperationStarterJobKeepsRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Retired`
+
+### `SettleOperationStarterJobKeepsStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Stopped`
+
+### `SettleOperationStarterJobWithdrawsIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Idle`
+
+### `SettleOperationStarterJobWithdrawsAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Attached`
+
+### `SettleOperationStarterJobWithdrawsRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Running`
+
+### `SettleOperationStarterJobWithdrawsRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Retired`
+
+### `SettleOperationStarterJobWithdrawsStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Stopped`
+
+### `SettleOperationStarterJobAfterEndIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Idle`
+
+### `SettleOperationStarterJobAfterEndAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Attached`
+
+### `SettleOperationStarterJobAfterEndRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Running`
+
+### `SettleOperationStarterJobAfterEndRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Retired`
+
+### `SettleOperationStarterJobAfterEndStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Stopped`
+
+### `ResetStarterContinuationChainIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Idle`
+
+### `ResetStarterContinuationChainAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Attached`
+
+### `ResetStarterContinuationChainRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Running`
+
+### `ResetStarterContinuationChainHoldingReservationIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Idle`
+
+### `ResetStarterContinuationChainHoldingReservationAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Attached`
+
+### `ResetStarterContinuationChainHoldingReservationRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Running`
+
+### `ResetStarterContinuationChainKeptIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Idle`
+
+### `ResetStarterContinuationChainKeptAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Attached`
+
+### `ResetStarterContinuationChainKeptRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Running`
+
+### `ReserveStarterJobEndedTurnReservedIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnReservedAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnWithheldAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldRunning`
+- From: `Running`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Running`
+
+### `SettleStarterJobEndedTurnReservationKeptIdle`
+- From: `Idle`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Idle`
+
+### `SettleStarterJobEndedTurnReservationKeptAttached`
+- From: `Attached`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Attached`
+
+### `SettleStarterJobEndedTurnReservationKeptRunning`
+- From: `Running`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Running`
+
+### `SettleStarterJobEndedTurnReservationReleasedIdle`
+- From: `Idle`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Idle`
+
+### `SettleStarterJobEndedTurnReservationReleasedAttached`
+- From: `Attached`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Attached`
+
+### `SettleStarterJobEndedTurnReservationReleasedRunning`
+- From: `Running`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Running`
+
+### `ReleaseOperationStarterDeliveryIdle`
+- From: `Idle`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Idle`
+
+### `ReleaseOperationStarterDeliveryAttached`
+- From: `Attached`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Attached`
+
+### `ReleaseOperationStarterDeliveryRunning`
+- From: `Running`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Running`
+
+### `ReleaseOperationStarterDeliveryRetired`
+- From: `Retired`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Retired`
+
+### `ReleaseOperationStarterDeliveryStopped`
+- From: `Stopped`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Stopped`
+
 ### `ClassifyOperationDurabilityDiscardIdle`
 - From: `Idle`
 - On: `ClassifyOperationDurability`(operation_id, kind)
@@ -16038,6 +16790,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Idle`
 
@@ -16047,6 +16800,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Attached`
 
@@ -16056,6 +16810,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Running`
 
@@ -16065,6 +16820,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Retired`
 
@@ -16074,7 +16830,73 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
+- To: `Stopped`
+
+### `EvictCompletedOpHeldIdle`
+- From: `Idle`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Idle`
+
+### `EvictCompletedOpHeldAttached`
+- From: `Attached`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Attached`
+
+### `EvictCompletedOpHeldRunning`
+- From: `Running`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Running`
+
+### `EvictCompletedOpHeldRetired`
+- From: `Retired`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Retired`
+
+### `EvictCompletedOpHeldStopped`
+- From: `Stopped`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
 - To: `Stopped`
 
 ### `CollectCompletedOpIdle`
@@ -16083,6 +16905,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Idle`
 
@@ -16092,6 +16915,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Attached`
 
@@ -16101,6 +16925,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Running`
 
@@ -16110,6 +16935,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Retired`
 
@@ -16119,7 +16945,73 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
+- To: `Stopped`
+
+### `CollectCompletedOpHeldIdle`
+- From: `Idle`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Idle`
+
+### `CollectCompletedOpHeldAttached`
+- From: `Attached`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Attached`
+
+### `CollectCompletedOpHeldRunning`
+- From: `Running`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Running`
+
+### `CollectCompletedOpHeldRetired`
+- From: `Retired`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Retired`
+
+### `CollectCompletedOpHeldStopped`
+- From: `Stopped`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
 - To: `Stopped`
 
 ### `AdmitSurfaceRequestAcceptedInitializing`

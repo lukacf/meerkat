@@ -13,6 +13,14 @@
     not(feature = "session-store"),
     allow(dead_code, unused_imports, unused_variables)
 )]
+// Without `mob` rkat is a reduced build that the feature matrix compiles and
+// tests (`--no-default-features --features session-store,mcp`, with or
+// without `comms`): the mob commands compile out, and with them what only
+// they, or the other subsystems such a build leaves out, reach.
+#![cfg_attr(
+    not(feature = "mob"),
+    allow(dead_code, unused_imports, unused_variables, unused_mut)
+)]
 // The clap-derive doc comments below are rkat's --help text, so their
 // placeholders (`<state-root>`, `<id>`, ...) stay literal: rustdoc would
 // read them as unclosed HTML tags.

@@ -2711,6 +2711,199 @@ mod tests {
         assert_eq!(data["binding_id"], "openai");
     }
 
+    fn copilot_account() -> meerkat_core::AuthCredentialIdentity {
+        meerkat_core::AuthCredentialIdentity::Account(meerkat_core::CredentialAccountRef {
+            realm: meerkat_core::RealmId::parse("global").unwrap(),
+            account: meerkat_core::CredentialAccountId::parse("github_copilot").unwrap(),
+        })
+    }
+
+    fn copilot_openai_binding() -> meerkat_core::AuthBindingRef {
+        meerkat_core::AuthBindingRef {
+            realm: meerkat_core::RealmId::parse("global").unwrap(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        }
+    }
+
+    /// A build refused because the account behind its route does not serve
+    /// the model the caller named is the caller's input: the session error
+    /// carries the typed kind `account_model_refused` with `retryable` false
+    /// and the account's statement, built from the typed refusal. It stays a
+    /// build failure of the model identity, and its message keeps the ids
+    /// the account offers.
+    #[test]
+    fn a_model_the_account_does_not_serve_is_a_typed_refusal_of_the_callers_input() {
+        use meerkat_llm_core::provider_runtime::AccountModelRefusal;
+
+        let binding = copilot_openai_binding();
+        let model = "gpt-5.4-mini".to_string();
+        let cases = [
+            (
+                AccountModelRefusal::NotOffered {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                    available: vec!["gpt-5.5".to_string(), "gpt-5.6-luna".to_string()],
+                },
+                serde_json::json!({
+                    "reason": "not_offered",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "available": ["gpt-5.5", "gpt-5.6-luna"],
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+            ),
+            (
+                AccountModelRefusal::PolicyNotEnabled {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                    state: "disabled".to_string(),
+                },
+                serde_json::json!({
+                    "reason": "policy_not_enabled",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "policy_state": "disabled",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+            ),
+            (
+                AccountModelRefusal::NoEndpoints {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                },
+                serde_json::json!({
+                    "reason": "no_endpoints",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+            ),
+            (
+                AccountModelRefusal::UnsupportedEndpoints {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                },
+                serde_json::json!({
+                    "reason": "unsupported_endpoints",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+            ),
+        ];
+        for (refusal, document) in cases {
+            let said = refusal.to_string();
+            let error = build_agent_error_to_session_error(
+                BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(Box::new(
+                    refusal,
+                ))),
+                Some(Provider::OpenAI),
+                Some(&binding),
+                None,
+            );
+            assert_eq!(
+                error.structured_data(),
+                Some(serde_json::json!({
+                    "kind": "account_model_refused",
+                    "retryable": false,
+                    "account_model_refusal": document,
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                })),
+                "{said}"
+            );
+            assert!(error.is_build_llm_identity_unresolvable(), "{said}");
+            assert_eq!(
+                meerkat_contracts::error::session_transport_error_code(&error),
+                meerkat_contracts::ErrorCode::InvalidParams,
+                "{said}"
+            );
+            assert!(
+                error.to_string().contains(&said),
+                "the message keeps the account's own statement: {error}"
+            );
+        }
+    }
+
+    /// A build without a named binding names none, and one whose provider
+    /// is not resolved names none: the refusal is still typed.
+    #[test]
+    fn an_account_model_refusal_without_a_binding_names_none() {
+        use meerkat_llm_core::provider_runtime::AccountModelRefusal;
+
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(Box::new(
+                AccountModelRefusal::NotOffered {
+                    credential: copilot_account(),
+                    model: "gpt-5.4-mini".to_string(),
+                    available: Vec::new(),
+                },
+            ))),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {
+                    "reason": "not_offered",
+                    "model": "gpt-5.4-mini",
+                },
+                "agent_build_failure_cause": "LlmIdentityUnresolvable",
+            }))
+        );
+    }
+
+    /// An account whose model list is not loaded says nothing about the
+    /// model: that build failure keeps the answer it had, with no kind, and
+    /// so does a client build that failed for another reason.
+    #[test]
+    fn a_model_list_that_is_not_loaded_keeps_the_released_build_failure() {
+        use meerkat_llm_core::provider_runtime::{AccountModelRefusal, ProviderClientError};
+
+        let binding = copilot_openai_binding();
+        for failure in [
+            meerkat_client::FactoryError::AccountModel(Box::new(
+                AccountModelRefusal::ModelsUnavailable {
+                    credential: copilot_account(),
+                    model: "gpt-5.4-mini".to_string(),
+                },
+            )),
+            meerkat_client::FactoryError::ClientBuild(ProviderClientError::ClientInit(
+                "the route could not build its client".to_string(),
+            )),
+        ] {
+            let said = failure.to_string();
+            let error = build_agent_error_to_session_error(
+                BuildAgentError::LlmClient(failure),
+                Some(Provider::OpenAI),
+                Some(&binding),
+                None,
+            );
+            assert_eq!(
+                error.structured_data(),
+                Some(serde_json::json!({
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                })),
+                "{said}"
+            );
+            assert_eq!(
+                meerkat_contracts::error::session_transport_error_code(&error),
+                meerkat_contracts::ErrorCode::InternalError,
+                "{said}"
+            );
+            assert_eq!(error.to_string(), said);
+        }
+    }
+
     /// A build whose provider resolution needs a new sign-in (a Copilot mint
     /// whose model listing refused the token twice returns exactly this
     /// error) is the typed provider-auth session error of kind

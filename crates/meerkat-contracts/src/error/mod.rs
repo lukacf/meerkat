@@ -868,6 +868,79 @@ mod tests {
         );
     }
 
+    /// The data a session error carries when the account behind its route
+    /// does not serve the model the caller named.
+    fn account_model_refused_data() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "available": ["gpt-5.5", "gpt-5.6-luna"],
+                "realm_id": "global",
+                "binding_id": "copilot_openai",
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable",
+        })
+    }
+
+    /// A model the account behind the route does not serve is the caller's
+    /// choice of model, refused as invalid params on the session transports
+    /// and in the wire envelope, with the refusal's data intact. It is not an
+    /// internal fault.
+    #[test]
+    fn a_model_the_account_does_not_serve_answers_invalid_params_with_its_data() {
+        let refusal = || meerkat_core::SessionError::FailedWithData {
+            message: "account model refused: the account does not offer model 'gpt-5.4-mini'"
+                .to_string(),
+            data: account_model_refused_data(),
+        };
+        assert_eq!(
+            session_transport_error_code(&refusal()),
+            ErrorCode::InvalidParams
+        );
+        let wire = WireError::from(refusal());
+        assert_eq!(wire.code, ErrorCode::InvalidParams);
+        assert_eq!(wire.details, Some(account_model_refused_data()));
+        assert_eq!(
+            session_error_details(&refusal()),
+            Some(account_model_refused_data())
+        );
+        assert_eq!(ErrorCode::InvalidParams.jsonrpc_code(), -32602);
+        assert_eq!(ErrorCode::InvalidParams.http_status(), 400);
+        assert_eq!(ErrorCode::InvalidParams.cli_exit_code(), 2);
+    }
+
+    /// Only the typed kind moves the class: a build failure that names no
+    /// kind, and data of another kind, keep the internal class they had.
+    #[test]
+    fn a_build_failure_without_the_refusal_kind_keeps_the_internal_class() {
+        for data in [
+            serde_json::json!({"agent_build_failure_cause": "LlmIdentityUnresolvable"}),
+            serde_json::json!({
+                "kind": "something_else",
+                "agent_build_failure_cause": "LlmIdentityUnresolvable",
+            }),
+        ] {
+            let error = || meerkat_core::SessionError::FailedWithData {
+                message: "provider client build failed".to_string(),
+                data: data.clone(),
+            };
+            assert_eq!(
+                session_transport_error_code(&error()),
+                ErrorCode::InternalError,
+                "{data}"
+            );
+            assert_eq!(
+                WireError::from(error()).code,
+                ErrorCode::InternalError,
+                "{data}"
+            );
+        }
+    }
+
     #[test]
     fn test_error_code_projections() {
         use strum::IntoEnumIterator;

@@ -3690,12 +3690,39 @@ impl EphemeralRuntimeDriver {
                 "SteerAccepted",
             ),
         };
+        // A planned supersede is the accept step's own: the machine applies
+        // it in that step when the earlier input still waits, and drops the
+        // plan there either way. The earlier input's phase is read before
+        // the step for the ledger's history.
+        let planned_supersede = match existing_action {
+            Some(ExistingQueuedAdmissionAction::Supersede { existing_id }) => Some((
+                existing_id,
+                self.input_phase_required(existing_id, "before superseding")?,
+            )),
+            _ => None,
+        };
         self.dsl_apply(admission_input, admission_label)?;
 
         // 2. Handle supersession / coalescing of an existing queued input.
-        //    The new input is already present in the machine-owned lane. The
-        //    existing one transitions to its terminal state here, and the DSL
-        //    transition owns its lane removal.
+        //    The new input is already present in the machine-owned lane. A
+        //    coalesced one transitions to its terminal state here, and the
+        //    DSL transition owns its lane removal. A superseded one ended in
+        //    the accept step above: the ledger follows what the machine did.
+        if let Some((existing_id, from_phase)) = planned_supersede
+            && self.input_phase(existing_id) == Some(InputLifecycleState::Superseded)
+        {
+            self.sync_terminal_projection_from_machine(
+                existing_id,
+                from_phase,
+                InputLifecycleState::Superseded,
+                "Supersede",
+            )?;
+            // The accept step recorded the earlier input's terminal and
+            // emits no lifecycle effect for it, so its end is published
+            // here: a waiter for that input's next step is told now, not at
+            // the end of its settle bound.
+            self.publish_input_transition();
+        }
         if let Some(action) = existing_action {
             match action {
                 ExistingQueuedAdmissionAction::Coalesce { existing_id } => {
@@ -3723,25 +3750,8 @@ impl EphemeralRuntimeDriver {
                         "Coalesce",
                     )?;
                 }
-                ExistingQueuedAdmissionAction::Supersede { existing_id } => {
-                    let existing_key = Self::dsl_key(existing_id);
-                    let superseded_by = Self::dsl_key(input_id);
-                    let from_phase =
-                        self.input_phase_required(existing_id, "before superseding")?;
-                    self.dsl_apply(
-                        mm_dsl::MeerkatMachineInput::SupersedeInput {
-                            input_id: existing_key,
-                            superseded_by,
-                        },
-                        "SupersedeInput",
-                    )?;
-                    self.sync_terminal_projection_from_machine(
-                        existing_id,
-                        from_phase,
-                        InputLifecycleState::Superseded,
-                        "Supersede",
-                    )?;
-                }
+                // Applied by the accept step, read above.
+                ExistingQueuedAdmissionAction::Supersede { .. } => {}
             }
         }
 
@@ -4117,6 +4127,9 @@ impl EphemeralRuntimeDriver {
             .collect();
         candidates.into_iter().find_map(|queued_id| {
             let existing = self.ledger.get(&queued_id)?.persisted_input.as_ref()?;
+            if crate::peer_brief::left_in_place(input, existing) {
+                return None;
+            }
             let result = crate::coalescing::check_supersession(input, existing, &self.runtime_id);
             match result {
                 crate::coalescing::CoalescingResult::Supersedes { .. } => Some((queued_id, result)),
@@ -4527,9 +4540,32 @@ impl EphemeralRuntimeDriver {
                     ))
                 })?;
                 state.persisted_input = None;
+                state.admitted_turn_context = None;
             }
         }
         Ok(())
+    }
+
+    /// The request-only contexts the admissions of `input_ids` handed the
+    /// runtime beside them, each distinct value once, in the order given
+    /// (a batch's is admission order). A row without one, or one this
+    /// driver no longer holds, adds nothing.
+    pub(crate) fn batch_admitted_turn_contexts(
+        &self,
+        input_ids: &[InputId],
+    ) -> Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        let mut contexts = Vec::new();
+        for input_id in input_ids {
+            if let Some(context) = self
+                .ledger
+                .get(input_id)
+                .and_then(|row| row.admitted_turn_context.as_ref())
+                && !contexts.contains(context)
+            {
+                contexts.push(context.clone());
+            }
+        }
+        contexts
     }
 
     /// Store-write record for one input's generated seed snapshot.
@@ -6930,6 +6966,10 @@ impl EphemeralRuntimeDriver {
             crate::input_state::PromptReplayIdentity::from_input(&input)?;
         state.external_event_replay_identity =
             crate::input_state::ExternalEventReplayIdentity::from_input(&input)?;
+        // What the admission handed the runtime beside the input, kept on
+        // the row for the turn that takes it. It is read after the replay
+        // decision above, so a duplicate never changes the first row's.
+        state.admitted_turn_context = resolved.admitted_turn_context().cloned();
         state.directed_run_started_attribution =
             crate::input_state::DirectedRunStartedAttribution::from_input(&input)
                 .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
@@ -7007,6 +7047,9 @@ impl EphemeralRuntimeDriver {
                     )));
                 }
                 let now = Utc::now();
+                // No turn takes an input consumed on accept: its row holds
+                // no turn context.
+                state.admitted_turn_context = None;
                 state.policy = Some(PolicySnapshot {
                     version: policy.policy_version,
                     decision: policy.clone(),

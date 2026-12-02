@@ -21,6 +21,12 @@ use meerkat_mob::{
     MemberInboxRead, MemberInboxSender, MemberInboxUnread, MobId,
 };
 
+/// The refusal for a part of the read whose state this build does not name.
+/// One text for every part, so that the refusal says nothing of which part
+/// it was.
+pub(crate) const UNNAMED_PART_STATE: &str =
+    "a part of the read is in a state this build does not name";
+
 /// How many of the most recently ended inputs `mob/member_inbox` reads when
 /// the request names no number.
 pub const MEMBER_INBOX_DEFAULT_ENDED_TAIL: usize = 16;
@@ -32,7 +38,9 @@ pub const MEMBER_INBOX_DEFAULT_ENDED_TAIL: usize = 16;
 ///
 /// When a word the runtime owns (an input's phase, how an input ended, the
 /// runtime's answer to a hand-off) does not have the form the answer carries
-/// it in. The answer is then refused whole: no row is left out or renamed.
+/// it in, or when a part of the read is in a state this build does not
+/// name. The answer is then refused whole: no row is left out or renamed,
+/// and no part is written as hidden or as unread in its place.
 pub fn member_inbox_result(
     mob_id: &MobId,
     read: &MemberInboxRead,
@@ -53,6 +61,7 @@ pub fn member_inbox_result(
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxQueuedPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
     };
     let waiting = inputs_part(&read.waiting)?;
     let running = inputs_part(&read.running)?;
@@ -67,6 +76,7 @@ pub fn member_inbox_result(
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxDeliveredPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
     };
     let ended = inputs_part(&read.ended_tail)?;
     Ok(MobMemberInboxResult::new(
@@ -78,7 +88,7 @@ pub fn member_inbox_result(
         running,
         delivered,
         ended,
-        senders(read),
+        senders(read)?,
     ))
 }
 
@@ -90,37 +100,39 @@ pub fn member_inbox_result(
 /// A sender's count for a part is written in the state the read says it
 /// in: a number only where the part was observed, the part's cause where it
 /// was not read, hidden where it is hidden. An unread part is never counted
-/// as 0.
-fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
+/// as 0, and a count in a state this build does not name refuses the
+/// answer whole.
+fn senders(read: &MemberInboxRead) -> Result<Option<Vec<WireMemberInboxSenderCounts>>, String> {
     if !(is_observed(&read.arriving) || is_observed(&read.waiting) || is_observed(&read.running)) {
-        return None;
+        return Ok(None);
     }
-    Some(
-        read.senders
-            .iter()
-            .map(|counts| {
-                let queued = count_part(&counts.arriving);
-                let waiting = count_part(&counts.waiting);
-                let running = count_part(&counts.running);
-                let delivered_kept = count_part(&counts.delivered_kept);
-                WireMemberInboxSenderCounts::new(
-                    sender(Some(&counts.sender)),
-                    queued,
-                    waiting,
-                    running,
-                    delivered_kept,
-                )
-            })
-            .collect(),
-    )
+    read.senders
+        .iter()
+        .map(|counts| {
+            let queued = count_part(&counts.arriving)?;
+            let waiting = count_part(&counts.waiting)?;
+            let running = count_part(&counts.running)?;
+            let delivered_kept = count_part(&counts.delivered_kept)?;
+            Ok(WireMemberInboxSenderCounts::new(
+                sender(Some(&counts.sender)),
+                queued,
+                waiting,
+                running,
+                delivered_kept,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
 }
 
 fn is_observed<T>(part: &Observed<T, MemberInboxUnread>) -> bool {
     matches!(part, Observed::Observed { .. })
 }
 
-fn count_part(count: &Observed<usize, MemberInboxUnread>) -> WireMemberInboxCountPart {
-    match count {
+fn count_part(
+    count: &Observed<usize, MemberInboxUnread>,
+) -> Result<WireMemberInboxCountPart, String> {
+    Ok(match count {
         Observed::Observed { value } => WireMemberInboxCountPart::Observed {
             value: u64::try_from(*value).unwrap_or(u64::MAX),
         },
@@ -128,7 +140,8 @@ fn count_part(count: &Observed<usize, MemberInboxUnread>) -> WireMemberInboxCoun
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxCountPart::Hidden,
-    }
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
+    })
 }
 
 fn unread_cause(cause: MemberInboxUnread) -> WireMemberInboxUnreadCause {
@@ -243,6 +256,7 @@ fn inputs_part(
             cause: unread_cause(*cause),
         },
         Observed::Hidden => WireMemberInboxInputsPart::Hidden,
+        _ => return Err(UNNAMED_PART_STATE.to_owned()),
     })
 }
 
@@ -276,7 +290,11 @@ mod tests {
     use super::*;
 
     fn written(count: &Observed<usize, MemberInboxUnread>) -> serde_json::Value {
-        match serde_json::to_value(count_part(count)) {
+        let part = match count_part(count) {
+            Ok(part) => part,
+            Err(refusal) => panic!("a count part of a named state is written: {refusal}"),
+        };
+        match serde_json::to_value(part) {
             Ok(value) => value,
             Err(error) => panic!("a count part serializes: {error}"),
         }

@@ -198,7 +198,27 @@ pub(super) async fn sender_and_listening_receiver_on_a_host(
     blob_store: Option<Arc<dyn BlobStore>>,
     receiver_host_store: Option<Arc<dyn BlobStore>>,
 ) -> Pair {
+    let (sender, receiver) = runtimes(blob_store);
+    listening(sender, receiver, receiver_host_store).await
+}
+
+/// [`sender_and_listening_receiver`] whose receiver's listener does not
+/// authenticate its peers, so it reads no delivery mark of a message.
+pub(super) async fn sender_and_listening_receiver_that_does_not_authenticate(
+    blob_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     let (sender, mut receiver) = runtimes(blob_store);
+    receiver.require_peer_auth = false;
+    listening(sender, receiver, None).await
+}
+
+/// `sender` and `receiver` as a pair, the receiver listening on a loopback
+/// TCP socket of its own.
+async fn listening(
+    sender: CommsRuntime,
+    mut receiver: CommsRuntime,
+    receiver_host_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     receiver
         .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("configure the receiver's TCP listener");

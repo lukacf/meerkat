@@ -44,6 +44,12 @@ delivery identity instead of minting a second logical firing. This is an
 idempotency boundary, not a promise that arbitrary target-side effects are
 exactly once.
 
+A turn that an occurrence starts in a session is told which occurrence woke
+it: the schedule's id and revision and the occurrence's id, ordinal and due
+time, as one line of request-only context (`Scheduled wake: ` and a JSON
+object) that the model reads and the session's history does not keep. See
+[What a scheduled turn is told](/guides/scheduling#what-a-scheduled-turn-is-told).
+
 ## Targets
 
 - Session targets address an exact, resumable, or materialized-on-demand
@@ -54,6 +60,17 @@ exactly once.
 - Mob targets send to a member or run a Flow/helper action.
 - Host-runnable targets invoke a callback registered by the embedding host.
   They are host-local and the stock `rkat` binaries register none.
+
+A host can keep a host-runnable name for itself. A host that serves
+[WorkGraph waits](/reference/workgraph-reference#waits) keeps two. On
+`meerkat.workgraph.wait.v1` it arms the timer of each wait, an ordinary
+schedule named `workgraph wait <wait id>` that a caller sees and may pause or
+delete. On `meerkat.workgraph.wait.carrier.v1` it arms schedules of its own
+(`workgraph wait wake <wait id>`) that carry a wait's wake to a mob member;
+those are not a caller's to see or change. A caller cannot create a schedule
+on either name. Scheduling stays the one timer: WorkGraph owns the wait and
+decides how it ends, and the schedule host fires its deadline and delivers
+its wakes.
 
 ## What this concept owns
 

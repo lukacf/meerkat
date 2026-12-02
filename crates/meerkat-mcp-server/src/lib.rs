@@ -3624,6 +3624,13 @@ pub async fn handle_tools_call_with_notifier(
                 .map_err(map_schedule_tool_error)
                 .and_then(|payload| wrap_tool_payload(payload).map_err(ToolCallError::internal))
         }
+        // A hosted WorkGraph tool (the wait, and the read of how waits
+        // stand) is a tool of this host's own agents. It is not on the
+        // server's list, and a caller of the server that names it reaches no
+        // tool: only an agent's own call opens a wait or reads its own.
+        name if meerkat::workgraph_hosted_tool_names().contains(&name) => Err(
+            ToolCallError::method_not_found(format!("Unknown tool: {tool_name}")),
+        ),
         name if name.starts_with("workgraph_") => {
             meerkat::handle_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
                 .await

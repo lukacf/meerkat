@@ -3873,6 +3873,91 @@ describe("Parity wrappers", () => {
     });
   });
 
+  it("reads how WorkGraph waits stand through the typed wrapper", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    const timestamp = "2026-12-01T12:00:00Z";
+    const waiter = { kind: "session", session_id: "session-1" };
+    const row = {
+      wait_id: "wait-1",
+      item_id: "prep-dentist-ride",
+      until: "closed",
+      deadline_at: timestamp,
+      created_at: timestamp,
+      state: "timed_out",
+      ended_at: timestamp,
+      waiter_wake: "owed",
+      owner_wake: "not_owed",
+    };
+    const answers = [
+      { waits: [row], truncated: false },
+      { waits: [], truncated: false },
+      { waits: [{ wait_id: "only-an-id" }], truncated: false },
+    ];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      return answers[calls.length - 1];
+    };
+
+    const owed = await client.listWorkGraphWaits({ waiter, owed_only: true });
+    const everything = await client.listWorkGraphWaits();
+
+    assert.deepEqual(owed.waits, [row]);
+    assert.equal(owed.truncated, false);
+    assert.deepEqual(everything.waits, []);
+    assert.deepEqual(calls, [
+      { method: "workgraph/waits", params: { waiter, owed_only: true } },
+      { method: "workgraph/waits", params: {} },
+    ]);
+
+    // The generated parser refuses a row that lacks the wait's own facts.
+    await assert.rejects(
+      client.listWorkGraphWaits(),
+      (error) =>
+        error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+    );
+  });
+
+  it("keeps a wait status word it does not know and answers the rest of the list", async () => {
+    // The three words of a wait row are status words of a read; the
+    // server's vocabularies may grow. A word this SDK does not know is kept
+    // as it is. A value that is no word at all is still refused.
+    const client = new MeerkatClient();
+    const timestamp = "2026-12-01T12:00:00Z";
+    const row = {
+      wait_id: "wait-1",
+      item_id: "prep-dentist-ride",
+      until: "claimed",
+      deadline_at: timestamp,
+      created_at: timestamp,
+      state: "held_by_host",
+      waiter_wake: "parked",
+      owner_wake: "not_owed",
+    };
+    const known = {
+      ...row,
+      wait_id: "wait-2",
+      until: "closed",
+      state: "waiting",
+      waiter_wake: "not_owed",
+    };
+    const answers = [
+      { waits: [row, known], truncated: false },
+      { waits: [{ ...row, state: 7 }], truncated: false },
+    ];
+    let calls = 0;
+    client.request = async () => answers[calls++];
+
+    const page = await client.listWorkGraphWaits();
+    assert.deepEqual(page.waits, [row, known]);
+
+    await assert.rejects(
+      client.listWorkGraphWaits(),
+      (error) =>
+        error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+    );
+  });
+
   it("fails closed on malformed WorkGraph list entries (generated parsers)", async () => {
     const client = new MeerkatClient();
     client.request = async () => ({ items: [{ id: "only-an-id" }] });

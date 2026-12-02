@@ -5154,6 +5154,27 @@ pub trait CommsRuntime: Send + Sync {
         ))
     }
 
+    /// Record where a send to the trusted peer `peer` asks once when nothing
+    /// listens at that peer's own address: the wake contact of a peer that
+    /// is a member of a mob in another process (see
+    /// [`PeerWakeAsk`](crate::comms::PeerWakeAsk)). `None` clears it.
+    ///
+    /// The contact is not trusted by this call and gains no admission: it is
+    /// sent that one ask and nothing else. The record is in-memory runtime
+    /// state: a rebuilt runtime starts without it, and its host records it
+    /// again.
+    ///
+    /// Fails typed for runtimes that carry no outbound socket comms.
+    fn set_peer_wake_contact(
+        &self,
+        _peer: crate::comms::PeerId,
+        _contact: Option<crate::comms::TrustedPeerDescriptor>,
+    ) -> Result<(), SendError> {
+        Err(SendError::Unsupported(
+            "peer wake contacts are not supported by this CommsRuntime".to_string(),
+        ))
+    }
+
     /// Dispatch a canonical comms command.
     async fn send(&self, _cmd: CommsCommand) -> Result<SendReceipt, SendError> {
         Err(SendError::Unsupported(

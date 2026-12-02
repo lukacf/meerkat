@@ -55,6 +55,66 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading from 0.9.19 to main
+
+What is said here is on main and in no published release.
+
+This section is for systems running 0.9.19. The full list of changes is in
+the CHANGELOG under `## [Unreleased]`.
+
+### WorkGraph waits: what to know before you roll back
+
+Main adds the `workgraph_wait` tool
+([WorkGraph guide](/guides/workgraph#wait-with-a-deadline)). No stored form
+changes until the first wait is opened, and nothing needs migrating:
+
+- A WorkGraph store that never opened a wait keeps the schema 0.9.19 wrote.
+  The first wait adds one schema domain of its own, `workgraph-waits`, with
+  one table, to the WorkGraph store's file. The `workgraph` domain and its
+  tables are not touched.
+- Each wait arms one schedule, named `workgraph wait <wait id>`, on the host
+  runnable `meerkat.workgraph.wait.v1`. It is an ordinary schedule in the
+  schedule store.
+
+If you roll back to 0.9.19 while waits are open:
+
+- **0.9.19 does not serve waits.** It offers no `workgraph_wait`, fires no
+  wait deadline and delivers no wake. A wait's timer is, to 0.9.19, a
+  schedule on a host runnable nobody registered: a missing target, which the
+  timer's own `missing_target_policy` (`mark_misfired`) records as misfired
+  when it comes due.
+- **0.9.19 ends no wait.** It closes an item without looking at the waits on
+  it, so a wait on an item closed under 0.9.19 stays `waiting` in the file.
+- **`rkat storage doctor` of 0.9.19 warns about the store.** It reports the
+  finding `unknown-ledger-domain` for `workgraph-waits`, as a warning: the
+  domain was stamped by a newer binary and 0.9.19 cannot certify its
+  version. 0.9.19 neither reads nor writes that domain's rows; the warning
+  is expected and nothing needs repair.
+- **Nothing is lost.** When a host built from main serves the store again,
+  it observes every wait whose deadline has passed once at start: a wait on
+  an item that closed meanwhile ends as satisfied and wakes its waiter, and
+  a wait whose deadline passed with the item open times out and wakes its
+  waiter and the item's owner. Each wake is delivered once, late. A wait
+  whose deadline has not passed yet is judged when its timer fires: one on
+  an item that closed under 0.9.19 ends as satisfied then, at its deadline
+  and not at the close.
+
+Callers that scan a schedule list should expect the timer schedules: one
+per open wait, each a one-off that the host armed. Do not delete them as
+unknown; deleting one does not cancel its wait, and the host then times the
+wait out only when it next starts or another wait schedule runs.
+
+### Scheduled turns carry a wake line
+
+A turn that a schedule starts in a session now reads one more line of
+request-only context, `Scheduled wake: ` followed by a JSON object that
+names the schedule, its revision, the occurrence, its ordinal and its due
+time ([Scheduling guide](/guides/scheduling#what-a-scheduled-turn-is-told)).
+The authored prompt and the event are unchanged, and the line is not written
+into the session's history. Nothing needs changing unless a test or a prompt
+template of yours compares a scheduled turn's whole request context byte for
+byte.
+
 ## Upgrading to 0.9.19
 
 If you are upgrading from 0.9.18, check callers that stage model switches or

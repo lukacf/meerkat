@@ -37,6 +37,39 @@ pub use attachment::{
 /// core policy rather than owning a local string exemption.
 pub const SUPERVISOR_BRIDGE_INTENT: &str = "supervisor.bridge";
 
+/// A peer wake ask: the params of a request a sender in another process
+/// makes when its envelope found nothing listening at a mob member's
+/// address.
+///
+/// A member of a mob listens at its own address only while it is built. The
+/// member's mob gives the peers it wired to that member a wake contact: the
+/// mob's own identity, which is served whether or not a member is built. The
+/// ask goes to that contact and asks the mob to make the member behind
+/// `recipient` ready for the envelope `envelope_id`; the sender then hands
+/// that envelope to the member's own address. The mob decides from its own
+/// state whether the ask's verified signer may wake that member, never from
+/// the ask's text, and does not answer an ask it serves.
+///
+/// The ask is sent under [`SUPERVISOR_BRIDGE_INTENT`]: the mob's identity
+/// is a control endpoint, and that intent is the one request such an
+/// endpoint admits. It is not a supervisor bridge command (it has no
+/// `command` member, and a bridge command has no `ask` member), so a mob
+/// that does not know it refuses it as it refuses any request it cannot
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum PeerWakeAsk {
+    /// Make the member ready for one envelope.
+    PeerWake {
+        /// The peer the sender's envelope is addressed to.
+        recipient: PeerId,
+        /// The id of the envelope the sender hands over once the peer is
+        /// ready.
+        envelope_id: uuid::Uuid,
+    },
+}
+
 /// Closed request-intent vocabulary for [`CommsCommandRequest::PeerRequest`].
 ///
 /// This is the canonical, core-owned set of intents a public `peer_request`

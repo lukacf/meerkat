@@ -254,6 +254,70 @@ Other fires that are not delivered:
   made live (`schedule_mandate_unavailable`), as it does for a session a
   schedule would create.
 
+The same schedule host serves the realm's WorkGraph
+[waits](/reference/workgraph-reference#waits), as the servers' hosts do.
+While such a run's schedule host is up:
+
+- it lends its timer to the realm's WorkGraph store as this process opened
+  it for the host, so `workgraph_wait` is offered on that store's tools and a
+  wait's deadline fires in this process;
+- a wake for a session is delivered as a scheduled prompt for that session
+  is, by the rules above: into the run's own session when it is the waiter,
+  and into any other stored session of the realm by making it live in this
+  process. The wake is one turn of the session, and a wake delivered again
+  admits nothing;
+- a stored session the host makes live has the tools its record names. A run
+  records whether it had the WorkGraph tools (`--tools full`, or
+  `tools.workgraph_enabled` in the realm's config), and a session it stored
+  is made live with them or without them as recorded; a record that holds no
+  choice follows the realm's `tools.workgraph_enabled` as it is then. Where
+  the session has the WorkGraph tools, they stand on the store the host lent
+  its timer to: the turn a wake starts there is offered `workgraph_wait` and
+  `workgraph_wait_status`;
+- a wake whose session cannot be made ready stays owed in the store, and
+  `rkat workgraph waits --owed` shows it. Where the reason may pass (another
+  process serves the session, the store does not answer) the host delivers
+  the wake again later. A stored session this host never makes live, by a
+  fact of its record or of the realm's store (a help session, a record with
+  no session metadata, a mob member's session, a record the store cannot
+  read, a store whose locks cannot be trusted), is asked for no delivery:
+  its wake stays owed until a host that states this of the session makes
+  its first pass at or after seven days after the wait's deadline, and that
+  pass ends it as `undeliverable`. A run's host ends with the run, so on
+  `rkat` that pass is this run's, or a later run's that hosts waits; another
+  host on the realm that can deliver the wake may still deliver it before
+  then. A stored session whose record the session service
+  refuses to build from is found only when it is built: this host refuses
+  that wake for good, the wake stays owed, and this host does not deliver
+  it;
+- the wake of a session that was archived (`rkat session delete`) ends: it
+  reads as `undeliverable` and is not delivered.
+
+The limit of `rkat` as a wait host: only such a run hosts waits. A run
+without the mob tools, `rkat resume` and the other commands lend no timer and
+deliver no wake, and a run's host ends with the run. A wait is not lost by
+that: its record and its owed wakes are in the realm's store, and the next
+host that serves the store (a later run with the mob tools, or a server on
+the realm) takes them up as the
+[reference](/reference/workgraph-reference#waits) describes.
+
+Three stated limits of what `rkat` says about a stored session it never
+makes live:
+
+- on a realm whose hosting locks cannot be trusted (its files are on a
+  network or userspace filesystem), `rkat` cannot tell whether another
+  process serves a stored session, and makes none live. Every stored session
+  that is not live in the process is then one it never delivers a wake to;
+- a record `rkat` cannot decode counts as one the store cannot read. An older
+  `rkat` on a realm that a newer release writes says so of such a record: the
+  wake keeps its seven days, a host of the newer release delivers it at its
+  first pass, and otherwise the older host ends it as `undeliverable` at its
+  first pass at or after the deadline plus seven days;
+- whether the hosting locks can be trusted is read when a store is opened:
+  for this statement when the run's host opened the realm, for a delivery
+  when it opens the realm for the session. Where the filesystem check fails
+  at one of the two and answers at the other, the two can differ.
+
 ### Provider and structured output controls
 
 Use `--param` for common tuning and `--params-json` as the escape hatch:
@@ -1065,10 +1129,26 @@ rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--status complet
 rkat workgraph attention-list [--namespace <NS>] [--status <STATUS>] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph waits [--namespace <NS>] [--session <SESSION_ID>] [--wait <WAIT_ID>] [--item <ID>] [--owed] [--limit <N>] [--json]
 ```
 
 The CLI's WorkGraph grant covers one namespace, `default`, in the selected
 realm: other `--namespace` values and `--all-namespaces` are refused.
+
+`rkat workgraph waits` reads how the realm's
+[waits](/reference/workgraph-reference#reading-how-waits-stand) and their
+wakes stand, from the realm's store, with no host running. It lists, newest
+first, the waits that still wait and the waits that owe a wake: one line per
+wait with its id, its state (`waiting`, `satisfied`, `timed_out`), its
+deadline, how the waiter's wake and the owner's wake stand (`not_owed`,
+`owed`, `delivered`, `undeliverable`, `owner_not_found`) and its item.
+`--owed` keeps the waits that owe a wake, `--session` the waits of one
+session, `--item` the waits on one item; `--limit` bounds the list (50 by
+default, at most 200). A wait that ended and owes nothing is not listed:
+read it with `--wait <WAIT_ID>`. A wait id that names no wait is an error,
+and so is a wait asked for together with a `--session` that is not its
+waiter. `--json` prints the page (`waits` and `truncated`) as the JSON-RPC
+method `workgraph/waits` answers it.
 
 Agents mutate WorkGraph through `workgraph_*` tools. The CLI exposes only the
 narrow trusted goal/attention controls above; attention continuation injection

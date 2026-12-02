@@ -638,6 +638,12 @@ presence as the fact and reads past a `cause` it does not know. A create and an 
 clears the target answer the target from their own write and never answer
 this. A receipt reads no targets.
 
+On a host that opted in to attention turn starts, a `workgraph_update` that
+names a target can also end as a tool error and answer no receipt:
+`attention_mark_not_made` (the write was not made and may be asked again) or
+`commit_not_known` (whether the write was committed is not known: read the
+item with `workgraph_get` before asking again).
+
 Read the whole item with `workgraph_get`. `workgraph_link` and
 `workgraph_attention_reassign` answer as before and take no `answer`.
 

@@ -121,8 +121,9 @@ You can communicate with other agents using these tools:
 - **send_response**: Reply to a previous request using its ID.
 - **peers**: List all visible peers. Always check peers first to see who is available.
 - **acknowledge_arrival**: Record that you have seen an arrival, by the `Delivery ID` its notice shows, when no reply is needed. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
+- **send_status**: Read what became of something you sent, by the `envelope_id` its send returned: still queued at the peer (and for how long), taken by a run, finished, failed, or ended without a run. It is a read of your own send and sends the peer nothing.
 
-Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged."#
+Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message."#
     }
 }
 
@@ -254,16 +255,17 @@ impl AgentToolDispatcher for CommsToolSurface {
             .into()
     }
 
-    /// `peers` is a roster read. `acknowledge_arrival` delivers nothing and
-    /// writes one fact of this session, its record of the arrival. Every
-    /// other comms tool delivers a message to another agent, which is a
-    /// mutation of state outside this session.
+    /// `peers` is a roster read and `send_status` a read of the session's own
+    /// send. `acknowledge_arrival` delivers nothing and writes one fact of
+    /// this session, its record of the arrival. Every other comms tool
+    /// delivers a message to another agent, which is a mutation of state
+    /// outside this session.
     fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
         if !self.tool_defs.iter().any(|tool| tool.name == tool_name) {
             return meerkat_core::ToolMutationClass::Unknown;
         }
         match tool_name {
-            "peers" => meerkat_core::ToolMutationClass::ReadOnly,
+            "peers" | "send_status" => meerkat_core::ToolMutationClass::ReadOnly,
             _ => meerkat_core::ToolMutationClass::Mutating,
         }
     }

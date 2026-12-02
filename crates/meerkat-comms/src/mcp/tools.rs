@@ -442,6 +442,16 @@ pub trait ArrivalAcknowledger: Send + Sync {
     ) -> Result<ArrivalAcknowledgement, ArrivalAcknowledgeFailure>;
 }
 
+/// Read what became of a message or request this agent sent earlier.
+///
+/// Example: `{"envelope_id": "<receipt.envelope_id of the send>"}`
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendStatusInput {
+    /// The envelope id the send returned (`receipt.envelope_id`). For a
+    /// request, `receipt.interaction_id` is the same id.
+    pub envelope_id: String,
+}
+
 /// Context for comms tool execution
 #[derive(Clone)]
 pub struct ToolContext {
@@ -543,6 +553,15 @@ impl RuntimeCommsCommandHandle {
     pub async fn peers(&self) -> Vec<PeerDirectoryEntry> {
         self.runtime.peers().await
     }
+
+    /// Read what became of the send `envelope_id` of this runtime's session
+    /// ([`CoreCommsRuntime::peer_send_read`]).
+    pub async fn peer_send_read(
+        &self,
+        envelope_id: uuid::Uuid,
+    ) -> Result<meerkat_core::PeerSendRead, meerkat_core::CommsCapabilityError> {
+        self.runtime.peer_send_read(envelope_id).await
+    }
 }
 
 const ACKNOWLEDGE_ARRIVAL_TOOL: &str = "acknowledge_arrival";
@@ -552,6 +571,13 @@ pub fn requires_runtime_command_authority(name: &str) -> bool {
         name,
         "send_request" | "send_response" | ACKNOWLEDGE_ARRIVAL_TOOL
     )
+}
+
+/// Whether `name` is a comms tool that reads through the session's comms
+/// runtime and so needs one bound, without needing the request and response
+/// authority [`requires_runtime_command_authority`] names.
+fn requires_runtime(name: &str) -> bool {
+    matches!(name, "send_status")
 }
 
 pub fn comms_tool_unavailable_reason(
@@ -566,7 +592,8 @@ pub fn comms_tool_unavailable_reason(
             .and_then(RuntimeCommsCommandHandle::arrival_acknowledger)
             .is_none()
     } else {
-        requires_runtime_command_authority(name) && ctx.runtime.is_none()
+        (requires_runtime_command_authority(name) || requires_runtime(name))
+            && ctx.runtime.is_none()
     };
     unavailable.then_some(ToolUnavailableReason::RuntimeCommandAuthorityUnavailable)
 }
@@ -603,6 +630,11 @@ pub fn tools_list() -> Vec<Value> {
             "name": ACKNOWLEDGE_ARRIVAL_TOOL,
             "description": "Acknowledge an arrival you were shown, by its id, without replying to it. The id is the Delivery ID line of the arrival's notice. The acknowledgement is recorded for this session only: it sends nothing to the sender, starts no work and returns none of the arrival's content.\n\nWhen to use: Use acknowledge_arrival to record that you have seen a peer message or an operator's notice when no reply is needed. To answer a peer message use reply_to_peer. A peer request is answered with send_response and is not acknowledged by this tool.\n\nAnswers (kind):\n- arrival_acknowledged: Recorded now; acknowledged_at is the recorded time.\n- arrival_already_acknowledged: It was acknowledged before; acknowledged_at is the first time and nothing changed.\n- arrival_not_told: The session holds the arrival but no run of the session has taken it; nothing was recorded.\n- arrival_closed: The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended; it can no longer be acknowledged and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers no_acknowledgeable_arrival.\n- arrival_ambiguous: The id names more than one arrival of this session (more than one was sent under the same id); nothing was recorded, and none of them can be acknowledged by this id.\n- no_acknowledgeable_arrival: The id names no arrival of this session that can be acknowledged (for example a Request ID). Nothing was recorded. A peer message can be acknowledged from the turn that shows it until the session lets go of its record; after that its id names nothing here, also where it was acknowledged before.\n\nFailure handling:\n- acknowledgement_failed: session_not_ready: The session cannot take an acknowledgement now; nothing was recorded. Retry later.\n- acknowledgement_failed: record_failed: The session could not write its record; treat the arrival as not acknowledged.\n\nExample:\n{\"delivery_id\": \"<Delivery ID from the arrival's notice>\"}",
             "inputSchema": schema_for::<AcknowledgeArrivalInput>()
+        }),
+        json!({
+            "name": "send_status",
+            "description": "Read what became of a message or request you sent earlier, by the envelope id its send returned.\n\nWhen to use: Use send_status when you need to know whether a peer has got to something you sent: whether it is still waiting in the peer's queue and for how long, whether a run of the peer took it, finished with it or failed, or whether it ended without being run. It is a read of your own send. It sends the peer's agent nothing, does not wake it and does not interrupt it, so use it freely instead of asking the peer whether it saw your message.\n\nThe answer:\n- state: \"queued\" (accepted, no run has taken it), \"running\" (a run took it and has not finished), \"finished\" (a run took it and finished with it), \"run_failed\" (a run took it and failed), \"outcome_unknown\" (a run consumed it across a restart of the peer and what the run did for it is not known), \"ended_without_run\" (it ended before anything took it up, for example because the peer was retired or reset), \"ended_unfinished\" (it had been taken up and it ended before a run finished with it), \"superseded\" or \"coalesced\" (a later input replaced or absorbed it before a run took it), \"not_known_at_peer\" (the peer answered and holds nothing of yours under that id: it never received it, or keeps no record of it any more; last_recorded_state then carries what the peer reported earlier, if anything), or \"unknown\" (the peer did not answer and no earlier state is on record).\n- sent_at: when your send returned, by this host's clock.\n- queued_for_ms: while the state is \"queued\", how long the peer has held it, by the peer host's own clock.\n- peer_id: the peer the send went to.\n- answered_by: \"peer\" when the peer answered now; \"last_recorded\" when it did not, in which case state is the last one recorded for this send (from an earlier answer of the peer, or from the peer's own word that the input ended there before a run finished with it) and \"unanswered\" says why: \"peer_not_reachable\" (the peer is no longer wired to you, is not running, or its host did not take the connection in time) or \"peer_cannot_answer\" (the peer was reached and gave no answer, or none in time: it runs a release that does not serve this read, it does not answer this session, or it did not answer within the time a send waits for it).\n\nA send you did not make, one older than the last few hundred sends of this session, or one made before this session's runtime last started answers {\"state\": \"not_recorded\"} and nothing else. A send that returned an ambiguous delivery is on record: read it with the envelope_id its error named.\n\nExample:\n   {\"envelope_id\": \"<receipt.envelope_id of the send>\"}\n\nFailure handling:\n- Invalid arguments: envelope_id is not a UUID. Use the receipt.envelope_id of a send_message, reply_to_peer or send_request result.",
+            "inputSchema": schema_for::<SendStatusInput>()
         }),
     ]
 }
@@ -842,6 +874,24 @@ pub async fn handle_tools_call_typed(
                 .map_err(|failure| format!("acknowledgement_failed: {}", failure.code()))?;
             Ok(acknowledgement_result(&input.delivery_id, &answer))
         }
+        "send_status" => {
+            let input: SendStatusInput = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let envelope_id = uuid::Uuid::parse_str(&input.envelope_id).map_err(|_| {
+                CommsToolCallError::InvalidArguments(format!(
+                    "invalid UUID for envelope_id: {}",
+                    input.envelope_id
+                ))
+            })?;
+            let Some(runtime) = &ctx.runtime else {
+                return Err(runtime_command_authority_unavailable_message().into());
+            };
+            let read = runtime
+                .peer_send_read(envelope_id)
+                .await
+                .map_err(|error| format!("send_status_unavailable: {error}"))?;
+            Ok(send_status_json(&read))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
 }
@@ -878,6 +928,57 @@ fn acknowledgement_result(delivery_id: &str, answer: &ArrivalAcknowledgement) ->
             "delivery_id": delivery_id,
         }),
     }
+}
+
+/// The `send_status` tool's answer for one read.
+///
+/// A send this session has no record of answers `{"state": "not_recorded"}`
+/// and nothing else, whatever the id: an id of another session's send and an
+/// id nobody ever sent read byte-equal.
+fn send_status_json(read: &meerkat_core::PeerSendRead) -> Value {
+    use meerkat_core::{PeerSendAnswer, PeerSendRead};
+
+    let reading = match read {
+        PeerSendRead::NotRecorded => return json!({ "state": "not_recorded" }),
+        PeerSendRead::Recorded(reading) => reading,
+    };
+    let mut answer = serde_json::Map::new();
+    answer.insert(
+        "envelope_id".to_string(),
+        json!(reading.envelope_id.to_string()),
+    );
+    answer.insert("peer_id".to_string(), json!(reading.addressee));
+    if let Some(sent_at) = reading.sent_at_rfc3339() {
+        answer.insert("sent_at".to_string(), json!(sent_at));
+    }
+    match reading.answer {
+        PeerSendAnswer::Peer(Some(status)) => {
+            answer.insert("state".to_string(), json!(status.state.as_str()));
+            if let Some(queued_for_ms) = status.queued_for_ms {
+                answer.insert("queued_for_ms".to_string(), json!(queued_for_ms));
+            }
+            answer.insert("answered_by".to_string(), json!("peer"));
+        }
+        PeerSendAnswer::Peer(None) => {
+            answer.insert("state".to_string(), json!("not_known_at_peer"));
+            if let Some(last_recorded) = reading.last_recorded {
+                answer.insert(
+                    "last_recorded_state".to_string(),
+                    json!(last_recorded.as_str()),
+                );
+            }
+            answer.insert("answered_by".to_string(), json!("peer"));
+        }
+        PeerSendAnswer::LastRecorded { state, unanswered } => {
+            answer.insert(
+                "state".to_string(),
+                json!(state.map_or("unknown", meerkat_core::PeerSendState::as_str)),
+            );
+            answer.insert("answered_by".to_string(), json!("last_recorded"));
+            answer.insert("unanswered".to_string(), json!(unanswered.as_str()));
+        }
+    }
+    Value::Object(answer)
 }
 
 /// The typed operation target of one comms tool call, derived from the same
@@ -935,6 +1036,10 @@ pub fn comms_tool_operation_target(
             // and what the id names is the session's to say at dispatch.
             let _input: AcknowledgeArrivalInput = parse_input(args)?;
             Ok(ToolOperationTarget::PeerArrivalAcknowledge)
+        }
+        "send_status" => {
+            let _input: SendStatusInput = parse_input(args)?;
+            Ok(ToolOperationTarget::PeerSendRead)
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -2411,9 +2516,9 @@ mod tests {
     }
 
     #[test]
-    fn test_tools_list_has_six_tools() {
+    fn test_tools_list_has_seven_tools() {
         let tools = tools_list();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"send_message"));
         assert!(names.contains(&"reply_to_peer"));
@@ -2421,6 +2526,7 @@ mod tests {
         assert!(names.contains(&"send_response"));
         assert!(names.contains(&"peers"));
         assert!(names.contains(&"acknowledge_arrival"));
+        assert!(names.contains(&"send_status"));
     }
 
     #[test]

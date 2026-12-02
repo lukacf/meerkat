@@ -1839,6 +1839,14 @@ impl MeerkatMachine {
             return Ok(false);
         }
 
+        // The comms runtime the generated peer-ingress authority accepted
+        // for this session answers peers' reads of their own sends from the
+        // session's input rows. Installed again on a refresh: the source is
+        // the same for the same session.
+        comms.install_received_peer_input_status_source(
+            self.received_peer_input_status_source(session_id),
+        );
+
         let dsl_mode = crate::meerkat_machine::dsl::DrainMode::from(mode);
         let needs_spawn = authority_state.can_spawn();
         let needs_task_refresh = if needs_spawn {

@@ -516,6 +516,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_operator_notice`: `Map<String, OperatorNoticePhase>`
 - `next_operator_notice_seq`: `u64`
 - `input_acknowledged`: `Set<String>`
+- `peer_send_addressees_a`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_addressees_b`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_sent_at_ms_a`: `Map<PeerCorrelationId, u64>`
+- `peer_send_sent_at_ms_b`: `Map<PeerCorrelationId, u64>`
+- `peer_send_last_states_a`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_send_last_states_b`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_sends_recording_b`: `Bool`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -991,6 +998,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AcknowledgeInput`(input_id: String)
 - `RecoverOperatorNotice`(input_id: String, phase: OperatorNoticePhase, admission_sequence: Option<u64>)
 - `RecoverInputAcknowledgement`(input_id: String)
+- `PeerSendRecorded`(corr_id: PeerCorrelationId, addressee: PeerId, sent_at_ms: u64)
+- `PeerSendStateObserved`(corr_id: PeerCorrelationId, responder: PeerId, state: PeerSendState)
 
 ## Signals
 - `Initialize`
@@ -33776,6 +33785,191 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `a_run_took_the_input`
 - Emits: `InputAcknowledgeResolved`
 - To: `Destroyed`
+
+### `PeerSendRecordedRecordingAIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingAAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingARunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingARetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingAStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendRecordedRecordingBIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingBAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingBRunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingBRetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingBStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendStateObservedInAIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInAAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInARunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInARetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInAStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
+
+### `PeerSendStateObservedInBIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInBAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInBRunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInBRetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInBStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
 
 ## Coverage
 ### Code Anchors

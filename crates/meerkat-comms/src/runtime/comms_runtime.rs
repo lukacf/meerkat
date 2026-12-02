@@ -1367,23 +1367,25 @@ impl CoreCommsRuntime for CommsRuntime {
             } => {
                 let envelope_id = Uuid::new_v4();
                 self.record_peer_message_sent(envelope_id, &to);
-                self.send_peer_command_with_extras(
-                    &to,
-                    envelope_id,
-                    crate::types::MessageKind::Message {
-                        body,
-                        blocks,
-                        content_taint: None,
-                        handling_mode: Some(handling_mode),
-                        objective_id,
-                        in_reply_to: in_reply_to.map(|delivery| delivery.0),
-                    },
-                    content_taint,
-                    governed_origin,
-                    crate::signed_extras::SignedKindExtras::marks(marks),
-                )
-                .await
-                .map(|(outcome, took)| {
+                let sent = self
+                    .send_peer_command_with_extras(
+                        &to,
+                        envelope_id,
+                        crate::types::MessageKind::Message {
+                            body,
+                            blocks,
+                            content_taint: None,
+                            handling_mode: Some(handling_mode),
+                            objective_id,
+                            in_reply_to: in_reply_to.map(|delivery| delivery.0),
+                        },
+                        content_taint,
+                        governed_origin,
+                        crate::signed_extras::SignedKindExtras::marks(marks),
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, envelope_id, &sent);
+                sent.map(|(outcome, took)| {
                     taken = took;
                     SendReceipt::PeerMessageSent {
                         envelope_id: outcome.envelope_id,
@@ -1402,23 +1404,25 @@ impl CoreCommsRuntime for CommsRuntime {
             } => {
                 let envelope_id = Uuid::new_v4();
                 self.record_peer_message_sent(envelope_id, &to);
-                self.send_peer_command_with_extras(
-                    &to,
-                    envelope_id,
-                    crate::types::MessageKind::IncarnationFencedMessage {
-                        body,
-                        blocks,
-                        content_taint: None,
-                        handling_mode: Some(handling_mode),
-                        objective_id,
-                        expected_recipient,
-                    },
-                    content_taint,
-                    governed_origin,
-                    crate::signed_extras::SignedKindExtras::marks(marks),
-                )
-                .await
-                .map(|(outcome, took)| {
+                let sent = self
+                    .send_peer_command_with_extras(
+                        &to,
+                        envelope_id,
+                        crate::types::MessageKind::IncarnationFencedMessage {
+                            body,
+                            blocks,
+                            content_taint: None,
+                            handling_mode: Some(handling_mode),
+                            objective_id,
+                            expected_recipient,
+                        },
+                        content_taint,
+                        governed_origin,
+                        crate::signed_extras::SignedKindExtras::marks(marks),
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, envelope_id, &sent);
+                sent.map(|(outcome, took)| {
                     taken = took;
                     SendReceipt::PeerMessageSent {
                         envelope_id: outcome.envelope_id,
@@ -1448,21 +1452,25 @@ impl CoreCommsRuntime for CommsRuntime {
                 stream,
                 objective_id,
             } => {
-                self.send_peer_request_with_id_lifecycle(
-                    Uuid::new_v4(),
-                    &to,
-                    intent,
-                    params,
-                    blocks,
-                    content_taint,
-                    handling_mode,
-                    stream == InputStreamMode::ReserveInteraction,
-                    objective_id,
-                    None,
-                    None,
-                    governed_origin,
-                )
-                .await
+                let interaction_id = Uuid::new_v4();
+                let sent = self
+                    .send_peer_request_with_id_lifecycle(
+                        interaction_id,
+                        &to,
+                        intent,
+                        params,
+                        blocks,
+                        content_taint,
+                        handling_mode,
+                        stream == InputStreamMode::ReserveInteraction,
+                        objective_id,
+                        None,
+                        None,
+                        governed_origin,
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
+                sent
             }
             CommsCommand::PeerResponse {
                 to,
@@ -1663,7 +1671,7 @@ impl CoreCommsRuntime for CommsRuntime {
                 objective_id,
             } => {
                 let interaction_id = Uuid::new_v4();
-                let receipt = self
+                let sent = self
                     .send_peer_request_with_id_lifecycle(
                         interaction_id,
                         &to,
@@ -1678,7 +1686,9 @@ impl CoreCommsRuntime for CommsRuntime {
                         None,
                         None,
                     )
-                    .await?;
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
+                let receipt = sent?;
                 let event_stream = self
                     .stream(StreamScope::Interaction(meerkat_core::InteractionId(
                         interaction_id,
@@ -1812,6 +1822,22 @@ impl CoreCommsRuntime for CommsRuntime {
                 "peer_ingress_inbox_snapshot: classified inbox not initialized".to_string(),
             )
         })
+    }
+
+    async fn peer_send_read(
+        &self,
+        envelope_id: Uuid,
+    ) -> Result<meerkat_core::PeerSendRead, meerkat_core::CommsCapabilityError> {
+        Ok(self.read_peer_send(envelope_id).await)
+    }
+
+    fn install_received_peer_input_status_source(
+        &self,
+        source: Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>,
+    ) {
+        self.router
+            .inbox_sender()
+            .install_send_status_source(source);
     }
 
     async fn peer_ingress_runtime_snapshot(
@@ -3401,6 +3427,102 @@ impl CommsRuntime {
         }
 
         emitted
+    }
+
+    /// Record a peer message or request of this session in its machine when
+    /// its envelope is, or may be, at the addressee, for a later read by the
+    /// id the send returned: a send that returned its receipt, and a send
+    /// whose delivery was ambiguous (no acknowledgement was observed, or the
+    /// peer could not be reached: the envelope may or may not have left),
+    /// which is the send its session most needs to read. A send that failed
+    /// with any other error is not recorded.
+    fn record_peer_send_if_it_may_have_left<T>(
+        &self,
+        addressee: PeerId,
+        envelope_id: Uuid,
+        sent: &Result<T, SendError>,
+    ) {
+        if matches!(sent, Ok(_) | Err(SendError::AmbiguousDelivery { .. })) {
+            self.record_peer_send(addressee, envelope_id);
+        }
+    }
+
+    /// Record a peer message or request of this session in its machine,
+    /// with the sending host's clock: whom it went to and when, for a later
+    /// read by the id the send returned ([`Self::read_peer_send`]).
+    ///
+    /// A runtime without machine authority keeps no record, and a refused
+    /// record never fails the send: the later read then answers "not
+    /// recorded".
+    fn record_peer_send(&self, addressee: PeerId, envelope_id: Uuid) {
+        let Some(handle) = self.peer_interaction_handle() else {
+            return;
+        };
+        let sent_at_ms = meerkat_core::time_compat::SystemTime::now()
+            .duration_since(meerkat_core::time_compat::UNIX_EPOCH)
+            .map(|since_epoch| u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        if let Err(error) = handle.record_peer_send(
+            meerkat_core::PeerCorrelationId::from_uuid(envelope_id),
+            addressee,
+            sent_at_ms,
+        ) {
+            tracing::debug!(
+                %envelope_id,
+                error = %error,
+                "the session's machine kept no record of a peer send that returned"
+            );
+        }
+    }
+
+    /// Read what became of the send `envelope_id` of this session: see
+    /// [`meerkat_core::agent::CommsRuntime::peer_send_read`].
+    ///
+    /// The machine's record says whether this session made the send, to
+    /// whom and when. Only then is the addressee asked, over the route a
+    /// send to it takes. An answer that names a state is kept as the send's
+    /// last known state; when the addressee does not answer, that last
+    /// state is what the read carries.
+    async fn read_peer_send(&self, envelope_id: Uuid) -> meerkat_core::PeerSendRead {
+        use meerkat_core::{PeerSendAnswer, PeerSendRead, PeerSendReading};
+
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(envelope_id);
+        let Some(handle) = self.peer_interaction_handle() else {
+            return PeerSendRead::NotRecorded;
+        };
+        let Some(record) = handle.peer_send_record(corr_id) else {
+            return PeerSendRead::NotRecorded;
+        };
+        let answer = match self
+            .router
+            .ask_send_status(record.addressee, envelope_id)
+            .await
+        {
+            Ok(status) => {
+                if let Some(status) = status
+                    && let Err(error) =
+                        handle.observe_peer_send_state(corr_id, record.addressee, status.state)
+                {
+                    tracing::debug!(
+                        %envelope_id,
+                        error = %error,
+                        "the session's machine did not keep a reported send state"
+                    );
+                }
+                PeerSendAnswer::Peer(status)
+            }
+            Err(unanswered) => PeerSendAnswer::LastRecorded {
+                state: record.last_state,
+                unanswered,
+            },
+        };
+        PeerSendRead::Recorded(PeerSendReading {
+            envelope_id,
+            addressee: record.addressee,
+            sent_at_ms: record.sent_at_ms,
+            last_recorded: record.last_state,
+            answer,
+        })
     }
 
     /// Canonical send path: destination is a typed [`PeerRoute`] whose
@@ -5095,6 +5217,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "send_size_tests.rs"]
     mod send_size_tests;
+    mod send_status_rows;
 
     #[cfg(feature = "workspace-tests")]
     #[path = "marks_receipt_rows.rs"]

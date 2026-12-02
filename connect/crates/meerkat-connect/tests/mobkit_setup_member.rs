@@ -556,6 +556,7 @@ impl LlmClient for Probe {
                         "send_response",
                         "peers",
                         "acknowledge_arrival",
+                        "send_status",
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user"
                     ]
@@ -741,6 +742,7 @@ impl LlmClient for RecipeProbe {
                         "send_response",
                         "peers",
                         "acknowledge_arrival",
+                        "send_status",
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user",
                     ]

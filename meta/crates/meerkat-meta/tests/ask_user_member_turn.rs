@@ -584,6 +584,7 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
             "send_message",
             "send_request",
             "send_response",
+            "send_status",
         ],
         "the member's tool list is its list without the tool, plus the tool"
     );

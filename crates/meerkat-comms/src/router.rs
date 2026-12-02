@@ -24,6 +24,8 @@ use crate::identity::Keypair;
 use crate::inbox::InboxSender;
 use crate::inproc::{InprocRegistry, InprocSendError};
 use crate::signed_extras::{BesideEnvelope, SignedKindExtras};
+#[cfg(target_arch = "wasm32")]
+use crate::tokio;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transport::codec::{EnvelopeFrame, TransportCodec};
 use crate::transport::{PeerAddr, TransportError};
@@ -1479,6 +1481,202 @@ impl Router {
             _ => took,
         };
         result.map(|outcome| (outcome, took))
+    }
+
+    /// Ask the trusted peer `dest` what became of the input this router's
+    /// identity sent it as `asked_envelope_id` (the id that send returned).
+    ///
+    /// A read over the route a send to `dest` takes: in process, the peer's
+    /// live route answers; over a socket, one question is written (signed
+    /// where this router requires peer auth, as an envelope is) and one
+    /// signed answer read on the same connection, each a frame of
+    /// its own type beside the envelope (it is no message and has no
+    /// [`MessageKind`]; a peer that reads only envelopes cannot decode it
+    /// and closes the connection). Over a socket the question has the
+    /// budget a send has (`ack_timeout_secs`), over its dial, its frame and
+    /// its wait for the answer together; in process the peer is waited for
+    /// no longer than that. A budget of zero keeps a socket's dial and
+    /// frame write without a bound, as it does for a send, and waits no
+    /// time for the answer: an answer that is not there at once is not
+    /// waited for. Nothing is delivered to the peer's agent and no member
+    /// is woken.
+    ///
+    /// `Ok(Some(status))`: the peer holds the input. `Ok(None)`: it holds no
+    /// input of this identity under that id. `Err`: it did not answer;
+    /// `PeerNotReachable` when `dest` is not a trusted peer now or has no
+    /// live or reachable route (a dial that did not complete within the
+    /// budget reached nobody), `PeerCannotAnswer` when it was reached and
+    /// serves no such read or did not answer in time.
+    pub async fn ask_send_status(
+        &self,
+        dest: PeerId,
+        asked_envelope_id: Uuid,
+    ) -> Result<Option<meerkat_core::ReceivedPeerInputStatus>, meerkat_core::PeerSendUnanswered>
+    {
+        use crate::types::SendStatusAnswer;
+        use meerkat_core::PeerSendUnanswered;
+
+        let Some(peer) = self.trusted_peer_by_peer_id(&dest) else {
+            return Err(PeerSendUnanswered::PeerNotReachable);
+        };
+        let Ok(addr) = PeerAddr::parse(&peer.address.to_string()) else {
+            return Err(PeerSendUnanswered::PeerNotReachable);
+        };
+        let answer = match addr {
+            // Bounded like a send: an in-process receiver whose runtime does
+            // not answer within the ack timeout was reached and did not
+            // answer.
+            PeerAddr::Inproc(_) => tokio::time::timeout(
+                Duration::from_secs(self.config.ack_timeout_secs),
+                InprocRegistry::global().ask_send_status(
+                    self.inproc_namespace.as_deref(),
+                    &self.keypair,
+                    &peer.pubkey,
+                    asked_envelope_id,
+                    self.require_peer_auth,
+                ),
+            )
+            .await
+            .map_err(|_| PeerSendUnanswered::PeerCannotAnswer)?
+            .ok_or(PeerSendUnanswered::PeerNotReachable)?,
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            PeerAddr::Uds(path) => {
+                self.ask_send_status_over_a_dial(
+                    UnixStream::connect(&path),
+                    peer.pubkey,
+                    asked_envelope_id,
+                )
+                .await?
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PeerAddr::Tcp(addr_str) => {
+                self.ask_send_status_over_a_dial(
+                    TcpStream::connect(&addr_str),
+                    peer.pubkey,
+                    asked_envelope_id,
+                )
+                .await?
+            }
+            // A route this build has no transport for.
+            #[allow(unreachable_patterns)]
+            _ => return Err(PeerSendUnanswered::PeerNotReachable),
+        };
+        match answer {
+            SendStatusAnswer::Known { status } => Ok(Some(status)),
+            SendStatusAnswer::NotKnown => Ok(None),
+            SendStatusAnswer::CannotAnswer => Err(PeerSendUnanswered::PeerCannotAnswer),
+        }
+    }
+
+    /// One status question over a socket, inside the send budget
+    /// (`ack_timeout_secs`), the one wait a send on a trusted route has: the
+    /// dial, the question's frame and the wait for the answer run under it
+    /// together. A dial that did not complete within it reached nobody
+    /// (`PeerNotReachable`); a peer that was reached and did not answer in
+    /// what is left of it is `PeerCannotAnswer`. A budget of zero keeps the
+    /// dial and the frame write without a bound, as it does for a send.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn ask_send_status_over_a_dial<S, D>(
+        &self,
+        dial: D,
+        to_pubkey: crate::identity::PubKey,
+        asked_envelope_id: Uuid,
+    ) -> Result<crate::types::SendStatusAnswer, meerkat_core::PeerSendUnanswered>
+    where
+        D: std::future::Future<Output = std::io::Result<S>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use meerkat_core::PeerSendUnanswered;
+
+        let budget = Duration::from_secs(self.config.ack_timeout_secs);
+        if budget.is_zero() {
+            let stream = dial
+                .await
+                .map_err(|_| PeerSendUnanswered::PeerNotReachable)?;
+            return self
+                .ask_send_status_on_stream(stream, to_pubkey, asked_envelope_id)
+                .await;
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        let stream = match tokio::time::timeout_at(deadline, dial).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) | Err(_) => return Err(PeerSendUnanswered::PeerNotReachable),
+        };
+        match tokio::time::timeout_at(
+            deadline,
+            self.ask_send_status_on_stream(stream, to_pubkey, asked_envelope_id),
+        )
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_) => Err(PeerSendUnanswered::PeerCannotAnswer),
+        }
+    }
+
+    /// Write one signed send status question to `stream` and read its
+    /// answer, each as a frame of the read's own type.
+    ///
+    /// The answer is taken only when it names this question, comes from the
+    /// peer the question was sent to and is addressed to this identity (and
+    /// is signed, under peer auth): the checks an ack gets. A connection
+    /// that closes without such a frame is a peer that was reached and did
+    /// not answer: a release that reads only envelopes fails the question's
+    /// frame there, and so does a peer that does not answer this identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn ask_send_status_on_stream<S>(
+        &self,
+        mut stream: S,
+        to_pubkey: crate::identity::PubKey,
+        asked_envelope_id: Uuid,
+    ) -> Result<crate::types::SendStatusAnswer, meerkat_core::PeerSendUnanswered>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use crate::transport::send_status_frame::{
+            PeerFrame, PeerFrameCodec, SendStatusBody, SendStatusFrame,
+        };
+        use meerkat_core::PeerSendUnanswered;
+
+        let body = SendStatusBody::Query {
+            envelope_id: asked_envelope_id,
+        };
+        let question = if self.require_peer_auth {
+            SendStatusFrame::signed(&self.keypair, to_pubkey, body)
+        } else {
+            SendStatusFrame::unsigned(self.keypair.public_key(), to_pubkey, body)
+        };
+        let question_id = question.id;
+        let mut framed = Framed::new(
+            &mut stream,
+            PeerFrameCodec::new(self.config.max_message_bytes),
+        );
+        framed
+            .send(question)
+            .await
+            .map_err(|_| PeerSendUnanswered::PeerNotReachable)?;
+        let received = match tokio::time::timeout(
+            Duration::from_secs(self.config.ack_timeout_secs),
+            framed.next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(PeerFrame::SendStatus(received)))) => received,
+            _ => return Err(PeerSendUnanswered::PeerCannotAnswer),
+        };
+        let from_the_peer = !self.require_peer_auth
+            || (received.verify_signature() && received.frame.from == to_pubkey);
+        let to_this_identity = received.frame.to == self.keypair.public_key();
+        let SendStatusBody::Answer {
+            in_reply_to,
+            answer,
+        } = received.frame.send_status
+        else {
+            return Err(PeerSendUnanswered::PeerCannotAnswer);
+        };
+        if !(from_the_peer && to_this_identity && in_reply_to == question_id) {
+            return Err(PeerSendUnanswered::PeerCannotAnswer);
+        }
+        Ok(answer)
     }
 
     /// Nothing listened at the trusted peer `dest`'s own address. Ask its
@@ -4427,5 +4625,51 @@ mod tests {
                 other.map(|outcome| outcome.delivery)
             ),
         }
+    }
+
+    /// A status question on a trusted TCP route has the send budget too,
+    /// over its dial, its frame and its wait for the answer. A dial left
+    /// waiting reached nobody: the asker reads `PeerNotReachable` at the
+    /// budget. Before the bound it waited as long as the operating system
+    /// lets a connect wait.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_status_question_whose_dial_is_left_waiting_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let staged = an_address_that_takes_no_dial().await;
+        router
+            .add_trusted_peer_for_source(
+                peer("takes-no-dial", peer_pubkey.0, &staged.address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.ask_send_status(dest, Uuid::new_v4()),
+        )
+        .await
+        .expect(
+            "a status question whose dial is left waiting ends at the send budget; \
+             it was still dialling when the row's own wait of 20s ended",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                answer,
+                Err(meerkat_core::PeerSendUnanswered::PeerNotReachable)
+            ),
+            "a dial that never completed reached nobody, got {answer:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the question ends at the configured budget of 1s, got {elapsed:?}"
+        );
+        drop(staged);
     }
 }

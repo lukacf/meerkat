@@ -1439,6 +1439,7 @@ impl AgentMobToolSurface {
                     "send_response",
                     "peers",
                     "acknowledge_arrival",
+                    "send_status",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -15866,6 +15867,7 @@ mod tests {
             "send_response",
             "peers",
             "acknowledge_arrival",
+            "send_status",
             "read_file",
             "write_file",
             "bash",
@@ -16010,8 +16012,8 @@ mod tests {
         );
         assert_eq!(
             names.len(),
-            11,
-            "should inherit all 10 parent tools and the handover tool"
+            12,
+            "should inherit all 11 parent tools and the handover tool"
         );
         assert!(names.contains("send"));
         assert!(names.contains("read_file"));
@@ -16031,7 +16033,7 @@ mod tests {
             inherited_names_the_factory_mounted(&names),
             [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
         );
-        assert_eq!(names.len(), 10, "hidden parent tools must not be inherited");
+        assert_eq!(names.len(), 11, "hidden parent tools must not be inherited");
         assert!(names.contains("read_file"));
         assert!(!names.contains("bash"));
     }
@@ -16069,7 +16071,7 @@ mod tests {
             inherited_names_the_factory_mounted(&names),
             [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
         );
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert!(!names.contains("bash"));
         assert!(!names.contains("write_file"));
         assert!(names.contains("read_file"));
@@ -16110,7 +16112,7 @@ mod tests {
         let tooling = meerkat_mob::SpawnTooling::Minimal;
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 7, "{names:?}");
+        assert_eq!(names.len(), 8, "{names:?}");
         assert!(names.contains("send"));
         assert!(names.contains("send_message"));
         assert!(names.contains("reply_to_peer"));
@@ -16120,12 +16122,14 @@ mod tests {
         // A minimal helper can acknowledge an arrival it was shown: the
         // acknowledgement is a comms tool like the others.
         assert!(names.contains("acknowledge_arrival"));
+        // A child that can send can read what became of its own sends.
+        assert!(names.contains("send_status"));
         assert!(!names.contains("bash"));
         assert!(!names.contains("read_file"));
     }
 
     /// What the Minimal list means for the handover tool: a Minimal child's
-    /// inherited names are the seven comms names and no other, so they do not
+    /// inherited names are the eight comms names and no other, so they do not
     /// hold the handover tool's name, although its parent sees that tool and
     /// a child that inherits everything takes its name. A list of names is a
     /// choice of what the child is offered; this row holds that choice, so
@@ -16161,9 +16165,10 @@ mod tests {
                 "send",
                 "send_message",
                 "send_request",
-                "send_response"
+                "send_response",
+                "send_status"
             ],
-            "a Minimal child's inherited names are the seven comms names"
+            "a Minimal child's inherited names are the eight comms names"
         );
         assert!(!names.contains(handover));
     }
@@ -16216,8 +16221,8 @@ mod tests {
         );
         assert_eq!(
             names.len(),
-            11,
-            "capped at all 10 parent tools and the handover tool"
+            12,
+            "capped at all 11 parent tools and the handover tool"
         );
         assert!(names.contains("send"));
         assert!(names.contains("bash"));

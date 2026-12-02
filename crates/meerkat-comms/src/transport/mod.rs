@@ -6,6 +6,8 @@
 pub mod codec;
 pub mod plain_codec;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod send_status_frame;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;
 #[cfg(unix)]
 pub mod uds;

@@ -20,7 +20,10 @@ use crate::identity::{Keypair, PubKey, Signature};
 use crate::inbox::{DropReason, InboxSender};
 use crate::signed_extras::SignedKindExtras;
 use crate::transport::TransportError;
-use crate::transport::codec::{EnvelopeFrame, TransportCodec};
+use crate::transport::codec::EnvelopeFrame;
+use crate::transport::send_status_frame::{
+    PeerFrame, PeerFrameCodec, ReceivedSendStatusFrame, SendStatusBody, SendStatusFrame,
+};
 use crate::types::{Envelope, MessageKind};
 
 /// A resolved inbound recipient identity: the addressed identity's signing
@@ -345,10 +348,17 @@ where
 {
     let mut framed = Framed::new(
         stream,
-        TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        PeerFrameCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
     );
     let frame = match framed.next().await {
-        Some(Ok(frame)) => frame,
+        Some(Ok(PeerFrame::Envelope(frame))) => frame,
+        // A send status read is not an envelope. It is answered here, on
+        // its own connection, and never reaches the inbox seam.
+        Some(Ok(PeerFrame::SendStatus(received))) => {
+            let reply = answer_send_status_frame(received, require_peer_auth, resolve).await?;
+            framed.send(reply).await?;
+            return Ok(());
+        }
         Some(Err(err)) => return Err(IoTaskError::Io(err)),
         None => {
             return Err(IoTaskError::Io(std::io::Error::new(
@@ -471,6 +481,60 @@ fn create_ack(
     }
 }
 
+/// Answer one frame of a send status read, from the runtime's input rows.
+///
+/// The frame gets the checks an envelope gets, in the same order: its
+/// signature (under peer auth), then the identity it is addressed to. A
+/// question is answered with one signed frame for the same connection.
+/// Nothing reaches the inbox seam: nothing is admitted, queued or
+/// acknowledged. An asker this identity does not answer (untrusted under
+/// peer auth, or the inbox has left) gets no frame, as for any refused
+/// ingress. An answer is only ever read by the asker on the connection that
+/// carried its question; one that arrives as a frame of its own answers
+/// nothing.
+async fn answer_send_status_frame<R>(
+    received: ReceivedSendStatusFrame,
+    require_peer_auth: bool,
+    resolve: R,
+) -> Result<SendStatusFrame, IoTaskError>
+where
+    R: FnOnce(&PubKey) -> Option<ResolvedInboundIdentity>,
+{
+    if require_peer_auth && !received.verify_signature() {
+        return Err(IoTaskError::InvalidSignature {
+            envelope_id: received.frame.id,
+        });
+    }
+    let question = received.frame;
+    let Some((keypair, inbox_sender)) = resolve(&question.to) else {
+        return Err(IoTaskError::Misaddressed {
+            envelope_id: question.id,
+        });
+    };
+    let SendStatusBody::Query {
+        envelope_id: asked_id,
+    } = question.send_status
+    else {
+        return Err(IoTaskError::IngressDropped(
+            DropReason::ClassificationRejected,
+        ));
+    };
+    let Some(answer) = inbox_sender
+        .answer_send_status(&question.from, asked_id, require_peer_auth)
+        .await
+    else {
+        return Err(IoTaskError::IngressDropped(DropReason::UntrustedSender));
+    };
+    Ok(SendStatusFrame::signed(
+        &keypair,
+        question.from,
+        SendStatusBody::Answer {
+            in_reply_to: question.id,
+            answer,
+        },
+    ))
+}
+
 /// Errors that can occur in IO task operations.
 #[derive(Debug, thiserror::Error)]
 pub enum IoTaskError {
@@ -519,6 +583,7 @@ mod tests {
     use crate::classify::test_support;
     use crate::identity::PubKey;
     use crate::inbox::Inbox;
+    use crate::transport::codec::TransportCodec;
     use crate::trust::{TrustEntry, TrustStore};
     use futures::StreamExt;
     use parking_lot::RwLock;

@@ -573,6 +573,92 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&observer));
     }
+
+    fn record_peer_send(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+        sent_at_ms: u64,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerSendRecorded {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+                sent_at_ms,
+            },
+            "PeerInteractionHandle::record_peer_send",
+        )
+    }
+
+    fn peer_send_record(&self, corr_id: PeerCorrelationId) -> Option<meerkat_core::PeerSendRecord> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        // One generation holds a send's three facts, and they are read under
+        // one lock: the transitions that write and rotate them are whole.
+        let (addressee, sent_at_ms, last_state) = self.dsl.with_state_lock(|state| {
+            if let Some(addressee) = state.peer_send_addressees_a.get(&dsl_key) {
+                (
+                    Some(addressee.clone()),
+                    state.peer_send_sent_at_ms_a.get(&dsl_key).copied(),
+                    state.peer_send_last_states_a.get(&dsl_key).copied(),
+                )
+            } else {
+                (
+                    state.peer_send_addressees_b.get(&dsl_key).cloned(),
+                    state.peer_send_sent_at_ms_b.get(&dsl_key).copied(),
+                    state.peer_send_last_states_b.get(&dsl_key).copied(),
+                )
+            }
+        });
+        let addressee = addressee?;
+        let Some(sent_at_ms) = sent_at_ms else {
+            tracing::error!(
+                corr_id = %corr_id,
+                "a recorded peer send has an addressee and no clock; it reads as not recorded"
+            );
+            return None;
+        };
+        // The machine's value is always the canonical id's own rendering
+        // (`dsl_peer_id`). One that does not parse back is a broken
+        // invariant: nobody is asked about a send whose peer cannot be named.
+        match meerkat_core::comms::PeerId::parse(&addressee.0) {
+            Ok(addressee) => Some(meerkat_core::PeerSendRecord {
+                addressee,
+                sent_at_ms,
+                last_state: last_state.map(Into::into),
+            }),
+            Err(error) => {
+                tracing::error!(
+                    corr_id = %corr_id,
+                    error = %error,
+                    "a recorded peer send holds a peer id that is not canonical; it reads as not recorded"
+                );
+                None
+            }
+        }
+    }
+
+    fn observe_peer_send_state(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: meerkat_core::comms::PeerId,
+        state: meerkat_core::PeerSendState,
+    ) -> Result<(), DslTransitionError> {
+        let context = "PeerInteractionHandle::observe_peer_send_state";
+        let Some(state) = mm_dsl::PeerSendState::from_reported(state) else {
+            return Err(DslTransitionError::guard_rejected(
+                context,
+                "the reported send state is not one this machine records",
+            ));
+        };
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerSendStateObserved {
+                corr_id: corr_id.into(),
+                responder: dsl_peer_id(responder),
+                state,
+            },
+            context,
+        )
+    }
 }
 
 /// Test support: hold one owed peer end answer between its claim and its

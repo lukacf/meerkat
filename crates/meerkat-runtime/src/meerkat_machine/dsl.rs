@@ -1084,6 +1084,57 @@ impl From<meerkat_core::handles::PeerTerminalDisposition> for PeerTerminalDispos
     }
 }
 
+/// What the addressee last reported for a peer input this session sent it
+/// (`peer_send_last_states_*`), mirroring [`meerkat_core::PeerSendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerSendState {
+    #[default]
+    Queued,
+    Running,
+    Finished,
+    RunFailed,
+    EndedWithoutRun,
+    EndedUnfinished,
+    Superseded,
+    Coalesced,
+    OutcomeUnknown,
+}
+
+impl PeerSendState {
+    /// The machine's value for a state a peer reported. `None` for a state
+    /// this machine does not know: such a report is not kept.
+    pub fn from_reported(state: meerkat_core::PeerSendState) -> Option<Self> {
+        Some(match state {
+            meerkat_core::PeerSendState::Queued => Self::Queued,
+            meerkat_core::PeerSendState::Running => Self::Running,
+            meerkat_core::PeerSendState::Finished => Self::Finished,
+            meerkat_core::PeerSendState::RunFailed => Self::RunFailed,
+            meerkat_core::PeerSendState::EndedWithoutRun => Self::EndedWithoutRun,
+            meerkat_core::PeerSendState::EndedUnfinished => Self::EndedUnfinished,
+            meerkat_core::PeerSendState::Superseded => Self::Superseded,
+            meerkat_core::PeerSendState::Coalesced => Self::Coalesced,
+            meerkat_core::PeerSendState::OutcomeUnknown => Self::OutcomeUnknown,
+            _ => return None,
+        })
+    }
+}
+
+impl From<PeerSendState> for meerkat_core::PeerSendState {
+    fn from(state: PeerSendState) -> Self {
+        match state {
+            PeerSendState::Queued => Self::Queued,
+            PeerSendState::Running => Self::Running,
+            PeerSendState::Finished => Self::Finished,
+            PeerSendState::RunFailed => Self::RunFailed,
+            PeerSendState::EndedWithoutRun => Self::EndedWithoutRun,
+            PeerSendState::EndedUnfinished => Self::EndedUnfinished,
+            PeerSendState::Superseded => Self::Superseded,
+            PeerSendState::Coalesced => Self::Coalesced,
+            PeerSendState::OutcomeUnknown => Self::OutcomeUnknown,
+        }
+    }
+}
+
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).
 ///
 /// Owns whether a reserved subscriber/stream channel is still claimable

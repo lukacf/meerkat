@@ -6,6 +6,7 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use ciborium::value::Value;
 
+use crate::identity::{PubKey, Signature};
 use crate::types::Envelope;
 
 use super::MAX_PAYLOAD_SIZE;
@@ -41,32 +42,61 @@ impl EnvelopeFrame {
     /// keeps the nesting limit of the codec's typed decode. A frame built
     /// locally has no received bytes and does not verify.
     pub fn verify_signature(&self) -> bool {
-        let Ok(received) = ciborium::from_reader::<Value, _>(self.raw.as_ref().as_ref()) else {
-            return false;
-        };
-        if has_ambiguous_map_key(&received) {
-            return false;
-        }
-        let Value::Map(entries) = received else {
-            return false;
-        };
-        let (mut id, mut from, mut to, mut kind) = (None, None, None, None);
-        for (key, value) in entries {
-            let slot = match key.as_text() {
-                Some("id") => &mut id,
-                Some("from") => &mut from,
-                Some("to") => &mut to,
-                Some("kind") => &mut kind,
-                _ => continue,
-            };
-            *slot = Some(value);
-        }
-        let (Some(id), Some(from), Some(to), Some(kind)) = (id, from, to, kind) else {
-            return false;
-        };
-        let signable = crate::types::canonical_cbor_bytes(Value::Array(vec![id, from, to, kind]));
-        !signable.is_empty() && self.envelope.from.verify(&signable, &self.envelope.sig)
+        verify_received_members(
+            self.raw.as_ref().as_ref(),
+            None,
+            ["id", "from", "to", "kind"],
+            &self.envelope.from,
+            &self.envelope.sig,
+        )
     }
+}
+
+/// Verify `sig` by `from` over a signed frame as received.
+///
+/// The signed array is `domain`, where the frame's type has one, followed
+/// by the values of `members` in that order, each taken as it stands in the
+/// received CBOR map `raw`: every entry inside a member is covered,
+/// including one this build does not know. A map keyed by anything but a
+/// text string, or holding the same key twice, at any depth, is refused
+/// before canonicalization, and so is a frame that lacks a member.
+pub(crate) fn verify_received_members(
+    raw: &[u8],
+    domain: Option<&str>,
+    members: [&str; 4],
+    from: &PubKey,
+    sig: &Signature,
+) -> bool {
+    let Ok(received) = ciborium::from_reader::<Value, _>(raw) else {
+        return false;
+    };
+    if has_ambiguous_map_key(&received) {
+        return false;
+    }
+    let Value::Map(entries) = received else {
+        return false;
+    };
+    let mut found: [Option<Value>; 4] = [None, None, None, None];
+    for (key, value) in entries {
+        let Some(key) = key.as_text() else {
+            continue;
+        };
+        if let Some(slot) = members.iter().position(|member| *member == key) {
+            found[slot] = Some(value);
+        }
+    }
+    let mut signable = Vec::with_capacity(members.len() + 1);
+    if let Some(domain) = domain {
+        signable.push(Value::Text(domain.to_string()));
+    }
+    for value in found {
+        let Some(value) = value else {
+            return false;
+        };
+        signable.push(value);
+    }
+    let signable = crate::types::canonical_cbor_bytes(Value::Array(signable));
+    !signable.is_empty() && from.verify(&signable, sig)
 }
 
 /// Whether any CBOR map in `value`, at any depth, has a key that is not a
@@ -125,28 +155,9 @@ impl Decoder for TransportCodec {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < 4 {
+        let Some(raw) = split_raw_frame(src, self.max_payload_size)? else {
             return Ok(None);
-        }
-
-        let len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
-        if len > self.max_payload_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "message too large: {len} bytes (max {})",
-                    self.max_payload_size
-                ),
-            ));
-        }
-
-        let frame_len = 4usize + len as usize;
-        if src.len() < frame_len {
-            return Ok(None);
-        }
-
-        src.advance(4);
-        let raw = Arc::new(src.split_to(len as usize).freeze());
+        };
 
         let envelope: Envelope = ciborium::from_reader(raw.as_ref().as_ref()).map_err(|e| {
             io::Error::new(
@@ -157,6 +168,79 @@ impl Decoder for TransportCodec {
 
         Ok(Some(EnvelopeFrame { envelope, raw }))
     }
+}
+
+/// Take one length-prefixed frame's payload off `src`, once it is complete.
+///
+/// `Ok(None)`: the frame is not complete yet and `src` is untouched. A
+/// declared length above `max_payload_size` is refused before any payload is
+/// awaited.
+pub(crate) fn split_raw_frame(
+    src: &mut BytesMut,
+    max_payload_size: u32,
+) -> io::Result<Option<Arc<Bytes>>> {
+    if src.len() < 4 {
+        return Ok(None);
+    }
+
+    let len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
+    if len > max_payload_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("message too large: {len} bytes (max {max_payload_size})"),
+        ));
+    }
+
+    let frame_len = 4usize + len as usize;
+    if src.len() < frame_len {
+        return Ok(None);
+    }
+
+    src.advance(4);
+    Ok(Some(Arc::new(src.split_to(len as usize).freeze())))
+}
+
+/// Append `item` to `dst` as one length-prefixed CBOR frame. On any error
+/// `dst` is left as it was.
+pub(crate) fn put_cbor_frame<T: serde::Serialize>(
+    item: &T,
+    dst: &mut BytesMut,
+    max_payload_size: u32,
+) -> io::Result<()> {
+    let frame_start = dst.len();
+    dst.reserve(4);
+    dst.put_u32(0);
+    let payload_start = dst.len();
+
+    let encode_result = {
+        let mut writer = dst.writer();
+        ciborium::into_writer(item, &mut writer)
+    };
+
+    if let Err(err) = encode_result {
+        dst.truncate(frame_start);
+        return Err(io::Error::other(format!("CBOR encode error: {err}")));
+    }
+
+    let payload_len = dst.len().saturating_sub(payload_start);
+    let len: u32 = payload_len.try_into().map_err(|_| {
+        dst.truncate(frame_start);
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too large to length-prefix",
+        )
+    })?;
+
+    if len > max_payload_size {
+        dst.truncate(frame_start);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("message too large: {len} bytes (max {max_payload_size})"),
+        ));
+    }
+
+    dst[frame_start..frame_start + 4].copy_from_slice(&len.to_be_bytes());
+    Ok(())
 }
 
 impl Encoder<EnvelopeFrame> for TransportCodec {
@@ -187,43 +271,7 @@ impl Encoder<EnvelopeFrame> for TransportCodec {
             return Ok(());
         }
 
-        let frame_start = dst.len();
-        dst.reserve(4);
-        dst.put_u32(0);
-        let payload_start = dst.len();
-
-        let encode_result = {
-            let mut writer = dst.writer();
-            ciborium::into_writer(&item.envelope, &mut writer)
-        };
-
-        if let Err(err) = encode_result {
-            dst.truncate(frame_start);
-            return Err(io::Error::other(format!("CBOR encode error: {err}")));
-        }
-
-        let payload_len = dst.len().saturating_sub(payload_start);
-        let len: u32 = payload_len.try_into().map_err(|_| {
-            dst.truncate(frame_start);
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "message too large to length-prefix",
-            )
-        })?;
-
-        if len > self.max_payload_size {
-            dst.truncate(frame_start);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "message too large: {len} bytes (max {})",
-                    self.max_payload_size
-                ),
-            ));
-        }
-
-        dst[frame_start..frame_start + 4].copy_from_slice(&len.to_be_bytes());
-        Ok(())
+        put_cbor_frame(&item.envelope, dst, self.max_payload_size)
     }
 }
 

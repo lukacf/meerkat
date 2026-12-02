@@ -1783,6 +1783,13 @@ meerkat_machine_later_runtime_internal_inputs!(
         RecoverOperatorNotice,
         RecoverInputAcknowledgement,
     ],
+    // A sender's record of its own peer sends and of what their addressees
+    // reported, applied by the session's comms runtime through the
+    // peer-interaction handle.
+    PeerRequestLifecycle => [
+        PeerSendRecorded,
+        PeerSendStateObserved,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

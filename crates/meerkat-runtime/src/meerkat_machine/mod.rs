@@ -1420,6 +1420,7 @@ mod input_acknowledgement;
 pub use arrival_acknowledgement::{
     SessionArrivalAcknowledger, ShownArrivalAcknowledgement, session_arrival_acknowledger,
 };
+pub(crate) mod peer_send_read;
 mod queued_input_recall;
 mod quiescence_read;
 mod resumed_run;

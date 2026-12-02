@@ -565,6 +565,77 @@ async fn a_member_admitted_without_the_member_inbox_tool_wakes_without_it_on_a_r
     );
 }
 
+/// A comms tool this runtime gained after the 0.9.19 release, by its own
+/// name: `send_status`. A member admitted by a host whose runtime mounted the
+/// five comms tools of that release recorded those five. A host of this
+/// runtime, which mounts `send_status` too, wakes the member with exactly the
+/// recorded five: it is not refused, `send_status` is not shown, and the
+/// admission is the one the first host wrote. The first host is a stand-in
+/// for that release in its comms tools only: its record holds every other
+/// native tool this runtime mounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_with_the_five_released_comms_tools_wakes_without_send_status() {
+    const RELEASED_COMMS_TOOLS: [&str; 5] = [
+        "peers",
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    const LATER_TOOL: &str = "send_status";
+    let comms = meerkat_core::ToolSourceKind::Comms;
+
+    // What a host of this runtime records for the member: among its comms
+    // tools, the released five and the later one.
+    let (every, _shown) = tools_of_a_member_admitted_on(
+        Box::pin(Fixture::start_durable_with_recorder(native_class())).await,
+    )
+    .await;
+    let this_runtime = names_of_kind(&every, &comms);
+    for name in RELEASED_COMMS_TOOLS.into_iter().chain([LATER_TOOL]) {
+        assert!(
+            this_runtime.iter().any(|mounted| mounted == name),
+            "this runtime mounts {name}: {this_runtime:?}"
+        );
+    }
+
+    // The host of the earlier release: every native tool this runtime
+    // records, without the comms tools that release did not have.
+    let keeps: meerkat_core::ToolNameSet = every
+        .iter()
+        .filter(|tool| {
+            let is_comms = tool
+                .provenance
+                .as_ref()
+                .is_some_and(|provenance| provenance.kind == comms);
+            !is_comms || RELEASED_COMMS_TOOLS.contains(&tool.name.as_str())
+        })
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let earlier = OLDER_RUNTIME_KEEPS
+        .scope(
+            keeps,
+            Box::pin(Fixture::start_durable_with_recorder(native_class())),
+        )
+        .await;
+    let (recorded, held, unchanged) = tools_of_a_member_woken_on_the_next_host(earlier).await;
+    assert_eq!(
+        names_of_kind(&recorded, &comms),
+        RELEASED_COMMS_TOOLS,
+        "the earlier host recorded the five released comms tools"
+    );
+    assert_eq!(
+        names_of_kind(&held, &comms),
+        RELEASED_COMMS_TOOLS,
+        "this runtime's host built the member with exactly the recorded comms tools"
+    );
+    assert!(
+        !held.iter().any(|tool| tool.name.as_str() == LATER_TOOL),
+        "{LATER_TOOL} is not shown: {held:?}"
+    );
+    assert!(unchanged, "the later host reads the admission as written");
+}
+
 /// A member admitted by a host of this runtime recorded every native tool
 /// this runtime mounts for it, and shows every one of them again when a
 /// later host wakes it: nothing is left out of a member whose own record

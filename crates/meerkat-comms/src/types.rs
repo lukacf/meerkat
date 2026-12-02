@@ -137,6 +137,28 @@ pub enum MessageKind {
     Ack { in_reply_to: Uuid },
 }
 
+/// What a receiver answers to a sender's read of its own send.
+///
+/// The read is not a message and has no [`MessageKind`]: over a socket the
+/// question and this answer travel in a frame of their own type beside the
+/// envelope (see `Router::ask_send_status`), and in process the receiver's
+/// live route answers directly. The asking router turns it into the read's
+/// public result, so this value is the crate's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SendStatusAnswer {
+    /// The receiver's runtime holds an input it admitted from the asking
+    /// peer under that id.
+    Known {
+        status: meerkat_core::ReceivedPeerInputStatus,
+    },
+    /// It holds none: the asking peer sent it no such input, or the row is
+    /// gone. An input another peer sent under that id answers the same.
+    NotKnown,
+    /// No runtime serves this read for the receiver.
+    CannotAnswer,
+}
+
 impl MessageKind {
     #[must_use]
     pub fn objective_id(&self) -> Option<meerkat_core::interaction::ObjectiveId> {

@@ -43,6 +43,7 @@ may apply explicit presets of their own.
 | `send_response` | Comms | Yes | `comms` | Send a response to a peer request |
 | `peers` | Comms | Yes | `comms` | List discoverable peers (trusted + inproc) |
 | `acknowledge_arrival` | Comms | Yes | `comms`, and the session's acknowledgement authority attached by its host | Record that an arrival was seen, by the `Delivery ID` its notice shows; sends nothing |
+| `send_status` | Comms | Yes | `comms` | Read what became of a message or request this agent sent, by the envelope id its send returned |
 | `browse_skills` | Skills | No | `skills` + explicit tool policy | Browse skill collections and search skills |
 | `load_skill` | Skills | No | `skills` + explicit tool policy | Load a skill's full instructions into the conversation |
 | `skill_list_resources` | Skills | No | `skills` + explicit tool policy | List skill-owned resources |
@@ -2712,6 +2713,8 @@ require a runtime-bound command authority and are otherwise marked unavailable
 with the typed reason `RuntimeCommandAuthorityUnavailable`. `acknowledge_arrival`
 is offered only to a session whose host attached that session's
 acknowledgement authority, and is otherwise unavailable with the same reason.
+`send_status` reads through the session's comms runtime and is marked
+unavailable with the same reason when none is bound.
 
 Tool definitions (name, description, input schema) are dynamically loaded from `meerkat_comms::tools_list()`.
 
@@ -3006,6 +3009,50 @@ recorded; in a stock governed realm the agent reads the tool error
 the session's authority is attached in `crates/meerkat/src/factory.rs`
 </Accordion>
 
+<Accordion title="send_status">
+Read what became of a message or request this agent sent earlier. It is a
+read of the agent's own send: the peer's runtime answers from the row it
+keeps for the input, and nothing is delivered to the peer's agent or queued
+for it.
+
+**Default enabled:** Yes (when comms is active)
+
+**Mutation class:** read-only
+
+<ParamField body="envelope_id" type="String" required>
+  The envelope id the send returned (`receipt.envelope_id` of `send_message`,
+  `reply_to_peer` or `send_request`). Not a UUID: `invalid_arguments`.
+</ParamField>
+
+```json
+{
+  "envelope_id": "0193a1b2-...",
+  "peer_id": "550e8400-...",
+  "sent_at": "2026-11-30T14:05:09.120Z",
+  "state": "queued",
+  "queued_for_ms": 41250,
+  "answered_by": "peer"
+}
+```
+
+`state` is one of `queued`, `running`, `finished`, `run_failed`,
+`outcome_unknown`, `ended_without_run`, `ended_unfinished`, `superseded`,
+`coalesced`,
+`not_known_at_peer` (the peer answered and holds no such input of this
+session; `last_recorded_state` is then added when an earlier answer of that
+peer is on record) or `unknown` (the peer did not answer and no earlier state
+is on record). `queued_for_ms` is present only while the state is `queued` and is
+measured on the peer host's clock. When the peer does not answer,
+`answered_by` is `last_recorded`, `state` is the last state this session
+recorded for the send, and `unanswered` is `peer_not_reachable` or
+`peer_cannot_answer`. A send this session has no record of (not its own,
+older than its last 256 to 512 sends, or made before its runtime last
+started) answers exactly `{"state": "not_recorded"}`. See the
+[comms guide](/guides/comms) for each field.
+
+**Source:** `crates/meerkat-comms/src/mcp/tools.rs` -- `SendStatusInput`
+</Accordion>
+
 ## Skill tools
 
 The five skill tools are registered only when a `SkillRuntime` is present.
@@ -3053,7 +3100,7 @@ Tool availability depends on compile-time features in the `meerkat-tools` crate:
 
 | Feature | Default | Dependencies | Tools unlocked |
 |---------|---------|-------------|----------------|
-| `comms` | Yes | `dep:meerkat-comms` | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `acknowledge_arrival` |
+| `comms` | Yes | `dep:meerkat-comms` | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `acknowledge_arrival`, `send_status` |
 | `mcp` | Yes | `dep:meerkat-mcp` | External MCP tool routing (not builtin tools) |
 | `skills` | Yes | skill runtime types | The five policy-opt-in skill tool implementations |
 

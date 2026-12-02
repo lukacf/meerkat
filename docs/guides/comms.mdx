@@ -27,7 +27,7 @@ Use this guide when you want:
 
 The comms system provides:
 
-- **Six LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, and `acknowledge_arrival`
+- **Seven LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `acknowledge_arrival`, and `send_status`
 - **Three transport layers**: Unix Domain Sockets (UDS), TCP, and in-process (`inproc`)
 - **Ed25519 cryptographic identity**: Every agent has a keypair; all messages are signed
 - **Trust-based peer model**: Agents only accept messages from explicitly trusted peers
@@ -636,7 +636,9 @@ Each of these refuses the call before anything is sent:
 
 ## LLM-facing tools
 
-Five tools are exposed to the LLM when comms is enabled.
+Seven tools are exposed to the LLM when comms is enabled, `acknowledge_arrival`
+only in a session whose host attached that session's acknowledgement
+authority.
 
 <Accordion title="send_message">
 Send a collaboration message to a peer.
@@ -940,14 +942,156 @@ listed, but a call is refused before the session is asked and nothing is
 recorded; in a stock governed realm the agent reads the tool error
 `operation_authorization_unavailable`.
 
-A deny list names single tools. A member whose five other comms tools
-(`send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`)
-are denied by name is still offered `acknowledge_arrival` where its host
-attaches the session's acknowledgement authority: the tool sends nothing and
-records in the member's own session only. To deny it, add its name to the
-list. A host of the earlier release does not know the name and refuses a deny
-list that holds it, so add it only where every host that reads the
-configuration runs this release.
+A deny list names single tools. A member whose six other comms tools
+(`send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`,
+`send_status`) are denied by name is still offered `acknowledge_arrival` where
+its host attaches the session's acknowledgement authority: the tool sends
+nothing and records in the member's own session only. To deny it, add its
+name to the list. A host of the earlier release does not know the name and
+refuses a deny list that holds it, so add it only where every host that reads
+the configuration runs this release.
+</Accordion>
+
+<Accordion title="send_status">
+Read what became of a message or request this agent sent earlier, by the
+`envelope_id` its send returned (`receipt.envelope_id`; for a request,
+`receipt.interaction_id` is the same id).
+
+It is a read of the agent's own send, not a message to the peer. The peer's
+runtime answers from the row it keeps for the input it admitted; nothing is
+delivered to the peer's agent, nothing is queued for it, it is not woken and
+a running turn is not interrupted. Use it instead of messaging a peer to ask
+whether it saw a message.
+
+**Input**:
+
+```json
+{ "envelope_id": "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b" }
+```
+
+**Response** while the peer has not run the input:
+
+```json
+{
+  "envelope_id": "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b",
+  "peer_id": "550e8400-e29b-41d4-a716-446655440001",
+  "sent_at": "2026-11-30T14:05:09.120Z",
+  "state": "queued",
+  "queued_for_ms": 41250,
+  "answered_by": "peer"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sent_at` | When the send returned to the sending session, by the sending host's clock, to the millisecond |
+| `peer_id` | The peer the send went to |
+| `state` | What became of the input at the peer (below) |
+| `queued_for_ms` | Only while `state` is `queued`: how long the peer's runtime has held the input, as the difference of two readings of the peer host's own clock. The sender's clock does not enter it |
+| `answered_by` | `peer` when the peer answered now; `last_recorded` when it did not |
+| `unanswered` | Only with `last_recorded`: `peer_not_reachable` or `peer_cannot_answer` |
+
+| `state` | Meaning |
+| --- | --- |
+| `queued` | Admitted by the peer's runtime; no run has taken it |
+| `running` | A run took it and has not finished with it |
+| `finished` | A run took it and finished with it: the peer's runtime counts the input as consumed. It does not say the run did what the message asked. For a request this is about the request's input; whether it was answered is the response's own fact |
+| `run_failed` | A run took it and failed |
+| `outcome_unknown` | A run consumed it at a boundary the peer's runtime recovered after a restart, and what the run did for it is not known |
+| `ended_without_run` | It ended before anything took it up: the peer was retired, reset, stopped or destroyed, or the input was cancelled or expired |
+| `ended_unfinished` | It had been taken up (a run held it, or an attempt at it was counted and it was queued again) and ended before a run finished with it |
+| `superseded`, `coalesced` | A later input replaced or absorbed it before a run took it |
+| `not_known_at_peer` | The peer answered and holds no input of this session under that id: it never received it, or keeps no record of it any more. `last_recorded_state` is added when an earlier answer of that peer is on record |
+| `unknown` | The peer did not answer and no earlier state is on record for the send |
+
+When the peer does not answer, nothing is guessed: `state` is the last state
+this session recorded for the send, `answered_by` is `last_recorded` and
+`unanswered` says why. A state is recorded from the peer's answer to an
+earlier read, and from the one answer a peer gives when an input it accepted
+ended there before a run finished with it (see
+[When a peer ends an accepted input](#when-a-peer-ends-an-accepted-input)):
+that answer's `ended_without_run` or `ended_unfinished` is kept for the send,
+so a read after the peer was retired still says how the input ended. Where
+that answer is not sent (the two were unwired first, the peer restarted or
+died), the last state stays the one an earlier read left on record, or
+`unknown`.
+A recorded end is never replaced by `queued` or `running`. The two sources
+can name one end differently: a peer asked directly says `run_failed` for an
+input whose run failed, where its end answer says `ended_unfinished`.
+`peer_not_reachable`: the peer is
+no longer a trusted peer of this session (the two were unwired; the peer is
+then not contacted at all), it has no live route or listener (it is not
+running), over a socket its host did not take the connection within the
+send budget, or, in process, it does not trust this session now.
+`peer_cannot_answer`: the peer was reached and gave no answer: it runs a
+release that does not serve this read, its host installed no runtime for it,
+it did not answer in time, or, over a socket, it does not trust this session
+now. In time means the budget a send has (`ack_timeout_secs`): over a socket
+the read's dial, its frame and its wait for the answer run under that one
+budget together, and in process the peer is waited for no longer than it.
+With `ack_timeout_secs = 0` a read waits no time for the answer: an answer
+that is not there at once is not waited for and reads `peer_cannot_answer`.
+Over a socket its dial and its frame have no bound, as for a send.
+Neither reason says anything about what the peer holds. A read never wakes
+a member: one that is seated and not running is not reachable until
+something else starts it.
+
+While a host is still restoring the trust rows of a member it has just
+built, a read of a send made to that member can answer
+`peer_cannot_answer` to its asker. At the acceptor of a host that serves a
+placed member's key, a read does not wait for the rows as a message does:
+the member does not trust the asker yet and the connection is closed. A
+message whose send stopped waiting at that acceptor inside the span (an
+ambiguous delivery) is dropped when the host sees its sender gone. A read
+of it answers `peer_cannot_answer` while the rows are owed; a read that
+answers `not_known_at_peer` once the asker's row is in says the message
+was not taken at the moment of that read (an envelope whose admission is
+still being resolved then can be taken just after, and a message sent
+again has a new id that the peer does not fold into the first), and then
+it is sent again. At a member's own socket
+listener that its mob holds until the rows are in, the read waits in the
+listener's queue with every other connection and is answered if the
+restore ends inside the read's budget; a held listener that ends with its
+runtime closes the waiting connection, which reads `peer_cannot_answer`
+too. A message whose send stopped waiting at such a listener can still be
+taken when the listener begins to accept: read it before sending it again,
+and right at the release take `not_known_at_peer` as of that moment too.
+What this paragraph says of a read is from the code; no test shows it.
+
+A send this session has no record of answers exactly
+
+```json
+{ "state": "not_recorded" }
+```
+
+and nobody is asked. That is the answer for an id this session did not send
+(another agent's send and an id nobody ever sent read the same bytes), for a
+send older than the record keeps (at least the last 256 sends of the session,
+at most 512), and for a send made before the session's runtime last started:
+the record is held in memory. A send is on record once it returned its
+receipt, and also when it returned an ambiguous delivery (no acknowledgement
+was observed, or the peer could not be reached: the envelope may or may not
+have left): that send's `envelope_id` reads like any other, and
+`not_known_at_peer` then says the peer holds no such input: it has not
+admitted it, or keeps it no more. A send that failed
+with any other error is not on record.
+
+The peer answers only the verified signer of the question, and only about
+inputs it admitted from that signer: the row is found under the asking peer's
+own id, so an id of somebody else's send answers `not_known_at_peer`, as an
+id nobody sent does. A peer that requires peer authentication and does not
+trust the asker sends it nothing. With peer authentication off
+(`require_peer_auth = false`) no signature is checked, as for any ingress in
+that mode: the asker is the key the question declares, so anyone who can
+reach the listener and knows a sender's key and an envelope id can read that
+input's state.
+
+`send_status` needs the session's comms runtime; without one it is marked
+unavailable with `RuntimeCommandAuthorityUnavailable`. Under governed work it
+states an operation target of its own that no grant lineage names, so
+governed work that selects a lineage for it is refused. A host that keeps
+comms tools from an agent by denying their names adds `send_status` to that
+list.
 </Accordion>
 
 ### Tool availability
@@ -961,7 +1105,9 @@ without one they are marked unavailable with the typed reason
 `RuntimeCommandAuthorityUnavailable`. `acknowledge_arrival` is offered only to
 a session whose host attached that session's acknowledgement authority, which
 the runtime-backed surfaces do; a session composed without one is not offered
-the tool, and a call reports the same typed reason.
+the tool, and a call reports the same typed reason. `send_status` reads
+through the session's comms runtime and is marked unavailable with the same
+reason when none is bound.
 
 ### Request and response across turns
 
@@ -1468,10 +1614,10 @@ let (tools_with_comms, usage_instructions) =
 
 This composes the base tool dispatcher with a `CommsToolSurface` (built from
 `CommsToolMaterial`) via `DynamicToolComposite`, registering `send_message`,
-`reply_to_peer`, `send_request`, `send_response`, and `peers`. It attaches no
-acknowledgement authority, so `acknowledge_arrival` is not offered by a
-surface composed this way: `AgentFactory` attaches one when it builds a
-session over runtime bindings its `MeerkatMachine` prepared.
+`reply_to_peer`, `send_request`, `send_response`, `peers`, and `send_status`.
+It attaches no acknowledgement authority, so `acknowledge_arrival` is not
+offered by a surface composed this way: `AgentFactory` attaches one when it
+builds a session over runtime bindings its `MeerkatMachine` prepared.
 </Accordion>
 
 <Accordion title="Using AgentFactory">

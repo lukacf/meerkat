@@ -628,6 +628,22 @@ pub enum PeerTerminalDisposition {
     Failed,
 }
 
+/// What the addressee last reported for a peer input this session sent it
+/// (`peer_send_last_states_*`), mirroring [`meerkat_core::PeerSendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerSendState {
+    #[default]
+    Queued,
+    Running,
+    Finished,
+    RunFailed,
+    EndedWithoutRun,
+    EndedUnfinished,
+    Superseded,
+    Coalesced,
+    OutcomeUnknown,
+}
+
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).
 ///
 /// Owns whether a reserved subscriber/stream channel is still claimable
@@ -5215,6 +5231,32 @@ macro_rules! meerkat_catalog_machine_dsl {
             // keeps the time, and `RecoverInputAcknowledgement` re-enters
             // the id.
             input_acknowledged: Set<String>,
+
+            // --- A sender's record of its own peer sends ---
+            //
+            // For the plain peer messages and peer requests this session
+            // sent last: the peer each went to, when the send returned (the
+            // sending host's clock, milliseconds since the Unix epoch), and
+            // the last state that peer reported for the input, if it
+            // reported one. A later read of a send by the id its send
+            // returned finds here whom to ask and when the send happened,
+            // and what to answer when the peer cannot be asked. Recorded by
+            // `PeerSendRecorded` once the send returned its receipt or an
+            // ambiguous delivery; a state is kept
+            // only from the recorded addressee (`PeerSendStateObserved`).
+            // Two generations bound the record: sends are recorded in one
+            // generation until it holds 256, then the other is emptied and
+            // takes over. The last 256 sends are always on record and at
+            // most 512 are; a send no longer on record reads as not
+            // recorded. A fact of this process: never persisted, and empty
+            // after a restart.
+            peer_send_addressees_a: Map<PeerCorrelationId, PeerId>,
+            peer_send_addressees_b: Map<PeerCorrelationId, PeerId>,
+            peer_send_sent_at_ms_a: Map<PeerCorrelationId, u64>,
+            peer_send_sent_at_ms_b: Map<PeerCorrelationId, u64>,
+            peer_send_last_states_a: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_send_last_states_b: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_sends_recording_b: bool,
         }
 
         init(Initializing) {
@@ -5737,6 +5779,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_operator_notice = EmptyMap,
             next_operator_notice_seq = 1,
             input_acknowledged = EmptySet,
+            peer_send_addressees_a = EmptyMap,
+            peer_send_addressees_b = EmptyMap,
+            peer_send_sent_at_ms_a = EmptyMap,
+            peer_send_sent_at_ms_b = EmptyMap,
+            peer_send_last_states_a = EmptyMap,
+            peer_send_last_states_b = EmptyMap,
+            peer_sends_recording_b = false,
         }
 
         terminal [Destroyed]
@@ -8172,6 +8221,28 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             // Recovery re-enters the acknowledgement a stored row carries.
             RecoverInputAcknowledgement { input_id: String },
+            // A sender's read of its own peer send. Appended after the
+            // inputs above: every input before them keeps its place.
+            //
+            // This session sent the peer message or request `corr_id` (the
+            // id its send returned) to `addressee`, and the send returned at
+            // `sent_at_ms` by the sending host's clock: the shell records
+            // it once the send returned its receipt or an ambiguous
+            // delivery (`PeerSendRecorded`).
+            PeerSendRecorded {
+                corr_id: PeerCorrelationId,
+                addressee: PeerId,
+                sent_at_ms: u64,
+            },
+            // The peer `responder`, the verified signer of the report,
+            // reported `state` for the input this session sent it as
+            // `corr_id` (`PeerSendStateObserved`). It is kept only when
+            // `responder` is the send's recorded addressee.
+            PeerSendStateObserved {
+                corr_id: PeerCorrelationId,
+                responder: PeerId,
+                state: Enum<PeerSendState>,
+            },
         }
 
         surface_only [
@@ -45564,6 +45635,123 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: input_id,
                 disposition: InputAcknowledgeDisposition::Closed
             }
+        }
+
+        // =====================================================================
+        // A sender's record of its own peer sends
+        // =====================================================================
+        //
+        // A session that sent a plain peer message or a peer request can
+        // read, later, what became of it, by the id the send returned. The
+        // receiving runtime answers that read from the row it keeps for the
+        // input; this machine holds only what the sender itself knows: whom
+        // the send went to, when it returned, and the last state that
+        // peer reported. The read asks the recorded addressee and nobody
+        // else, and a send not on record is never asked about.
+        //
+        // The record is bounded by two generations: one takes sends until it
+        // holds 256, then the other is emptied, with its clocks and states,
+        // and takes over. An id already on record is not recorded again.
+        transition PeerSendRecordedRecordingA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_a" { !self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_a.len() {
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_b = EmptyMap;
+                    self.peer_send_sent_at_ms_b = EmptyMap;
+                    self.peer_send_last_states_b = EmptyMap;
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = true;
+                }
+            }
+            to Idle
+        }
+
+        transition PeerSendRecordedRecordingB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_b" { self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_b.len() {
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_a = EmptyMap;
+                    self.peer_send_sent_at_ms_a = EmptyMap;
+                    self.peer_send_last_states_a = EmptyMap;
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = false;
+                }
+            }
+            to Idle
+        }
+
+        // The addressee's report of what became of a send. It is kept only
+        // when the report's verified signer is the peer the send went to; a
+        // report from any other peer, and one for a send not on record,
+        // enables no transition here and changes nothing. A later report
+        // replaces an earlier one, with one exception: an end is not walked
+        // back. Once a state other than `Queued` or `Running` is on record,
+        // a report of `Queued` or `Running` (a read answered before the end
+        // and observed after it) enables no transition; an end may still
+        // replace an end.
+        transition PeerSendStateObservedInA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_a.contains_key(corr_id)
+                && self.peer_send_addressees_a.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_a.contains_key(corr_id)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_a.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        transition PeerSendStateObservedInB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "not_recorded_in_a" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+            }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_b.contains_key(corr_id)
+                && self.peer_send_addressees_b.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_b.contains_key(corr_id)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_b.insert(corr_id, state);
+            }
+            to Idle
         }
     }
         }

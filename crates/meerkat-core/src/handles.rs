@@ -3451,6 +3451,54 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// unset. Runtime-backed comms, including browser comms, install it to
     /// release subscriber and stream projections after terminal transitions.
     fn install_cleanup_observer(&self, observer: Arc<dyn PeerInteractionCleanupObserver>);
+
+    /// Fire `PeerSendRecorded { corr_id, addressee, sent_at_ms }`: this
+    /// session sent the peer message or request `corr_id` (the id its send
+    /// returned) to `addressee` at `sent_at_ms`, the sending host's clock in
+    /// milliseconds since the Unix epoch.
+    ///
+    /// The machine keeps the record for the session's last sends (at least
+    /// 256, at most 512) so a later read finds whom to ask and when the send
+    /// happened ([`Self::peer_send_record`]). Fire it once the send returned
+    /// its receipt or an ambiguous delivery. A second record under an id on
+    /// record is refused.
+    ///
+    /// The default keeps no record.
+    fn record_peer_send(
+        &self,
+        _corr_id: PeerCorrelationId,
+        _addressee: crate::comms::PeerId,
+        _sent_at_ms: u64,
+    ) -> Result<(), DslTransitionError> {
+        Ok(())
+    }
+
+    /// What the machine keeps for the send `corr_id` of this session, if it
+    /// is on record. Read-only.
+    ///
+    /// The default has no record.
+    fn peer_send_record(&self, _corr_id: PeerCorrelationId) -> Option<crate::PeerSendRecord> {
+        None
+    }
+
+    /// Fire `PeerSendStatusObserved { corr_id, responder, state }`: the peer
+    /// `responder` reported `state` for the input this session sent it as
+    /// `corr_id`. `responder` is the verified signer of the report, never a
+    /// field of it.
+    ///
+    /// Guard: `corr_id` is on record and `responder` is its recorded
+    /// addressee, so a report from any other peer changes nothing. The
+    /// state is kept as the send's last known state.
+    ///
+    /// The default keeps nothing.
+    fn observe_peer_send_state(
+        &self,
+        _corr_id: PeerCorrelationId,
+        _responder: crate::comms::PeerId,
+        _state: crate::PeerSendState,
+    ) -> Result<(), DslTransitionError> {
+        Ok(())
+    }
 }
 
 /// Observer invoked by [`PeerInteractionHandle`] when a DSL

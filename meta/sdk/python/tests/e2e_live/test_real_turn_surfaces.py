@@ -358,6 +358,7 @@ async def test_resolved_tools_after_a_completed_real_turn(live_preconditions, st
             "send_message",
             "send_request",
             "send_response",
+            "send_status",
         }, tools
     finally:
         await rt.shutdown()

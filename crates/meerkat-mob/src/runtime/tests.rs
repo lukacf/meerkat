@@ -107517,6 +107517,10 @@ mod retirement_isolation;
 /// take the lease a concurrent raw unregister holds into its cleanup.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rollback_boundary_order;
+/// A sender reads, by the envelope id its send returned, when it sent, how
+/// long the message has been queued at the peer, and what became of it.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod sender_send_status;
 /// A local member's runtime mob operator tools admit against the session's
 /// final sealed authority, which the agent factory binds.
 #[cfg(not(target_arch = "wasm32"))]

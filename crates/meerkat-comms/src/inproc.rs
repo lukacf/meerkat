@@ -1067,6 +1067,36 @@ impl InprocRegistry {
         }
     }
 
+    /// Ask the member behind `to_pubkey` what became of the input the
+    /// holder of `asker` sent it as `envelope_id`.
+    ///
+    /// A read, resolved like a send (inside `namespace` when one is given,
+    /// in any namespace otherwise) and answered by the member's live route
+    /// alone: it never wakes a member, never reaches a wake route's owner
+    /// and hands nothing to an inbox. `asker` is the asking router's own
+    /// keypair, as for a send: the question is asked under the key that
+    /// signs that router's envelopes.
+    ///
+    /// `None`: there is no live route for the key, or the member does not
+    /// answer this asker (see [`InboxSender::answer_send_status`]).
+    pub(crate) async fn ask_send_status(
+        &self,
+        namespace: Option<&str>,
+        asker: &Keypair,
+        to_pubkey: &PubKey,
+        envelope_id: Uuid,
+        require_peer_auth: bool,
+    ) -> Option<crate::types::SendStatusAnswer> {
+        let scope = match namespace {
+            Some(namespace) => RouteScope::Namespace(namespace),
+            None => RouteScope::AnyNamespace,
+        };
+        let route = self.live_route(scope, to_pubkey)?;
+        route
+            .answer_send_status(&asker.public_key(), envelope_id, require_peer_auth)
+            .await
+    }
+
     /// The wake route for `pubkey`, as a route whose owner is alive.
     ///
     /// `Err(())` when the key has a route whose owner is gone (its mob actor

@@ -3554,9 +3554,9 @@ fn validate_fenced_root_dispatch<T: AgentToolDispatcher + ?Sized + 'static>(
 }
 
 /// Under governed work, a comms or memory tool's plan must carry targets of
-/// its owner's kind only: a peer delivery, the peer directory or an arrival
-/// acknowledgement for comms, a memory operation for memory. Those owners
-/// attach one to every plan
+/// its owner's kind only: a peer delivery, the peer directory, an arrival
+/// acknowledgement or a read of the session's own send for comms, a memory
+/// operation for memory. Those owners attach one to every plan
 /// they resolve and require it again at their leaf, which they can do only
 /// when every wrapper forwards the dispatch context to them. A plan without
 /// one was resolved by a wrapper that did not forward the owner's plan
@@ -3585,6 +3585,7 @@ fn require_owner_target_for_targeted_sources<T: AgentToolDispatcher + ?Sized>(
                 crate::ToolOperationTarget::PeerSend { .. }
                     | crate::ToolOperationTarget::PeerDirectoryRead
                     | crate::ToolOperationTarget::PeerArrivalAcknowledge
+                    | crate::ToolOperationTarget::PeerSendRead
             )
         },
         crate::types::ToolSourceKind::Memory => {
@@ -5497,6 +5498,43 @@ pub trait CommsRuntime: Send + Sync {
         Err(CommsCapabilityError::Unsupported(
             "peer_ingress_inbox_snapshot".to_string(),
         ))
+    }
+
+    /// Read what became of a send this runtime's session made, by the id the
+    /// send returned (the envelope id; a request's interaction id is the
+    /// same id).
+    ///
+    /// The session's machine says whether it made such a send, to whom and
+    /// when ([`crate::handles::PeerInteractionHandle::peer_send_record`]).
+    /// For a recorded send the runtime asks the addressee one signed
+    /// question over the wire the send went over, and the addressee's
+    /// runtime answers from the row it keeps for the input, to the verified
+    /// signer only. The question is a read: it delivers nothing to the
+    /// receiving agent and queues nothing for it. When the addressee cannot
+    /// be asked, the answer carries the last state this session recorded
+    /// and says why. A send this session has no record of is
+    /// [`crate::PeerSendRead::NotRecorded`], and nothing is asked of anyone.
+    ///
+    /// The default knows no sends.
+    async fn peer_send_read(
+        &self,
+        _envelope_id: uuid::Uuid,
+    ) -> Result<crate::PeerSendRead, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_send_read".to_string(),
+        ))
+    }
+
+    /// Install the source this runtime answers peers' reads from: the
+    /// session runtime's own input rows
+    /// ([`crate::ReceivedPeerInputStatusSource`]). Until one is installed a
+    /// peer's question is answered "cannot answer".
+    ///
+    /// The default installs nothing.
+    fn install_received_peer_input_status_source(
+        &self,
+        _source: Arc<dyn crate::ReceivedPeerInputStatusSource>,
+    ) {
     }
 
     /// Snapshot the current peer runtime surface for read-only diagnostics.

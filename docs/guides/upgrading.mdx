@@ -115,6 +115,85 @@ into the session's history. Nothing needs changing unless a test or a prompt
 template of yours compares a scheduled turn's whole request context byte for
 byte.
 
+### Members recorded before the upgrade have no `send_status`
+
+On an installed Connect host. This is by reading Connect's rule for the
+tools a member was recorded with and the rows of that rule; no installed
+host was upgraded for it.
+
+A member recorded before the upgrade is built without `send_status`, while
+its system prompt still describes the tool: an installed member until its
+application is completed again; a member the host admitted dynamically
+before the upgrade keeps the comms tools it recorded at its first build, and
+no step that records them again was found by reading, so for that member the
+completion of the application is not shown to bring the tool. Such a member
+can still answer a status question: its runtime answers that read from its
+own input row, whatever tools the member has. It cannot ask one.
+
+The record is the tool surface the host recorded for the member: when its
+application was completed for an installed member, at its first build for a
+member the host admitted dynamically. One warning is logged per build of the
+member (target `meerkat::tools::left_out`) with the member's session and the
+names left out. This is Connect's rule for every native tool a later runtime
+adds. One row shows the dynamically admitted case with a stand-in for the
+earlier host: a member recorded with the five comms tools of 0.9.19 wakes on
+this runtime with those five, without `send_status`, and its admission is
+unchanged.
+
+### Rolling back to 0.9.19: members admitted after the upgrade
+
+From main, on an installed Connect host. This is by reading the released
+source of 0.9.19 and main's tool list. No step back and forward was run,
+and it is not a qualification of the two side by side. It covers the step
+back, and only members admitted after the upgrade; it says nothing about
+what a step back does to members admitted before it.
+
+A member the host admitted dynamically after the upgrade records
+`send_status` among its native tools. A 0.9.19 host builds no such tool and
+refuses that member's registration at its wake
+(`MobError::MemberRegistrationRefused` at `prepare_member_surface`). The
+member reads Broken there, with `registration_refusal` in its status. By
+this read the Broken mark was found only in the running host's state, and
+no store file was found to hold it; a 0.9.19 host that is started again
+refuses the member again. That a host built from main then takes the member
+at its next wake was not run.
+
+By this read a refusal that completes leaves the member in its mob, with
+its session and its conversation, and ends none of the inputs its session
+had already stored, except in the stop case and the unverified case below.
+That does not say those inputs are still there after a step forward: an
+input that a graceful stop kept with a max age (15 minutes unless the host
+named another) is ended as expired by an attachment after that age. Whether
+the stop of an installed host keeps inputs that way was not traced. A
+refusal whose own cleanup fails is reported as uncertain, not as a refusal;
+what it leaves was not read.
+
+**On the 0.9.19 host, leave the member as it is.** A retire or a destroy
+there is a loss a step forward does not undo. What a respawn there does to
+the member's session was not read.
+
+- **A message sent to that member meanwhile is refused to its sender.** It
+  is not queued, and nothing sends it later: it has to be sent again once a
+  host takes the member. This is not the inputs the member's session had
+  already stored.
+- **A stop asked before the wake is kept.** Inputs bound to a resumable run
+  whose stop had been asked end as stopped when the refused registration is
+  removed. That is the released rule for such a run.
+- **Not verified: a registration that took live work first.** The released
+  rule stops the inputs of a registration that took work (an admission, a
+  resubmission or a recycle) before its host refused it. No path that takes
+  work before the wake asks the host was found by reading; that there is
+  none is not proven.
+
+Not read: how Meta and the consoles show such a member; the eager-restore
+start beyond the settle it shares with a wake; what a 0.9.19 host does to
+the Broken member's wiring; whether machine state is stored whole anywhere a
+later start reads; delivery paths other than a host delivery and a peer send
+through the wake; what the stop of the newer host does to queued inputs
+before the step back; the host's steps on a registration before
+`prepare_member_surface`; what the release of the session's binding at the
+refusal leaves for the next start.
+
 ## Upgrading to 0.9.19
 
 If you are upgrading from 0.9.18, check callers that stage model switches or

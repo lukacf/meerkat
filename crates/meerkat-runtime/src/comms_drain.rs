@@ -480,6 +480,15 @@ pub fn spawn_comms_drain(
                                             .message_end_answer_arrived(corr_id, responder)
                                             .is_ok()
                                     {
+                                        // The session's own record of the
+                                        // send (read by `send_status`) takes
+                                        // the same end.
+                                        crate::meerkat_machine::peer_send_read::record_peer_input_end_answer(
+                                            handle.as_ref(),
+                                            corr_id,
+                                            responder,
+                                            outcome,
+                                        );
                                         admit_peer_message_end_notice(
                                             &adapter,
                                             &session_id,
@@ -510,6 +519,23 @@ pub fn spawn_comms_drain(
                                         "peer terminal lifecycle rejected",
                                     );
                                     continue;
+                                } else if disposition
+                                    == meerkat_core::handles::PeerTerminalDisposition::Failed
+                                    && let Some(outcome) = peer_input_end_answer_outcome(&candidate)
+                                {
+                                    // The addressee's terminal reply to a
+                                    // pending request names the end of the
+                                    // request's input there. The session's
+                                    // own record of the send (read by
+                                    // `send_status`) takes that end; the
+                                    // reply itself goes on as any terminal
+                                    // reply does.
+                                    crate::meerkat_machine::peer_send_read::record_peer_input_end_answer(
+                                        handle.as_ref(),
+                                        corr_id,
+                                        responder,
+                                        outcome,
+                                    );
                                 }
                             }
 

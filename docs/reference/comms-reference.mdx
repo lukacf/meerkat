@@ -38,6 +38,30 @@ startup instead of silently becoming trust authority.
 | `send_response` | Progress or terminal response to a typed request | Requires runtime command authority; `peer_id` must be the request's requester |
 | `peers` | Read the typed peer directory | Names are display-only; route with `peer_id` |
 | `acknowledge_arrival` | Record that an arrival was seen, by the `Delivery ID` its notice shows, when no reply is needed | Offered only where the host attached the session's acknowledgement authority; acts on the calling session only and sends nothing. See the [comms guide](/guides/comms) |
+| `send_status` | Read what became of a send this session made, by its envelope id | A read: nothing reaches the peer's agent or its inbox; the peer's runtime answers only the question's verified signer, and only about inputs admitted from that signer |
+
+`send_status` asks over the route a send to that peer takes. In process the
+peer's live route answers. Over a socket the question is one frame of
+its own type, not an envelope: a CBOR map with the members `id`, `from`,
+`to`, `send_status` and `sig`, length-prefixed like an envelope, where
+`send_status` is `{"type": "query", "envelope_id": ...}`. It is answered on
+the same connection by one signed frame of the same type whose `send_status`
+is `{"type": "answer", "in_reply_to": ..., "answer": ...}`. The signature
+covers the canonical CBOR of `["meerkat.send_status.v1", id, from, to,
+send_status]`; the asker signs its question where it requires peer
+authentication, as it signs an envelope. Neither frame is a message kind, so neither can be inbox
+ingress and neither is acknowledged with an `ack`. The asker takes the answer
+only when it names the question, is addressed to the asker and is signed by
+the peer the question went to. A receiver that requires peer authentication
+and does not trust the asker closes the connection without a frame, as for
+any ingress it refuses, and a release that reads only envelopes cannot decode
+the question and closes the connection too: the asker reads both as
+`peer_cannot_answer`. The state the sending session
+recorded last is in memory: at least its last 256 sends, at most 512, and
+none from before its runtime last started. The record is the session
+runtime's, not the tool's: sends made while the send tools were available
+stay readable for as long as that runtime lives, also when the tools the
+session is offered change.
 
 `reply_to_peer` accepts `body`, optional multimodal `blocks`, required
 `handling_mode`, optional `attachments` and optional `reply_to`. A turn can answer every peer message

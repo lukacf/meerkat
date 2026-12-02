@@ -8390,6 +8390,84 @@ impl std::fmt::Display for PeerResponseTerminalObservedStatus {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum PeerSendState {
+    #[default]
+    #[serde(rename = "Queued")]
+    Queued,
+    #[serde(rename = "Running")]
+    Running,
+    #[serde(rename = "Finished")]
+    Finished,
+    #[serde(rename = "RunFailed")]
+    RunFailed,
+    #[serde(rename = "EndedWithoutRun")]
+    EndedWithoutRun,
+    #[serde(rename = "EndedUnfinished")]
+    EndedUnfinished,
+    #[serde(rename = "Superseded")]
+    Superseded,
+    #[serde(rename = "Coalesced")]
+    Coalesced,
+    #[serde(rename = "OutcomeUnknown")]
+    OutcomeUnknown,
+}
+impl PeerSendState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Finished => "Finished",
+            Self::RunFailed => "RunFailed",
+            Self::EndedWithoutRun => "EndedWithoutRun",
+            Self::EndedUnfinished => "EndedUnfinished",
+            Self::Superseded => "Superseded",
+            Self::Coalesced => "Coalesced",
+            Self::OutcomeUnknown => "OutcomeUnknown",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for PeerSendState {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Queued" => Ok(Self::Queued),
+            "Running" => Ok(Self::Running),
+            "Finished" => Ok(Self::Finished),
+            "RunFailed" => Ok(Self::RunFailed),
+            "EndedWithoutRun" => Ok(Self::EndedWithoutRun),
+            "EndedUnfinished" => Ok(Self::EndedUnfinished),
+            "Superseded" => Ok(Self::Superseded),
+            "Coalesced" => Ok(Self::Coalesced),
+            "OutcomeUnknown" => Ok(Self::OutcomeUnknown),
+            other => Err(format!("invalid PeerSendState value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for PeerSendState {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for PeerSendState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum PeerTerminalDisposition {
     #[default]
     #[serde(rename = "Completed")]
@@ -15451,6 +15529,13 @@ pub struct State {
     pub input_operator_notice: std::collections::BTreeMap<String, OperatorNoticePhase>,
     pub next_operator_notice_seq: u64,
     pub input_acknowledged: std::collections::BTreeSet<String>,
+    pub peer_send_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_send_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_send_sent_at_ms_a: std::collections::BTreeMap<PeerCorrelationId, u64>,
+    pub peer_send_sent_at_ms_b: std::collections::BTreeMap<PeerCorrelationId, u64>,
+    pub peer_send_last_states_a: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
+    pub peer_send_last_states_b: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
+    pub peer_sends_recording_b: bool,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -17123,6 +17208,13 @@ impl std::fmt::Debug for State {
             .field("input_operator_notice", &self.input_operator_notice)
             .field("next_operator_notice_seq", &self.next_operator_notice_seq)
             .field("input_acknowledged", &self.input_acknowledged)
+            .field("peer_send_addressees_a", &self.peer_send_addressees_a)
+            .field("peer_send_addressees_b", &self.peer_send_addressees_b)
+            .field("peer_send_sent_at_ms_a", &self.peer_send_sent_at_ms_a)
+            .field("peer_send_sent_at_ms_b", &self.peer_send_sent_at_ms_b)
+            .field("peer_send_last_states_a", &self.peer_send_last_states_a)
+            .field("peer_send_last_states_b", &self.peer_send_last_states_b)
+            .field("peer_sends_recording_b", &self.peer_sends_recording_b)
             .finish()
     }
 }
@@ -20207,6 +20299,18 @@ pub mod inputs {
     pub struct RecoverInputAcknowledgement {
         pub input_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerSendRecorded {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+        pub sent_at_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerSendStateObserved {
+        pub corr_id: PeerCorrelationId,
+        pub responder: PeerId,
+        pub state: PeerSendState,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20683,6 +20787,8 @@ pub enum Input {
     AcknowledgeInput(inputs::AcknowledgeInput),
     RecoverOperatorNotice(inputs::RecoverOperatorNotice),
     RecoverInputAcknowledgement(inputs::RecoverInputAcknowledgement),
+    PeerSendRecorded(inputs::PeerSendRecorded),
+    PeerSendStateObserved(inputs::PeerSendStateObserved),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21337,6 +21443,8 @@ impl Input {
             Self::AcknowledgeInput(_) => InputKind::AcknowledgeInput,
             Self::RecoverOperatorNotice(_) => InputKind::RecoverOperatorNotice,
             Self::RecoverInputAcknowledgement(_) => InputKind::RecoverInputAcknowledgement,
+            Self::PeerSendRecorded(_) => InputKind::PeerSendRecorded,
+            Self::PeerSendStateObserved(_) => InputKind::PeerSendStateObserved,
         }
     }
 }
@@ -21802,6 +21910,8 @@ pub enum InputKind {
     AcknowledgeInput,
     RecoverOperatorNotice,
     RecoverInputAcknowledgement,
+    PeerSendRecorded,
+    PeerSendStateObserved,
 }
 
 pub mod signals {
@@ -27952,6 +28062,26 @@ pub enum TransitionId {
     AcknowledgeInputUntrackedDestroyed,
     AcknowledgeInputClosedInitializing,
     AcknowledgeInputClosedDestroyed,
+    PeerSendRecordedRecordingAIdle,
+    PeerSendRecordedRecordingAAttached,
+    PeerSendRecordedRecordingARunning,
+    PeerSendRecordedRecordingARetired,
+    PeerSendRecordedRecordingAStopped,
+    PeerSendRecordedRecordingBIdle,
+    PeerSendRecordedRecordingBAttached,
+    PeerSendRecordedRecordingBRunning,
+    PeerSendRecordedRecordingBRetired,
+    PeerSendRecordedRecordingBStopped,
+    PeerSendStateObservedInAIdle,
+    PeerSendStateObservedInAAttached,
+    PeerSendStateObservedInARunning,
+    PeerSendStateObservedInARetired,
+    PeerSendStateObservedInAStopped,
+    PeerSendStateObservedInBIdle,
+    PeerSendStateObservedInBAttached,
+    PeerSendStateObservedInBRunning,
+    PeerSendStateObservedInBRetired,
+    PeerSendStateObservedInBStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28534,5 +28664,12 @@ pub fn initial_state() -> State {
         input_operator_notice: Default::default(),
         next_operator_notice_seq: 1,
         input_acknowledged: Default::default(),
+        peer_send_addressees_a: Default::default(),
+        peer_send_addressees_b: Default::default(),
+        peer_send_sent_at_ms_a: Default::default(),
+        peer_send_sent_at_ms_b: Default::default(),
+        peer_send_last_states_a: Default::default(),
+        peer_send_last_states_b: Default::default(),
+        peer_sends_recording_b: false,
     }
 }

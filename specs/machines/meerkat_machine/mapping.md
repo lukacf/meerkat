@@ -9707,6 +9707,66 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AcknowledgeInputClosedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`

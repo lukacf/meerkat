@@ -4306,13 +4306,14 @@ const ASK_USER: &str = "ask_user";
 /// The comms tools every member of the rows' mob has, and the tool catalog's
 /// control tools, which every member has but one whose spawn carries
 /// external tools of its own.
-const DENY_NAME_COMMS_TOOLS: [&str; 6] = [
+const DENY_NAME_COMMS_TOOLS: [&str; 7] = [
     "acknowledge_arrival",
     "peers",
     "reply_to_peer",
     "send_message",
     "send_request",
     "send_response",
+    "send_status",
 ];
 const DENY_NAME_CATALOG_TOOLS: [&str; 2] = ["tool_catalog_load", "tool_catalog_search"];
 /// The handover tool, which every member has: a member's session can be

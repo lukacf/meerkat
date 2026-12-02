@@ -140,6 +140,7 @@ pub mod ops_lifecycle;
 pub mod panic_payload;
 pub mod peer_correlation;
 pub mod peer_meta;
+pub mod peer_send_read;
 pub mod persistence_contract;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::panic)] // test helper: a child that cannot start fails the test
@@ -524,6 +525,10 @@ pub use peer_correlation::{
     PeerInputEndOutcome, PeerResponseAddresseeVerdict, PeerResponseSenderVerdict,
 };
 pub use peer_meta::PeerMeta;
+pub use peer_send_read::{
+    PeerSendAnswer, PeerSendRead, PeerSendReading, PeerSendRecord, PeerSendState,
+    PeerSendUnanswered, ReceivedPeerInputStatus, ReceivedPeerInputStatusSource,
+};
 pub use persistence_contract::{
     HeadCanonicalProvisionalTailAuthority, ProvisionalTailAuthorityError, RunCheckpointAuthority,
     RunCheckpointReceipt, SessionCheckpointer, SessionControlCommitReceipt,

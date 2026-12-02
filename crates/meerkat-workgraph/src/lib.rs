@@ -15,6 +15,9 @@ pub mod tokio {
 #[cfg(not(target_arch = "wasm32"))]
 pub use ::tokio;
 
+mod attention_ledger_opt_in;
+mod attention_start_pass;
+mod attention_weighing_view;
 mod error;
 mod execution_machine;
 mod feed;
@@ -36,6 +39,18 @@ mod tool_surface;
 mod tools;
 mod types;
 
+pub use attention_ledger_opt_in::{AttentionLedgerHost, AttentionLedgerOptIn};
+pub use attention_start_pass::{
+    AttentionStartPass, AttentionStartPassDecision, AttentionStartPassNotRunReason,
+    AttentionStartPassSource,
+};
+pub use attention_weighing_view::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionTurnStarts, AttentionWeighingReading,
+    AttentionWeighingRecordValue, AttentionWeighingVerdictValue, AttentionWeighingView,
+    AttentionWitnessView, GoalAttentionStatus,
+};
 pub use error::WorkGraphError;
 pub use execution_machine::{
     WorkExecutionBindCommit, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,

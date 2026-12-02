@@ -3248,12 +3248,17 @@ impl HostMemberMaterializer {
         if let Some(meta) = config.peer_meta.clone() {
             runtime.set_peer_meta(meta);
         }
-        // The member's sends read what they attach from the host machine's
-        // own blob store. A machine without one (an ephemeral machine) gives
-        // none, and such a member's attachments stay refused as not readable.
-        if let Some(blob_store) = self.substrate.runtime_adapter.peer_attachment_blob_store() {
-            runtime.set_blob_store(Arc::clone(blob_store));
-        }
+        // The member's sends read what they attach from the store its
+        // session's owner gives the session, and until that is given (the
+        // session is built after this runtime) and where none is given,
+        // from the host machine's own blob store. On a machine without one
+        // (an ephemeral machine) a session no owner gave a store has none,
+        // and such a member's attachments stay refused as not readable.
+        runtime.set_blob_store(
+            self.substrate
+                .runtime_adapter
+                .peer_attachment_blob_store_for_sends(session_id),
+        );
         // Acceptor-demux ack keypair: the durable per-session key FILE the
         // runtime just loaded/persisted is the identity owner; this second
         // read observes the same fact for registry registration

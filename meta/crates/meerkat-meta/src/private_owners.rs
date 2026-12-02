@@ -1197,6 +1197,28 @@ impl SeedStandstill {
 #[derive(Clone, Default)]
 pub(crate) struct HostedMobs(Arc<RwLock<BTreeSet<String>>>);
 
+/// Whose own store, of a kind the host keeps one of per mob it creates,
+/// the members of a mob use, as far as it is decided
+/// ([`PrivateOwners::store_home_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoreHome {
+    /// The launch's: the launch mob's members, the members of every mob
+    /// whose recorded creating members lead to the launch mob, and the
+    /// members of a mob no member and no host created (a session's, one
+    /// from before creations were recorded). They use the store every
+    /// mob used before a host created a mob beside its launch mob.
+    Launch,
+    /// The own store of the mob of this id, a mob the host created: that
+    /// mob's members, and the members of every mob whose recorded
+    /// creating members lead to it.
+    Hosted(String),
+    /// Not decided: a creation on the way was not read, or does not say
+    /// which member created the mob, or the way is longer than the
+    /// bound. A reader gives such a mob's members no store of another
+    /// mob's until it is decided.
+    NotDecided,
+}
+
 /// The memory the members of a mob are members of, as far as it is
 /// decided ([`PrivateOwners::memory_home_of`]): what each view of this
 /// record for a memory, the retirements a memory store recorded and the
@@ -2136,6 +2158,73 @@ impl PrivateOwners {
             }
         }
         !self.inner.hosted.holds(primary)
+    }
+
+    /// Whose own store the members of the mob `mob_id` use, for a store
+    /// the host keeps one of per mob it creates beside its launch mob (a
+    /// mob's blobs).
+    ///
+    /// It follows the mob to the mob of its creating member, as
+    /// [`Self::memory_home_of`] does, and decides by the same words: what
+    /// the launch said (its own mob; the mobs it composes) and recorded
+    /// creations, never a name, a label or an id a caller supplied. It
+    /// differs from the memory's answer in three places, each because a
+    /// member's blobs must be kept somewhere for its session to hold an
+    /// image at all:
+    ///
+    /// - a mob a member of a host-created mob made (at any depth) uses
+    ///   that host-created mob's store, where the memory gives it none;
+    /// - a mob whose durable record says the host created it uses its
+    ///   own store whether or not this process has built it yet, so a
+    ///   mob made under one that is not loaded is not taken for the
+    ///   launch's;
+    /// - a mob no member and no host created uses the launch's store,
+    ///   as every mob did before a host created one: nothing of a
+    ///   host-created mob is above it.
+    ///
+    /// It answers [`StoreHome::Launch`] only where the way ends at the
+    /// launch mob or at a mob nobody of a host-created mob made, and
+    /// [`StoreHome::NotDecided`] wherever a creation on the way is not
+    /// held or does not decide.
+    pub(crate) fn store_home_of(&self, mob_id: &str) -> StoreHome {
+        let launch_mob = self.inner.launch_mob.get();
+        let creations = self
+            .inner
+            .mob_creations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut mob = mob_id;
+        for _ in 0..=MEMORY_HOME_STEPS {
+            if self.inner.hosted.holds(mob) {
+                return StoreHome::Hosted(mob.to_string());
+            }
+            if launch_mob.is_some_and(|launch_mob| launch_mob == mob) {
+                return StoreHome::Launch;
+            }
+            match creations.get(mob) {
+                Some(MobCreation::ByAMemberOf(creating_mob)) => mob = creating_mob.as_str(),
+                Some(MobCreation::ByTheHost) => return StoreHome::Hosted(mob.to_string()),
+                Some(MobCreation::ByNoMember) => return StoreHome::Launch,
+                Some(MobCreation::Undecidable) => return StoreHome::NotDecided,
+                None => {
+                    // A record that follows no mob set is a runtime of
+                    // one mob: there is no other mob for its members to
+                    // be kept apart from.
+                    let follows_a_mob_set = self
+                        .inner
+                        .child_mobs
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some();
+                    return if follows_a_mob_set {
+                        StoreHome::NotDecided
+                    } else {
+                        StoreHome::Launch
+                    };
+                }
+            }
+        }
+        StoreHome::NotDecided
     }
 
     /// Whose member `member` of mob `mob_id` is, for a reader that decides
@@ -8222,6 +8311,112 @@ mod tests {
             owners.memory_owners(),
             "and so are the owners"
         );
+    }
+
+    /// Whose own store the members of a mob use is decided by what the
+    /// launch said and by recorded creations, case by case: a mob under a
+    /// host-created mob uses that mob's, a mob the durable record says the
+    /// host created uses its own before this process has built it, a mob
+    /// nobody of a mob made uses the launch's, and what the record does not
+    /// hold or does not decide is not decided.
+    #[test]
+    fn the_store_home_of_a_mob_follows_its_recorded_creation() {
+        fn created_by(owners: &PrivateOwners, mob: &str, creating_mob: &str) {
+            owners.record_creation(mob, MobCreation::ByAMemberOf(creating_mob.to_string()));
+        }
+        let owners = PrivateOwners::default();
+        owners.follow_a_mob_set_that_has_gone_in_tests();
+        owners.bind_launch_mob("launch");
+        owners.hosted_mobs().name("second");
+        created_by(&owners, "of-launch", "launch");
+        created_by(&owners, "of-of-launch", "of-launch");
+        created_by(&owners, "of-second", "second");
+        created_by(&owners, "of-of-second", "of-second");
+        // A mob the host created that this process has not built: its
+        // durable record says so, and nothing names it.
+        owners.record_creation("third", MobCreation::of(&meerkat_mob::MobProvenance::Host));
+        created_by(&owners, "of-third", "third");
+        owners.record_creation("unowned", MobCreation::ByNoMember);
+        created_by(&owners, "of-unowned", "unowned");
+        owners.record_creation("undecided", MobCreation::Undecidable);
+        created_by(&owners, "of-undecided", "undecided");
+        created_by(&owners, "of-a-mob-not-read", "not-read");
+        created_by(&owners, "ring-a", "ring-b");
+        created_by(&owners, "ring-b", "ring-a");
+
+        let hosted = |mob: &str| StoreHome::Hosted(mob.to_string());
+        for (mob, home, what) in [
+            ("launch", StoreHome::Launch, "the launch mob"),
+            (
+                "of-launch",
+                StoreHome::Launch,
+                "a mob of a launch mob's member",
+            ),
+            (
+                "of-of-launch",
+                StoreHome::Launch,
+                "a mob of a member of such a mob",
+            ),
+            ("second", hosted("second"), "a mob the launch composes"),
+            ("of-second", hosted("second"), "a mob of that mob's member"),
+            (
+                "of-of-second",
+                hosted("second"),
+                "a mob of a member of such a mob",
+            ),
+            (
+                "third",
+                hosted("third"),
+                "a host-created mob this process has not built",
+            ),
+            ("of-third", hosted("third"), "a mob of that mob's member"),
+            (
+                "unowned",
+                StoreHome::Launch,
+                "a mob no member and no host created",
+            ),
+            (
+                "of-unowned",
+                StoreHome::Launch,
+                "a mob of that mob's member",
+            ),
+            (
+                "undecided",
+                StoreHome::NotDecided,
+                "a creation that names no one member",
+            ),
+            (
+                "of-undecided",
+                StoreHome::NotDecided,
+                "a mob of that mob's member",
+            ),
+            (
+                "not-read",
+                StoreHome::NotDecided,
+                "a mob whose creation is not held",
+            ),
+            (
+                "of-a-mob-not-read",
+                StoreHome::NotDecided,
+                "a mob of that mob's member",
+            ),
+            (
+                "ring-a",
+                StoreHome::NotDecided,
+                "a line of creations that returns to itself",
+            ),
+        ] {
+            assert_eq!(owners.store_home_of(mob), home, "{what}");
+        }
+        // The memory's answer for the host-created mob that is not built
+        // is what it was: not known.
+        assert_eq!(owners.memory_home_of("third"), MemoryHome::NotKnown);
+        assert_eq!(owners.memory_home_of("of-third"), MemoryHome::NotKnown);
+
+        // A runtime of one mob (its record follows no mob set) has no other
+        // mob to keep its members apart from.
+        let alone = PrivateOwners::default();
+        assert_eq!(alone.store_home_of("any-mob"), StoreHome::Launch);
     }
 
     /// Which memory the members of a mob are members of is decided by what

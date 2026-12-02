@@ -343,6 +343,12 @@ such `standing` carries `covers`, which says so. Where nothing below can be
 looked at for the caller (a member of the asked mob is kept from it, or the
 host refuses the read) the tool never says `idle`: a quiet mob then reads
 `unknown` with `owned_mob_members_unread`.
+A host that shows a caller only some members of a mob asks
+`MobMcpState::members_standing(mob_id, members)` instead: `busy`, `idle`
+or `unknown` from those members' own work alone, the same whether the
+mob is loaded or not (a mob that is not loaded is read from its stored
+roster, `MobMcpState::stored_members`, without loading it; a member with
+a kickoff still owed reads `busy`).
 `MobMcpState::mob_inventory` reads the managed, held and quarantined
 mobs in one read (each id in exactly one), and `quarantined_mobs` and
 `held_child_mobs` fail rather than answer empty when the restore fails. A

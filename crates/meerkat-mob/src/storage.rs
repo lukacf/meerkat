@@ -295,6 +295,72 @@ pub enum StoredMobCreation {
     PredatesCreationRecords,
 }
 
+/// One member of a mob's roster as the mob's store holds it, read with
+/// no running mob ([`MobStorage::stored_roster`]): a COLD row.
+///
+/// It holds what a start of the mob would read on its roster entry from
+/// the store alone: who the member is, which incarnation, the role it was
+/// seated under, its labels, who spawned it, what it was forked from,
+/// its session, and whether its retirement or its kickoff is still owed.
+/// It is as of the last event the journal committed and the
+/// identity rows as they stood at the read.
+///
+/// What a cold row CANNOT hold, so that it is not read as a loaded mob's
+/// roster entry: the member's status (whether it is running, retiring or
+/// broken is the running mob's fact, held by its machine and its
+/// runtime, and a store has none); whether the member is materialized in
+/// a process; and the role its session was last BUILT under, which
+/// differs from `role` after a role migration until the session's next
+/// build (a running mob reads that from the build, a store only from the
+/// seat row). A caller that needs one of those loads the mob.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StoredRosterMember {
+    /// The member's identity.
+    pub agent_identity: crate::AgentIdentity,
+    /// The generation of the incarnation the journal holds seated.
+    pub generation: crate::Generation,
+    /// The profile the member was seated under (its spawn role).
+    pub role: crate::ProfileName,
+    /// The member's labels, as a loaded roster's entry reads them after a
+    /// start: its last seat row's labels, or, for a store-owned identity
+    /// whose row is its record for them (the row records an owed label
+    /// restamp, or an adoption from a roster spec wrote it and the seat is
+    /// as the adoption found it), the identity row's labels. They are the
+    /// labels of the ROSTER ENTRY: a live session keeps the labels it was
+    /// built with until its next build, which no store says.
+    pub labels: BTreeMap<String, String>,
+    /// The member whose own turn created this one, when one did.
+    pub spawned_by: Option<crate::AgentIdentity>,
+    /// The member and session this member was forked from, for a
+    /// fork-derived member.
+    pub fork_source: Option<meerkat_core::ForkBuildSource>,
+    /// The member's bridge session as the journal records it, when it
+    /// records one. It is an id and nothing more: the row does not say
+    /// that the session still exists or that it can be restored (a failed
+    /// restore is found by a load and stored nowhere), and a member placed
+    /// on another host has none here.
+    pub bridge_session_id: Option<meerkat_core::SessionId>,
+    /// Whether a start of the mob would recover a retirement of this
+    /// member as pending: the journal's last epoch holds a
+    /// retirement-started row of this identity at this generation and no
+    /// retired row of the same pair. A stored fact, not a status: such a
+    /// member is retiring, or has ended and its retired row is not written
+    /// yet, and the journal cannot say which. A running mob shows the
+    /// first as retiring and no longer lists the second. A row before the
+    /// journal's last reset, and a row whose retirement ended, do not mark
+    /// a member seated since.
+    pub retirement_started: bool,
+    /// Whether a start of the mob would hold a kickoff of this member as
+    /// owed: the member's last kickoff row since its seat row (and since a
+    /// reset row of it, where an older store holds one) is at `pending` or
+    /// `starting`, so no later row records the kickoff's outcome. A start
+    /// recovers such a kickoff and wakes the member to run it. Until then
+    /// the work is held by the mob's store: the store of the member's
+    /// session need not hold any of it.
+    pub kickoff_owed: bool,
+}
+
 /// Storage bundle for a mob.
 ///
 /// Contains both the mob event store (structural state) and session
@@ -855,6 +921,106 @@ impl MobStorage {
             }
         }
         Ok(members)
+    }
+
+    /// The roster a start of this store's mob `mob_id` would read, from the
+    /// store alone and without building a runtime: one
+    /// [`StoredRosterMember`] for each member the journal holds seated at
+    /// its last committed event, in the order of their identities. Two
+    /// reads: the stored events, projected as a running mob projects its
+    /// roster, and the store-owned identity rows, whose labels a start
+    /// puts on the entries of the identities whose row is their record
+    /// (a label restamp owed, or an adoption from a roster spec whose seat
+    /// is as the adoption found it). Both facts a start derives are
+    /// derived here by the start's own functions (the roster's
+    /// `stored_members`). No actor is built, no
+    /// member is restored and this read writes nothing.
+    ///
+    /// These are cold rows: see [`StoredRosterMember`] for what they
+    /// cannot hold (a member's status, whether it is materialized, the
+    /// role its session was last built under). A journal read or an
+    /// identity scan that fails is an error, never a shorter roster. An
+    /// identity row this build does not read (a later format, an absent
+    /// identity, a row with no spec) takes no part in the labels, as a
+    /// start leaves it: its member keeps the journal's labels.
+    ///
+    /// A start first repairs the journal from the placed-spawn carriers: a
+    /// committed placed member whose seat row a crash lost gets its row at
+    /// the mob's next start. This read asks the start's own classification
+    /// of the carriers and writes nothing: where a seat row is still owed,
+    /// or the classification is one a start would stop on (that error is
+    /// the start's own, in the start's words), it answers an error, never
+    /// the journal's shorter roster. Only the journal's rows of this mob
+    /// are read, for the roster and for that classification, as a start
+    /// reads them.
+    ///
+    /// LIMIT: the read projects the journal and pairs its retirement rows
+    /// as a start does; it does not replay the journal through the mob's
+    /// machine, which is what refuses a journal. A journal a start would
+    /// refuse (a successor seated before its predecessor's retired row,
+    /// for one) is still answered.
+    pub async fn stored_roster(
+        &self,
+        mob_id: &crate::MobId,
+    ) -> Result<Vec<StoredRosterMember>, MobError> {
+        // A start reads its own mob's rows of the journal, and so does this
+        // read: another mob's rows in the same journal take no part.
+        let events: Vec<_> = self
+            .events
+            .replay_all()
+            .await?
+            .into_iter()
+            .filter(|event| event.mob_id == *mob_id)
+            .collect();
+        // A start first repairs the journal from the placed-spawn carriers.
+        // A journal that still owes such a seat row holds a shorter roster
+        // than the mob's: an error here, never an answer.
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let owed = crate::runtime::placed_seat_rows_a_start_would_repair(
+                &self.runtime_metadata,
+                mob_id,
+                &events,
+            )
+            .await?;
+            if owed > 0 {
+                return Err(MobError::Internal(format!(
+                    "the stored roster of mob '{mob_id}' cannot be read: its journal lacks the seat row of {owed} placed member(s), which the mob's next start writes"
+                )));
+            }
+        }
+        // The store-owned rows, page by page, as a start scans them.
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .identity
+                .scan_created_identities_page(
+                    mob_id,
+                    after.as_ref(),
+                    crate::store::IDENTITY_INTENT_SCAN_PAGE_MAX,
+                )
+                .await?;
+            rows.extend(page.observations);
+            match page.next {
+                None => break,
+                Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
+                    after = Some(next);
+                }
+                Some(_) => {
+                    return Err(MobError::Internal(format!(
+                        "the created identity scan of mob '{mob_id}' returned a non-advancing cursor"
+                    )));
+                }
+            }
+        }
+        let label_rows: Vec<(crate::AgentIdentity, crate::identity::SeatLabelRow<'_>)> = rows
+            .iter()
+            .filter_map(|(identity, observation)| {
+                Some((identity.clone(), observation.seat_label_row()?))
+            })
+            .collect();
+        Ok(crate::roster::Roster::stored_members(&events, &label_rows))
     }
 
     /// Read the member binding history of the persistent mob store at

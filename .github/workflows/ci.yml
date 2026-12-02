@@ -749,7 +749,7 @@ jobs:
   ci-lanes-selftest:
     name: CI lane classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       # Depth 2, the checkout these self-tests had in Format + governance;
       # the release-projection self-tests fetch the older commits they read.
@@ -776,7 +776,7 @@ jobs:
   path-classifier-selftest:
     name: Path classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

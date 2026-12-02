@@ -7916,15 +7916,17 @@ where
                     self.observe_cancel_after_boundary_request(&run_id)?;
                     if let Some(declaration) = self.turn_no_action_declaration()? {
                         // The batch declared no action: the turn ends here.
-                        return self
-                            .complete_declared_no_action(
-                                declaration,
-                                &run_id,
-                                turn_count,
-                                tool_call_count,
-                                &event_tx,
-                            )
-                            .await;
+                        // The end's future is boxed, so that this function's
+                        // future, and the frames of every turn that hold it, do
+                        // not carry this branch's future.
+                        return Box::pin(self.complete_declared_no_action(
+                            declaration,
+                            &run_id,
+                            turn_count,
+                            tool_call_count,
+                            &event_tx,
+                        ))
+                        .await;
                     }
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
@@ -12016,15 +12018,17 @@ where
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
         if let Some(declaration) = self.turn_no_action_declaration()? {
             // The batch declared no action: the turn ends here, without
-            // another model request.
+            // another model request. The end's future is boxed, so that this
+            // function's future, and the frames of every turn that hold it, do
+            // not carry this branch's future.
             return Ok(CallingLlmStep::Done(
-                self.complete_declared_no_action(
+                Box::pin(self.complete_declared_no_action(
                     declaration,
                     ctx.run_id,
                     ctx.turn_count,
                     ctx.tool_call_count,
                     ctx.event_tx,
-                )
+                ))
                 .await,
             ));
         }

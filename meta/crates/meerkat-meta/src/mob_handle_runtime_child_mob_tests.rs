@@ -4306,7 +4306,8 @@ const ASK_USER: &str = "ask_user";
 /// The comms tools every member of the rows' mob has, and the tool catalog's
 /// control tools, which every member has but one whose spawn carries
 /// external tools of its own.
-const DENY_NAME_COMMS_TOOLS: [&str; 5] = [
+const DENY_NAME_COMMS_TOOLS: [&str; 6] = [
+    "acknowledge_arrival",
     "peers",
     "reply_to_peer",
     "send_message",

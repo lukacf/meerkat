@@ -354,6 +354,7 @@
       "public_live_config::tests",
       "rpc::hosted_delivery_tests",
       "rpc::identity_methods::tests",
+      "rpc::keyed_send_refusal_tests",
       "rpc::mob_addressing::tests",
       "rpc::mob_methods::tests",
       "rpc::operator_methods::tests",

@@ -329,6 +329,119 @@ pub struct SendResponseInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PeersInput {}
 
+/// Acknowledge an arrival by the id it was shown with.
+///
+/// Example: `{"delivery_id": "<Delivery ID of the arrival's notice>"}`
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeArrivalInput {
+    /// The id the arrival was shown with: the `Delivery ID` line of its notice
+    pub delivery_id: String,
+}
+
+/// When the receiving session recorded an acknowledgement, as its host
+/// renders it (RFC 3339, UTC). Opaque to the comms tools: they report it and
+/// never read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcknowledgedAt(String);
+
+impl AcknowledgedAt {
+    pub fn new(rendered: impl Into<String>) -> Self {
+        Self(rendered.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What the receiving session answered when asked to acknowledge one arrival.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ArrivalAcknowledgement {
+    /// The acknowledgement was recorded now.
+    Acknowledged { at: AcknowledgedAt },
+    /// The arrival was acknowledged before: `at` is the first time, and
+    /// nothing changed.
+    AlreadyAcknowledged { at: AcknowledgedAt },
+    /// No run of the session has taken the arrival. Nothing changed.
+    NotTold,
+    /// The id names no arrival of this session that can be acknowledged.
+    /// An implementation gives this one answer for an id nobody holds,
+    /// another session's id and a request's id alike, so that the answer
+    /// says nothing about any of them; the tool reports it from the id
+    /// alone.
+    NoSuchArrival,
+    /// The arrival's record has left the session's live state without an
+    /// acknowledgement, which happens after its turn has ended: it can no
+    /// longer be acknowledged here. Nothing changed.
+    Closed,
+    /// The id names more than one arrival of this session (a sender chooses
+    /// its envelope's id, so one id can be sent more than once, by one
+    /// sender or by several). Nothing
+    /// changed: one call acknowledges one arrival, and the id does not say
+    /// which. Every arrival it names is the session's own, so the answer
+    /// tells the agent nothing about another session.
+    Ambiguous,
+}
+
+/// Why the receiving session could not answer an acknowledgement at all.
+///
+/// A closed set, reported to the agent by its code and never as free text:
+/// it speaks of the receiving session only, never of what the id names or of
+/// any arrival. An id that names no acknowledgeable arrival is an answer
+/// ([`ArrivalAcknowledgement::NoSuchArrival`]), not a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ArrivalAcknowledgeFailure {
+    /// The session cannot take an acknowledgement now (it is not ready, or
+    /// it is stopping). Nothing was recorded; a later call may succeed.
+    SessionNotReady,
+    /// The session could not write its record. Nothing is known to be
+    /// recorded.
+    RecordFailed,
+}
+
+impl ArrivalAcknowledgeFailure {
+    /// The stable code the tool reports for this failure.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SessionNotReady => "session_not_ready",
+            Self::RecordFailed => "record_failed",
+        }
+    }
+}
+
+/// The receiving session's own acknowledgement authority.
+///
+/// The host that composes the session attaches one
+/// ([`RuntimeCommsCommandHandle::with_arrival_acknowledger`]): it is bound to
+/// that session, never to a session the call names. `shown_id` is the id an
+/// arrival was shown with, passed on as the agent wrote it. An
+/// acknowledgement is a fact of the receiving session only: it delivers
+/// nothing to the sender and admits no input.
+///
+/// A peer message is shown with its sender's envelope id, which the sender
+/// chooses: the id need not be unique among the session's arrivals. One call
+/// acknowledges at most one arrival. An id that names more than one arrival
+/// of the session records nothing and answers
+/// [`ArrivalAcknowledgement::Ambiguous`].
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait ArrivalAcknowledger: Send + Sync {
+    /// Acknowledge the arrival shown as `shown_id`.
+    ///
+    /// # Errors
+    /// Why the session could not answer at all
+    /// ([`ArrivalAcknowledgeFailure`]). An id that names no acknowledgeable
+    /// arrival is an answer ([`ArrivalAcknowledgement::NoSuchArrival`]),
+    /// never an error.
+    async fn acknowledge(
+        &self,
+        shown_id: &str,
+    ) -> Result<ArrivalAcknowledgement, ArrivalAcknowledgeFailure>;
+}
+
 /// Context for comms tool execution
 #[derive(Clone)]
 pub struct ToolContext {
@@ -342,6 +455,7 @@ pub struct ToolContext {
 pub struct RuntimeCommsCommandHandle {
     runtime: Arc<dyn CoreCommsRuntime>,
     post_commit_hooks: Option<Arc<meerkat_core::PostCommitHookDispatcher>>,
+    arrival_acknowledger: Option<Arc<dyn ArrivalAcknowledger>>,
 }
 
 impl RuntimeCommsCommandHandle {
@@ -349,6 +463,7 @@ impl RuntimeCommsCommandHandle {
         Self {
             runtime,
             post_commit_hooks: None,
+            arrival_acknowledger: None,
         }
     }
 
@@ -358,6 +473,21 @@ impl RuntimeCommsCommandHandle {
     ) -> Self {
         self.post_commit_hooks = Some(post_commit_hooks);
         self
+    }
+
+    /// Attach the session's acknowledgement authority. Without one the
+    /// session cannot acknowledge an arrival.
+    pub fn with_arrival_acknowledger(
+        mut self,
+        arrival_acknowledger: Arc<dyn ArrivalAcknowledger>,
+    ) -> Self {
+        self.arrival_acknowledger = Some(arrival_acknowledger);
+        self
+    }
+
+    /// The session's acknowledgement authority, when its host attached one.
+    pub fn arrival_acknowledger(&self) -> Option<&Arc<dyn ArrivalAcknowledger>> {
+        self.arrival_acknowledger.as_ref()
     }
 
     pub async fn send(&self, command: CommsCommand) -> Result<SendReceipt, SendError> {
@@ -415,16 +545,30 @@ impl RuntimeCommsCommandHandle {
     }
 }
 
+const ACKNOWLEDGE_ARRIVAL_TOOL: &str = "acknowledge_arrival";
+
 pub fn requires_runtime_command_authority(name: &str) -> bool {
-    matches!(name, "send_request" | "send_response")
+    matches!(
+        name,
+        "send_request" | "send_response" | ACKNOWLEDGE_ARRIVAL_TOOL
+    )
 }
 
 pub fn comms_tool_unavailable_reason(
     ctx: &ToolContext,
     name: &str,
 ) -> Option<ToolUnavailableReason> {
-    (requires_runtime_command_authority(name) && ctx.runtime.is_none())
-        .then_some(ToolUnavailableReason::RuntimeCommandAuthorityUnavailable)
+    let unavailable = if name == ACKNOWLEDGE_ARRIVAL_TOOL {
+        // The acknowledgement is the receiving session's own fact: without
+        // the authority its host attaches there is nobody to record it.
+        ctx.runtime
+            .as_ref()
+            .and_then(RuntimeCommsCommandHandle::arrival_acknowledger)
+            .is_none()
+    } else {
+        requires_runtime_command_authority(name) && ctx.runtime.is_none()
+    };
+    unavailable.then_some(ToolUnavailableReason::RuntimeCommandAuthorityUnavailable)
 }
 
 /// Returns the list of comms tools.
@@ -454,6 +598,11 @@ pub fn tools_list() -> Vec<Value> {
             "name": "peers",
             "description": "List all visible peers with connection info and optional metadata (description, labels, capabilities).\n\nAlways call peers before sending any message to pick the canonical peer_id. Names are display labels and may not be unique. The returned list includes:\n- peer_id: Unique cryptographic identity to use in send_message / send_request / send_response.\n- name: Display label only.\n- address: Transport address.\n- capabilities / meta: What the peer can do and its role description.\n\nExample output:\n{\"peers\": [{\"name\": \"helper-1\", \"peer_id\": \"018f...\", \"address\": \"tcp://...\", \"meta\": {\"description\": \"Code review helper\"}}]}",
             "inputSchema": schema_for::<PeersInput>()
+        }),
+        json!({
+            "name": ACKNOWLEDGE_ARRIVAL_TOOL,
+            "description": "Acknowledge an arrival you were shown, by its id, without replying to it. The id is the Delivery ID line of the arrival's notice. The acknowledgement is recorded for this session only: it sends nothing to the sender, starts no work and returns none of the arrival's content.\n\nWhen to use: Use acknowledge_arrival to record that you have seen a peer message or an operator's notice when no reply is needed. To answer a peer message use reply_to_peer. A peer request is answered with send_response and is not acknowledged by this tool.\n\nAnswers (kind):\n- arrival_acknowledged: Recorded now; acknowledged_at is the recorded time.\n- arrival_already_acknowledged: It was acknowledged before; acknowledged_at is the first time and nothing changed.\n- arrival_not_told: The session holds the arrival but no run of the session has taken it; nothing was recorded.\n- arrival_closed: The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended; it can no longer be acknowledged and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers no_acknowledgeable_arrival.\n- arrival_ambiguous: The id names more than one arrival of this session (more than one was sent under the same id); nothing was recorded, and none of them can be acknowledged by this id.\n- no_acknowledgeable_arrival: The id names no arrival of this session that can be acknowledged (for example a Request ID). Nothing was recorded. A peer message can be acknowledged from the turn that shows it until the session lets go of its record; after that its id names nothing here, also where it was acknowledged before.\n\nFailure handling:\n- acknowledgement_failed: session_not_ready: The session cannot take an acknowledgement now; nothing was recorded. Retry later.\n- acknowledgement_failed: record_failed: The session could not write its record; treat the arrival as not acknowledged.\n\nExample:\n{\"delivery_id\": \"<Delivery ID from the arrival's notice>\"}",
+            "inputSchema": schema_for::<AcknowledgeArrivalInput>()
         }),
     ]
 }
@@ -674,7 +823,60 @@ pub async fn handle_tools_call_typed(
                 .map_err(|e| format!("Invalid arguments: {e}"))?;
             Ok(handle_peers(ctx).await?)
         }
+        ACKNOWLEDGE_ARRIVAL_TOOL => {
+            let input: AcknowledgeArrivalInput = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            if input.delivery_id.trim().is_empty() {
+                return Err("Invalid arguments: delivery_id is empty".to_string().into());
+            }
+            let acknowledger = ctx
+                .runtime
+                .as_ref()
+                .and_then(RuntimeCommsCommandHandle::arrival_acknowledger)
+                .ok_or_else(runtime_command_authority_unavailable_message)?;
+            // The id goes to the session as the agent wrote it: what it
+            // names, if anything, is the session's to say.
+            let answer = acknowledger
+                .acknowledge(&input.delivery_id)
+                .await
+                .map_err(|failure| format!("acknowledgement_failed: {}", failure.code()))?;
+            Ok(acknowledgement_result(&input.delivery_id, &answer))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
+    }
+}
+
+/// The tool's answer for one acknowledgement: the id as the agent wrote it,
+/// the session's answer and, where the session recorded one, its time.
+/// Nothing of the arrival itself.
+fn acknowledgement_result(delivery_id: &str, answer: &ArrivalAcknowledgement) -> Value {
+    match answer {
+        ArrivalAcknowledgement::Acknowledged { at } => json!({
+            "kind": "arrival_acknowledged",
+            "delivery_id": delivery_id,
+            "acknowledged_at": at.as_str(),
+        }),
+        ArrivalAcknowledgement::AlreadyAcknowledged { at } => json!({
+            "kind": "arrival_already_acknowledged",
+            "delivery_id": delivery_id,
+            "acknowledged_at": at.as_str(),
+        }),
+        ArrivalAcknowledgement::NotTold => json!({
+            "kind": "arrival_not_told",
+            "delivery_id": delivery_id,
+        }),
+        ArrivalAcknowledgement::NoSuchArrival => json!({
+            "kind": "no_acknowledgeable_arrival",
+            "delivery_id": delivery_id,
+        }),
+        ArrivalAcknowledgement::Closed => json!({
+            "kind": "arrival_closed",
+            "delivery_id": delivery_id,
+        }),
+        ArrivalAcknowledgement::Ambiguous => json!({
+            "kind": "arrival_ambiguous",
+            "delivery_id": delivery_id,
+        }),
     }
 }
 
@@ -727,6 +929,13 @@ pub fn comms_tool_operation_target(
             Ok(delivery(input.peer_id, PeerSendKind::Response))
         }
         "peers" => Ok(ToolOperationTarget::PeerDirectoryRead),
+        ACKNOWLEDGE_ARRIVAL_TOOL => {
+            // The acknowledgement reaches the session's own record of the
+            // arrival and nothing else: the target is the same for every id,
+            // and what the id names is the session's to say at dispatch.
+            let _input: AcknowledgeArrivalInput = parse_input(args)?;
+            Ok(ToolOperationTarget::PeerArrivalAcknowledge)
+        }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -1603,6 +1812,10 @@ fn peer_sendability_tool_name(kind: PeerSendability) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod acknowledge_arrival_rows;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     #[cfg(feature = "workspace-tests")]
@@ -2198,15 +2411,16 @@ mod tests {
     }
 
     #[test]
-    fn test_tools_list_has_five_tools() {
+    fn test_tools_list_has_six_tools() {
         let tools = tools_list();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"send_message"));
         assert!(names.contains(&"reply_to_peer"));
         assert!(names.contains(&"send_request"));
         assert!(names.contains(&"send_response"));
         assert!(names.contains(&"peers"));
+        assert!(names.contains(&"acknowledge_arrival"));
     }
 
     #[test]

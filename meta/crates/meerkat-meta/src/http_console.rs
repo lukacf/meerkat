@@ -5015,6 +5015,9 @@ async fn console_rpc_answer(
     // The detached jobs the console's router holds are the launch mob's:
     // an answer served for another mob carries none of them.
     let served_for_the_launch_mob = request_mob.served.stored.is_none();
+    // A send's `notice` parameter, read once at the door.
+    let send_notice =
+        ConsoleSendNotice::of_method_params(parsed_request.method.as_str(), &parsed_request.params);
     let response_value = Box::pin(handle_console_runtime_rpc_with_visibility(
         &request_mob.runtime,
         state.module_runtime.clone(),
@@ -5037,7 +5040,9 @@ async fn console_rpc_answer(
         request_mob.workgraph.as_ref(),
         request_mob.topology.as_ref(),
         state.mob_announcements.get(),
-        &ConsoleSendGovernance::for_request(state, auth_context).serving(&request_mob),
+        &ConsoleSendGovernance::for_request(state, auth_context)
+            .serving(&request_mob)
+            .noticing(send_notice),
         &console_topology_apply_scope(auth_context),
     ))
     .await;
@@ -6062,6 +6067,11 @@ struct ConsoleSendBody {
     /// mob and is read as no field.
     #[serde(default)]
     member_mob_id: Option<Value>,
+    /// The send's `notice` ([`crate::operator_notice`]): `"urgent"` makes
+    /// it the operator's urgent notice. Read here, beside the request,
+    /// and handed to the send with its governance.
+    #[serde(default)]
+    notice: Option<Value>,
 }
 
 async fn console_send_handler(
@@ -6114,12 +6124,14 @@ async fn console_send_handler(
     if let Err(refusal) = auth_context.refuse_other_caller(body.expected_caller_scope.as_deref()) {
         return refusal.into_response();
     }
+    let send_notice = ConsoleSendNotice::of_param(body.notice.as_ref());
     let request = body.request;
     if let Some(refusal) = reserved_origin_kind_refusal(&request) {
         return console_json_error(StatusCode::BAD_REQUEST, "reserved_origin_kind", &refusal);
     }
-    let governance =
-        ConsoleSendGovernance::for_request(&state, &auth_context).serving_route(&route_mob);
+    let governance = ConsoleSendGovernance::for_request(&state, &auth_context)
+        .serving_route(&route_mob)
+        .noticing(send_notice);
     let path = ConsoleSendPath::of_state(&state).of_route(&route_mob);
     // A send that names a member the caller may not know of goes on as one
     // that names a name no member holds, and its answer is spelled back
@@ -7095,6 +7107,56 @@ async fn console_send_target_known(
         .is_ok_and(|entry| entry.is_some())
 }
 
+/// What the door of a Console send read for the send's `notice` parameter
+/// ([`crate::operator_notice`]). A door reads it once, beside the send's
+/// request, and hands it to the send with its governance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ConsoleSendNotice {
+    /// The send carries no notice.
+    #[default]
+    Unmarked,
+    /// The send is the operator's urgent notice.
+    Marked(meerkat_runtime::OperatorNoticeMark),
+    /// The parameter holds a value that is no notice mark: the send is
+    /// refused, with this message.
+    Invalid(String),
+}
+
+impl ConsoleSendNotice {
+    /// What `value`, a send's `notice` parameter, names.
+    pub(crate) fn of_param(value: Option<&Value>) -> Self {
+        match crate::operator_notice::mark_of_param(value) {
+            Ok(None) => Self::Unmarked,
+            Ok(Some(mark)) => Self::Marked(mark),
+            Err(refusal) => Self::Invalid(refusal),
+        }
+    }
+
+    /// What the parameters of the request `method` name: a notice only on
+    /// `meta/console/send`.
+    pub(crate) fn of_method_params(method: &str, params: &Value) -> Self {
+        if method == "meta/console/send" {
+            Self::of_param(params.get(crate::operator_notice::NOTICE_PARAM))
+        } else {
+            Self::Unmarked
+        }
+    }
+
+    /// The mark the send carries, if any.
+    ///
+    /// # Errors
+    /// The invalid request refusal, for a value that is no notice mark.
+    pub(crate) fn mark(
+        &self,
+    ) -> Result<Option<meerkat_runtime::OperatorNoticeMark>, ConsoleSendError> {
+        match self {
+            Self::Unmarked => Ok(None),
+            Self::Marked(mark) => Ok(Some(*mark)),
+            Self::Invalid(refusal) => Err(ConsoleSendError::InvalidRequest(refusal.clone())),
+        }
+    }
+}
+
 /// The trusted host's governance of one Console send and the verified human
 /// who sent it.
 #[derive(Default)]
@@ -7130,6 +7192,9 @@ pub(crate) struct ConsoleSendGovernance {
     /// resolved another. A method that reads or writes a record that names
     /// its mob reads the mob here.
     pub(crate) served_mob: ServedMob,
+    /// What the send's door read for its `notice` parameter
+    /// ([`Self::noticing`]): none unless the door read one.
+    pub(crate) operator_notice: ConsoleSendNotice,
 }
 
 impl ConsoleSendGovernance {
@@ -7157,7 +7222,15 @@ impl ConsoleSendGovernance {
                 .flatten(),
             sender: Some(auth_context.sender(&state.decisions)),
             served_mob: ServedMob::default(),
+            operator_notice: ConsoleSendNotice::Unmarked,
         }
+    }
+
+    /// This governance, of a send whose door read `notice` for its
+    /// `notice` parameter.
+    fn noticing(mut self, notice: ConsoleSendNotice) -> Self {
+        self.operator_notice = notice;
+        self
     }
 
     /// This governance, of a request its door serves for the mob
@@ -7538,16 +7611,33 @@ async fn console_send_member_lane(
     governance: &ConsoleSendGovernance,
 ) -> Result<crate::console_aggregator::ConsoleInteractionAccepted, CheckedConsoleSendError> {
     governance.refuse_ungoverned_delivery(request.identity.as_str())?;
+    // The operator's urgent notice, as the send's door read it: a value
+    // that is no notice mark is refused before anything is reserved.
+    let operator_notice = governance.operator_notice.mark()?;
     governance
         .refuse_unless_caller_current()
         .map_err(|_| CheckedConsoleSendError::CallerNotCurrent)?;
-    Ok(Box::pin(aggregator.send_for_mob(
-        request,
-        governance.served_mob.stored.as_ref(),
-        &governance.scope,
-        governance.sender.as_ref(),
-    ))
-    .await?)
+    Ok(match operator_notice {
+        Some(mark) => {
+            Box::pin(aggregator.send_operator_notice_for_mob(
+                request,
+                governance.served_mob.stored.as_ref(),
+                &governance.scope,
+                governance.sender.as_ref(),
+                mark,
+            ))
+            .await?
+        }
+        None => {
+            Box::pin(aggregator.send_for_mob(
+                request,
+                governance.served_mob.stored.as_ref(),
+                &governance.scope,
+                governance.sender.as_ref(),
+            ))
+            .await?
+        }
+    })
 }
 
 #[cfg(test)]
@@ -7779,6 +7869,17 @@ async fn console_send_identity_first_governed(
         .into());
     }
     let handling_mode = parse_identity_first_handling_mode(request.handling_mode.as_deref())?;
+    // The operator's urgent notice, as the send's door read it: a value
+    // that is no notice mark, and a notice that steers (a notice is for
+    // the member's next turn), are refused before the target is looked at
+    // or anything is reserved.
+    let operator_notice = governance.operator_notice.mark()?;
+    if operator_notice.is_some() && handling_mode == meerkat_core::types::HandlingMode::Steer {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::STEER_REFUSAL.to_string(),
+        )
+        .into());
+    }
 
     let (identity, status) = match identity_runtime.status(&parsed_identity).await {
         Ok(status) => (parsed_identity, status),
@@ -7847,6 +7948,16 @@ async fn console_send_identity_first_governed(
     // frame recorded instead (below).
     let mut attribution =
         crate::console_aggregator::ConsoleHumanAttribution::of_sender(governance.sender.as_ref());
+    // A governed send is admitted by the host's binder, which the mark
+    // cannot ride: refused before anything is reserved, never delivered as
+    // ordinary work.
+    if governed.is_some() && operator_notice.is_some() {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::GOVERNED_REFUSAL.to_string(),
+        )
+        .into());
+    }
+    attribution.operator_notice = operator_notice;
     if governed.is_some() && !request.skill_refs.is_empty() {
         return Err(ConsoleSendError::InvalidRequest(
             "a governed Console send carries no skill selection".to_string(),
@@ -7876,6 +7987,18 @@ async fn console_send_identity_first_governed(
         )
         .into());
     }
+    // Refuse a notice the target cannot take before anything is reserved:
+    // only a local session-backed member's admission carries the mark.
+    if operator_notice.is_some()
+        && !identity_runtime
+            .carries_console_skill_selection(&identity)
+            .await
+    {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::LANE_REFUSAL.to_string(),
+        )
+        .into());
+    }
     let session_id = status
         .session_id
         .as_ref()
@@ -7899,6 +8022,18 @@ async fn console_send_identity_first_governed(
             session_id.as_deref(),
             &governance.scope,
             governance.sender.as_ref(),
+        ))
+        .await?
+    } else if let Some(mark) = operator_notice {
+        // The notice's frame records its mark: every dispatch made from
+        // the frame carries it, and the same key without it conflicts.
+        Box::pin(aggregator.reserve_operator_notice_interaction_for_mob(
+            request.clone(),
+            mob,
+            session_id.as_deref(),
+            &governance.scope,
+            governance.sender.as_ref(),
+            mark,
         ))
         .await?
     } else {
@@ -7968,11 +8103,15 @@ async fn console_send_identity_first_governed(
                     // The requester and the label the send's frame recorded
                     // when it was accepted, as the member lane's redispatch
                     // reads them: never the live caller's, whose console may
-                    // name a requester the send never had, or none.
-                    attribution = crate::console_aggregator::ConsoleHumanAttribution::of_sender(
-                        crate::console_aggregator::ConsoleSender::of_frame_payload(&frame.payload)
-                            .as_ref(),
-                    );
+                    // name a requester the send never had, or none. So is its
+                    // notice mark the frame's: a recorded notice this build
+                    // cannot read leaves the send as it is, never dispatched
+                    // as ordinary work.
+                    attribution =
+                        crate::console_aggregator::ConsoleHumanAttribution::of_frame_payload(
+                            &frame.payload,
+                        )
+                        .map_err(ConsoleSendError::InvalidRequest)?;
                     (accepted, Some(claim), false)
                 }
                 // A governed send that submitted nothing (see
@@ -10452,6 +10591,7 @@ fn console_rpc_access_requirements(
         | "meta/status_identity"
         | "meta/registered_spec"
         | "meta/send_status"
+        | "meta/input_facts"
         | "meta/console/inspect_identity" => one(ACTION_AGENT_VIEW, target),
         // Mob announcements: every method needs the admin grant, the reads
         // too. They list subscriptions and deliveries across members with no
@@ -10718,6 +10858,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/identity/routing_status"
         | "meta/identity/warm"
         | "meta/send_status"
+        | "meta/input_facts"
         | "meta/registered_spec"
         | "meta/completion_cursor"
         | "meta/wait_for_completion"
@@ -15020,6 +15161,11 @@ async fn console_rpc_multipart_answer(
             },
         )
         .await;
+        // A send's `notice` parameter, read once at the door.
+        let send_notice = ConsoleSendNotice::of_method_params(
+            parsed_request.method.as_str(),
+            &parsed_request.params,
+        );
         Box::pin(handle_console_runtime_rpc_with_visibility(
             &request_mob.runtime,
             state.module_runtime.clone(),
@@ -15042,7 +15188,9 @@ async fn console_rpc_multipart_answer(
             request_mob.workgraph.as_ref(),
             request_mob.topology.as_ref(),
             state.mob_announcements.get(),
-            &ConsoleSendGovernance::for_request(state, auth_context).serving(&request_mob),
+            &ConsoleSendGovernance::for_request(state, auth_context)
+                .serving(&request_mob)
+                .noticing(send_notice),
             &console_topology_apply_scope(auth_context),
         ))
         .await
@@ -18173,10 +18321,28 @@ async fn handle_console_aggregator_rpc(
             if let Some(refusal) = reserved_origin_kind_refusal(&send_request) {
                 return invalid_params(response_id, refusal);
             }
+            let operator_notice = match crate::operator_notice::mark_of_param(
+                request.params.get(crate::operator_notice::NOTICE_PARAM),
+            ) {
+                Ok(mark) => mark,
+                Err(refusal) => return invalid_params(response_id, refusal),
+            };
             let Some(aggregator) = &console_aggregator else {
                 return console_aggregator_unavailable(response_id);
             };
-            match Box::pin(aggregator.send_scoped(send_request, send_scope, sender)).await {
+            let sent = match operator_notice {
+                Some(mark) => {
+                    Box::pin(aggregator.send_operator_notice_scoped(
+                        send_request,
+                        send_scope,
+                        sender,
+                        mark,
+                    ))
+                    .await
+                }
+                None => Box::pin(aggregator.send_scoped(send_request, send_scope, sender)).await,
+            };
+            match sent {
                 Ok(accepted) => response_value(
                     response_id,
                     Some(serde_json::to_value(accepted).unwrap_or(Value::Null)),
@@ -18921,6 +19087,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/status_identity",
                     "meta/inspect_identity",
                     "meta/send_status",
+                    "meta/input_facts",
                 ]);
                 // The grant family, derived from its registry and split by its
                 // own classifier, as the member declarations are.
@@ -19999,6 +20166,14 @@ async fn handle_console_runtime_rpc_with_visibility(
             if let Some(refusal) = governed_send_refused_for_a_hosted_mob(governance) {
                 return response_value(response_id, None, Some(refusal));
             }
+            // The send's notice is the one its door read: a request that
+            // names a notice its door did not hand on is refused, never
+            // sent as ordinary work.
+            if ConsoleSendNotice::of_method_params("meta/console/send", &request.params)
+                != governance.operator_notice
+            {
+                return invalid_params(response_id, "this door carries no urgent notice");
+            }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
                     Ok(request) => request,
@@ -20575,6 +20750,101 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Err(error) => internal_error(
                         response_id,
                         format!("input state serialization failed: {error}"),
+                    ),
+                },
+                Err(err) => response_value(
+                    response_id,
+                    None,
+                    Some(crate::rpc::identity_json_rpc_error(&err)),
+                ),
+            }
+        })
+        .await,
+        // The facts of an input in a session the identity has had: the read
+        // beside `meta/send_status`, behind the same identity resolution and
+        // visibility, with the same checks in the same order, answering the
+        // unified plane's codes.
+        "meta/input_facts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity) = request.params.get("identity").and_then(Value::as_str) else {
+                return invalid_params(response_id, "identity required");
+            };
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let handle = runtime.handle();
+            let (parsed_identity, _was_registered, live_alias) =
+                match resolve_console_identity_control_target(
+                    "input_facts",
+                    &handle,
+                    Some(identity_runtime),
+                    visibility_policy,
+                    identity,
+                )
+                .await
+                {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
+                        return invalid_params(response_id, format!("identity not found: {identity}"));
+                    }
+                    Err(err) => return response_value(response_id, None, Some(err)),
+                };
+            match identity_runtime.status(&parsed_identity).await {
+                Ok(status) if !identity_status_visible_to_console(visibility_policy, &status) => {
+                    return identity_hidden_by_policy_response(response_id, identity);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return response_value(
+                        response_id,
+                        None,
+                        Some(crate::rpc::identity_json_rpc_error(&err)),
+                    );
+                }
+            }
+            if let Some(error) = stale_live_alias_json_rpc_error(
+                "input_facts",
+                identity_runtime,
+                &parsed_identity,
+                live_alias.as_ref(),
+            )
+            .await
+            {
+                return response_value(response_id, None, Some(error));
+            }
+            let Some(session_id) = request
+                .params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| meerkat_core::types::SessionId::parse(raw).ok())
+            else {
+                return invalid_params(response_id, "invalid session_id: expected a session id");
+            };
+            let Some(input_id) = request
+                .params
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .map(meerkat_core::lifecycle::InputId::from_uuid)
+            else {
+                return invalid_params(response_id, "invalid input_id: expected an input id");
+            };
+            match identity_runtime
+                .input_facts(runtime, &parsed_identity, &session_id, &input_id)
+                .await
+            {
+                Ok(read) => match serde_json::to_value(&read) {
+                    Ok(result) => response_value(response_id, Some(result), None),
+                    Err(error) => internal_error(
+                        response_id,
+                        format!("input facts serialization failed: {error}"),
                     ),
                 },
                 Err(err) => response_value(
@@ -40702,6 +40972,7 @@ mod console_viewer_resolver_tests {
                 expected_caller_scope: None,
                 mob_id: None,
                 member_mob_id: None,
+                notice: None,
             }),
         )
         .await
@@ -41439,6 +41710,7 @@ mod console_human_admission_tests {
                     expected_caller_scope: None,
                     mob_id: None,
                     member_mob_id: None,
+                    notice: None,
                 }),
             )
             .await

@@ -407,6 +407,22 @@ impl StockRealm {
         servers: Vec<McpServerConfig>,
         external_tools: Option<Arc<dyn meerkat_core::AgentToolDispatcher>>,
     ) -> StockSession {
+        self.session_built(servers, external_tools, None).await
+    }
+
+    /// [`Self::session`] without installations and with the comms tools
+    /// mounted under `comms_name`, as a stock session with peers has them.
+    async fn session_with_comms(&self, comms_name: &str) -> StockSession {
+        self.session_built(Vec::new(), None, Some(comms_name.to_owned()))
+            .await
+    }
+
+    async fn session_built(
+        &self,
+        servers: Vec<McpServerConfig>,
+        external_tools: Option<Arc<dyn meerkat_core::AgentToolDispatcher>>,
+        comms_name: Option<String>,
+    ) -> StockSession {
         let seed = Session::new();
         let session_id = seed.id().clone();
         let bindings = self
@@ -437,6 +453,7 @@ impl StockRealm {
                     resume_session_intent: meerkat_core::SessionBuildIntent::Mint,
                     mcp_servers: servers,
                     external_tools,
+                    comms_name,
                     runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
                     ..Default::default()
                 }),
@@ -1119,6 +1136,85 @@ async fn a_stock_prompt_has_its_handover_call_refused_and_records_nothing() {
 /// was not invoked.
 #[cfg(feature = "session-compaction")]
 const HANDOVER_REFUSAL: &str = r#"{"data":{"kind":"denied","tool_invoked":false},"error":"operation_refused","message":"operation unavailable under current authorization"}"#;
+
+/// The stock governed turn's own call of `acknowledge_arrival`, on a real
+/// stock session with the comms tools mounted and the session's own
+/// acknowledgement authority attached by the factory. The stock owner maps
+/// no acknowledgement target, so the operator's own turn (the stock ingress,
+/// no contributor) finds the call's authorization unavailable before the
+/// session's authority is asked: the model reads that typed error, never an
+/// answer about the id, and nothing is recorded. The turn continues to its
+/// final answer.
+///
+/// The id names no arrival of this session (a stock governed session admits
+/// no peer delivery), so an acknowledgement that reached the session's
+/// authority would answer `no_acknowledgeable_arrival`: the two readings
+/// cannot be confused. The control beside this row is the ungoverned session
+/// of the facade's `an_ungoverned_session_acknowledges_a_peer_arrival_by_the_id_its_notice_shows`,
+/// which acknowledges a real arrival through the same tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stock_governed_turn_is_refused_an_arrival_acknowledgement() {
+    let _turn = CONTROLLER_CREDENTIAL.lock().await;
+    let root = tempfile::tempdir().expect("state root");
+    let log = root.path().join("records.log");
+    provision(root.path(), &log, "controller-operator-acknowledge").await;
+    let shown = uuid::Uuid::new_v4().to_string();
+    const REFUSED: &str = "the acknowledgement was refused";
+    let model = ScriptedModel::new(
+        "controller-operator-acknowledge",
+        vec![
+            Step::Call {
+                id: "acknowledge",
+                name: "acknowledge_arrival",
+                args: json!({ "delivery_id": shown }),
+            },
+            Step::Finish(REFUSED),
+        ],
+    );
+    let realm = open_as(root.path(), DEFAULT_STOCK_AGENT, model.clone()).await;
+    let session = realm.session_with_comms("stock-acknowledge").await;
+
+    let (input_id, text) = realm
+        .prompt(&session, "Acknowledge the arrival you were shown")
+        .await
+        .expect("the operator's prompt is bound");
+    assert_eq!(text, REFUSED);
+
+    assert!(
+        model.offered()[0].contains("acknowledge_arrival"),
+        "the session is offered the tool: {:?}",
+        model.offered()[0]
+    );
+    let feedback = model.feedback(1, "acknowledge");
+    println!(
+        "what the agent reads for a governed acknowledge_arrival: {}",
+        feedback.text_content()
+    );
+    assert!(feedback.is_error, "{}", feedback.text_content());
+    assert_eq!(feedback.text_content(), ACKNOWLEDGE_REFUSAL);
+    assert!(
+        !feedback
+            .text_content()
+            .contains("no_acknowledgeable_arrival")
+            && !feedback.text_content().contains(&shown),
+        "the refusal comes before the session's authority reads the id"
+    );
+
+    // Authorization that is unavailable prepares nothing: the audit holds no
+    // prepared and no refused operation of the call, and so no entry of one.
+    let audit = realm.audit(&session, &input_id).await;
+    let observed = tool_audit(&audit, "acknowledge");
+    assert!(
+        observed.is_empty(),
+        "no operation of the acknowledgement was prepared or entered: {observed:?}"
+    );
+    realm.close(vec![session]).await;
+}
+
+/// The exact typed feedback the model receives for the refused
+/// acknowledgement: the stock owner maps no acknowledgement target, so the
+/// operation's authorization is unavailable and the tool never ran.
+const ACKNOWLEDGE_REFUSAL: &str = r#"{"error":"operation_authorization_unavailable","message":"operation authorization unavailable"}"#;
 
 // ---------------------------------------------------------------------------
 // The realm owner's review rules on a composition that installs no review

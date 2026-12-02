@@ -1673,3 +1673,160 @@ fn a_console_steer_to_a_hosted_mobs_running_member_reaches_the_model_and_reads_d
 fn a_console_steer_to_a_hosted_mobs_member_in_a_tool_round_joins_its_run_and_is_marked() {
     steer_scene(HeldAnswer::ToolCall);
 }
+
+const NOTICE_KEY: &str = "control-urgent-notice-key-1";
+const NOTICE_TEXT: &str = "URGENT-NOTICE stop the rollout of the launch mob";
+/// How the line begins that a member's turn shows before an urgent operator
+/// notice.
+const NOTICE_LINE: &str = "Urgent notice from the operator.";
+/// The words of that line before the id it names the notice by.
+const NOTICE_ID_WORDS: &str = "Delivery ID: ";
+
+/// The input id the notice's line names in the model request that carries
+/// `text`: the id the member reads in its turn. None when no request
+/// carries the text, or the request that does shows no such line.
+fn notice_id_shown_with(log: &Arc<Mutex<Vec<Value>>>, text: &str) -> Option<String> {
+    let log = log.lock().unwrap();
+    let request = log.iter().find(|request| carries(request, text))?;
+    request["messages"]
+        .as_array()?
+        .iter()
+        .map(message_text)
+        .filter(|shown| shown.contains(NOTICE_LINE))
+        .find_map(|shown| {
+            let id: String = shown
+                .split(NOTICE_ID_WORDS)
+                .nth(1)?
+                .chars()
+                .take_while(|character| character.is_ascii_hexdigit() || *character == '-')
+                .collect();
+            (id.len() == 36).then_some(id)
+        })
+}
+
+/// An urgent Console send over the real gateway process, and its facts read
+/// back through the gateway's two doors.
+///
+/// The send goes through the Console's own request door (`/console/rpc`,
+/// `meta/console/send` with `"notice": "urgent"`) to the launch mob's
+/// `control` member. The sender learns the admitted input as a Console
+/// sender does: `meta/console/recover_send` with the send's own key answers
+/// the send's session and, once the runtime admitted it, the input's id.
+/// The member's turn shows the notice's line, which names the input by that
+/// same id. Once that turn has ended, `meta/input_facts` reads the notice
+/// told and not acknowledged, through the Console door as the signed-in
+/// sender and through the stdio host, with one answer.
+///
+/// The row ends at told. The member's acknowledgement is an in-process call
+/// today (`MeerkatMachine::acknowledge_input`): no member tool and no
+/// request of either door makes it, so nothing this side of the process
+/// boundary can acknowledge the notice, and the loopback model can only call
+/// tools the member has.
+#[test]
+fn an_urgent_console_send_reads_told_through_the_gateways_two_doors() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let xdg_state = tempfile::tempdir().expect("XDG state dir");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let sender = token("sender-subject", SENDER_EMAIL);
+
+    let mut gateway = boot(
+        "urgent-notice",
+        state.path(),
+        &host_config,
+        xdg_state.path(),
+    );
+    let mut urgent = send_params(CONTROL, NOTICE_TEXT, NOTICE_KEY);
+    urgent["notice"] = json!("urgent");
+    let sent = gateway.console_rpc(&sender, "meta/console/send", urgent);
+    eprintln!("ROW urgent notice, meta/console/send: {sent}");
+    assert!(
+        answered(&sent),
+        "the urgent Console send is accepted: {sent}\n{}",
+        gateway.stderr_tail()
+    );
+    let reached_the_model = eventually(SETTLE_TIMEOUT, || requests_with(&log, NOTICE_TEXT) >= 1);
+    assert!(
+        reached_the_model,
+        "the urgent send reaches the model\n{}",
+        gateway.stderr_tail()
+    );
+    // The sender's own recovery of the send names the admitted input.
+    let recover = || {
+        gateway.console_rpc(
+            &sender,
+            "meta/console/recover_send",
+            recover_params(CONTROL, NOTICE_KEY),
+        )
+    };
+    let admitted = eventually(SETTLE_TIMEOUT, || {
+        recover()["result"]["native"]["state"] == json!("admitted")
+    });
+    let recovered = recover();
+    eprintln!("ROW urgent notice, meta/console/recover_send: {recovered}");
+    assert!(
+        admitted,
+        "the sender's recovery reads the send admitted: {recovered}\n{}",
+        gateway.stderr_tail()
+    );
+    let session_id = recovered["result"]["session_id"].clone();
+    let input_id = recovered["result"]["native"]["input_id"].clone();
+    assert!(
+        session_id.is_string() && input_id.is_string(),
+        "the recovery names the send's session and its admitted input: {recovered}"
+    );
+    let shown = notice_id_shown_with(&log, NOTICE_TEXT);
+    eprintln!("ROW urgent notice, the input id the member's turn shows: {shown:?}");
+    assert_eq!(
+        shown.as_deref(),
+        input_id.as_str(),
+        "the member's turn shows the notice's line with the id the recovery names\n{}",
+        gateway.stderr_tail()
+    );
+    let read = json!({
+        "identity": CONTROL,
+        "session_id": session_id,
+        "input_id": input_id,
+    });
+
+    let told = eventually(SETTLE_TIMEOUT, || {
+        gateway.console_rpc(&sender, "meta/input_facts", read.clone())["result"]["facts"]["notice"]
+            ["state"]
+            == json!("told")
+    });
+    let by_the_console = gateway.console_rpc(&sender, "meta/input_facts", read.clone());
+    let by_the_stdio_host = gateway.request("meta/input_facts", read, RPC_TIMEOUT);
+    eprintln!("ROW urgent notice, meta/input_facts by the Console door: {by_the_console}");
+    eprintln!("ROW urgent notice, meta/input_facts by the stdio host: {by_the_stdio_host}");
+    gateway.shutdown_and_reap();
+    drop(gateway);
+
+    assert!(
+        told,
+        "the Console door reads the notice told: {by_the_console}"
+    );
+    assert_eq!(
+        by_the_console["result"],
+        json!({
+            "facts": {
+                "notice": {
+                    "state": "told",
+                    "at": by_the_console["result"]["facts"]["notice"]["at"],
+                },
+                "acknowledged": { "state": "not_acknowledged" },
+            },
+        }),
+        "the notice reads told, with its time, and not acknowledged"
+    );
+    assert!(
+        by_the_console["result"]["facts"]["notice"]["at"].is_string(),
+        "the telling carries its time: {by_the_console}"
+    );
+    assert_eq!(
+        by_the_stdio_host["result"], by_the_console["result"],
+        "the stdio host reads what the Console door reads"
+    );
+}

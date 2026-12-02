@@ -495,6 +495,17 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
 # AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
 # AuditGhostNeverTracked, AuditNothingSuperseded).
+# operator_notice_audit.sh requires the success line for its safety run, its
+# eight witnesses violated, and with --mutants one violation for each of its
+# eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
+# origin), the action property AuditAcknowledged (an acknowledgement for an
+# input no run took; a recovery that drops the acknowledgement), the action
+# property AuditTold (a recovery that re-enters a told notice as pending),
+# AuditNoticesBeforeOrdinaryWork or the action property
+# AuditNoticeKeepsItsPlace (a deferral, and a staging refusal, that move a
+# notice), AuditNotToldNeverForAToldNotice (a "not told" answer for a
+# told notice), and AuditNoticeKeepsTheQueueLane (a lane change that takes a
+# notice).
 # attention_turn_start_audit.sh (work_attention_lifecycle) requires the
 # success line and status 0 for its quiet-world run and its three
 # whole-space runs, and for each witness run and each seeded defect exactly
@@ -1603,6 +1614,20 @@ printf '%s\n' \
   'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
   'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
   'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldAndAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldNotAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTwoNoticesInSendOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOrdinaryInputAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNoticeDeferred is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNoticeRefusedAtStaging is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldNoticeWaitsAgainAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedAfterDestroy is violated."' \
+  'echo "Error: Invariant AuditNoticeOrigin is violated."' \
+  'echo "Error: Action property AuditAcknowledged is violated."' \
+  'echo "Error: Action property AuditTold is violated."' \
+  'echo "Error: Invariant AuditNoticesBeforeOrdinaryWork is violated."' \
+  'echo "Error: Invariant AuditNotToldNeverForAToldNotice is violated."' \
+  'echo "Error: Invariant AuditNoticeKeepsTheQueueLane is violated."' \
   'echo "Error: Invariant custody_unrestored_members_are_seated is violated."' \
   'echo "Error: Action property AuditBuildPreparationRetryRefusesWakes is violated."' \
   'echo "Error: Action property AuditBuildPreparationRetryEndsOnlyItsCause is violated."' \
@@ -1696,7 +1721,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-as audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-as audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

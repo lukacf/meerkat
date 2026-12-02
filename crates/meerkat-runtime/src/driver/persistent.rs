@@ -878,6 +878,7 @@ impl PersistentRuntimeDriver {
     async fn durable_idempotency_duplicate(
         &self,
         input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
         replay_policy: crate::accept::InputReplayPolicy,
     ) -> Result<Option<(InputId, InputStateSeed)>, RuntimeDriverError> {
         use crate::input_authority::NativeReplayLookup;
@@ -966,9 +967,10 @@ impl PersistentRuntimeDriver {
                 existing_id: stored.state.input_id.clone(),
             }),
         )?;
-        crate::input_state::PromptReplayIdentity::verify_replay(
+        crate::input_state::PromptReplayIdentity::verify_admission_replay(
             &stored.state,
             input,
+            operator_notice,
             replay_policy,
         )?;
         // The store never holds an ephemeral input as bound to its run
@@ -2635,7 +2637,11 @@ impl PersistentRuntimeDriver {
             .authenticate_work_with_credential(&input, custody)?;
         self.inner.ensure_contract_session_authority()?;
         if let Some((existing_id, existing_seed)) = self
-            .durable_idempotency_duplicate(&input, resolved.replay_policy())
+            .durable_idempotency_duplicate(
+                &input,
+                resolved.operator_notice(),
+                resolved.replay_policy(),
+            )
             .await?
         {
             let input_id = input.id().clone();
@@ -2674,7 +2680,12 @@ impl PersistentRuntimeDriver {
 
         let flags = resolved.coarse_flags();
         let changed_input_ids = resolved.persistence_changed_input_ids(&expected_input_id);
-        let mut input_for_recovery = input.clone();
+        // An urgent operator notice is stored as the prompt with its notice
+        // line first, exactly as the in-memory admission keeps it.
+        let mut input_for_recovery = match resolved.operator_notice() {
+            Some(_) => crate::operator_notice::stored_notice_input(&input),
+            None => input.clone(),
+        };
         externalize_input_images(self.blob_store.as_ref(), &mut input_for_recovery)
             .await
             .map_err(|err| {
@@ -2861,7 +2872,11 @@ impl PersistentRuntimeDriver {
     ) -> Result<AcceptOutcome, RuntimeDriverError> {
         self.require_durability_ready()?;
         if let Some((existing_id, existing_seed)) = self
-            .durable_idempotency_duplicate(&input, resolved.replay_policy())
+            .durable_idempotency_duplicate(
+                &input,
+                resolved.operator_notice(),
+                resolved.replay_policy(),
+            )
             .await?
         {
             return Ok(AcceptOutcome::Deduplicated {
@@ -3332,6 +3347,53 @@ impl PersistentRuntimeDriver {
             }
         }
         Ok(adopted)
+    }
+
+    /// Acknowledge `input_id` for the session's member and commit the row
+    /// that now carries the time
+    /// ([`EphemeralRuntimeDriver::acknowledge_input`]). Only the
+    /// acknowledging arm writes; every other answer changes nothing.
+    pub(crate) async fn acknowledge_input(
+        &mut self,
+        input_id: &meerkat_core::lifecycle::InputId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        self.require_durability_ready()?;
+        let checkpoint = self.persistence_rollback_checkpoint();
+        let answer = match self.inner.acknowledge_input(input_id, now) {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Err(self.post_transition_failure(
+                    checkpoint,
+                    "acknowledge_input",
+                    error.to_string(),
+                ));
+            }
+        };
+        if !matches!(
+            answer,
+            Some(crate::input_acknowledgement::InputAcknowledgement::Acknowledged { .. })
+        ) {
+            return Ok(answer);
+        }
+        let (checkpoint, input_states, commit) = self.lifecycle_persistence_payload_with_rollback(
+            checkpoint,
+            std::slice::from_ref(input_id),
+            "input acknowledgement",
+        )?;
+        if let Err(error) = self
+            .store
+            .commit_machine_lifecycle(&self.runtime_id, commit, &input_states)
+            .await
+        {
+            return Err(self.post_transition_failure(
+                checkpoint,
+                "acknowledge_input_commit",
+                format!("input acknowledgement persist failed: {error}"),
+            ));
+        }
+        Ok(answer)
     }
 
     pub(crate) async fn abandon_queued_input(
@@ -4687,7 +4749,7 @@ mod tests {
 
         let cold = PersistentRuntimeDriver::new(runtime_id, store, blobs);
         assert_eq!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::ExactPrompt)
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::ExactPrompt)
                 .await
                 .unwrap()
                 .unwrap()
@@ -4699,11 +4761,11 @@ mod tests {
             prompt.content = "changed human intent".into();
         }
         assert!(matches!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::ExactPrompt).await,
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::ExactPrompt).await,
             Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) if existing_id == input_id,
         ));
         assert!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::KeyOnly)
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::KeyOnly)
                 .await
                 .unwrap()
                 .is_some(),
@@ -6019,7 +6081,11 @@ mod tests {
             "the live state alone cannot decide a durable-only replay"
         );
         let duplicate = durable
-            .durable_idempotency_duplicate(&retry, crate::accept::InputReplayPolicy::default())
+            .durable_idempotency_duplicate(
+                &retry,
+                None,
+                crate::accept::InputReplayPolicy::default(),
+            )
             .await
             .unwrap();
         assert_eq!(

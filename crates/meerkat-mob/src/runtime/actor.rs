@@ -3461,6 +3461,10 @@ struct AutonomousDispatchMaterial {
     /// runtime turn. The inbox event carries none, so inbox delivery refuses
     /// one.
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The host operator's notice mark on host human input: stamped onto
+    /// the admitted runtime prompt. The inbox event carries none, so inbox
+    /// delivery refuses one.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 /// One member turn admission owned by that member's admission lane.
@@ -4204,7 +4208,18 @@ impl DetachedMemberReadinessContext {
             ack_mode,
             content_attribution,
             requester,
+            operator_notice,
         } = material;
+        // Only host human input carries the operator's notice mark; the
+        // admission refused it on any other work, so none reaches a
+        // dispatch that would deliver the work without it.
+        if operator_notice.is_some()
+            && content_attribution != crate::mob_machine::WorkContentAttribution::HostHuman
+        {
+            return Err(MobError::Internal(format!(
+                "work for '{agent_identity}' that is not host human input cannot carry an operator notice"
+            )));
+        }
         let render_metadata = turn_metadata
             .as_ref()
             .and_then(|metadata| metadata.render_metadata.clone());
@@ -4234,7 +4249,7 @@ impl DetachedMemberReadinessContext {
             if content_attribution == crate::mob_machine::WorkContentAttribution::HostHuman {
                 return self
                     .provisioner
-                    .admit_host_human_turn(&member_ref, req, completion_tx)
+                    .admit_host_human_turn(&member_ref, req, completion_tx, operator_notice)
                     .await
                     .map(|()| None);
             }
@@ -4590,6 +4605,10 @@ struct SubmitWorkDispatchRequest {
     /// The original requester of host human input (validated before
     /// admission), stamped onto the member runtime's admitted input.
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The host operator's notice mark on host human input (validated
+    /// before admission), stamped onto the member runtime's admitted
+    /// prompt.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     operation_id: Option<meerkat_core::ops::OperationId>,
     /// Present only for a placed TurnCompleted dispatch. Its durable Record
     /// already exists; dispatch may realize but must never mint custody.
@@ -64456,6 +64475,7 @@ impl MobActor {
             content_attribution,
             requester,
             sender_label,
+            operator_notice,
             governed_input,
         } = *payload;
         let dsl_expected_session_id = expected_session_id
@@ -64602,6 +64622,7 @@ impl MobActor {
                             content_attribution,
                             requester,
                             sender_label,
+                            operator_notice,
                             governed_input,
                         }),
                     });
@@ -64777,6 +64798,29 @@ impl MobActor {
                 mode: entry.runtime_mode,
                 reason: "a sender label rides only host human input".to_string(),
             });
+        }
+        // The operator's notice mark is the host's: only host human input
+        // carries one. Any other work (an agent's, a schedule's, a flow's)
+        // that carries one is refused here, before MobMachine emits an
+        // ingress effect, rather than delivered without it. A member placed
+        // on another host is refused too: the delivery to that host carries
+        // no member for the mark, and a notice is never delivered as
+        // ordinary work.
+        if operator_notice.is_some() {
+            if content_attribution != crate::mob_machine::WorkContentAttribution::HostHuman {
+                return Err(MobError::UnsupportedForMode {
+                    mode: entry.runtime_mode,
+                    reason: "an operator notice rides only host human input".to_string(),
+                });
+            }
+            if remotely_hosted {
+                return Err(MobError::UnsupportedForMode {
+                    mode: entry.runtime_mode,
+                    reason:
+                        "an operator notice is not delivered to a member placed on another host"
+                            .to_string(),
+                });
+            }
         }
         validate_member_turn_carriers(
             &entry,
@@ -65085,6 +65129,7 @@ impl MobActor {
                     ack_mode,
                     content_attribution,
                     requester,
+                    operator_notice,
                     operation_id: None,
                     placed_completion_obligation: placed_completion_obligation.clone(),
                     placed_completion_context,
@@ -65686,6 +65731,7 @@ impl MobActor {
             ack_mode,
             content_attribution,
             requester,
+            operator_notice,
             operation_id,
             placed_completion_obligation,
             placed_completion_context,
@@ -65959,6 +66005,7 @@ impl MobActor {
                     ack_mode,
                     content_attribution,
                     requester,
+                    operator_notice,
                 }),
             })
         } else {
@@ -71857,6 +71904,7 @@ mod routed_effect_containment_tests {
                 content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
                 requester: None,
                 sender_label: None,
+                operator_notice: None,
                 governed_input: None,
                 expected_session_id: None,
             })

@@ -1415,6 +1415,11 @@ pub use admitted_original::{
     AdmittedOriginal, AdmittedOriginalRefusal, DurableAdmittedOriginal,
     DurableAdmittedOriginalRefusal,
 };
+mod arrival_acknowledgement;
+mod input_acknowledgement;
+pub use arrival_acknowledgement::{
+    SessionArrivalAcknowledger, ShownArrivalAcknowledgement, session_arrival_acknowledger,
+};
 mod queued_input_recall;
 mod quiescence_read;
 mod resumed_run;
@@ -16144,6 +16149,12 @@ mod input_transition_wait_tests;
 
 #[cfg(test)]
 mod queued_input_recall_tests;
+
+#[cfg(test)]
+mod urgent_operator_notice_tests;
+
+#[cfg(test)]
+mod arrival_acknowledgement_tests;
 
 #[cfg(test)]
 mod admitted_turn_context_tests;

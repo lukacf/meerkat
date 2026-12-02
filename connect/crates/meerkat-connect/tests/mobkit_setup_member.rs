@@ -555,6 +555,7 @@ impl LlmClient for Probe {
                         "send_request",
                         "send_response",
                         "peers",
+                        "acknowledge_arrival",
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user"
                     ]
@@ -739,6 +740,7 @@ impl LlmClient for RecipeProbe {
                         "send_request",
                         "send_response",
                         "peers",
+                        "acknowledge_arrival",
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user",
                     ]
@@ -1727,7 +1729,7 @@ const SEARCH_TEXT: &str = "BookStack organizes documentation into shelves, books
 const SEARCH_URL: &str = "https://www.bookstackapp.com/";
 // The hook allows native comms names, while the profile can further restrict visibility.
 const RESEARCH_VISIBLE_TOOLS: [&str; 3] = [RECIPE_TOOLS[0], RECIPE_TOOLS[1], "web_search"];
-const RESEARCH_INITIAL_FILTER: [&str; 7] = [
+const RESEARCH_INITIAL_FILTER: [&str; 8] = [
     RECIPE_TOOLS[0],
     RECIPE_TOOLS[1],
     "web_search",
@@ -1735,6 +1737,7 @@ const RESEARCH_INITIAL_FILTER: [&str; 7] = [
     "reply_to_peer",
     "send_request",
     "send_response",
+    "acknowledge_arrival",
 ];
 
 // Real service hook, not SessionHookCustomizerAdapter's synthetic request.

@@ -6069,6 +6069,14 @@ mod tests {
 #[allow(clippy::expect_used)]
 mod tool_application_tests;
 
+#[cfg(all(
+    test,
+    feature = "session-store",
+    feature = "comms",
+    not(target_arch = "wasm32")
+))]
+#[allow(clippy::expect_used, clippy::panic)]
+mod arrival_acknowledgement_tests;
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used)]
 mod host_store_fence_tests;

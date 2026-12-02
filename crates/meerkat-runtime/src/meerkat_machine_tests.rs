@@ -19218,6 +19218,7 @@ async fn deduplicated_accept_with_completion_emits_no_new_signal() {
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -19252,6 +19253,7 @@ async fn deduplicated_accept_with_completion_emits_no_new_signal() {
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -54856,6 +54858,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -54955,6 +54958,7 @@ async fn modeled_meerkat_accept_with_completion_idle_queue_signal_matches_runtim
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -55255,6 +55259,7 @@ async fn modeled_meerkat_accept_with_completion_running_steer_signal_matches_run
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -56115,6 +56120,7 @@ async fn modeled_meerkat_accept_with_completion_running_peer_interrupt_signal_ma
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             },
         )
         .await
@@ -56573,6 +56579,7 @@ fn runtime_parity_probe_command(
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             }
         }
         RuntimeParityProbeInput::AcceptWithoutWake => MeerkatMachineCommand::AcceptWithoutWake {

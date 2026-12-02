@@ -491,9 +491,9 @@ lists them in `methods` only where the mob it is asked about has an identity
 context:
 
 - The sends to an agent and their waits: `meta/send`, `meta/send_status`,
-  `meta/interact`, `meta/dispatch`, `meta/recover_delivery`,
-  `meta/registered_spec`, `meta/subscribe`, `meta/turn_result`,
-  `meta/wait_for_turn`, `meta/wait_for_completion` and
+  `meta/input_facts`, `meta/interact`, `meta/dispatch`,
+  `meta/recover_delivery`, `meta/registered_spec`, `meta/subscribe`,
+  `meta/turn_result`, `meta/wait_for_turn`, `meta/wait_for_completion` and
   `meta/completion_cursor`.
 - The life of an agent: `meta/status_identity`, `meta/inspect_identity`,
   `meta/respawn`, `meta/retire`, `meta/reset`, `meta/delete_identity`,
@@ -3172,6 +3172,20 @@ redaction takes the `sender` and the `thread` with it).
 
 The response includes `interaction_id` and `identity`. The multipart JSON-RPC endpoint also accepts this method when `content` contains `image_upload` placeholders.
 
+`notice` is optional. `"notice": "urgent"` makes the send the operator's
+urgent notice (see [Urgent notices](#urgent-notices)): the member's next
+turn takes it before every other queued input and names it. `POST
+/console/send` takes the same field. A value other than `"urgent"`, and a
+notice with `"handling_mode": "steer"`, are refused with invalid params
+(`POST /console/send` answers 400 `invalid_request`) before anything is
+recorded. So is a notice the send cannot carry to the member: on a governed
+send, and to a member that is externally bound or placed on another host.
+None of these delivers the content
+as ordinary work. The `user_input` frame of an accepted urgent send records
+`"operator_notice": "urgent"`, and a caller who may read the frame reads
+it there; a dispatch made again from the stored frame carries the notice.
+`meta/console/recover_send` takes no `notice`.
+
 `origin` and `idempotency_key` are required, non-empty strings after trimming.
 Deduplication is scoped by `(caller, runtime, identity, origin,
 idempotency_key)`. The caller is the authenticated console principal, taken
@@ -5328,6 +5342,7 @@ reset, wake or gateway restart too.
 |-------|------|-------------|
 | `idempotency_key` | `string` | Canonical key text: not empty, no leading or trailing whitespace, no control characters, at most 256 bytes |
 | `handling_mode` | `string` | Optional: `"queue"` (the default) or `"steer"`. A steer requires `idempotency_key`. With a key, the mode is committed with the content |
+| `notice` | `string` | Optional: `"urgent"`. Requires `idempotency_key` and does not combine with `"steer"`. See [Urgent notices](#urgent-notices) |
 
 A keyed steer (`"steer"`) is delivered into the identity's running turn at
 its next boundary, and starts a turn when the identity is idle. A keyed
@@ -5371,6 +5386,8 @@ Refusals:
 | A key with `track_turn` or `expected_spec_digest` | `-32602` | none: a keyed send answers no turn and is checked against no authored row |
 | A `handling_mode` other than `"queue"` or `"steer"`, keyed or not | `-32602` | none; nothing is woken, committed or sent |
 | `"steer"` without `idempotency_key` | `-32602` | none: an unkeyed send queues, so nothing is sent |
+| A `notice` other than `"urgent"`, a `notice` with `"steer"`, or a `notice` without `idempotency_key` | `-32602` | none; nothing is woken, committed or sent |
+| A `notice` for an identity that is externally bound or placed on another host | `-32602` | none; a notice reaches only a member whose session this host serves, and nothing is committed |
 | A runtime that cannot keep the key (no continuation service, or a runtime that admits work through a work authority) | `-32020` | `{"kind": "idempotency_unavailable", "cause"}` |
 | The continuation status could not be read | `-32032` | `{"kind": "continuation_status_unavailable"}`: a commit may stand, so retry the same key |
 | The continuation authority holds facts that cannot all be true | `-32603` | `{"kind": "continuation_status_inconsistent"}` |
@@ -5435,6 +5452,128 @@ state, or `{}` when the session holds no such input. The target checks are
 `error.data` `{"kind": "session_not_held_by_identity", "identity",
 "session_id"}`: the read is never a free session read. The console serves
 it as an identity read, behind the `agent.view` grant on the identity.
+
+---
+
+## Urgent notices
+
+An operator can mark a send as an urgent notice with `"notice": "urgent"`.
+The member's session admits it as a notice: the member's next turn takes it
+before every other queued input, and the turn shows a line before the
+content that says it is an urgent notice from the operator and names the
+input's id. A notice does not interrupt a running turn; it is the next
+turn.
+
+No separate grant governs urgency: a person who may send to a member
+through the Console may mark that send urgent, and urgency does one thing,
+it runs the send ahead of every other queued input of that member and of
+nothing else. No agent, no schedule and no tool argument can make a send
+urgent.
+
+Two sends carry a notice:
+
+- A keyed `meta/send` (see [Keyed sends](#keyed-sends)). The notice is part
+  of what the key commits: a replay with the notice answers the first
+  receipt, and the same key and content without it is refused as other
+  content is.
+- A Console send (`meta/console/send` and `POST /console/send`).
+
+These refuse a `notice` parameter with `-32602` before any other check,
+and send nothing: a `meta/send` without `idempotency_key`,
+`meta/send_message`, `meta/interact`, `meta/dispatch`,
+`meta/cross_mob/send`, `meta/live/send_input`,
+`meta/mob_announcements/announce` (whose parameters are strict), and on
+the Console `meta/schedule/create` and `meta/schedule/update` (a schedule
+defines a later send, which carries no notice). `meta/console/recover_send`
+refuses a `notice` field too: a recovery reads a send, it sends nothing.
+
+These take no notice and make nothing urgent, whatever they are sent: the
+first message of a member that `meta/spawn_member`, `meta/ensure_member`,
+`meta/spawn_helper`, `meta/fork_helper`, `meta/fork_member`,
+`meta/respawn` or `meta/respawn_member` creates, `meta/delivery/send` and
+`meta/recover_delivery`, and `meta/console/voice/answer_received`, which
+carries no content for a member: it reports that a voice channel's answer
+arrived, by the channel's id.
+
+Read what became of a notice with [`meta/input_facts`](#meta/input_facts).
+A keyed send's `admitted` status names the input (`session_id` and
+`input_id`). A Console sender reads them from `meta/console/recover_send`
+with the send's own key: its answer carries `session_id` and, once the
+runtime admitted the send, `native.input_id`.
+
+Limits:
+
+- A notice needs a member whose session this host serves. A send to a
+  member that is externally bound or placed on another host is refused.
+- A governed host refuses a notice on every governed path: a governed
+  Console send, and a keyed send on a runtime that admits work through a
+  work authority.
+- The acknowledgement is the member's own: it is recorded when the member
+  acknowledges the input by the id its turn showed. No method of the
+  gateway acknowledges for it.
+- A gateway that predates urgent notices ignores `notice` on `meta/send`
+  and on a Console send, and delivers ordinary work. Urgent notices ship
+  with `meta/input_facts`, so check that `meta/capabilities` lists it
+  before sending one. The Python and TypeScript SDKs do (`send(...,
+  idempotency_key=..., notice="urgent")` in Python, `send(identity,
+  content, { idempotencyKey, notice: "urgent" })` in TypeScript), and
+  refuse the notice with `CapabilityUnavailableError` otherwise.
+- An earlier release that is started on a store which holds an urgent
+  Console send it must dispatch again reads the send without its notice
+  and delivers it as ordinary work.
+
+### `meta/input_facts`
+
+Read the facts of an input in a session the identity has had: whether it
+is an urgent notice and whether the member was told of it, and whether
+the member acknowledged it.
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `identity` | `string` | yes | The identity, or its current generated runtime id |
+| `session_id` | `string` | yes | A session the identity has had |
+| `input_id` | `string` | yes | The input to read |
+</Accordion>
+
+```json
+{
+  "facts": {
+    "notice": { "state": "told", "at": "2026-12-01T09:00:00Z" },
+    "acknowledged": { "state": "not_acknowledged" }
+  }
+}
+```
+
+`facts` is `null` when the session holds no such input. Otherwise:
+
+| Member | `state` | Meaning |
+|--------|---------|---------|
+| `notice` | `none` | The input is not an urgent notice |
+| `notice` | `waiting` | The member has not been told of the notice: no turn that shows it has completed and the member has not acknowledged it. A turn that is showing the notice now reads `waiting` until one of the two happens |
+| `notice` | `told` | The member was told of the notice, first at `at` (RFC 3339): the turn that shows it completed, or the member acknowledged it inside that turn. It stays `told` when the turn it was acknowledged in fails and the notice waits again |
+| `notice` | `not_known` | The runtime withheld the fact from this read |
+| `acknowledged` | `not_acknowledged` | The member has not acknowledged the input |
+| `acknowledged` | `acknowledged` | The member acknowledged the input at `at` (RFC 3339) |
+| `acknowledged` | `not_known` | The runtime withheld the fact from this read |
+
+Tolerate other states and other members: both may grow. The answer carries
+nothing else: no sequence, no position in the queue and no count of other
+inputs.
+
+A copy of an input whose facts the runtime withheld reads `not_known` on
+both members.
+
+The parameters, the checks and their order are `meta/send_status`'s, and
+so are the refusals: an `InternalOnly` identity is refused with `-32002`,
+and a session the identity never had with `-32602` and `error.data`
+`{"kind": "session_not_held_by_identity", "identity", "session_id"}`.
+The console serves it as `meta/send_status`, behind the `agent.view` grant
+on the identity, and answers a caller the identity is hidden from as it
+answers `meta/send_status`. The Python SDK reads it with
+`input_facts(identity, session_id, input_id)` and the TypeScript SDK with
+`inputFacts(identity, sessionId, inputId)`; both keep a state they do not
+know as sent.
 
 ---
 

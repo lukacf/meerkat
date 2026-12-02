@@ -1841,8 +1841,10 @@ fn bounded_head(text: &str, limit: usize) -> String {
 /// Whether `schedule_id` names a schedule the host keeps as its own
 /// ([`ScheduleService::is_host_owned`]). The occurrence reads ask it, after
 /// they checked their arguments: of the host's own schedule a caller reads
-/// what it reads of an id that names nothing, which is no occurrence. A
-/// service that keeps no runnable as the host's own is not read.
+/// what it reads of an id that names nothing, which is no occurrence. Every
+/// service keeps the WorkGraph wait host's carrier as the host's own from
+/// its construction, so the first check never returns early and the
+/// schedule is read once.
 async fn names_a_hosts_own_schedule(
     service: &ScheduleService,
     schedule_id: &ScheduleId,

@@ -8175,7 +8175,8 @@ enum ResumedRunAdmissionLap {
 ///
 /// The loop holds neither queue authority nor the driver lock while it asks:
 /// an admission may take its bounded attempts. A refused run is settled at
-/// once, as a stop settles a run, without running.
+/// once, as a stop settles a run, without running. A marked run with no
+/// input bound to it is settled the same way before anything is asked of it.
 ///
 /// First, the run must be describable. A run whose first input is kept
 /// governed work with no way back to its controller client (a governed
@@ -8202,14 +8203,31 @@ async fn admit_resumed_run(
     // it while it was suspended or marked resumable) never resumes: it is
     // settled, its inputs abandoned as cancelled. The loop gets here only
     // once the session's store takes writes again.
-    if driver.lock().await.resumable_run_stop_requested() {
+    //
+    // A marked run with no input bound to it has nothing to resume: the
+    // machine does not begin it (its begin answers that nothing resumes), and
+    // while its mark stands no queued input starts a run. It is settled here
+    // too, so the mark clears and the queue behind it is served. The machine
+    // owns both facts read here (the mark and the inputs bound to the run)
+    // and the settlement applied.
+    let settled_before_asking = {
+        let d = driver.lock().await;
+        if d.resumable_run_stop_requested() {
+            Some(UnresumedRun::Stopped)
+        } else if d.resumed_run_bound_input_ids(&run_id).is_empty() {
+            Some(UnresumedRun::NothingBound)
+        } else {
+            None
+        }
+    };
+    if let Some(why) = settled_before_asking {
         return settle_unresumed_run(
             driver,
             completions,
             executor,
             authority_binding,
             &run_id,
-            UnresumedRun::Stopped,
+            why,
         )
         .await;
     }
@@ -8391,12 +8409,19 @@ enum UnresumedRun {
     /// before each admission ask, so a run its admission could not decide
     /// ends here once that age passes.
     Expired,
+    /// No input is bound to it: nothing refused it and nothing stopped it,
+    /// but there is nothing to resume. Its settlement is recorded with the
+    /// refused resume's existing reason and cause; the log line says which
+    /// of the two it was.
+    NothingBound,
 }
 
 impl UnresumedRun {
     fn abandon_reason(&self) -> crate::input_state::InputAbandonReason {
         match self {
-            Self::Refused { .. } => crate::input_state::InputAbandonReason::ResumeRefused,
+            Self::Refused { .. } | Self::NothingBound => {
+                crate::input_state::InputAbandonReason::ResumeRefused
+            }
             Self::Stopped => crate::input_state::InputAbandonReason::Cancelled,
             Self::Expired => crate::input_state::InputAbandonReason::RequeueExpired,
         }
@@ -8406,7 +8431,7 @@ impl UnresumedRun {
     /// refusal's detail is logged and stays out of it.
     fn termination_reason(&self) -> &'static str {
         match self {
-            Self::Refused { .. } => "the resumed run was refused",
+            Self::Refused { .. } | Self::NothingBound => "the resumed run was refused",
             Self::Stopped => STOPPED_RESUMABLE_RUN_TERMINATION_REASON,
             Self::Expired => crate::meerkat_machine::EXPIRED_KEPT_RUN_TERMINATION_REASON,
         }
@@ -8420,6 +8445,9 @@ impl UnresumedRun {
             Self::Expired => {
                 "the kept run outlived its stop's max age and was settled instead of resumed"
                     .to_string()
+            }
+            Self::NothingBound => {
+                "the run marked resumable had no bound input and was settled".to_string()
             }
         }
     }
@@ -8467,6 +8495,12 @@ async fn settle_unresumed_run(
             "a run a graceful stop kept open outlived the stop's max age; it is settled instead \
              of resumed"
         ),
+        UnresumedRun::NothingBound => tracing::warn!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "a resumable mark with no bound input; it is settled without resuming (nothing \
+             refused the run: there was nothing to resume)"
+        ),
     }
     let mut runless_terminal = authority_binding.runless_terminal_announcement();
     let queue_authority_guard = match authority_binding
@@ -8481,13 +8515,15 @@ async fn settle_unresumed_run(
     // here, and the run is settled as stopped, never as a refused resume
     // (the machine refuses that settlement of a stopped run) or as expired
     // (every settlement of a stopped run is a stop's).
-    let stopped_since = matches!(why, UnresumedRun::Refused { .. } | UnresumedRun::Expired)
-        && driver.lock().await.resumable_run_stop_requested();
+    let stopped_since = matches!(
+        why,
+        UnresumedRun::Refused { .. } | UnresumedRun::Expired | UnresumedRun::NothingBound
+    ) && driver.lock().await.resumable_run_stop_requested();
     let why = if stopped_since {
         tracing::info!(
             session_id = %authority_binding.session_id,
             %run_id,
-            "the run was stopped before its refused or expired resume was settled; it is settled \
+            "the run was stopped before its settlement without a resume was made; it is settled \
              as stopped"
         );
         UnresumedRun::Stopped

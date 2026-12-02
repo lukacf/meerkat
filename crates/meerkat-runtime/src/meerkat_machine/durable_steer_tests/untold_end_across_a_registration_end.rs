@@ -330,3 +330,267 @@ async fn an_end_the_agent_was_not_told_is_kept_across_a_graceful_stop() {
     assert_eq!(job, kept(RuntimeExecutionKind::ContentTurn));
     assert_eq!(other, kept(RuntimeExecutionKind::ResumePending));
 }
+
+/// The runtime's injected cursor in the store's snapshot of the session's
+/// operations, once that snapshot holds `operation`'s entry; `None` when it
+/// does not come to hold it.
+async fn injected_cursor_stored_with(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    runtime_id: &crate::identifiers::LogicalRuntimeId,
+    operation: &OperationId,
+) -> Option<u64> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stored = store
+                .load_ops_lifecycle(runtime_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|snapshot| {
+                    snapshot
+                        .completion_entries
+                        .iter()
+                        .any(|entry| &entry.operation_id == operation)
+                });
+            if let Some(snapshot) = stored {
+                return snapshot.cursors.runtime_last_injected_seq;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+/// What is read of an operation's end that was stored before the runtime
+/// woke the session for it.
+#[derive(Debug, PartialEq, Eq)]
+struct StoredBeforeItsWake {
+    /// The runtime's injected cursor in the store's snapshot when the first
+    /// registration dies; `None` when the snapshot does not hold the end.
+    injected_cursor_stored_with_the_end: Option<u64>,
+    /// How many dispatches the first registration's executor had received
+    /// when it died: its turn in flight, and no wake for the end.
+    dispatched_before_the_crash: usize,
+    /// Whether the store's boot scan lists the runtime after the crash.
+    listed_for_recovery_after_the_crash: Option<bool>,
+    /// The dispatches the second start's executor received: the kind of
+    /// each, and whether it carries the turn that was in flight at the
+    /// crash.
+    dispatched_at_the_second_start: Vec<(Option<RuntimeExecutionKind>, bool)>,
+    /// The injected cursor in the store's snapshot once that wake finished.
+    injected_cursor_stored_after_the_wake: Option<u64>,
+    /// After the second registration's graceful stop: whether the store's
+    /// snapshot still holds the end's entry, and whether the boot scan
+    /// lists the runtime.
+    snapshot_kept_after_the_stop: bool,
+    listed_for_recovery_after_the_stop: Option<bool>,
+    /// How many dispatches the third start's executor received, and what
+    /// its registration holds of the end.
+    dispatched_at_the_third_start: usize,
+    held_at_the_third_start: Held,
+}
+
+async fn an_operation_ends_before_its_wake(started_by_the_agent: bool) -> StoredBeforeItsWake {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let first = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let session_id = first.session_id.clone();
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+
+    // The first registration is in a turn: the runtime wakes a session for
+    // an ended operation only while no turn runs. The operation ends, the
+    // store comes to hold the end with the injected cursor below it, and the
+    // registration dies there, its turn still in flight. That turn is the
+    // job-end turn of an earlier job: a continuation a restart discards.
+    let turn = Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
+        meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            "job-0",
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        ),
+        Vec::new(),
+    ));
+    let crashed_turn = turn.id().clone();
+    first.admit(turn).await;
+    first.wait_for_apply_calls(1).await;
+    let registry = first
+        .adapter
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("a registered session has its ops registry");
+    let operation = end_an_operation(&registry, &session_id, started_by_the_agent);
+    drop(registry);
+    let injected_cursor_stored_with_the_end =
+        injected_cursor_stored_with(&store, &runtime_id, &operation).await;
+    // Room for a wake the runtime would inject beside the turn.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let dispatched_before_the_crash = dispatches(&first).len();
+    std::mem::forget(first);
+    let listed_for_recovery_after_the_crash = store
+        .list_runtimes_with_recovery_work()
+        .await
+        .ok()
+        .map(|listed| listed.contains(&runtime_id));
+
+    // The second start: the runtime wakes the session for the stored end,
+    // once, and the wake finishes.
+    let second = DurableSteerRig::with_adapter_for_session(
+        Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
+                .expect("persistent machine"),
+        ),
+        session_id.clone(),
+    )
+    .await;
+    let mut applies = second.script.applies_observable.subscribe();
+    let woken = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            applies.wait_for(|applies| *applies >= 1),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if woken {
+        // Finish every dispatch of the second start, one at a time.
+        let mut finished = 0;
+        while dispatches(&second).len() > finished {
+            finished = dispatches(&second).len();
+            second.script.step(RunnerStep::Finish);
+            // Room for a dispatch that would follow.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    let reached = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cursor = injected_cursor_stored_with(&store, &runtime_id, &operation).await;
+            if cursor.is_some_and(|cursor| cursor >= 1) {
+                return cursor;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let injected_cursor_stored_after_the_wake = match reached {
+        Ok(cursor) => cursor,
+        // Not reached: what the store holds now.
+        Err(_) => injected_cursor_stored_with(&store, &runtime_id, &operation).await,
+    };
+    // Room for a second dispatch.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let dispatched_at_the_second_start = dispatches(&second)
+        .into_iter()
+        .map(|(kind, inputs)| (kind, inputs.contains(&crashed_turn)))
+        .collect();
+
+    // With nothing else to do, the second registration ends gracefully.
+    let registration = second
+        .adapter
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("the session is registered");
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(20),
+        second
+            .adapter
+            .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
+                &registration,
+                crate::UnregisterQueuedInputs::Requeue {
+                    max_age: Duration::from_mins(10),
+                },
+            ),
+    )
+    .await
+    .expect("the stop answers");
+    assert!(
+        matches!(stopped, Ok(true)),
+        "the graceful stop ends the registration: {stopped:?}"
+    );
+    let snapshot_kept_after_the_stop = store
+        .load_ops_lifecycle(&runtime_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|snapshot| {
+            snapshot
+                .completion_entries
+                .iter()
+                .any(|entry| entry.operation_id == operation)
+        });
+    let listed_for_recovery_after_the_stop = store
+        .list_runtimes_with_recovery_work()
+        .await
+        .ok()
+        .map(|listed| listed.contains(&runtime_id));
+
+    // The third start: nothing is left to wake for.
+    let third_machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let third =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&third_machine), session_id.clone())
+            .await;
+    // Room for a wake the third start would dispatch.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    StoredBeforeItsWake {
+        injected_cursor_stored_with_the_end,
+        dispatched_before_the_crash,
+        listed_for_recovery_after_the_crash,
+        dispatched_at_the_second_start,
+        injected_cursor_stored_after_the_wake,
+        snapshot_kept_after_the_stop,
+        listed_for_recovery_after_the_stop,
+        dispatched_at_the_third_start: dispatches(&third).len(),
+        held_at_the_third_start: held(&third_machine, &session_id, &operation).await,
+    }
+}
+
+/// An operation's end is stored before the runtime woke the session for it:
+/// the registration that received it was in a turn, and dies there. The
+/// store's snapshot holds the end with the runtime's injected cursor below
+/// it, so the store's boot scan lists the runtime as holding recovery work.
+///
+/// The second start does not run the crashed turn again. It wakes the
+/// session for that end, once, and the wake finishes; the stored injected
+/// cursor reaches the end. That registration
+/// then ends gracefully. The end is still not told (nothing applied it), so
+/// the store keeps the snapshot with its entry; and since the session was
+/// woken for it, the boot scan no longer lists the runtime. A third start is
+/// woken for nothing, and its feed holds the end's entry above the agent's
+/// applied cursor: one load, one wake, and no loop.
+///
+/// The recovered registration holds no fact that the session's own agent
+/// started the operation, so the wake is the ordinary detached wake for
+/// either operation.
+///
+/// RED without the cure: the second registration's unregister deletes the
+/// snapshot, so the store holds nothing of the end and the third start's
+/// feed is empty.
+#[tokio::test]
+async fn an_end_stored_before_its_wake_is_woken_for_once_and_then_kept_without_recovery_work() {
+    let job = an_operation_ends_before_its_wake(true).await;
+    let other = an_operation_ends_before_its_wake(false).await;
+    eprintln!("an operation the agent started: {job:#?}");
+    eprintln!("another operation: {other:#?}");
+    let expected = || StoredBeforeItsWake {
+        injected_cursor_stored_with_the_end: Some(0),
+        dispatched_before_the_crash: 1,
+        listed_for_recovery_after_the_crash: Some(true),
+        dispatched_at_the_second_start: vec![(Some(RuntimeExecutionKind::ResumePending), false)],
+        injected_cursor_stored_after_the_wake: Some(1),
+        snapshot_kept_after_the_stop: true,
+        listed_for_recovery_after_the_stop: Some(false),
+        dispatched_at_the_third_start: 0,
+        held_at_the_third_start: Held {
+            feed_entry: Some(1),
+            agent_applied_cursor: Some(0),
+            runtime_injected_cursor: Some(1),
+            registry_holds_the_operation: true,
+        },
+    };
+    assert_eq!(job, expected());
+    assert_eq!(other, expected());
+}

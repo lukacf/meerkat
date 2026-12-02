@@ -11142,7 +11142,7 @@ impl MeerkatMachine {
         ),
         RuntimeDriverError,
     > {
-        let (durability_input, unregister_input) = {
+        let (durability_input, untold_end_durability_input, unregister_input) = {
             let authority = self.session_dsl_authority(session_id).await.map_err(|reason| {
                 RuntimeDriverError::ValidationFailed {
                     reason: format!(
@@ -11167,6 +11167,13 @@ impl MeerkatMachine {
                     generation,
                     runtime_epoch_id: runtime_epoch_id.clone(),
                 },
+                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+                    session_id: dsl_session_id.clone(),
+                    agent_runtime_id: agent_runtime_id.clone(),
+                    fence_token,
+                    generation,
+                    runtime_epoch_id: runtime_epoch_id.clone(),
+                },
                 crate::meerkat_machine::dsl::MeerkatMachineInput::UnregisterSession {
                     session_id: dsl_session_id,
                     agent_runtime_id,
@@ -11177,12 +11184,45 @@ impl MeerkatMachine {
             )
         };
         let authority = if self.store.is_some() {
-            let durability_effects = self
-                .preview_session_dsl_input(
-                    session_id,
-                    durability_input,
-                    "ResolveRuntimeOpsLifecycleDurability",
+            // Whether an end is still untold: the answer of the session's
+            // operation registry, whose machine holds the feed, the cursors
+            // and the rule. The shell only puts the answer to the session's
+            // own machine as the input it stages: the ordinary verdict, or
+            // the one that keeps the snapshot for the next registration. The
+            // registry is retired by now, so no end can land after this
+            // read. A session without a registry holds no end; a registry
+            // that cannot answer keeps the snapshot (an end is not given up
+            // on a failed read).
+            let completion_notice_owed = {
+                let registry = {
+                    let sessions = self.sessions.read().await;
+                    sessions
+                        .get(session_id)
+                        .map(|entry| Arc::clone(&entry.ops_lifecycle))
+                };
+                match registry.map(|registry| registry.completion_notice_owed()) {
+                    None => false,
+                    Some(Ok(owed)) => owed,
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            %session_id,
+                            %error,
+                            "the operation registry could not answer whether an end is untold; keeping its snapshot"
+                        );
+                        true
+                    }
+                }
+            };
+            let (durability_input, context) = if completion_notice_owed {
+                (
+                    untold_end_durability_input,
+                    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd",
                 )
+            } else {
+                (durability_input, "ResolveRuntimeOpsLifecycleDurability")
+            };
+            let durability_effects = self
+                .preview_session_dsl_input(session_id, durability_input, context)
                 .await
                 .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
             runtime_ops_lifecycle_durability_authority_from_effects(

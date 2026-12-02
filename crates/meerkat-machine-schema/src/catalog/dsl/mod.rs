@@ -3488,6 +3488,8 @@ runtime_internal_inputs!(
         ReleaseOperationStarterDelivery,
         ResolveStarterJobEndAdmissionPlan,
         KeepEmptyResumeForStarterJob,
+        ClassifyCompletionNoticeOwed,
+        ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

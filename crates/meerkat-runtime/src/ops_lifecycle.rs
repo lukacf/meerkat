@@ -3184,6 +3184,41 @@ impl RuntimeOpsLifecycleRegistry {
         Ok(false)
     }
 
+    /// Whether an end is still untold: a completion whose kind wakes stands
+    /// on this registration's feed above the agent's applied cursor, so no
+    /// model request of this registration has carried it.
+    ///
+    /// The rule is the machine's: this asks `ClassifyCompletionNoticeOwed`
+    /// on the registry's own instance, which is the one that holds the feed
+    /// and the cursors. The unregister of the session reads the answer for
+    /// the operations snapshot's durability verdict; it may ask a retired
+    /// registry, whose instance still answers.
+    pub fn completion_notice_owed(&self) -> Result<bool, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyCompletionNoticeOwed,
+            "ClassifyCompletionNoticeOwed",
+        )?;
+        let mut owed = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::CompletionNoticeOwedClassified { owed: answer } => {
+                    owed = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completion-notice-owed effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        owed.ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated completion-notice-owed authority emitted no effect".into(),
+            )
+        })
+    }
+
     /// The end of the starter job `job_id` as the retained-work carrier
     /// delivers it, when this registration's generated resume classifier
     /// says the job's turn may still be asked as a resume of the starting
@@ -4460,6 +4495,140 @@ mod tests {
             duration_ms: 1,
             tokens_used: 0,
         }
+    }
+
+    /// The registry's answer whether an end is still untold.
+    fn notice_owed(registry: &RuntimeOpsLifecycleRegistry) -> bool {
+        registry
+            .completion_notice_owed()
+            .expect("the registry answers whether an end is untold")
+    }
+
+    /// Registers a running background operation that nothing declares.
+    fn running(registry: &RuntimeOpsLifecycleRegistry, name: &str) -> OperationId {
+        let spec = background_spec(name);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        id
+    }
+
+    /// An end is untold from the moment a background operation ends until
+    /// the agent's boundary has applied its completion. The runtime's own
+    /// cursors (its wake observed and injected the completion) tell the
+    /// agent nothing.
+    #[test]
+    fn an_end_is_untold_until_the_agents_boundary_applies_it() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!notice_owed(&registry), "an empty registry owes nothing");
+
+        let id = running(&registry, "ends-untold");
+        assert!(!notice_owed(&registry), "a running operation is no end");
+
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert!(notice_owed(&registry), "the end is untold");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        for consumer in [
+            CompletionCursorConsumer::RuntimeObserved,
+            CompletionCursorConsumer::RuntimeInjected,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, seq, None)
+                .unwrap();
+            assert!(
+                notice_owed(&registry),
+                "{consumer:?} moved: the agent was still told nothing"
+            );
+        }
+
+        registry
+            .advance_completion_cursor(CompletionCursorConsumer::AgentApplied, seq, None)
+            .unwrap();
+        assert!(
+            !notice_owed(&registry),
+            "the agent's boundary applied the end: it is told"
+        );
+    }
+
+    /// An operation the teardown itself terminates is not an untold end: a
+    /// registration that ends with only live operations owes nothing. An
+    /// end from before the teardown stays owed across it, and the retired
+    /// registry still answers.
+    #[test]
+    fn an_operation_the_teardown_terminates_is_not_an_untold_end() {
+        let only_live = RuntimeOpsLifecycleRegistry::new();
+        let live = running(&only_live, "still-live");
+        only_live
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert_eq!(
+            only_live.snapshot(&live).unwrap().unwrap().status,
+            OperationStatus::Terminated
+        );
+        assert!(
+            !notice_owed(&only_live),
+            "the teardown's own end was counted as untold"
+        );
+
+        let with_an_end = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&with_an_end, "ended-before");
+        with_an_end
+            .complete_operation(&ended, done(&ended))
+            .unwrap();
+        running(&with_an_end, "still-live");
+        with_an_end
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(
+            notice_owed(&with_an_end),
+            "the end from before the teardown is no longer owed after it"
+        );
+    }
+
+    /// The answer survives a recovery: it is raised again from the records
+    /// the snapshot restores, for an untold end and not for an operation a
+    /// teardown terminated, and an end the agent's boundary had applied
+    /// comes back told.
+    #[test]
+    fn a_recovered_registry_answers_untold_as_the_one_that_wrote_the_snapshot() {
+        let recovered = |registry: &RuntimeOpsLifecycleRegistry| {
+            let cursor_state = meerkat_core::EpochCursorState::new();
+            let snapshot = registry
+                .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+                .unwrap();
+            RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap()
+        };
+
+        let untold = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&untold, "ended-untold");
+        untold.complete_operation(&ended, done(&ended)).unwrap();
+        running(&untold, "still-live");
+        untold
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(notice_owed(&recovered(&untold)), "the untold end was lost");
+
+        let only_live = RuntimeOpsLifecycleRegistry::new();
+        running(&only_live, "still-live");
+        only_live
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(
+            !notice_owed(&recovered(&only_live)),
+            "a recovered teardown end was counted as untold"
+        );
+
+        let told = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&told, "ended-told");
+        told.complete_operation(&ended, done(&ended)).unwrap();
+        let seq = told.completion_feed_handle().list_since(0).entries[0].seq;
+        told.advance_completion_cursor(CompletionCursorConsumer::AgentApplied, seq, None)
+            .unwrap();
+        assert!(
+            !notice_owed(&recovered(&told)),
+            "an end the agent's boundary applied came back untold"
+        );
     }
 
     #[test]

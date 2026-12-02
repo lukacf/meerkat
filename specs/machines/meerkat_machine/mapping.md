@@ -401,6 +401,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveRuntimeOpsLifecycleDurabilityStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `HydrateSessionLlmStateIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4407,6 +4422,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationStarterOutstandingSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `DeclareOperationStarterJobIdle`
@@ -10268,6 +10313,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CompletedOpEvictionHeld`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CompletionNoticeOwedClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

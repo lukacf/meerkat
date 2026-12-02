@@ -15332,6 +15332,7 @@ pub struct State {
     pub op_starter_jobs: std::collections::BTreeMap<String, String>,
     pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
     pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
+    pub completion_notice_owed_through: u64,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16992,6 +16993,10 @@ impl std::fmt::Debug for State {
             .field(
                 "op_starter_delivery_refused",
                 &self.op_starter_delivery_refused,
+            )
+            .field(
+                "completion_notice_owed_through",
+                &self.completion_notice_owed_through,
             )
             .finish()
     }
@@ -20041,6 +20046,16 @@ pub mod inputs {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct KeepEmptyResumeForStarterJob {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyCompletionNoticeOwed {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+        pub session_id: SessionId,
+        pub agent_runtime_id: Option<AgentRuntimeId>,
+        pub fence_token: Option<FenceToken>,
+        pub generation: Option<Generation>,
+        pub runtime_epoch_id: Option<RuntimeEpochId>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20508,6 +20523,10 @@ pub enum Input {
     ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
     ResolveStarterJobEndAdmissionPlan(inputs::ResolveStarterJobEndAdmissionPlan),
     KeepEmptyResumeForStarterJob(inputs::KeepEmptyResumeForStarterJob),
+    ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
+        inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21149,6 +21168,10 @@ impl Input {
                 InputKind::ResolveStarterJobEndAdmissionPlan
             }
             Self::KeepEmptyResumeForStarterJob(_) => InputKind::KeepEmptyResumeForStarterJob,
+            Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
+            Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
+                InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
+            }
         }
     }
 }
@@ -21605,6 +21628,8 @@ pub enum InputKind {
     ReleaseOperationStarterDelivery,
     ResolveStarterJobEndAdmissionPlan,
     KeepEmptyResumeForStarterJob,
+    ClassifyCompletionNoticeOwed,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
 }
 
 pub mod signals {
@@ -23458,6 +23483,10 @@ pub mod effects {
     pub struct CompletedOpEvictionHeld {
         pub operation_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletionNoticeOwedClassified {
+        pub owed: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23749,6 +23778,7 @@ pub enum Effect {
     OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
     StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
     CompletedOpEvictionHeld(effects::CompletedOpEvictionHeld),
+    CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24027,6 +24057,7 @@ pub enum EffectKind {
     OperationStarterResumeClassified,
     StarterJobEndedTurnReservation,
     CompletedOpEvictionHeld,
+    CompletionNoticeOwedClassified,
 }
 
 pub mod command_capabilities {
@@ -27641,6 +27672,21 @@ pub enum TransitionId {
     CollectCompletedOpHeldRunning,
     CollectCompletedOpHeldRetired,
     CollectCompletedOpHeldStopped,
+    ClassifyCompletionNoticeOwedOwedIdle,
+    ClassifyCompletionNoticeOwedOwedAttached,
+    ClassifyCompletionNoticeOwedOwedRunning,
+    ClassifyCompletionNoticeOwedOwedRetired,
+    ClassifyCompletionNoticeOwedOwedStopped,
+    ClassifyCompletionNoticeOwedToldIdle,
+    ClassifyCompletionNoticeOwedToldAttached,
+    ClassifyCompletionNoticeOwedToldRunning,
+    ClassifyCompletionNoticeOwedToldRetired,
+    ClassifyCompletionNoticeOwedToldStopped,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28218,5 +28264,6 @@ pub fn initial_state() -> State {
         op_starter_jobs: Default::default(),
         op_starter_work: Default::default(),
         op_starter_delivery_refused: Default::default(),
+        completion_notice_owed_through: 0,
     }
 }

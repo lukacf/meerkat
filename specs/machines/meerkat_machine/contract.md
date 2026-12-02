@@ -511,6 +511,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_starter_jobs`: `Map<String, String>`
 - `op_starter_work`: `Map<String, StarterWorkKind>`
 - `op_starter_delivery_refused`: `Set<String>`
+- `completion_notice_owed_through`: `u64`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -977,6 +978,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ReleaseOperationStarterDelivery`(operation_id: String)
 - `ResolveStarterJobEndAdmissionPlan`(input_id: String, authority_binding: Option<String>, authority_batch_key: Option<String>, existing_superseded_input_id: Option<String>, runtime_running: Bool, active_turn_boundary_available: Bool, without_wake: Bool)
 - `KeepEmptyResumeForStarterJob`
+- `ClassifyCompletionNoticeOwed`
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
 
 ## Signals
 - `Initialize`
@@ -1266,6 +1269,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
 - `StarterJobEndedTurnReservation`(reserved: Bool, reservation: u64)
 - `CompletedOpEvictionHeld`(operation_id: String)
+- `CompletionNoticeOwedClassified`(owed: Bool)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -2864,6 +2868,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `ResolveRuntimeOpsLifecycleDurabilityStopped`
 - From: `Stopped`
 - On: `ResolveRuntimeOpsLifecycleDurability`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Stopped`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
+- From: `Idle`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Idle`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
+- From: `Attached`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Attached`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
+- From: `Running`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Running`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
+- From: `Retired`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Retired`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
+- From: `Stopped`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
 - Guards:
   - `session_matches_current`
   - `runtime_binding_matches_observation`
@@ -16067,6 +16131,86 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_starter_fact_or_end_taken`
 - Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedOwedIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedOwedAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedOwedRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedOwedRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedOwedStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedToldIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedToldAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedToldRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedToldRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedToldStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
 - To: `Stopped`
 
 ### `DeclareOperationStarterJobIdle`

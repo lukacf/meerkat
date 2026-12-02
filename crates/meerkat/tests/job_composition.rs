@@ -5151,6 +5151,128 @@ mod job_end_wakes_starter_rows {
         assert_eq!(unasked, 0, "the host's job asked the model");
     }
 
+    /// An end that starts no run is still told. A background operation that
+    /// only the session's registry holds (it has no record of its own, as a
+    /// detached wait of the mob tools has none) ends while the session is
+    /// idle: no run starts, nothing asks the model, and the idle
+    /// registration retires. The session is built again for its next
+    /// prompt, and that prompt's first request tells the end.
+    #[tokio::test]
+    async fn an_end_that_starts_no_run_on_an_idle_session_is_told_at_the_next_prompt() {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationResult, OperationSpec, OpsLifecycleRegistry,
+        };
+        const NAME: &str = "u1 background operation 5d1e";
+        let host = Host::open("U1").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+
+        let registry = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .expect("the session's own operation registry");
+        let operation = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: operation.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: agent.session_id.clone(),
+                display_name: NAME.to_string(),
+                source_label: "u1".to_string(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("the operation is registered");
+        registry
+            .provisioning_succeeded(&operation)
+            .expect("the operation starts");
+        registry
+            .complete_operation(
+                &operation,
+                OperationResult {
+                    id: operation.clone(),
+                    content: "u1-result".to_string(),
+                    is_error: false,
+                    duration_ms: 0,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+        drop(registry);
+
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        println!(
+            "OBS {row} the operation ended with the session idle: runs started {runs}; model requests since {unasked}; the session still has its registration: {still_registered}"
+        );
+
+        let next = if still_registered {
+            agent
+        } else {
+            host.rebuild(&agent.session_id).await
+        };
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let told = job_blocks(new_part(&first));
+        // Every request of the prompt, by what its new part told: the end
+        // is news once.
+        let told_as_news: Vec<(usize, Vec<JobBlock>)> = (requests_idle..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!(
+            "OBS {row} the next prompt: job blocks in the new part of its first request {told:?}; requests whose new part told a job {told_as_news:?}"
+        );
+
+        assert_eq!(runs, 0, "the end started a run");
+        assert_eq!(unasked, 0, "the end asked the model");
+        assert_eq!(
+            told.len(),
+            1,
+            "the next prompt's first request does not tell the end once"
+        );
+        assert_eq!(told[0].status, JobEndStatus::Completed);
+        assert!(
+            !told[0].persisted,
+            "the end was given as a record to act on"
+        );
+        assert_eq!(
+            told_as_news.len(),
+            1,
+            "the end was news in more than one request of the next prompt"
+        );
+
+        // Told, the end is owed nothing more: the session retires again,
+        // is built again, and its next prompt tells no job.
+        let requests_told = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_told).await;
+        let again = if host.adapter.contains_session(&next.session_id).await {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let told_again: Vec<(usize, Vec<JobBlock>)> = (requests_told..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!(
+            "OBS {row} the prompt after that: model requests in the quiet window {quiet}; requests whose new part told a job {told_again:?}"
+        );
+        assert_eq!(quiet, 0, "the told end asked the model");
+        assert!(
+            told_again.is_empty(),
+            "the end was told again at a later prompt"
+        );
+    }
+
     #[tokio::test]
     async fn a_job_that_ends_while_its_agents_turn_runs_starts_no_second_run() {
         let host = Host::open("R6").await;

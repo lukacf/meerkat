@@ -998,6 +998,21 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "CollectCompletedOpHeldRunning",
     "CollectCompletedOpHeldRetired",
     "CollectCompletedOpHeldStopped",
+    "ClassifyCompletionNoticeOwedOwedIdle",
+    "ClassifyCompletionNoticeOwedOwedAttached",
+    "ClassifyCompletionNoticeOwedOwedRunning",
+    "ClassifyCompletionNoticeOwedOwedRetired",
+    "ClassifyCompletionNoticeOwedOwedStopped",
+    "ClassifyCompletionNoticeOwedToldIdle",
+    "ClassifyCompletionNoticeOwedToldAttached",
+    "ClassifyCompletionNoticeOwedToldRunning",
+    "ClassifyCompletionNoticeOwedToldRetired",
+    "ClassifyCompletionNoticeOwedToldStopped",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

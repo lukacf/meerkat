@@ -4896,17 +4896,17 @@ impl SqliteWorkGraphStore {
         }
     }
 
-    /// [`Self::wakes_may_be_owed_after_commit`] for an item write that
-    /// carries a mark for the attention weighing ledger, once its
+    /// [`Self::wakes_may_be_owed_after_commit`] for an item write, once its
     /// transaction has ended: told when the write committed, and when its
     /// commit call failed, so that whether it committed is not known (a
     /// notice that finds nothing costs the wait host one pass). That the
-    /// commit call failed is the transaction's own fact and is kept apart
+    /// commit call failed is the transaction's own fact. In a write that
+    /// carries a mark for the attention weighing ledger it is kept apart
     /// from the ledger's typed answer, which a handle that holds no
     /// continuity witness is not given: the notice is the same through
     /// every handle. A write that is known to be refused, the one let go
     /// for a mark it could not make included, tells nothing.
-    fn wakes_may_be_owed_after_marked_write<T>(
+    fn wakes_may_be_owed_after_item_write<T>(
         &self,
         written: &Result<T, WorkGraphError>,
         commit_call_failed: &std::cell::Cell<bool>,
@@ -5189,7 +5189,7 @@ impl SqliteWorkGraphStore {
             }
             Ok((item, next))
         });
-        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
+        self.wakes_may_be_owed_after_item_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 }
@@ -5737,6 +5737,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         observed_at: DateTime<Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the reconcile was
+        // committed is then not known.
+        let commit_call_failed = std::cell::Cell::new(false);
         let reconciled = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -5834,12 +5837,14 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 }
                 insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
             }
-            tx.commit()
-                .map_err(|error| WorkGraphError::Store(error.to_string()))?;
+            if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
+                return Err(WorkGraphError::Store(error.to_string()));
+            }
             Ok(Some(terminal))
-        })?;
-        self.wakes_may_be_owed_after_commit(&ended_waits);
-        Ok(reconciled)
+        });
+        self.wakes_may_be_owed_after_item_write(&reconciled, &commit_call_failed, &ended_waits);
+        reconciled
     }
 
     async fn get_item(
@@ -6673,7 +6678,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             Ok(item)
         });
-        self.wakes_may_be_owed_after_marked_write(&written, &commit_call_failed, &ended_waits);
+        self.wakes_may_be_owed_after_item_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 
@@ -11670,9 +11675,10 @@ mod legacy_schema_tests {
     }
 }
 
-// The wait notice after an item write whose commit call fails, through a
-// handle that holds the continuity witness. The same case through a handle
-// that holds none is a row of the wait host target.
+// The wait notice after an item write whose commit call fails: a close
+// through a handle that holds the continuity witness (the same case through
+// a handle that holds none is a row of the wait host target), and a child
+// join's reconcile.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod wait_notice_tests {
@@ -11708,6 +11714,27 @@ mod wait_notice_tests {
         fn wakes_may_be_owed(&self) {
             self.told.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Make every commit call that follows an update of an item row fail,
+    /// by SQLite's own check: a deferred foreign key that each such update
+    /// violates is checked at the commit call and nowhere before it. A
+    /// commit call that fails so commits nothing.
+    fn make_item_commit_calls_fail(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .expect("open the file to make its commit calls fail")
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("install the refusal of commit calls");
     }
 
     /// A close that ends a wait and whose commit call fails tells the timer
@@ -11759,20 +11786,7 @@ mod wait_notice_tests {
         .expect("wait request");
         let wait = service.open_wait(request).await.expect("open the wait");
 
-        rusqlite::Connection::open(&path)
-            .expect("open the file to make its commit calls fail")
-            .execute_batch(
-                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
-                 CREATE TABLE row_commit_child (
-                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
-                         DEFERRABLE INITIALLY DEFERRED
-                 );
-                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
-                 BEGIN
-                     INSERT INTO row_commit_child (parent) VALUES (1);
-                 END;",
-            )
-            .expect("install the refusal of commit calls");
+        make_item_commit_calls_fail(&path);
 
         let refused = service
             .close(CloseWorkItemRequest {
@@ -11802,5 +11816,122 @@ mod wait_notice_tests {
         assert_eq!(stored.status, WorkWaitStatus::Waiting);
         let item = service.get(None, None, id).await.expect("the item");
         assert_eq!(item.revision, expected_revision, "the item was not moved");
+    }
+
+    /// A child join's reconcile that ends a wait and whose commit call
+    /// fails tells the timer once. The reconcile closes a parent for its
+    /// failed child in one transaction of the store and carries no mark for
+    /// the attention weighing ledger; its notice follows the commit call,
+    /// as the notice of a close does.
+    ///
+    /// The commit calls are made to fail once the child has failed, so the
+    /// reconcile's update of the parent is the first item update that meets
+    /// the refusal. Nothing is committed: the wait still waits afterwards
+    /// and the parent is not moved.
+    #[tokio::test]
+    async fn a_failed_commit_call_of_a_child_join_reconcile_tells_the_timer_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(SqliteWorkGraphStore::open(&path).expect("open the store"));
+        let timer = Arc::new(CountingTimer::default());
+        store
+            .wait_timer_slot()
+            .expect("the store keeps a timer slot")
+            .install(timer.clone());
+        let namespace = WorkNamespace::new("default").expect("namespace");
+        let service =
+            WorkGraphService::with_scope(Arc::clone(&store), "realm-a", namespace.clone());
+        let parent = handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({
+                "title": "goal somebody waits for",
+                "failed_child_join_policy": "propagate",
+            }),
+        )
+        .await
+        .expect("create the parent");
+        let parent_id: WorkItemId =
+            serde_json::from_value(parent["item"]["id"].clone()).expect("the parent's id");
+        let child = handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({ "title": "part that fails" }),
+        )
+        .await
+        .expect("create the child");
+        let child_id: WorkItemId =
+            serde_json::from_value(child["item"]["id"].clone()).expect("the child's id");
+        handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_link",
+            &json!({ "kind": "parent", "from_id": child_id, "to_id": parent_id }),
+        )
+        .await
+        .expect("link the child to its parent");
+        let request: OpenWorkWaitRequest = serde_json::from_value(json!({
+            "id": parent_id,
+            "until": "closed",
+            "deadline_at": Utc::now() + Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+        }))
+        .expect("wait request");
+        let wait = service.open_wait(request).await.expect("open the wait");
+        let child_revision = service
+            .get(None, None, child_id.clone())
+            .await
+            .expect("the child")
+            .revision;
+        service
+            .close(CloseWorkItemRequest {
+                id: child_id,
+                realm_id: None,
+                namespace: None,
+                expected_revision: child_revision,
+                status: WorkStatus::Failed,
+            })
+            .await
+            .expect("the child fails");
+        let parent_revision = service
+            .get(None, None, parent_id.clone())
+            .await
+            .expect("the parent")
+            .revision;
+        let told_before = timer.told.load(Ordering::SeqCst);
+
+        make_item_commit_calls_fail(&path);
+
+        let refused = store
+            .reconcile_child_join_atomically(
+                "realm-a",
+                &namespace,
+                &parent_id,
+                parent_revision,
+                Utc::now(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(WorkGraphError::Store(_))),
+            "the reconcile whose commit call failed answers the store's failure: {refused:?}"
+        );
+        assert_eq!(
+            timer.told.load(Ordering::SeqCst),
+            told_before + 1,
+            "a reconcile that ended a wait and whose commit is not known tells the timer once"
+        );
+
+        // What this kind of failure leaves: nothing was committed.
+        let stored = store
+            .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored");
+        assert_eq!(stored.status, WorkWaitStatus::Waiting);
+        let parent = service
+            .get(None, None, parent_id)
+            .await
+            .expect("the parent");
+        assert_eq!(parent.revision, parent_revision, "the parent was not moved");
     }
 }

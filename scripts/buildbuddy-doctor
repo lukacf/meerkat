@@ -668,6 +668,16 @@ if grep -Fq '//crates/xtask:machine_verify_all_tlc_test' scripts/buildbuddy-baze
   grep -Fq '//crates/xtask:machine_verify_audits_aa_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_ab_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_ac_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ad_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ae_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_af_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ag_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ah_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ai_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_aj_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ak_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_al_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_am_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_at_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_av_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_az_tlc_test' scripts/buildbuddy-bazel-poc &&
@@ -703,6 +713,16 @@ if grep -Fq '//crates/xtask:machine_verify_all_tlc_test' scripts/buildbuddy-baze
   grep -Fq 'name = "machine_verify_audits_aa_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_ab_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_ac_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ad_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ae_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_af_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ag_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ah_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ai_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_aj_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ak_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_al_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_am_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_at_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_av_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_az_tlc_test"' crates/xtask/BUILD.bazel &&

@@ -40,6 +40,17 @@ All notable changes to the Python SDK are documented here.
   as the
   stdio gateway does where it serves the hosting calls; without either the call raises
   `CapabilityUnavailableError` and sends nothing.
+- `WorkGraphTargetsNotRead`: the `targets_not_read` member of a WorkGraph
+  write's answer, typed. `workgraph_claim`, `workgraph_release`,
+  `workgraph_close`, `workgraph_block`, `workgraph_add_evidence` and
+  `workgraph_escalate_policy` return a `WorkGraphItem` whose new optional
+  `targets_not_read` is set when the write committed and the item's
+  finish-by target could not be read after it; `workgraph_goal_confirm` and
+  `workgraph_goal_request_close` carry it on `WorkGraphGoalResult`. The item
+  then has no `finish_by`, and that does not say it has none: read it with
+  `workgraph_get`, and do not repeat the write. A gateway that does not
+  answer the member leaves it `None`, and an item that is read never carries
+  it.
 
 ### Changed
 

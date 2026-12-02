@@ -32,7 +32,7 @@ name: CI
 #                     when machine authority or a dogma document changed
 #   governance-docs-gate - the machine-authority docs gate, on the same
 #                     changes, in parallel with governance-gates
-#   tlc-audits      - (x35) the hand-written TLC audit shards on a
+#   tlc-audits      - (x45) the hand-written TLC audit shards on a
 #                     machine-authority change
 #   clippy (xN)     - one lane per shard of directly changed packages:
 #                     clippy --no-deps --all-features over every target; in a
@@ -158,22 +158,47 @@ name: CI
 # only the full graph, for the pre-tag check on a release branch.
 
 on:
-  # Pushes run on main and on release integration branches, the
-  # attestation boundaries. Pull requests into a release branch unit-test only
-  # the crates they change, so a merge there must run the push-only lanes
-  # (main-unit over the whole workspace, wasm-check, sdk-host) or
-  # reverse-dependency suites first run at the final merge to main: #1541
-  # broke two facade tests that no release-branch run executed. A merge
-  # commit is never a PR head, so no head runs twice; every other branch
-  # still gets CI only through its pull request. A successful push to main
-  # or to a release/** branch writes the exact-tree attestation (its steps
-  # check the ref): a maintenance release is tagged on release/<version>
-  # without reaching main, and release.yml accepts only the attestation of
-  # main or of the release branch of the tag's own version.
+  # Only a release candidate runs this workflow's lanes. A change is a
+  # candidate when it changes one of two files:
+  #   artifacts/schemas/version.json  the version stamp, which only the
+  #                                   release hook moves: the release pull
+  #                                   request and its merge
+  #   ci/release-candidate            one line, changed only to declare the
+  #                                   change's head a candidate: a head that
+  #                                   lands after the release commit and is
+  #                                   to be tagged, or a release's parent
+  #                                   that is to get a whole-workspace run
+  # A push that changes neither file starts no run (the paths filter below;
+  # meta-ci.yml carries the same list on its push and on its pull request).
+  # A pull request always starts a run, so that the required `CI gate` check
+  # reports on every pull request by a job of its own (a workflow a filter
+  # leaves out reports nothing; it does not pass). For a pull request that
+  # changes neither file the change classification plans no lane
+  # (`--candidate-only`, scripts/ci-cargo-lanes.mjs): only the jobs that run
+  # on every event run (the classification, the stagger wait, Format +
+  # governance, the two planner self-tests, the ratchets job, whose checks
+  # are all conditional, and the gate), and local validation carries the
+  # change. A candidate's pull request gets the pull-request plan. The xtask
+  # row only_a_release_candidate_starts_ci_and_meta_ci pins all of it. A
+  # manual dispatch is not filtered.
+  #
+  # A candidate's pushes run on main and on release integration branches,
+  # the attestation boundaries. A pull request unit-tests only the crates it
+  # changes, so the push must run the push-only lanes (main-unit over the
+  # whole workspace, wasm-check, sdk-host): #1541 broke two facade tests
+  # that no release-branch run executed. A merge commit is never a PR head,
+  # so no head runs twice. A successful push to main or to a release/**
+  # branch writes the exact-tree attestation (its steps check the ref): a
+  # maintenance release is tagged on release/<version> without reaching
+  # main, and release.yml accepts only the attestation of main or of the
+  # release branch of the tag's own version.
   push:
     branches:
       - main
       - 'release/**'
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   pull_request:
     types:
       - opened
@@ -194,7 +219,9 @@ on:
 # is still fully tested, and its run covers every superseded commit's change:
 # a main push diffs against the last main commit whose run completed green
 # with an attestation (scripts/ci-push-base.mjs), not against the cancelled
-# run's commit.
+# run's commit. With the paths filter above only a candidate's push starts a
+# run, so a superseding push is now a newer candidate, and the candidate's
+# run plans every change since the last green, attested main commit.
 #
 # Never superseded, one group per commit (main-<ref>-<sha>):
 #   - a release commit ("chore: release v..." in the head commit message),
@@ -524,8 +551,11 @@ jobs:
           # build-relevant change; a failure here fails the CI gate. The event
           # decides which lanes run here: a pull request leaves the
           # meerkat-mob chain's and the reverse-dependency sweep's lanes to the
-          # push (they are named in deferred_to_push).
-          node scripts/ci-cargo-lanes.mjs --format github --event "${EVENT_NAME}" \
+          # push (they are named in deferred_to_push). A pull request that
+          # is no release candidate (--candidate-only: neither the version
+          # stamp nor ci/release-candidate in its diff) is planned as a
+          # change of nothing: no lane runs, and the gate still reports.
+          node scripts/ci-cargo-lanes.mjs --format github --event "${EVENT_NAME}" --candidate-only \
             --base "${plan_base}" --head HEAD "${plan_args[@]}" \
             | tee "${RUNNER_TEMP}/ci-cargo-lanes.txt" >> "${GITHUB_OUTPUT}"
           grep -vE '^(closure_flags|closure_check_matrix|shard_matrix|shard_rest_matrix|unit_shard_matrix|main_unit_shard_matrix|main_unit_rest_shard_matrix|closure_test_rest_matrix|feature_check_rest_matrix|main_archive_build_matrix|main_archive_run_matrix|integration_matrix|closure_test_matrix|feature_check_matrix)=' "${RUNNER_TEMP}/ci-cargo-lanes.txt"
@@ -749,7 +779,7 @@ jobs:
   ci-lanes-selftest:
     name: CI lane classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       # Depth 2, the checkout these self-tests had in Format + governance;
       # the release-projection self-tests fetch the older commits they read.
@@ -776,7 +806,7 @@ jobs:
   path-classifier-selftest:
     name: Path classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1077,7 +1107,7 @@ jobs:
   # in `ratchets` only proves the artifacts match the DSL). Each shard of
   # the canonical TLC lane needs only a JDK and the TLC jar
   # (setup-tlc-ci; the audit parts never run xtask), runs in parallel, and
-  # fits the PR budget: thirty-five shards. Those of the 0.9.9 release pushes
+  # fits the PR budget: forty-five shards. Those of the 0.9.9 release pushes
   # took 146-751 s each on the hosted runners and up to 776 s on its pull
   # requests, audits-f aside (1020 s, then its 20-minute timeout, before
   # two of its audits moved out). machine_verify_all_tlc_test.sh lists
@@ -1095,7 +1125,9 @@ jobs:
   # audits-h, audits-u and audits-s, which took up to 1271 s, 1089 s,
   # 1152 s and 1049 s on those pull requests. The AuthMachine
   # stored-publication adoption audit runs alone in audits-ac: its nine
-  # runs took 227 s with four workers on a loaded development host.
+  # runs took 227 s with four workers on a loaded development host. Two
+  # shards (audits-ad and audits-ah) hold the two audits of the job-end
+  # turn, not yet measured on a hosted runner.
   # One more (audits-at) runs the MobMachine member residency audit's seeded
   # defects, which no shard ran before; it has not run on a hosted runner,
   # and its time in the lane's sizing notes is an estimate from a local run.
@@ -1112,6 +1144,11 @@ jobs:
   # contributor bound in audits-bb and audits-bd. None of the five has run on
   # a hosted runner; their times in the lane's sizing notes are estimates
   # from local runs.
+  # The attention turn start audit takes eight (audits-ae, audits-af and
+  # audits-ag its three whole-space runs, one each; audits-ai its
+  # quiet-world run and the first group of its witnesses; audits-aj the
+  # second group; audits-ak, audits-al and audits-am its seeded defects),
+  # none measured on a hosted runner yet.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:
@@ -1140,7 +1177,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-at, audits-av, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
+        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-ad, audits-ae, audits-af, audits-ag, audits-ah, audits-ai, audits-aj, audits-ak, audits-al, audits-am, audits-at, audits-av, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
     env:
       # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
       # the runner.

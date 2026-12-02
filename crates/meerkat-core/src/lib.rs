@@ -192,6 +192,8 @@ pub mod state;
 pub mod storage_diagnostics;
 pub mod storage_durability;
 pub mod storage_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_work;
 pub mod streaming_tool;
 pub mod structured_output;
 pub mod surface_metadata;
@@ -267,9 +269,9 @@ pub use authorization::{
 };
 pub use blob::{
     BlobAddressAttestation, BlobId, BlobPayload, BlobRef, BlobStore, BlobStoreError,
-    ImageBlobIntegrityError, StoredImageBlobVerification, VerifiedImageBlob, content_blob_id,
-    ensure_stored_image_blob, validate_image_blob_payload, verify_stored_image_blob,
-    verify_stored_image_blob_accepting_store_address,
+    ImageBlobIntegrityError, StoredImageBlobVerification, VerifiedImageBlob, blob_store_of_member,
+    content_blob_id, ensure_stored_image_blob, validate_image_blob_payload,
+    verify_stored_image_blob, verify_stored_image_blob_accepting_store_address,
 };
 pub use budget::{
     Budget, BudgetDimension, BudgetExceeded, BudgetLimits, BudgetObservation, BudgetPool,

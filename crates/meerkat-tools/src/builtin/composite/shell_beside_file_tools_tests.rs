@@ -752,6 +752,7 @@ async fn a_job_manager_refuses_stdin_for_a_program_not_shown_to_take_it() {
             None,
             Some("text\n"),
             None,
+            None,
         )
         .await;
     // If the submit was accepted after all, give its job the time to run
@@ -784,6 +785,7 @@ async fn a_job_manager_refuses_stdin_for_a_program_not_shown_to_take_it() {
             None,
             5,
             "manager-without-stdin",
+            None,
             None,
             None,
             None,

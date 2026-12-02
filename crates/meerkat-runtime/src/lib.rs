@@ -163,6 +163,7 @@ pub mod session_inputs;
 pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
+pub mod starter_job_end;
 pub mod store;
 pub mod terminal_status;
 pub mod tool_grant;
@@ -1020,7 +1021,9 @@ impl TestPeerIngressRuntimeFinalizer {
         let message_marks = claim.message_marks().clone();
         if claim.class() == meerkat_core::PeerInputClass::ActionableMessage {
             crate::peer_attachments::attach_notice_lines(
-                self.machine.peer_attachment_blob_store(),
+                self.machine
+                    .peer_attachment_blob_store_of(&self.session_id)
+                    .as_ref(),
                 &mut input,
                 &message_marks,
             )

@@ -314,11 +314,6 @@ pub(crate) const MOB_MEMBER_SESSION_DISCARDS: &[SiteAllowance] = &[
         "reload_degraded_runtime_registration",
         "durability reload keeps the registration: the reload's drift classification (ClassifyMemberLiveMaterialization, a counted fault path) moves the Live member to Waking under its own attempt",
     ),
-    settled(
-        "crates/meerkat-mob/src/runtime/provisioner.rs",
-        "create_dormant_member_session",
-        "fresh-seat create: the empty session's agent is built standalone, with no runtime registration, and discarded at once; it never was a member materialization (the identity is not seated yet, or a rotation seats it on this session later), so a release has nothing to release; the seat or rotation commit seats it Dormant",
-    ),
 ];
 
 /// Which allowance list a rule reads.

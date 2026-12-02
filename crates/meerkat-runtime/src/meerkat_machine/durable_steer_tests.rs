@@ -25,6 +25,9 @@ use crate::input_state::InputLifecycleState;
 
 mod acknowledged_before_registration;
 mod ephemeral_input_row_never_bound;
+mod job_end_past_the_chain_bound;
+mod job_end_turn_killed_at_a_committed_round;
+mod job_end_turn_stored_row;
 mod next_request;
 mod next_request_recovery;
 mod recall;

@@ -689,6 +689,20 @@ head runs once, via its PR; a release-branch push runs the same push-only
 lanes as `main` and writes the exact-tree attestation too, which a tag trusts
 only from `main` or from the release branch of its own version, a
 [maintenance release](docs/guides/cd-and-distribution.md#maintenance-releases)).
+Only a release candidate runs its lanes, and starts `meta-ci.yml`. A change
+is a candidate when it changes `artifacts/schemas/version.json` (the version
+stamp only the release hook moves) or `ci/release-candidate` (one line,
+changed only to declare the change's head a candidate: a head that lands
+after the release commit and is to be tagged, or a release's parent that is
+to get a whole-workspace run). A push that changes neither file starts no run
+of either workflow: both push triggers and Meta CI's pull-request trigger
+carry one `paths` filter with the two files. A pull request always starts
+`ci.yml`, so that the required `CI gate` reports by a job of its own; for one
+that changes neither file the planner plans no lane (`--candidate-only`), only
+the jobs that run on every event run (the change classification, the stagger
+wait, Format + governance, the two planner self-tests, the ratchets job,
+whose checks are all conditional, and the gate), and local validation
+carries the change. A dispatch is not filtered.
 It is Cargo-only on
 GitHub-hosted runners. A pull request runs what fits the 20-minute cap from
 the start of the pre-push hook to a green `CI gate`; the push runs every lane,
@@ -807,9 +821,9 @@ and its CI must be green before a release tag (`require_ci_green`):
   machine-authority change or a dogma document (`governance_gates` in the
   plan, `GOVERNANCE_DOC_PATTERNS` in `scripts/ci-cargo-lanes.mjs`); the `CI
   gate` requires both on such a change.
-- `tlc-audits`: on a machine-authority change, the thirty-five hand-written TLC
+- `tlc-audits`: on a machine-authority change, the forty-five hand-written TLC
   audit shards of the canonical TLC lane
-  (`machine_verify_all_tlc_test.sh --part audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-ac`, `audits-at`, `audits-av`, `audits-az`, and `audits-ba` through `audits-bd`) in parallel,
+  (`machine_verify_all_tlc_test.sh --part audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-am`, `audits-at`, `audits-av`, `audits-az`, and `audits-ba` through `audits-bd`) in parallel,
   needing only a JDK and the TLC jar (`.github/actions/setup-tlc-ci`, the one
   TLC install for every lane: an immutable repository mirror of the tlaplus
   v1.8.0 jar pinned by sha256); the `CI gate` requires them on such a change. The `machine-verify --all` sweep is not in PR CI.
@@ -1425,12 +1439,16 @@ can succeed if readiness finishes before that lookup, but otherwise races it.
 Local preflight and PR/manual readiness previews are not substitutes. To
 let CI reuse evidence for the bump, merge the release notes and fixes first
 with the trailer `CI-Plan: workspace` (in the merge commit's message or on
-the merged branch's head commit), wait for that main run to succeed, then
+the merged branch's head commit) and a change of `ci/release-candidate`
+(without it that merge starts no run), wait for that main run to succeed, then
 land the bump as its own commit on top (a bump-only PR or push): CI plans
 only the release checks and the readers of the changed files and reuses the
 rest of that run. A bump merged together with source changes, as v0.9.1's
 release branch merge was, or on a parent whose main run was not a
-whole-workspace run, gets the full plan. For the fast tag path, also dispatch
+whole-workspace run, gets the full plan. A head that lands after the release
+commit and is to be tagged changes `ci/release-candidate` in the same change:
+its push then starts CI and Meta CI, and without it `require_ci_green` finds
+no run at that commit. For the fast tag path, also dispatch
 `make release-prebuild VERSION=vX.Y.Z` as soon as the release commit is on
 `main` and push the tag once CI, readiness and the prebuild are green: the
 tag run then validates on the CI attestation and builds nothing. Keep

@@ -1676,6 +1676,7 @@ impl IdentityIntentRecord {
 }
 
 mod created;
+pub(crate) use created::SeatLabelRow;
 pub use created::{
     CREATED_IDENTITY_SCHEMA_VERSION, CreatedIdentityObservation, CreatedIdentityPresence,
     CreatedIdentityProvenance, CreatedIdentityRecord, CreatedIdentitySpec,

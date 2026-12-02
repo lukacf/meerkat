@@ -3266,6 +3266,50 @@ The tool's answer has limits that follow from that rule:
   accounts for is left out beside a left-out mob, where without that mob
   it would keep the answer `unknown`.
 
+A host that shows a caller only some members of a mob cannot give that
+caller the mob's word at all: it would tell of members and mobs the
+caller is not shown. `MobMcpState::members_standing(mob_id, members)` is
+the read for such a host. It is given the members the caller may see and
+answers from those members' own work and nothing else: `busy` when one
+of them has work of its own (one undivided fact, with no cause or
+count), `idle` when each of them was read quiet in turn (one after
+another, not at one instant), `unknown` with `sessions_not_readable` or
+`member_work_unvalidated` when one could not be read (with no cause when
+no named member was read at all), and `members_read`, the number of
+named members that were read. A name that is no member is skipped and
+not counted. A member that a named session seated, is seating or is
+retiring is no work of that session. A member whose kickoff the mob
+still owes it is `busy`, and its session is not asked: the mob's journal
+holds that work, no session does (in a loaded mob this is for a member
+this process holds; a member another host serves reads
+`sessions_not_readable` here). A member whose session the runtime
+does not hold (nothing woke it since its mob was loaded) is read as the
+mob's own observation reads such a member, from what the store holds for
+that one session and without waking it: nothing durable is quiet,
+durable work is `busy`, and a store that does not say is
+`sessions_not_readable`. For an instant right after one of a named
+member's operations ends, its standing can read `unknown` with
+`member_work_unvalidated`: that answer is "could not be read", not a
+state of the member, and the next read answers.
+
+The answer is the same whether the mob is loaded or not. A mob the host
+holds not loaded is read from its store, without loading it and without
+waking anyone: its stored roster (`MobMcpState::stored_members`, the
+rows `MobStorage::stored_roster` projects from the mob's journal), and
+for each named row the read a loaded mob gives a member it has not
+woken. So a quiet member reads the same while its mob is loaded, after
+the mob was unloaded and after it was loaded again. Where the store
+cannot say what a loaded mob knows, the answer is `unknown`, never
+`idle`: a named row whose retirement started and has not ended, or one
+with no session, counts as a member that could not be read; a mob that
+is unloading, held, quarantined or loading, or whose stored roster
+cannot be read, answers `unknown` with `sessions_not_readable` and no
+member read. An id the host holds no mob of, and a destroyed mob, answer
+the word the host holds for them. The mob's actor is not asked, and no
+other member, no mob below and none of the mob's own work is read. A
+member whose restore would fail is known only by loading the mob. The
+read needs the console owner and shares the five-second bound.
+
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the
 failure, typed, as `MobError::SharedLifecycleFailure`. For a member's session

@@ -28,6 +28,7 @@ const BUILDER_SOURCE: &str = include_str!("../src/unified_runtime/builder.rs");
 const META_GATEWAY_SOURCE: &str = include_str!("../src/bin/meta_gateway.rs");
 /// The stdin-RPC gateway lives in the library; its binary only delegates.
 const RPC_GATEWAY_SOURCE: &str = include_str!("../src/rpc_gateway.rs");
+const SCHEDULE_WIRING_SOURCE: &str = include_str!("../src/schedule_wiring.rs");
 
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
@@ -609,6 +610,22 @@ fn every_binary_blob_store_says_what_it_does_about_the_stored_size() {
             "BinaryBlobStoreAdapter".to_string(),
             ("src/blob_store.rs".to_string(), false),
         ),
+        // The store of one mob a host created, over a directory of its
+        // own: it wraps an `ObjectStoreBlobStore` it opens at the mob's
+        // first write and forwards the question to it; a mob that wrote
+        // nothing holds no blob and has no size to state.
+        (
+            "HostedMobBlobStore".to_string(),
+            ("src/host_blob_stores.rs".to_string(), true),
+        ),
+        // The raw-bytes store of one mob a host created, which reads
+        // through to the launch's store for a blob the mob's own does not
+        // hold: it asks the mob's own store, and where that states no size
+        // or holds no such blob, the launch's.
+        (
+            "ReadsThroughToTheLaunch".to_string(),
+            ("src/host_blob_stores.rs".to_string(), true),
+        ),
     ]);
     assert_eq!(
         found, expected,
@@ -660,4 +677,69 @@ fn binary_blob_store_impls_are_found_with_their_decision() {
             ("Wraps".to_string(), false),
         ]
     );
+}
+
+/// Both production schedule mob host wrappers (the launch mob's lane and the
+/// lanes of the host's other mobs) hand on to the host they wrap the three
+/// questions a schedule host asks beside a delivery: which session an
+/// identity is in, and the redelivery of a mob target and of an identity
+/// target whose earlier attempt recorded its dispatch. Their trait defaults
+/// answer for the wrapper alone (no session; a late redelivery nothing
+/// proves is never admitted), so a wrapper without the forward compiles and
+/// keeps the wrapped host's own record from every mob the wrapper does not
+/// serve. Each wrapper keeps the default for what its lane itself delivers
+/// to a mob of its own and hands on everything else, so each forward stands
+/// exactly once in each wrapper.
+///
+/// What a lane itself delivers is said in one place, the two `lane_fire_of_`
+/// functions, which each wrapper's delivery and redelivery both ask: no
+/// wrapper spells a target's action form itself, so a redelivery cannot keep
+/// a target its delivery hands on, and no wrapper resolves a mob for a
+/// target of a form its lane does not deliver (what the wrapped host loads
+/// for it is its own). The behavioral rows are the lane rows beside the wait
+/// rows (`the_launch_mobs_lane_...`, `a_served_mobs_lane_...`).
+#[test]
+fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveries() {
+    const FORWARDS: [&str; 3] = [
+        ".resolve_identity_target(",
+        ".deliver_existing_mob_target(",
+        ".deliver_existing_identity_target(",
+    ];
+    const ACTION_FORMS: [&str; 2] = ["ScheduledMobAction::", "ScheduledSessionAction::"];
+    let production = production_source(SCHEDULE_WIRING_SOURCE);
+    for wrapper in [
+        "InternalDeliveryScheduleMobHost",
+        "HostMobsInternalDelivery",
+    ] {
+        let implementation = production
+            .split(&format!("impl SurfaceScheduleMobHost for {wrapper} {{"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("the schedule mob host implementation of {wrapper}"))
+            .split("\n}\n")
+            .next()
+            .expect("the implementation's body");
+        for forward in FORWARDS {
+            assert_eq!(
+                occurrences(implementation, forward),
+                1,
+                "{wrapper} hands {forward} on to the host it wraps, once"
+            );
+        }
+        for form in ACTION_FORMS {
+            assert_eq!(
+                occurrences(implementation, form),
+                0,
+                "{wrapper} spells a target's action form ({form}) itself: what a lane delivers \
+                 is the `lane_fire_of_` functions' to say"
+            );
+        }
+        for asked in ["lane_fire_of_mob_target(", "lane_fire_of_identity_target("] {
+            assert_eq!(
+                occurrences(implementation, asked),
+                2,
+                "{wrapper} asks what its lane delivers ({asked}) in its delivery and in its \
+                 redelivery"
+            );
+        }
+    }
 }

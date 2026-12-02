@@ -34,6 +34,7 @@ pub mod lineage;
 #[cfg(all(feature = "openai-live", not(target_arch = "wasm32")))]
 pub mod live_delegation;
 pub mod member_inbox_wire;
+mod members_standing;
 mod public_definition;
 mod public_mcp;
 pub mod run_accounting;
@@ -61,6 +62,7 @@ pub use detached_delivery::{
     DetachedCompletionDelivered, DetachedCompletionError, DetachedDeliveryUnavailable,
     DetachedOwnerError, DetachedOwnerHost, detached_completion_notice,
 };
+pub use members_standing::MembersStandingView;
 pub use public_definition::{decode_public_mob_definition, decode_public_profile};
 pub use public_mcp::{
     handle_public_tools_call, public_tool_names, public_tools_list,
@@ -903,12 +905,12 @@ impl MobStandingWords {
             standing,
             reason,
             causes,
-            counts: Some(meerkat_contracts::WireMobStandingCounts {
-                roster_transitions: count(observation.busy.roster_transitions),
-                runs: count(observation.busy.runs),
-                parked_admission: count(observation.busy.parked_admission),
-                foreground_owners: count(observation.busy.foreground_owners),
-            }),
+            counts: Some(meerkat_contracts::WireMobStandingCounts::new(
+                count(observation.busy.roster_transitions),
+                count(observation.busy.runs),
+                count(observation.busy.parked_admission),
+                count(observation.busy.foreground_owners),
+            )),
             composed: None,
         }
     }
@@ -936,10 +938,10 @@ impl MobStandingWords {
             reason: None,
             causes: Vec::new(),
             counts: own.counts,
-            composed: Some(meerkat_contracts::WireMobStandingComposed {
-                own_standing: own.standing,
-                own_causes: own.causes,
-            }),
+            composed: Some(meerkat_contracts::WireMobStandingComposed::new(
+                own.standing,
+                own.causes,
+            )),
         }
     }
 
@@ -1091,14 +1093,14 @@ impl MobStandingWords {
     }
 
     fn into_wire(self, mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
-        meerkat_contracts::MobStandingResult {
-            mob_id: mob_id.to_string(),
-            standing: self.standing,
-            reason: self.reason,
-            causes: self.causes,
-            counts: self.counts,
-            composed: self.composed,
-        }
+        meerkat_contracts::MobStandingResult::new(
+            mob_id.to_string(),
+            self.standing,
+            self.reason,
+            self.causes,
+            self.counts,
+            self.composed,
+        )
     }
 }
 
@@ -8967,14 +8969,17 @@ impl MobMcpState {
     /// delivery) to finish. Owned work admitted before the close may still
     /// start its second half while this runs; it is waited for too.
     /// Aborting a periodic or convergent task does not stop blocking store
-    /// work it was awaiting (a store operation of the mob crate's SQLite
-    /// stores, a file call under the persistent root): that work is counted
-    /// and waited for too, and work still out at `deadline` is reported as
-    /// "store work of an aborted task". Not counted: the SQLite runtime
-    /// store's operations other than its delivery operations, the SQLite
-    /// session store's reads and writes, and blocking work of its own that
-    /// a store a host supplies runs. Such work of an aborted task can still
-    /// read or write under the state directory after a clean answer.
+    /// work it was awaiting (an operation of the mob crate's SQLite stores,
+    /// a blocking operation of the SQLite runtime store or of the SQLite
+    /// session store, a file call under the persistent root): that work is
+    /// counted and waited for too, and work still out at `deadline` is
+    /// reported as "store work of an aborted task". Not counted: work such
+    /// a task had asked another task to do (a session's own task, a mob's
+    /// actor), which goes on with that task; and blocking work of its own
+    /// that a store a host supplies runs. Work of either kind can still
+    /// read or write under the state directory after a clean answer. The
+    /// runtime store's delivery operations run inside the caller's poll
+    /// and end with the aborted task.
     /// [`MobStateStandDown::Clean`] then seals the state: it admits nothing
     /// more. The task set stays in the state, so a concurrent or cancelled
     /// call never reports clean while work runs, and a later call waits for
@@ -10564,18 +10569,30 @@ impl MobMcpState {
     /// restored.
     #[cfg(not(target_arch = "wasm32"))]
     async fn open_dormant_store_judged(&self, path: &Path) -> Option<MobStorage> {
+        self.open_dormant_store_read(path).await.ok().flatten()
+    }
+
+    /// [`Self::open_dormant_store_judged`], telling a store that may not
+    /// be read from one that COULD not be read. `Ok(None)`: the store is
+    /// not dormant any more, or its file holds another mob than the one it
+    /// is filed under (nothing of such a store says anything of the mob it
+    /// is filed under). `Err`: the store could not be opened, or its
+    /// journal could not be read for its definition: a caller must not
+    /// take that for a mob that has no store.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn open_dormant_store_read(&self, path: &Path) -> Result<Option<MobStorage>, MobError> {
         if !self.hosted.read().await.is_dormant_at(path) {
-            return None;
+            return Ok(None);
         }
-        let storage = self.bind_realm_profile_store(self.open_mob_store(path).ok()?);
-        let definition = storage.created_definition().await.ok()?;
+        let storage = self.bind_realm_profile_store(self.open_mob_store(path)?);
+        let definition = storage.created_definition().await?;
         if let Some(definition) = &definition
             && !self.hosted.is_default_store(path)
             && Self::judge_store_name(path, &definition.id).await.is_err()
         {
-            return None;
+            return Ok(None);
         }
-        Some(storage)
+        Ok(Some(storage))
     }
 
     /// What the store of the mob `mob_id`, a mob this state knows and that
@@ -10634,6 +10651,71 @@ impl MobMcpState {
                 incarnation,
                 history,
             }))
+        }
+    }
+
+    /// The members of the mob `mob_id`, a mob this state knows and that is
+    /// not loaded (its store is dormant), as a start of the mob would read
+    /// them on its roster from the store alone
+    /// ([`meerkat_mob::StoredRosterMember`]): read without loading the mob,
+    /// by one open of that one store (`open_dormant_store_read`, the open
+    /// [`Self::unloaded_mob_member`] makes). No actor is built, no member
+    /// is restored, no session is woken, no other store is opened, the mob
+    /// stays not loaded, and nothing is kept of the read. The open is the
+    /// store's ordinary open, which migrates a store an older release
+    /// wrote; the read itself writes nothing.
+    ///
+    /// The rows are COLD: each holds the identity, generation, spawn role,
+    /// labels, spawner, fork source and session a start would read for the
+    /// member, as of the journal's last committed event and the identity
+    /// rows at the read, and none holds what only a running mob knows (a
+    /// member's status, whether it is materialized, the role its session
+    /// was last built under after a role migration, whether its session
+    /// can be restored). The labels are the ones a loaded roster's entry
+    /// reads, the identity row's where a start puts those on the entry.
+    /// For a host that judges, for a mob it does not load, which of the
+    /// mob's members one of its callers is shown.
+    ///
+    /// The answer is as of the read: the mob may be loaded by the time it
+    /// returns.
+    ///
+    /// `None` when nothing may be read for the id: no dormant store is
+    /// known under it (a managed mob answers through its handle; a mob
+    /// whose idle unload is admitted and not answered yet, a quarantined
+    /// store, one whose load is in flight and the declared default store
+    /// are not read; an id this state has no mob of), or the store's file
+    /// holds another mob than the one it is filed under. `Err` when the
+    /// store COULD not be read: it cannot be opened, or its journal or its
+    /// identity rows cannot be read; and when the journal still owes the
+    /// seat row of a placed member, which the mob's next start writes (or
+    /// the start's own check of the placed carriers fails, in the start's
+    /// words). All of these are the same internal error and differ only in
+    /// their text. A store that could not be read never
+    /// answers `None`, and never an empty or a shorter roster.
+    ///
+    /// Needs the console owner (`List`), as [`Self::unloaded_mob_member`]
+    /// does.
+    pub async fn stored_members(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<Option<Vec<meerkat_mob::StoredRosterMember>>, MobError> {
+        self.require_console_owner(ControlScope::List)?;
+        self.ensure_restored().await?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = mob_id;
+            Ok(None)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = self.hosted.read().await.dormant_store_of(mob_id) else {
+                return Ok(None);
+            };
+            let _admission = self.admit("stored members read")?;
+            let Some(storage) = self.open_dormant_store_read(&path).await? else {
+                return Ok(None);
+            };
+            storage.stored_roster(mob_id).await.map(Some)
         }
     }
 

@@ -11245,6 +11245,7 @@ pub struct State {
     pub member_dispatch_admission_lineage:
         std::collections::BTreeMap<AgentIdentity, AgentRuntimeId>,
     pub member_instruction_lineage: std::collections::BTreeMap<AgentIdentity, AgentIdentity>,
+    pub member_release_closing: std::collections::BTreeMap<AgentIdentity, AgentRuntimeId>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -12901,6 +12902,22 @@ pub mod inputs {
         pub agent_identity: AgentIdentity,
         pub signer_peer_id: PeerId,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BeginMemberReleaseClose {
+        pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveMemberReleaseClosed {
+        pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndMemberReleaseClose {
+        pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13176,6 +13193,9 @@ pub enum Input {
         inputs::AuthorizeExternalPeerReciprocalTrustRemoval,
     ),
     ResolvePeerWakeAdmission(inputs::ResolvePeerWakeAdmission),
+    BeginMemberReleaseClose(inputs::BeginMemberReleaseClose),
+    ResolveMemberReleaseClosed(inputs::ResolveMemberReleaseClosed),
+    EndMemberReleaseClose(inputs::EndMemberReleaseClose),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13529,6 +13549,9 @@ impl Input {
                 InputKind::AuthorizeExternalPeerReciprocalTrustRemoval
             }
             Self::ResolvePeerWakeAdmission(_) => InputKind::ResolvePeerWakeAdmission,
+            Self::BeginMemberReleaseClose(_) => InputKind::BeginMemberReleaseClose,
+            Self::ResolveMemberReleaseClosed(_) => InputKind::ResolveMemberReleaseClosed,
+            Self::EndMemberReleaseClose(_) => InputKind::EndMemberReleaseClose,
         }
     }
 }
@@ -13795,6 +13818,9 @@ pub enum InputKind {
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
     ResolvePeerWakeAdmission,
+    BeginMemberReleaseClose,
+    ResolveMemberReleaseClosed,
+    EndMemberReleaseClose,
 }
 
 pub mod signals {
@@ -18536,6 +18562,20 @@ pub enum TransitionId {
     AuthorizeExternalPeerReciprocalTrustRemovalRunning,
     AuthorizeExternalPeerReciprocalTrustRemovalStopped,
     ResolvePeerWakeAdmissionRunning,
+    BeginMemberReleaseCloseRunning,
+    BeginMemberReleaseCloseStopped,
+    BeginMemberReleaseCloseCompleted,
+    ResolveMemberReleaseClosedRunning,
+    ResolveMemberReleaseClosedStopped,
+    ResolveMemberReleaseClosedCompleted,
+    ResolveMemberReleaseClosedStaleRunning,
+    ResolveMemberReleaseClosedStaleStopped,
+    ResolveMemberReleaseClosedStaleCompleted,
+    ResolveMemberReleaseClosedStaleDestroyed,
+    EndMemberReleaseCloseRunning,
+    EndMemberReleaseCloseStopped,
+    EndMemberReleaseCloseCompleted,
+    EndMemberReleaseCloseDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18947,5 +18987,6 @@ pub fn initial_state() -> State {
         member_instruction_blocked: Default::default(),
         member_dispatch_admission_lineage: Default::default(),
         member_instruction_lineage: Default::default(),
+        member_release_closing: Default::default(),
     }
 }

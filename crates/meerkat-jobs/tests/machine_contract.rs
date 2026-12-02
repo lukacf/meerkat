@@ -320,3 +320,288 @@ fn recovery_refuses_a_notification_sequenced_at_or_after_the_terminal_delivery()
         );
     }
 }
+
+/// A cancel requested because the job's origin session was archived records
+/// that cause with the request, where it ends the job at once and where an
+/// attempt must first acknowledge it. A caller's own cancel records none.
+#[test]
+fn a_cancel_for_an_archived_origin_records_its_cause_and_a_plain_cancel_records_none() {
+    use meerkat_jobs::machines::detached_job::DetachedJobCancelCause;
+
+    let mut queued = submitted();
+    DetachedJobMachineMutator::apply(
+        &mut queued,
+        DetachedJobInput::RequestCancelForArchivedOrigin,
+    )
+    .expect("a queued job's cancel for an archived origin");
+    assert_eq!(queued.state().lifecycle_phase, DetachedJobPhase::Cancelled);
+    assert!(queued.state().cancel_requested);
+    assert_eq!(
+        queued.state().cancel_cause,
+        Some(DetachedJobCancelCause::OriginSessionArchived),
+        "a queued job ended for its archived origin holds no cause"
+    );
+
+    let mut running = submitted();
+    claim(&mut running, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(
+        &mut running,
+        DetachedJobInput::RequestCancelForArchivedOrigin,
+    )
+    .expect("a running job's cancel for an archived origin");
+    assert_eq!(running.state().lifecycle_phase, DetachedJobPhase::Running);
+    assert!(running.state().cancel_requested);
+    assert_eq!(
+        running.state().cancel_cause,
+        Some(DetachedJobCancelCause::OriginSessionArchived),
+        "a running job asked to end for its archived origin holds no cause"
+    );
+    DetachedJobMachineMutator::apply(
+        &mut running,
+        DetachedJobInput::AcknowledgeCancel {
+            attempt_id: "attempt-1".into(),
+            fence: 1,
+            acknowledged_at_ms: 50,
+        },
+    )
+    .expect("the attempt acknowledges the cancel");
+    assert_eq!(running.state().lifecycle_phase, DetachedJobPhase::Cancelled);
+    assert_eq!(
+        running.state().cancel_cause,
+        Some(DetachedJobCancelCause::OriginSessionArchived),
+        "the acknowledged cancel lost its cause"
+    );
+
+    let mut plain_queued = submitted();
+    DetachedJobMachineMutator::apply(&mut plain_queued, DetachedJobInput::RequestCancel {})
+        .expect("a queued job's plain cancel");
+    assert_eq!(
+        plain_queued.state().lifecycle_phase,
+        DetachedJobPhase::Cancelled
+    );
+    assert_eq!(
+        plain_queued.state().cancel_cause,
+        None,
+        "a caller's cancel of a queued job was given a cause"
+    );
+
+    let mut plain_running = submitted();
+    claim(&mut plain_running, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(&mut plain_running, DetachedJobInput::RequestCancel {})
+        .expect("a running job's plain cancel");
+    assert!(plain_running.state().cancel_requested);
+    assert_eq!(
+        plain_running.state().cancel_cause,
+        None,
+        "a caller's cancel of a running job was given a cause"
+    );
+}
+
+/// The request that first asks for the cancel decides the recorded cause:
+/// a later request of the other kind is answered as already requested and
+/// changes nothing.
+#[test]
+fn the_first_cancel_request_decides_the_recorded_cause() {
+    use meerkat_jobs::machines::detached_job::DetachedJobCancelCause;
+
+    let mut caller_first = submitted();
+    claim(&mut caller_first, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(&mut caller_first, DetachedJobInput::RequestCancel {})
+        .expect("the caller's cancel");
+    let after_caller = caller_first.state().clone();
+    DetachedJobMachineMutator::apply(
+        &mut caller_first,
+        DetachedJobInput::RequestCancelForArchivedOrigin,
+    )
+    .expect("the archive's request of an already requested cancel");
+    assert_eq!(
+        caller_first.state(),
+        &after_caller,
+        "a later request for an archived origin changed a caller's cancel"
+    );
+    assert_eq!(caller_first.state().cancel_cause, None);
+
+    let mut archive_first = submitted();
+    claim(&mut archive_first, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(
+        &mut archive_first,
+        DetachedJobInput::RequestCancelForArchivedOrigin,
+    )
+    .expect("the archive's request");
+    let after_archive = archive_first.state().clone();
+    DetachedJobMachineMutator::apply(&mut archive_first, DetachedJobInput::RequestCancel {})
+        .expect("a caller's request of an already requested cancel");
+    assert_eq!(
+        archive_first.state(),
+        &after_archive,
+        "a caller's later cancel changed the recorded cause"
+    );
+    assert_eq!(
+        archive_first.state().cancel_cause,
+        Some(DetachedJobCancelCause::OriginSessionArchived)
+    );
+}
+
+/// A queued job held for capacity that is ended for its archived origin
+/// leaves the queue as a caller's cancel leaves it: the hold is given up
+/// with the phase, and the cause is recorded.
+#[test]
+fn a_held_queued_job_ended_for_its_archived_origin_gives_up_its_hold() {
+    use meerkat_jobs::machines::detached_job::{DetachedJobCancelCause, DetachedJobCapacityWait};
+
+    let mut held = submitted();
+    DetachedJobMachineMutator::apply(
+        &mut held,
+        DetachedJobInput::HoldForCapacity {
+            scope: DetachedJobCapacityWait::Session,
+        },
+    )
+    .expect("the queue holds the job");
+    assert_eq!(held.state().capacity_wait, DetachedJobCapacityWait::Session);
+    DetachedJobMachineMutator::apply(&mut held, DetachedJobInput::RequestCancelForArchivedOrigin)
+        .expect("a held job's cancel for an archived origin");
+    assert_eq!(held.state().lifecycle_phase, DetachedJobPhase::Cancelled);
+    assert_eq!(
+        held.state().capacity_wait,
+        DetachedJobCapacityWait::NotWaiting,
+        "a job that left the queue still waits for capacity"
+    );
+    assert_eq!(
+        held.state().cancel_cause,
+        Some(DetachedJobCancelCause::OriginSessionArchived)
+    );
+}
+
+/// A claim starts an attempt with the record's cancel request cleared, and
+/// the cause goes with the request it named: after the claim no record
+/// holds a cause without a cancel request.
+#[test]
+fn a_claim_that_clears_the_cancel_request_clears_its_cause() {
+    let mut authority = submitted();
+    claim(&mut authority, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::RequestCancelForArchivedOrigin,
+    )
+    .expect("the archive's request");
+    assert!(authority.state().cancel_cause.is_some());
+    DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::LeaseExpired {
+            attempt_id: "attempt-1".into(),
+            fence: 1,
+            observed_at_ms: 102,
+        },
+    )
+    .expect("the lease expires");
+    DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::ScheduleRetry {
+            retry_due_at_ms: 110,
+        },
+    )
+    .expect("a retry is scheduled");
+    claim(&mut authority, "attempt-2", 110);
+    assert!(
+        authority.state().cancel_requested || authority.state().cancel_cause.is_none(),
+        "a record holds a cancel cause without a cancel request"
+    );
+}
+
+/// The other order where the later request ends the job at once: the job
+/// is asked to end for its archived origin while it runs, its worker is
+/// lost, and a caller's plain cancel then ends it, from the observed loss or
+/// from a scheduled retry. It ends as cancelled and keeps the cause.
+#[test]
+fn the_archives_earlier_cause_is_kept_when_a_callers_cancel_ends_the_lost_job() {
+    use meerkat_jobs::machines::detached_job::DetachedJobCancelCause;
+
+    for through_retry in [false, true] {
+        let mut authority = submitted();
+        claim(&mut authority, "attempt-1", 1);
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::RequestCancelForArchivedOrigin,
+        )
+        .expect("the archive's request");
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+        )
+        .expect("the lease expires");
+        if through_retry {
+            DetachedJobMachineMutator::apply(
+                &mut authority,
+                DetachedJobInput::ScheduleRetry {
+                    retry_due_at_ms: 110,
+                },
+            )
+            .expect("a retry is scheduled");
+        }
+        DetachedJobMachineMutator::apply(&mut authority, DetachedJobInput::RequestCancel {})
+            .expect("the caller's cancel ends the lost job");
+        assert_eq!(
+            authority.state().lifecycle_phase,
+            DetachedJobPhase::Cancelled,
+            "through a retry: {through_retry}"
+        );
+        assert_eq!(
+            authority.state().cancel_cause,
+            Some(DetachedJobCancelCause::OriginSessionArchived),
+            "through a retry: {through_retry}: the caller's later cancel dropped the cause"
+        );
+    }
+}
+
+/// The first request decides the cause also where the later request ends
+/// the job at once. A caller cancels a running job, its worker is lost, and
+/// the job is then ended for its archived origin, from the observed loss or
+/// from a scheduled retry: the job ends as cancelled and keeps no cause.
+#[test]
+fn a_callers_earlier_cancel_keeps_no_cause_when_the_archive_ends_the_lost_job() {
+    for through_retry in [false, true] {
+        let mut authority = submitted();
+        claim(&mut authority, "attempt-1", 1);
+        DetachedJobMachineMutator::apply(&mut authority, DetachedJobInput::RequestCancel {})
+            .expect("the caller's cancel");
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+        )
+        .expect("the lease expires");
+        if through_retry {
+            DetachedJobMachineMutator::apply(
+                &mut authority,
+                DetachedJobInput::ScheduleRetry {
+                    retry_due_at_ms: 110,
+                },
+            )
+            .expect("a retry is scheduled");
+        }
+        assert!(authority.state().cancel_requested);
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::RequestCancelForArchivedOrigin,
+        )
+        .expect("the archive's request ends the lost job");
+        assert_eq!(
+            authority.state().lifecycle_phase,
+            DetachedJobPhase::Cancelled,
+            "through a retry: {through_retry}"
+        );
+        assert_eq!(
+            authority.state().cancel_cause,
+            None,
+            "through a retry: {through_retry}: the archive's later request replaced the \
+             caller's earlier cancel"
+        );
+    }
+}

@@ -326,3 +326,6 @@ impl GatewayHostComposition for InstalledWorkflowHost {
         self.host.identity_consequences(request)
     }
 }
+
+#[cfg(test)]
+mod forwarding_tests;

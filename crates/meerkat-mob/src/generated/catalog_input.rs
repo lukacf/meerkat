@@ -265,6 +265,9 @@ pub enum MobMachineCatalogInput {
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
     ResolvePeerWakeAdmission,
+    BeginMemberReleaseClose,
+    ResolveMemberReleaseClosed,
+    EndMemberReleaseClose,
 }
 
 impl MobMachineCatalogInput {
@@ -530,6 +533,9 @@ impl MobMachineCatalogInput {
         Self::RecordMemberInstructionLineage,
         Self::AuthorizeExternalPeerReciprocalTrustRemoval,
         Self::ResolvePeerWakeAdmission,
+        Self::BeginMemberReleaseClose,
+        Self::ResolveMemberReleaseClosed,
+        Self::EndMemberReleaseClose,
     ];
 
     #[must_use]
@@ -798,6 +804,9 @@ impl MobMachineCatalogInput {
             Self::RecordMemberInstructionLineage => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordMemberInstructionLineage,
             Self::AuthorizeExternalPeerReciprocalTrustRemoval => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::AuthorizeExternalPeerReciprocalTrustRemoval,
             Self::ResolvePeerWakeAdmission => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePeerWakeAdmission,
+            Self::BeginMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginMemberReleaseClose,
+            Self::ResolveMemberReleaseClosed => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolveMemberReleaseClosed,
+            Self::EndMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::EndMemberReleaseClose,
         }
     }
 
@@ -1093,6 +1102,9 @@ impl MobMachineCatalogInput {
                 "AuthorizeExternalPeerReciprocalTrustRemoval"
             }
             Self::ResolvePeerWakeAdmission => "ResolvePeerWakeAdmission",
+            Self::BeginMemberReleaseClose => "BeginMemberReleaseClose",
+            Self::ResolveMemberReleaseClosed => "ResolveMemberReleaseClosed",
+            Self::EndMemberReleaseClose => "EndMemberReleaseClose",
         }
     }
 }

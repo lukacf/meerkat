@@ -5305,6 +5305,9 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// features, the form of the `closure-tests` rows; a build of this package
 /// alone needs 1,191,936.
 ///
+/// At this change the scenario needs 1,204,224 bytes, 20,480 under this
+/// target.
+///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see. Take the growth off the path where it arose (box
 /// the payload or the future at its definition; the size row

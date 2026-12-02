@@ -115,6 +115,19 @@ pub(in crate::runtime) type MemberEffectFuture = std::pin::Pin<
 pub(in crate::runtime) type MemberEffectFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Box<dyn MemberEffectCommit>> + 'static>>;
 
+/// Run on the actor in the step that starts an effect, at once or from the
+/// queue once its gate clears: it is given the effect's prepared future and
+/// answers the future that runs. A caller that must record a fact in
+/// MobMachine before its effect touches anything does it here, and answers
+/// a finished future in the prepared one's place when the machine refuses.
+/// It is never run for a request that does not start.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::runtime) type MemberEffectBegin =
+    Box<dyn FnOnce(&mut MobActor, MemberEffectFuture) -> MemberEffectFuture + Send + 'static>;
+#[cfg(target_arch = "wasm32")]
+pub(in crate::runtime) type MemberEffectBegin =
+    Box<dyn FnOnce(&mut MobActor, MemberEffectFuture) -> MemberEffectFuture + 'static>;
+
 /// Return type of [`MemberEffectCommit::commit`]. Named here so an
 /// implementor in any `crate::runtime` module can write the signature without
 /// reaching for actor-private aliases.
@@ -368,6 +381,8 @@ pub(in crate::runtime) struct QueuedMemberEffect {
     /// request parks nothing yet.
     parked: Vec<AgentIdentity>,
     class: MemberEffectClass,
+    /// Run in the step that starts the effect ([`MemberEffectBegin`]).
+    begin: Option<MemberEffectBegin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -469,6 +484,10 @@ impl MobActor {
     /// mechanical half of the same fact. An internal continuation gets the
     /// SAME answer a public command would: no lane bypasses the graph gate.
     pub(in crate::runtime) fn member_effect_start_is_gated(&self) -> bool {
+        #[cfg(test)]
+        if member_effect_start_test_hold::held(&self.definition.id.to_string()) {
+            return true;
+        }
         #[cfg(feature = "runtime-adapter")]
         if self.resume_topology_mutation_pending() {
             return true;
@@ -492,9 +511,10 @@ impl MobActor {
             request,
             parked,
             class,
+            begin,
         }) = self.member_effect_queued.owned().pop_front()
         {
-            self.start_member_effect(ticket, request, parked, class);
+            self.start_member_effect(ticket, request, parked, class, begin);
             started += 1;
         }
         started += self.start_graph_gated_wiring_dispatches();
@@ -514,7 +534,7 @@ impl MobActor {
         &mut self,
         request: MemberEffectRequest,
     ) -> MemberEffectTicket {
-        self.dispatch_classed_member_effect(request, Vec::new(), MemberEffectClass::Wake)
+        self.dispatch_classed_member_effect(request, Vec::new(), MemberEffectClass::Wake, None)
     }
 
     /// [`Self::dispatch_member_effect`] that also defers the
@@ -527,7 +547,24 @@ impl MobActor {
         request: MemberEffectRequest,
         parked: Vec<AgentIdentity>,
     ) -> MemberEffectTicket {
-        self.dispatch_classed_member_effect(request, parked, MemberEffectClass::Member)
+        self.dispatch_classed_member_effect(request, parked, MemberEffectClass::Member, None)
+    }
+
+    /// [`Self::dispatch_member_effect`] whose `begin` runs on the actor in
+    /// the step that starts the effect: this step, or the one that starts
+    /// it from the queue once the graph gate clears.
+    #[cfg(feature = "runtime-adapter")]
+    pub(in crate::runtime) fn dispatch_member_effect_beginning(
+        &mut self,
+        request: MemberEffectRequest,
+        begin: MemberEffectBegin,
+    ) -> MemberEffectTicket {
+        self.dispatch_classed_member_effect(
+            request,
+            Vec::new(),
+            MemberEffectClass::Member,
+            Some(begin),
+        )
     }
 
     fn dispatch_classed_member_effect(
@@ -535,12 +572,15 @@ impl MobActor {
         request: MemberEffectRequest,
         parked: Vec<AgentIdentity>,
         class: MemberEffectClass,
+        begin: Option<MemberEffectBegin>,
     ) -> MemberEffectTicket {
         let ticket = self.next_member_effect_ticket();
         if self.member_effect_shutdown || self.member_effect_start_is_gated() {
             // Preserve the owned request; start nothing. Custody stays with
             // the queue, not with `member_effect_inflight`. During teardown
             // the same path answers it through its unsettled commit.
+            #[cfg(test)]
+            member_effect_start_test_hold::note_queued(&self.definition.id.to_string());
             self.member_effect_queued
                 .owned()
                 .push_back(QueuedMemberEffect {
@@ -548,10 +588,11 @@ impl MobActor {
                     request,
                     parked,
                     class,
+                    begin,
                 });
             return ticket;
         }
-        self.start_member_effect(ticket, request, parked, class)
+        self.start_member_effect(ticket, request, parked, class, begin)
     }
 
     fn start_member_effect(
@@ -560,6 +601,7 @@ impl MobActor {
         request: MemberEffectRequest,
         parked: Vec<AgentIdentity>,
         class: MemberEffectClass,
+        begin: Option<MemberEffectBegin>,
     ) -> MemberEffectTicket {
         let MemberEffectRequest {
             context,
@@ -567,6 +609,12 @@ impl MobActor {
             effects,
             unsettled_commit,
         } = request;
+        // The step that starts the effect: its owner's begin runs first and
+        // answers the future that runs.
+        let effects = match begin {
+            Some(begin) => begin(self, effects),
+            None => effects,
+        };
         self.member_effect_inflight.owned().insert(
             ticket,
             MemberEffectInflight {
@@ -1141,6 +1189,7 @@ impl MobActor {
             request,
             parked,
             class,
+            begin: _,
         } in queued
         {
             tracing::warn!(
@@ -1422,5 +1471,59 @@ mod member_effect_lane_contract_tests {
         }
         assert_eq!(absorbed.len(), 2, "both stages settle: {absorbed:?}");
         assert!(absorbed.contains(&"a") && absorbed.contains(&"b"));
+    }
+}
+
+/// Test seam: the start of every member effect of one mob held, as the
+/// graph gate holds it, until the test lets it go, so a row can act while
+/// an effect is queued and not started. Keyed by mob id, with the number of
+/// effects queued behind the hold so far, so a row can wait for a command
+/// to have been handled. The held effects start at the actor's next loop
+/// boundary after the release.
+#[cfg(test)]
+pub(crate) mod member_effect_start_test_hold {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    static HELD: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    /// Hold the start of every member effect of `mob_id`.
+    pub(crate) fn hold(mob_id: &str) {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mob_id.to_string(), 0);
+    }
+
+    /// Let the held starts of `mob_id` go.
+    pub(crate) fn release(mob_id: &str) {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(mob_id);
+    }
+
+    /// How many member effects of `mob_id` were queued behind the hold.
+    pub(crate) fn queued(mob_id: &str) -> usize {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(mob_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn held(mob_id: &str) -> bool {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(mob_id)
+    }
+
+    /// Count one member effect of `mob_id` queued behind the hold.
+    pub(super) fn note_queued(mob_id: &str) {
+        if let Some(queued) = HELD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(mob_id)
+        {
+            *queued += 1;
+        }
     }
 }

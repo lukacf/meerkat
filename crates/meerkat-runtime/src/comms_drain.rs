@@ -8780,6 +8780,7 @@ mod tests {
 
     mod governed_peer_ingress;
     mod kept_delivery_stream;
+    mod kept_delivery_subscription;
     mod peer_attachment_lines;
     mod peer_input_ended_unrun;
     mod peer_message_marks;

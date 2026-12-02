@@ -1401,6 +1401,47 @@ mod tests {
         }
     }
 
+    /// A peer message on the host-side send surfaces has no `attachments`
+    /// member: the agent's own send tools attach files, these commands do
+    /// not. A command that names the member is refused when it is read, in
+    /// both wire forms, and never sent without what it named; the same
+    /// command without the member reads.
+    #[test]
+    fn a_wire_peer_message_that_names_attachments_is_refused_when_read() {
+        let attachments = json!([{ "blob_id": "sha256:any-blob", "name": "report.pdf" }]);
+
+        let mut params = json!({
+            "session_id": "sid_1",
+            "kind": "peer_message",
+            "to": peer_id().to_string(),
+            "body": "hello"
+        });
+        serde_json::from_value::<CommsSendParams>(params.clone())
+            .expect("the send parameters read without the member");
+        params["attachments"] = attachments.clone();
+        let refusal = serde_json::from_value::<CommsSendParams>(params)
+            .expect_err("send parameters that name attachments are refused");
+        assert!(
+            refusal.to_string().contains("unknown field `attachments`"),
+            "{refusal}"
+        );
+
+        let mut request = json!({
+            "kind": "peer_message",
+            "to": peer_id().to_string(),
+            "body": "hello"
+        });
+        serde_json::from_value::<CommsCommandRequest>(request.clone())
+            .expect("the command request reads without the member");
+        request["attachments"] = attachments;
+        let refusal = serde_json::from_value::<CommsCommandRequest>(request)
+            .expect_err("a command request that names attachments is refused");
+        assert!(
+            refusal.to_string().contains("unknown field `attachments`"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     fn public_peer_response_result_rejects_checksum_token_without_subject() {
         serde_json::from_value::<CommsSendParams>(json!({

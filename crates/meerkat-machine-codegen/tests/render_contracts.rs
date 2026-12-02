@@ -1336,8 +1336,9 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
 /// to each other and in their declared order, in `Input`, `InputKind`,
 /// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
 /// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
-/// `TransitionId` variant 0.9.19 published, keeps index 2890, the defer
-/// sweep's five arms follow it, and the replay's arms come after those, next
+/// `TransitionId` variant 0.9.19 published, keeps index 2890, the last of
+/// the defer sweep's five arms sits five places after it (the sweep's own
+/// row pins those arms), and the replay's arms come after that arm, next
 /// to each other and in their declared order. Which unpublished members sit
 /// before or after the replay's is not pinned here: a member that landed
 /// earlier sits before them and one that lands later is appended after
@@ -1396,7 +1397,8 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
         .position(|variant| variant == "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning")
         .expect("the named variant is a rendered TransitionId variant");
     assert_eq!(published_last, 2890);
-    // The defer sweep's five arms directly follow the last published one.
+    // The last of the defer sweep's five arms sits five places after the
+    // last published one.
     let sweep_last = variants
         .iter()
         .position(|variant| variant == "DeferInputBehindBacklogEndedByStagedRollbackStopped")

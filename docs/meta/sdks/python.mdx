@@ -4,7 +4,7 @@ description: "Meta Python SDK — typed builder API, async runtime, and streamin
 icon: "python"
 ---
 
-*Mirrored from Meerkat Meta main at [d80fb66d996c](https://github.com/lukacf/meerkat/commit/d80fb66d996c62f2ef6799fa7197fdf2ec97c8c5) on 2026-12-01; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [2de21b53182e](https://github.com/lukacf/meerkat/commit/2de21b53182e9a48f56cd3c47e5d128cb250802f) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 The Meta Python SDK provides a typed host API for launching and operating
 Meerkat mobs through the SDK-facing gateway. Apps own policy. Meerkat and
@@ -672,7 +672,8 @@ kinds are the closed vocabulary `IDENTITY_REFUSAL_KINDS`. A kind newer than
 the SDK is the same error with `known_kind` false. Only `operation` answers a
 refusal as a value. An `archive` or a `remove` of an agent that still owns
 mobs it created is refused `owns_mobs`, and nothing is changed: `details`
-holds `count` (how many mobs) and `mobs` (their ids, given to this host),
+holds `count` (how many mobs) and `mobs` (their ids, given to this host;
+a caller that is not given them reads `may_be_incomplete` in their place),
 and the remedy is to have the agent destroy its mobs first, or to keep the
 agent. A candidate
 launch refuses a change with the gateway-wide

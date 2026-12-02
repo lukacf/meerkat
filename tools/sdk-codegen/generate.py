@@ -205,6 +205,9 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobForceCancelResult",
     "MobTurnStartParams",
     "MobMemberStatusResult",
+    # The member inbox read (`mob/member_inbox`).
+    "MobMemberInboxParams",
+    "MobMemberInboxResult",
     "MobSnapshotResult",
     "MobDestroyResult",
     "SupervisorRotationReportWire",
@@ -775,6 +778,19 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobStanding",
     "WireMobStandingReason",
     "WireMobUnknownCause",
+    # The member inbox read (`mob/member_inbox`): three vocabularies that may
+    # grow, who sent a row, how a hand-off left the queue, and the four
+    # parts, each a union on `state` (observed, not observed with its cause,
+    # hidden). Every alias a union names precedes it.
+    "WireMemberInboxCompleteness",
+    "WireMemberInboxUnreadCause",
+    "WireMemberInboxItemKind",
+    "WireMemberInboxSender",
+    "WireMemberInboxDeliveredOutcome",
+    "WireMemberInboxQueuedPart",
+    "WireMemberInboxInputsPart",
+    "WireMemberInboxDeliveredPart",
+    "WireMemberInboxCountPart",
     "WireMobRunStatus",
     # Closed usage-attribution vocabulary on the run-result accounting block.
     # An alias, not a contract type: the object emitter would turn a
@@ -888,6 +904,15 @@ MOB_RPC_CONTRACT_HELPER_TYPES = [
     "WireProviderParamsOverride",
     # `MobStreamOpenParams.cursor`: the member stream resume position.
     "MobStreamCursor",
+    # The rows and the per-sender counts of a `mob/member_inbox` answer:
+    # schema-local `$defs` of the parts that carry them. An input's outcome
+    # (`WireMemberInboxInputOutcome`) is left out on purpose: it is the
+    # runtime's own open form, and an unpromoted `$defs` entry stays an open
+    # map in the SDKs, which keeps every member it is sent with.
+    "WireMemberInboxQueuedRow",
+    "WireMemberInboxInputRow",
+    "WireMemberInboxDeliveredRow",
+    "WireMemberInboxSenderCounts",
 ]
 
 # Item 6 / K20 pattern: the `skills/list` RPC result is catalog-typed
@@ -7579,6 +7604,22 @@ def generate_web_mob_types(schemas: dict, output_dir: Path) -> None:
     append_alias("WireMemberCustodyDeferralCause")
     append_interface("WireMemberCustodyDeferral")
     append_interface("MobMemberStatusResult")
+    # The member inbox read (`mob/member_inbox`): every type a later one
+    # names precedes it.
+    append_alias("WireMemberInboxCompleteness")
+    append_alias("WireMemberInboxUnreadCause")
+    append_alias("WireMemberInboxItemKind")
+    append_alias("WireMemberInboxSender")
+    append_interface("WireMemberInboxQueuedRow")
+    append_interface("WireMemberInboxInputRow")
+    append_alias("WireMemberInboxDeliveredOutcome")
+    append_interface("WireMemberInboxDeliveredRow")
+    append_alias("WireMemberInboxQueuedPart")
+    append_alias("WireMemberInboxInputsPart")
+    append_alias("WireMemberInboxDeliveredPart")
+    append_alias("WireMemberInboxCountPart")
+    append_interface("WireMemberInboxSenderCounts")
+    append_interface("MobMemberInboxResult")
     append_interface("MobAppendSystemContextResult")
     append_alias("WireMemberReloadRefusal")
     append_interface("WireMobDestroyMemberRefusal")

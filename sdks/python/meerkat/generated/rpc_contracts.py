@@ -190,6 +190,8 @@ from .types import (
     MobListResult,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberInboxParams,
+    MobMemberInboxResult,
     MobMemberJobParams,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
@@ -1930,3 +1932,11 @@ class RpcRequest(Protocol):
         params: CommsPeersParams,
         /,
     ) -> Awaitable[CommsPeersResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_inbox"],
+        params: MobMemberInboxParams,
+        /,
+    ) -> Awaitable[MobMemberInboxResult]: ...

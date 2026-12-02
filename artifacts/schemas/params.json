@@ -35396,6 +35396,34 @@
     "title": "MobMemberHistoryParams",
     "type": "object"
   },
+  "MobMemberInboxParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/member_inbox`.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "ended_tail": {
+        "description": "How many of the most recently ended inputs to read. Absent reads 16;\nthe read never gives more than the runtime's maximum of 512.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mob_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity"
+    ],
+    "title": "MobMemberInboxParams",
+    "type": "object"
+  },
   "MobMemberJobParams": {
     "$defs": {
       "WireMemberRef": {

@@ -4240,6 +4240,30 @@ class MobMemberStatusResult:
 
 
 @dataclass
+class MobMemberInboxParams:
+    """Request payload for `mob/member_inbox`."""
+    agent_identity: str
+    mob_id: str
+    ended_tail: Optional[int] = None
+
+
+@dataclass
+class MobMemberInboxResult:
+    """Response payload for `mob/member_inbox`: one member's inbox as the caller
+is shown it. No row holds the content of a message, and the answer holds
+no total and no count of what it leaves out."""
+    agent_identity: str
+    completeness: WireMemberInboxCompleteness
+    delivered: WireMemberInboxDeliveredPart
+    ended: WireMemberInboxInputsPart
+    mob_id: str
+    queued: WireMemberInboxQueuedPart
+    running: WireMemberInboxInputsPart
+    waiting: WireMemberInboxInputsPart
+    senders: Optional[list[WireMemberInboxSenderCounts]] = None
+
+
+@dataclass
 class MobSnapshotResult:
     """Response payload for `mob/snapshot`."""
     members: list[MobMemberListEntryWire]
@@ -5337,6 +5361,53 @@ class MobStreamCursor:
 `mob/stream_event` names and the `seq` of its event (`event.seq`)."""
     epoch: str
     seq: int
+
+
+@dataclass
+class WireMemberInboxQueuedRow:
+    """An item the member's comms queue holds: arrived, not yet taken by the
+runtime."""
+    from_: WireMemberInboxSender
+    kind: WireMemberInboxItemKind
+    interaction_id: Optional[str] = None
+    queued_at: Optional[str] = None
+
+
+@dataclass
+class WireMemberInboxInputRow:
+    """One admitted input of the member, as its runtime's ledger holds it."""
+    admitted_at: str
+    from_: WireMemberInboxSender
+    input_id: str
+    phase: str
+    updated_at: str
+    admission_sequence: Optional[int] = None
+    outcome: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class WireMemberInboxDeliveredRow:
+    """An item the member's comms queue handed off, among the most recent ones
+of its sender."""
+    from_: WireMemberInboxSender
+    kind: WireMemberInboxItemKind
+    outcome: WireMemberInboxDeliveredOutcome
+    delivered_at: Optional[str] = None
+    input_id: Optional[str] = None
+    interaction_id: Optional[str] = None
+    queued_at: Optional[str] = None
+
+
+@dataclass
+class WireMemberInboxSenderCounts:
+    """What one sender has with the member now, counted over the rows the
+answer shows. Each count is a part: a count of a part that was not read
+is `not_observed` with that part's cause, never a zero."""
+    delivered_kept: WireMemberInboxCountPart
+    from_: WireMemberInboxSender
+    queued: WireMemberInboxCountPart
+    running: WireMemberInboxCountPart
+    waiting: WireMemberInboxCountPart
 
 
 @dataclass
@@ -8549,6 +8620,114 @@ WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['i
 # that it answers `unknown` instead of idle. The vocabulary may grow: a
 # reader keeps a cause it does not know.
 WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['peer_delivery_not_traced'] | Literal['handoffs_not_tracked'] | Literal['observation_timed_out'] | Literal['observation_failed'] | str
+
+# Whether a `mob/member_inbox` answer may leave something out because
+# of who asked. It is said from the caller alone, never from whether
+# something was left out. The vocabulary may grow: a reader keeps a word
+# it does not know and never reads it as `complete`.
+WireMemberInboxCompleteness = Literal['complete'] | Literal['may_be_incomplete'] | str
+
+# Why a part of a `mob/member_inbox` answer was not read. The vocabulary
+# may grow: a reader keeps a word it does not know; the part is still
+# not read.
+WireMemberInboxUnreadCause = Literal['member_not_built'] | Literal['no_comms_runtime'] | Literal['comms_read_failed'] | Literal['no_runtime_adapter'] | Literal['runtime_read_failed'] | Literal['not_read'] | str
+
+# What kind of item a member's comms queue holds or handed off. The
+# vocabulary may grow: a reader keeps a word it does not know.
+WireMemberInboxItemKind = Literal['message'] | Literal['request'] | Literal['response'] | Literal['ack'] | Literal['plain_event'] | str
+
+# Who sent a row of a `mob/member_inbox` answer. A kind this version does
+# not know reads as `not_known`.
+class WireMemberInboxSenderMember(TypedDict, total=False):
+    agent_identity: Required[str]
+    kind: Required[Literal['member']]
+
+class WireMemberInboxSenderPeer(TypedDict, total=False):
+    display_name: NotRequired[Optional[str]]
+    kind: Required[Literal['peer']]
+    peer_id: Required[str]
+
+class WireMemberInboxSenderNoPeer(TypedDict, total=False):
+    kind: Required[Literal['no_peer']]
+
+class WireMemberInboxSenderNotKnown(TypedDict, total=False):
+    kind: Required[Literal['not_known']]
+
+WireMemberInboxSender = WireMemberInboxSenderMember | WireMemberInboxSenderPeer | WireMemberInboxSenderNoPeer | WireMemberInboxSenderNotKnown
+
+# How an item left the member's comms queue. A `by` this version does not
+# know reads as `not_known`.
+class WireMemberInboxDeliveredOutcomeRuntime(TypedDict, total=False):
+    answer: Required[str]
+    by: Required[Literal['runtime']]
+
+class WireMemberInboxDeliveredOutcomeControl(TypedDict, total=False):
+    by: Required[Literal['control']]
+
+class WireMemberInboxDeliveredOutcomeNotKnown(TypedDict, total=False):
+    by: Required[Literal['not_known']]
+
+WireMemberInboxDeliveredOutcome = WireMemberInboxDeliveredOutcomeRuntime | WireMemberInboxDeliveredOutcomeControl | WireMemberInboxDeliveredOutcomeNotKnown
+
+# The queued items of a `mob/member_inbox` answer: observed, not
+# observed with its cause, or hidden.
+class WireMemberInboxQueuedPartObserved(TypedDict, total=False):
+    state: Required[Literal['observed']]
+    value: Required[list[WireMemberInboxQueuedRow]]
+
+class WireMemberInboxQueuedPartNotObserved(TypedDict, total=False):
+    cause: Required[WireMemberInboxUnreadCause]
+    state: Required[Literal['not_observed']]
+
+class WireMemberInboxQueuedPartHidden(TypedDict, total=False):
+    state: Required[Literal['hidden']]
+
+WireMemberInboxQueuedPart = WireMemberInboxQueuedPartObserved | WireMemberInboxQueuedPartNotObserved | WireMemberInboxQueuedPartHidden
+
+# A list of admitted inputs of a `mob/member_inbox` answer (waiting,
+# running or ended): observed, not observed with its cause, or hidden.
+class WireMemberInboxInputsPartObserved(TypedDict, total=False):
+    state: Required[Literal['observed']]
+    value: Required[list[WireMemberInboxInputRow]]
+
+class WireMemberInboxInputsPartNotObserved(TypedDict, total=False):
+    cause: Required[WireMemberInboxUnreadCause]
+    state: Required[Literal['not_observed']]
+
+class WireMemberInboxInputsPartHidden(TypedDict, total=False):
+    state: Required[Literal['hidden']]
+
+WireMemberInboxInputsPart = WireMemberInboxInputsPartObserved | WireMemberInboxInputsPartNotObserved | WireMemberInboxInputsPartHidden
+
+# The kept hand-offs of a `mob/member_inbox` answer: observed, not
+# observed with its cause, or hidden.
+class WireMemberInboxDeliveredPartObserved(TypedDict, total=False):
+    state: Required[Literal['observed']]
+    value: Required[list[WireMemberInboxDeliveredRow]]
+
+class WireMemberInboxDeliveredPartNotObserved(TypedDict, total=False):
+    cause: Required[WireMemberInboxUnreadCause]
+    state: Required[Literal['not_observed']]
+
+class WireMemberInboxDeliveredPartHidden(TypedDict, total=False):
+    state: Required[Literal['hidden']]
+
+WireMemberInboxDeliveredPart = WireMemberInboxDeliveredPartObserved | WireMemberInboxDeliveredPartNotObserved | WireMemberInboxDeliveredPartHidden
+
+# A count of a `mob/member_inbox` answer: observed, not observed with
+# its cause, or hidden.
+class WireMemberInboxCountPartObserved(TypedDict, total=False):
+    state: Required[Literal['observed']]
+    value: Required[int]
+
+class WireMemberInboxCountPartNotObserved(TypedDict, total=False):
+    cause: Required[WireMemberInboxUnreadCause]
+    state: Required[Literal['not_observed']]
+
+class WireMemberInboxCountPartHidden(TypedDict, total=False):
+    state: Required[Literal['hidden']]
+
+WireMemberInboxCountPart = WireMemberInboxCountPartObserved | WireMemberInboxCountPartNotObserved | WireMemberInboxCountPartHidden
 
 # Lifecycle status of a flow run on the wire. Mirrors
 # `meerkat_mob::MobRunStatus` so consumers branch on a closed type rather than

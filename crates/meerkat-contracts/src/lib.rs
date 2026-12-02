@@ -758,3 +758,13 @@ pub use wire::{
     WireMemberInstructionSlot, WireMemberInstructionStatus, WireMobInstructionDisposition,
     WireSessionInstructionDisposition, WireSessionInstructionSlot,
 };
+// The member inbox read: its request, its result, and the parts, rows and
+// words the result is made of.
+pub use wire::{
+    MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,
+    WireMemberInboxCountPart, WireMemberInboxDeliveredOutcome, WireMemberInboxDeliveredPart,
+    WireMemberInboxDeliveredRow, WireMemberInboxInputOutcome, WireMemberInboxInputRow,
+    WireMemberInboxInputsPart, WireMemberInboxItemKind, WireMemberInboxQueuedPart,
+    WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
+    WireMemberInboxUnreadCause,
+};

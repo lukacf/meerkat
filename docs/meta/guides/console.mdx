@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [d80fb66d996c](https://github.com/lukacf/meerkat/commit/d80fb66d996c62f2ef6799fa7197fdf2ec97c8c5) on 2026-12-01; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [90cb5d4641a6](https://github.com/lukacf/meerkat/commit/90cb5d4641a687a2368980b7a34f2348551fe02e) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -1196,7 +1196,7 @@ Credentials stay on the server. The console checks readiness for the selected
 agent before offering voice and checks it again before microphone capture;
 registration or model availability alone does not enable the button.
 
-Click the waveform button to start a `gpt-live-1` conversation with the
+Click the waveform button to start a `gpt-live-1.1` conversation with the
 selected agent as its background agent. Audio connects without waiting for a
 summary of that agent's context; it does not change the background agent's text model.
 The voice strip above the composer names the voice agent and shows separate
@@ -1281,7 +1281,7 @@ unrecoverable audio connection loss ends voice.
 
 The offline browser lane uses real local WebRTC peers without paid provider
 calls. The opt-in live lane starts a separate authenticated console and uses
-real `gpt-live-1`, real `gpt-5.5` background/peer calls, and original synthetic
+real `gpt-live-1.1`, real `gpt-5.5` background/peer calls, and original synthetic
 speech fixtures instead of capturing a person's microphone:
 
 ```bash

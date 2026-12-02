@@ -13896,10 +13896,7 @@ mod tests {
         let interaction = InteractionId(Uuid::new_v4());
         handle.end_answers_owed.lock().insert(
             meerkat_core::PeerCorrelationId::from_uuid(interaction.0),
-            meerkat_core::OwedPeerEndAnswer {
-                addressee: peer.public_key().to_peer_id(),
-                outcome,
-            },
+            meerkat_core::OwedPeerEndAnswer::new(peer.public_key().to_peer_id(), outcome),
         );
         (ender, handle, peer, peer_name, interaction)
     }
@@ -14076,10 +14073,10 @@ mod tests {
         let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction.0);
         handle.end_answers_owed.lock().insert(
             corr_id,
-            meerkat_core::OwedPeerEndAnswer {
-                addressee: peer.public_key().to_peer_id(),
-                outcome: meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
-            },
+            meerkat_core::OwedPeerEndAnswer::new(
+                peer.public_key().to_peer_id(),
+                meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
+            ),
         );
 
         // The unwire: the ending runtime's trust of the peer is removed by

@@ -3577,7 +3577,11 @@ impl AgentMobToolSurface {
             .member_inbox(caller.as_ref(), &identity, MEMBER_INBOX_ENDED_TAIL)
             .await
             .map_err(|e| Self::map_mob_refusal(call, &handle, &[&identity], e))?;
-        Self::encode_result(call, json!(MemberInboxResult::of(&read)))
+        // A read with a part in a state this build does not name is refused
+        // whole: nothing of it is written in another state's place.
+        let result = MemberInboxResult::of(&read)
+            .map_err(|text| ToolError::execution_failed(format!("{}: {text}", call.name)))?;
+        Self::encode_result(call, json!(result))
     }
 
     async fn dispatch_mob_list_members(
@@ -5384,15 +5388,18 @@ struct InboxSenderRow {
 
 fn inbox_count(
     count: &meerkat_core::Observed<usize, meerkat_mob::MemberInboxUnread>,
-) -> meerkat_core::Observed<usize, &'static str> {
+) -> Result<meerkat_core::Observed<usize, &'static str>, &'static str> {
     use meerkat_core::Observed;
-    match count {
+    Ok(match count {
         Observed::Observed { value } => Observed::Observed { value: *value },
         Observed::NotObserved { cause } => Observed::NotObserved {
             cause: inbox_unread_word(*cause),
         },
         Observed::Hidden => Observed::Hidden,
-    }
+        // A state this build does not name: the read is refused whole,
+        // never written as hidden or as not read in its place.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
 }
 
 fn inbox_unread_word(cause: meerkat_mob::MemberInboxUnread) -> &'static str {
@@ -5411,9 +5418,9 @@ fn inbox_unread_word(cause: meerkat_mob::MemberInboxUnread) -> &'static str {
 fn inbox_rows<T, R>(
     part: &meerkat_core::Observed<Vec<T>, meerkat_mob::MemberInboxUnread>,
     row: impl Fn(&T) -> R,
-) -> meerkat_core::Observed<Vec<R>, &'static str> {
+) -> Result<meerkat_core::Observed<Vec<R>, &'static str>, &'static str> {
     use meerkat_core::Observed;
-    match part {
+    Ok(match part {
         Observed::Observed { value } => Observed::Observed {
             value: value.iter().map(row).collect(),
         },
@@ -5421,7 +5428,9 @@ fn inbox_rows<T, R>(
             cause: inbox_unread_word(*cause),
         },
         Observed::Hidden => Observed::Hidden,
-    }
+        // A state this build does not name: the read is refused whole.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
 }
 
 /// A wall clock as text. `None` for a clock that cannot be written as a
@@ -5469,7 +5478,9 @@ impl InboxSender {
 }
 
 impl MemberInboxResult {
-    fn of(read: &meerkat_mob::MemberInboxRead) -> Self {
+    /// The written form of a read, or the refusal text when a part of it is
+    /// in a state this build does not name.
+    fn of(read: &meerkat_mob::MemberInboxRead) -> Result<Self, &'static str> {
         use meerkat_core::PeerIngressDeliveredOutcome as Outcome;
         let complete = matches!(
             read.completeness,
@@ -5488,7 +5499,7 @@ impl MemberInboxResult {
             admission_sequence: row.admission_sequence,
             outcome: row.terminal_outcome.clone(),
         };
-        Self {
+        Ok(Self {
             member_id: read.member.as_str().to_string(),
             completeness: if complete {
                 "complete"
@@ -5500,9 +5511,9 @@ impl MemberInboxResult {
                 kind: inbox_kind_word(row.kind),
                 interaction_id: row.interaction_id.map(|id| id.0.to_string()),
                 queued_at: row.enqueued_at.and_then(inbox_clock),
-            }),
-            waiting: inbox_rows(&read.waiting, input_row),
-            running: inbox_rows(&read.running, input_row),
+            })?,
+            waiting: inbox_rows(&read.waiting, input_row)?,
+            running: inbox_rows(&read.running, input_row)?,
             delivered: inbox_rows(&read.delivered, |row| InboxDeliveredRow {
                 from: InboxSender::of(Some(&row.sender)),
                 kind: inbox_kind_word(row.kind),
@@ -5515,8 +5526,8 @@ impl MemberInboxResult {
                     _ => InboxDeliveredOutcome::NotKnown,
                 },
                 input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
-            }),
-            ended: inbox_rows(&read.ended_tail, input_row),
+            })?,
+            ended: inbox_rows(&read.ended_tail, input_row)?,
             // A list of senders is made from the parts that were read. With
             // none of them read there is no list, which is not an empty one.
             senders: (read.arriving.value().is_some()
@@ -5525,15 +5536,18 @@ impl MemberInboxResult {
             .then(|| {
                 read.senders
                     .iter()
-                    .map(|counts| InboxSenderRow {
-                        from: InboxSender::of(Some(&counts.sender)),
-                        queued: inbox_count(&counts.arriving),
-                        waiting: inbox_count(&counts.waiting),
-                        running: inbox_count(&counts.running),
-                        delivered_kept: inbox_count(&counts.delivered_kept),
+                    .map(|counts| {
+                        Ok(InboxSenderRow {
+                            from: InboxSender::of(Some(&counts.sender)),
+                            queued: inbox_count(&counts.arriving)?,
+                            waiting: inbox_count(&counts.waiting)?,
+                            running: inbox_count(&counts.running)?,
+                            delivered_kept: inbox_count(&counts.delivered_kept)?,
+                        })
                     })
-                    .collect()
-            }),
+                    .collect::<Result<Vec<_>, &'static str>>()
+            })
+            .transpose()?,
             note: if complete {
                 "Nothing is left out of this answer because of who asked."
             } else {
@@ -5541,7 +5555,7 @@ impl MemberInboxResult {
                  of the senders you are shown. It does not say whether anything was left out, \
                  and the hand-off history and the ended inputs are not shown to you."
             },
-        }
+        })
     }
 }
 
@@ -14260,6 +14274,9 @@ mod tests {
                         _ => "not_read",
                     }),
                 ),
+                // A state this build does not name: the tool refuses such a
+                // read, so nothing it writes equals this.
+                _ => ("not_named", None),
             }
         }
 
@@ -14339,7 +14356,9 @@ mod tests {
             Observed::Observed { value: 1 },
             Observed::Hidden,
         )];
-        let written = json!(MemberInboxResult::of(&partly));
+        let written = json!(
+            MemberInboxResult::of(&partly).expect("every part is in a state this build names")
+        );
         let unread_queue = json!({ "state": "not_observed", "cause": "comms_read_failed" });
         assert_eq!(written["queued"], unread_queue, "{written}");
         assert_eq!(
@@ -14366,7 +14385,9 @@ mod tests {
         unread.waiting = Observed::NotObserved { cause: not_built() };
         unread.running = Observed::NotObserved { cause: not_built() };
         unread.senders = Vec::new();
-        let written = json!(MemberInboxResult::of(&unread));
+        let written = json!(
+            MemberInboxResult::of(&unread).expect("every part is in a state this build names")
+        );
         for name in ["queued", "waiting", "running"] {
             assert_eq!(
                 written[name],

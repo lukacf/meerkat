@@ -2942,3 +2942,7 @@ async fn each_mobs_handle_lists_its_own_member_whose_resumed_run_the_gate_holds(
     );
     shut_down(&host, &[]).await;
 }
+
+/// The fixture of the rows for a wait a member opens on a work item.
+#[path = "mob_workgraph_wait_tests.rs"]
+mod waits;

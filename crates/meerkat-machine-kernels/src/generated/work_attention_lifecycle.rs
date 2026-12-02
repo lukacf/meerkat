@@ -27,6 +27,126 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionAttemptVerdict {
+    #[default]
+    #[serde(rename = "NotThisAttempt")]
+    NotThisAttempt,
+    #[serde(rename = "AnotherTarget")]
+    AnotherTarget,
+    #[serde(rename = "DoNotResubmit")]
+    DoNotResubmit,
+    #[serde(rename = "HandOverAgain")]
+    HandOverAgain,
+    #[serde(rename = "ClaimLost")]
+    ClaimLost,
+    #[serde(rename = "Closed")]
+    Closed,
+}
+impl AttentionAttemptVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotThisAttempt => "NotThisAttempt",
+            Self::AnotherTarget => "AnotherTarget",
+            Self::DoNotResubmit => "DoNotResubmit",
+            Self::HandOverAgain => "HandOverAgain",
+            Self::ClaimLost => "ClaimLost",
+            Self::Closed => "Closed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionAttemptVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotThisAttempt" => Ok(Self::NotThisAttempt),
+            "AnotherTarget" => Ok(Self::AnotherTarget),
+            "DoNotResubmit" => Ok(Self::DoNotResubmit),
+            "HandOverAgain" => Ok(Self::HandOverAgain),
+            "ClaimLost" => Ok(Self::ClaimLost),
+            "Closed" => Ok(Self::Closed),
+            other => Err(format!("invalid AttentionAttemptVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionAttemptVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionAttemptVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionBindingCreator {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "Target")]
+    Target,
+    #[serde(rename = "AnotherThanTheTarget")]
+    AnotherThanTheTarget,
+}
+impl AttentionBindingCreator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::Target => "Target",
+            Self::AnotherThanTheTarget => "AnotherThanTheTarget",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionBindingCreator {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "Target" => Ok(Self::Target),
+            "AnotherThanTheTarget" => Ok(Self::AnotherThanTheTarget),
+            other => Err(format!("invalid AttentionBindingCreator value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionBindingCreator {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionBindingCreator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionDelegatedAuthority {
     #[default]
     #[serde(rename = "AddEvidence")]
@@ -69,6 +189,476 @@ impl std::convert::TryFrom<String> for AttentionDelegatedAuthority {
     }
 }
 impl std::fmt::Display for AttentionDelegatedAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionHandoverDeduplication {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "DurableForTheTarget")]
+    DurableForTheTarget,
+}
+impl AttentionHandoverDeduplication {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::DurableForTheTarget => "DurableForTheTarget",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionHandoverDeduplication {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "DurableForTheTarget" => Ok(Self::DurableForTheTarget),
+            other => Err(format!(
+                "invalid AttentionHandoverDeduplication value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionHandoverDeduplication {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionHandoverDeduplication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionReconciliationGrant {
+    #[default]
+    #[serde(rename = "NotGranted")]
+    NotGranted,
+    #[serde(rename = "HostOperator")]
+    HostOperator,
+}
+impl AttentionReconciliationGrant {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotGranted => "NotGranted",
+            Self::HostOperator => "HostOperator",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionReconciliationGrant {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotGranted" => Ok(Self::NotGranted),
+            "HostOperator" => Ok(Self::HostOperator),
+            other => Err(format!(
+                "invalid AttentionReconciliationGrant value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionReconciliationGrant {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionReconciliationGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionReconciliationScope {
+    #[default]
+    #[serde(rename = "NamedRecord")]
+    NamedRecord,
+    #[serde(rename = "RecordsBehindTheBoundary")]
+    RecordsBehindTheBoundary,
+}
+impl AttentionReconciliationScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NamedRecord => "NamedRecord",
+            Self::RecordsBehindTheBoundary => "RecordsBehindTheBoundary",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionReconciliationScope {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NamedRecord" => Ok(Self::NamedRecord),
+            "RecordsBehindTheBoundary" => Ok(Self::RecordsBehindTheBoundary),
+            other => Err(format!(
+                "invalid AttentionReconciliationScope value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionReconciliationScope {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionReconciliationScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionRunTerminal {
+    #[default]
+    #[serde(rename = "NoneOnRecord")]
+    NoneOnRecord,
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "EndedWithoutCompleting")]
+    EndedWithoutCompleting,
+}
+impl AttentionRunTerminal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoneOnRecord => "NoneOnRecord",
+            Self::Completed => "Completed",
+            Self::EndedWithoutCompleting => "EndedWithoutCompleting",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionRunTerminal {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NoneOnRecord" => Ok(Self::NoneOnRecord),
+            "Completed" => Ok(Self::Completed),
+            "EndedWithoutCompleting" => Ok(Self::EndedWithoutCompleting),
+            other => Err(format!("invalid AttentionRunTerminal value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionRunTerminal {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionRunTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionWeighingOrigin {
+    #[default]
+    #[serde(rename = "BindingCreated")]
+    BindingCreated,
+    #[serde(rename = "EarlierStartUnresolved")]
+    EarlierStartUnresolved,
+}
+impl AttentionWeighingOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BindingCreated => "BindingCreated",
+            Self::EarlierStartUnresolved => "EarlierStartUnresolved",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWeighingOrigin {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "BindingCreated" => Ok(Self::BindingCreated),
+            "EarlierStartUnresolved" => Ok(Self::EarlierStartUnresolved),
+            other => Err(format!("invalid AttentionWeighingOrigin value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWeighingOrigin {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWeighingOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionWeighingRecord {
+    #[default]
+    #[serde(rename = "NoRecord")]
+    NoRecord,
+    #[serde(rename = "NeverWeighed")]
+    NeverWeighed,
+    #[serde(rename = "Baselined")]
+    Baselined,
+    #[serde(rename = "Weighed")]
+    Weighed,
+    #[serde(rename = "Started")]
+    Started,
+    #[serde(rename = "Unresolved")]
+    Unresolved,
+    #[serde(rename = "EndedIncomplete")]
+    EndedIncomplete,
+}
+impl AttentionWeighingRecord {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoRecord => "NoRecord",
+            Self::NeverWeighed => "NeverWeighed",
+            Self::Baselined => "Baselined",
+            Self::Weighed => "Weighed",
+            Self::Started => "Started",
+            Self::Unresolved => "Unresolved",
+            Self::EndedIncomplete => "EndedIncomplete",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWeighingRecord {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NoRecord" => Ok(Self::NoRecord),
+            "NeverWeighed" => Ok(Self::NeverWeighed),
+            "Baselined" => Ok(Self::Baselined),
+            "Weighed" => Ok(Self::Weighed),
+            "Started" => Ok(Self::Started),
+            "Unresolved" => Ok(Self::Unresolved),
+            "EndedIncomplete" => Ok(Self::EndedIncomplete),
+            other => Err(format!("invalid AttentionWeighingRecord value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWeighingRecord {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWeighingRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionWeighingVerdict {
+    #[default]
+    #[serde(rename = "NoRecord")]
+    NoRecord,
+    #[serde(rename = "Owed")]
+    Owed,
+    #[serde(rename = "UpToDate")]
+    UpToDate,
+    #[serde(rename = "NotActive")]
+    NotActive,
+    #[serde(rename = "Started")]
+    Started,
+    #[serde(rename = "ClaimLost")]
+    ClaimLost,
+    #[serde(rename = "ClaimChanged")]
+    ClaimChanged,
+    #[serde(rename = "Untrusted")]
+    Untrusted,
+    #[serde(rename = "Unresolved")]
+    Unresolved,
+    #[serde(rename = "OptedOut")]
+    OptedOut,
+    #[serde(rename = "ContinuityNotCarried")]
+    ContinuityNotCarried,
+    #[serde(rename = "EndedIncomplete")]
+    EndedIncomplete,
+}
+impl AttentionWeighingVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoRecord => "NoRecord",
+            Self::Owed => "Owed",
+            Self::UpToDate => "UpToDate",
+            Self::NotActive => "NotActive",
+            Self::Started => "Started",
+            Self::ClaimLost => "ClaimLost",
+            Self::ClaimChanged => "ClaimChanged",
+            Self::Untrusted => "Untrusted",
+            Self::Unresolved => "Unresolved",
+            Self::OptedOut => "OptedOut",
+            Self::ContinuityNotCarried => "ContinuityNotCarried",
+            Self::EndedIncomplete => "EndedIncomplete",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWeighingVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NoRecord" => Ok(Self::NoRecord),
+            "Owed" => Ok(Self::Owed),
+            "UpToDate" => Ok(Self::UpToDate),
+            "NotActive" => Ok(Self::NotActive),
+            "Started" => Ok(Self::Started),
+            "ClaimLost" => Ok(Self::ClaimLost),
+            "ClaimChanged" => Ok(Self::ClaimChanged),
+            "Untrusted" => Ok(Self::Untrusted),
+            "Unresolved" => Ok(Self::Unresolved),
+            "OptedOut" => Ok(Self::OptedOut),
+            "ContinuityNotCarried" => Ok(Self::ContinuityNotCarried),
+            "EndedIncomplete" => Ok(Self::EndedIncomplete),
+            other => Err(format!("invalid AttentionWeighingVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWeighingVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWeighingVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionWriteAttribution {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "AnotherThanAPursuer")]
+    AnotherThanAPursuer,
+}
+impl AttentionWriteAttribution {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::AnotherThanAPursuer => "AnotherThanAPursuer",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWriteAttribution {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "AnotherThanAPursuer" => Ok(Self::AnotherThanAPursuer),
+            other => Err(format!("invalid AttentionWriteAttribution value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWriteAttribution {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWriteAttribution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -188,6 +778,16 @@ pub struct State {
     pub paused_until_utc_ms: Option<u64>,
     pub superseded_by_binding_key: Option<WorkAttentionBindingKey>,
     pub terminal_at_utc_ms: Option<u64>,
+    pub weighing_record: AttentionWeighingRecord,
+    pub weighed_item_revision: u64,
+    pub bound_claimed_at_utc_ms: u64,
+    pub weighing_starts: u64,
+    pub started_claimed_at_utc_ms: u64,
+    pub incomplete_end_starts: u64,
+    pub marked_item_revision: u64,
+    pub started_over_record: AttentionWeighingRecord,
+    pub started_over_item_revision: u64,
+    pub own_writes_through_item_revision: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -227,6 +827,160 @@ pub mod inputs {
         pub mode: WorkAttentionMode,
         pub delegated_authority: AttentionDelegatedAuthority,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAttentionWeighing {
+        pub item_revision: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+        pub turn_starts_enabled: bool,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MarkAttentionUnweighed {
+        pub expected_revision: u64,
+        pub item_revision: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+        pub written_by: AttentionWriteAttribution,
+        pub writer_is_the_bindings_target: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WeighAttentionPursuerWrite {
+        pub expected_revision: u64,
+        pub item_revision: u64,
+        pub written_item_revision: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BindAttentionClaim {
+        pub item_revision: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordAttentionTurnStart {
+        pub expected_revision: u64,
+        pub projected_item_revision: u64,
+        pub item_revision: u64,
+        pub offered_starts: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+        pub turn_starts_enabled: bool,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+        pub exchange_depth: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordAttentionTurnCompleted {
+        pub item_revision: u64,
+        pub offered_starts: u64,
+        pub observed_item_revision: u64,
+        pub weighed_through_item_revision: u64,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InitializeAttentionWeighing {
+        pub origin: AttentionWeighingOrigin,
+        pub item_revision: u64,
+        pub creator: AttentionBindingCreator,
+        pub mode: WorkAttentionMode,
+        pub replaced_record: AttentionWeighingRecord,
+        pub replaced_weighed_item_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WithdrawAttentionTurnStart {
+        pub item_revision: u64,
+        pub offered_starts: u64,
+        pub observed_item_revision: u64,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReconcileAttentionWeighing {
+        pub expected_revision: u64,
+        pub item_revision: u64,
+        pub fenced_item_revision: u64,
+        pub offered_starts: u64,
+        pub grant: AttentionReconciliationGrant,
+        pub scope: AttentionReconciliationScope,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+        pub acknowledges_incomplete_end: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAttentionAttempt {
+        pub attempt_starts: u64,
+        pub handover_target_is_recorded: bool,
+        pub deduplication: AttentionHandoverDeduplication,
+        pub item_revision: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+        pub turn_starts_enabled: bool,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveAttentionContinuity {
+        pub witness_names_ledger: bool,
+        pub witness_epoch: u64,
+        pub ledger_epoch: u64,
+        pub witness_starts: u64,
+        pub ledger_starts: u64,
+        pub witness_resolutions: u64,
+        pub ledger_resolutions: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordAttentionTurnEnded {
+        pub item_revision: u64,
+        pub offered_starts: u64,
+        pub observed_item_revision: u64,
+        pub terminal: AttentionRunTerminal,
+        pub stage_attempts: u64,
+        pub receipt_names_the_start: bool,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -237,6 +991,18 @@ pub enum Input {
     Stop(inputs::Stop),
     ClassifyAttentionEligibility(inputs::ClassifyAttentionEligibility),
     ClassifyAttentionAuthority(inputs::ClassifyAttentionAuthority),
+    ClassifyAttentionWeighing(inputs::ClassifyAttentionWeighing),
+    MarkAttentionUnweighed(inputs::MarkAttentionUnweighed),
+    WeighAttentionPursuerWrite(inputs::WeighAttentionPursuerWrite),
+    BindAttentionClaim(inputs::BindAttentionClaim),
+    RecordAttentionTurnStart(inputs::RecordAttentionTurnStart),
+    RecordAttentionTurnCompleted(inputs::RecordAttentionTurnCompleted),
+    InitializeAttentionWeighing(inputs::InitializeAttentionWeighing),
+    WithdrawAttentionTurnStart(inputs::WithdrawAttentionTurnStart),
+    ReconcileAttentionWeighing(inputs::ReconcileAttentionWeighing),
+    ClassifyAttentionAttempt(inputs::ClassifyAttentionAttempt),
+    ObserveAttentionContinuity(inputs::ObserveAttentionContinuity),
+    RecordAttentionTurnEnded(inputs::RecordAttentionTurnEnded),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -247,6 +1013,18 @@ impl Input {
             Self::Stop(_) => InputKind::Stop,
             Self::ClassifyAttentionEligibility(_) => InputKind::ClassifyAttentionEligibility,
             Self::ClassifyAttentionAuthority(_) => InputKind::ClassifyAttentionAuthority,
+            Self::ClassifyAttentionWeighing(_) => InputKind::ClassifyAttentionWeighing,
+            Self::MarkAttentionUnweighed(_) => InputKind::MarkAttentionUnweighed,
+            Self::WeighAttentionPursuerWrite(_) => InputKind::WeighAttentionPursuerWrite,
+            Self::BindAttentionClaim(_) => InputKind::BindAttentionClaim,
+            Self::RecordAttentionTurnStart(_) => InputKind::RecordAttentionTurnStart,
+            Self::RecordAttentionTurnCompleted(_) => InputKind::RecordAttentionTurnCompleted,
+            Self::InitializeAttentionWeighing(_) => InputKind::InitializeAttentionWeighing,
+            Self::WithdrawAttentionTurnStart(_) => InputKind::WithdrawAttentionTurnStart,
+            Self::ReconcileAttentionWeighing(_) => InputKind::ReconcileAttentionWeighing,
+            Self::ClassifyAttentionAttempt(_) => InputKind::ClassifyAttentionAttempt,
+            Self::ObserveAttentionContinuity(_) => InputKind::ObserveAttentionContinuity,
+            Self::RecordAttentionTurnEnded(_) => InputKind::RecordAttentionTurnEnded,
         }
     }
 }
@@ -258,6 +1036,18 @@ pub enum InputKind {
     Stop,
     ClassifyAttentionEligibility,
     ClassifyAttentionAuthority,
+    ClassifyAttentionWeighing,
+    MarkAttentionUnweighed,
+    WeighAttentionPursuerWrite,
+    BindAttentionClaim,
+    RecordAttentionTurnStart,
+    RecordAttentionTurnCompleted,
+    InitializeAttentionWeighing,
+    WithdrawAttentionTurnStart,
+    ReconcileAttentionWeighing,
+    ClassifyAttentionAttempt,
+    ObserveAttentionContinuity,
+    RecordAttentionTurnEnded,
 }
 
 pub mod effects {
@@ -298,6 +1088,45 @@ pub mod effects {
         pub can_close_own_review_item: bool,
         pub can_close_if_policy_allows: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionWeighingClassified {
+        pub verdict: AttentionWeighingVerdict,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionWeighingRecorded {
+        pub record: AttentionWeighingRecord,
+        pub item_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionClaimBound {
+        pub claimed_at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionWeighingReconciled {
+        pub item_revision: u64,
+        pub starts: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionAttemptClassified {
+        pub verdict: AttentionAttemptVerdict,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionContinuityObserved {
+        pub carried: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionAnothersWriteMarked {
+        pub item_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionIncompleteEndAcknowledged {
+        pub starts: u64,
+        pub kept_marked_item_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionIncompleteEndAcknowledgmentDeferred {
+        pub outstanding_starts: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -308,6 +1137,17 @@ pub enum Effect {
     AttentionStopped(effects::AttentionStopped),
     AttentionEligibilityClassified(effects::AttentionEligibilityClassified),
     AttentionAuthorityClassified(effects::AttentionAuthorityClassified),
+    AttentionWeighingClassified(effects::AttentionWeighingClassified),
+    AttentionWeighingRecorded(effects::AttentionWeighingRecorded),
+    AttentionClaimBound(effects::AttentionClaimBound),
+    AttentionWeighingReconciled(effects::AttentionWeighingReconciled),
+    AttentionAttemptClassified(effects::AttentionAttemptClassified),
+    AttentionContinuityObserved(effects::AttentionContinuityObserved),
+    AttentionAnothersWriteMarked(effects::AttentionAnothersWriteMarked),
+    AttentionIncompleteEndAcknowledged(effects::AttentionIncompleteEndAcknowledged),
+    AttentionIncompleteEndAcknowledgmentDeferred(
+        effects::AttentionIncompleteEndAcknowledgmentDeferred,
+    ),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -317,6 +1157,15 @@ pub enum EffectKind {
     AttentionStopped,
     AttentionEligibilityClassified,
     AttentionAuthorityClassified,
+    AttentionWeighingClassified,
+    AttentionWeighingRecorded,
+    AttentionClaimBound,
+    AttentionWeighingReconciled,
+    AttentionAttemptClassified,
+    AttentionContinuityObserved,
+    AttentionAnothersWriteMarked,
+    AttentionIncompleteEndAcknowledged,
+    AttentionIncompleteEndAcknowledgmentDeferred,
 }
 
 #[allow(non_camel_case_types)]
@@ -338,6 +1187,124 @@ pub enum TransitionId {
     ClassifyAuthorityPaused,
     ClassifyAuthoritySuperseded,
     ClassifyAuthorityStopped,
+    ClassifyWeighingOptedOut,
+    ClassifyWeighingContinuityNotCarried,
+    ClassifyWeighingNoRecord,
+    ClassifyWeighingUntrusted,
+    ClassifyWeighingUnresolved,
+    ClassifyWeighingClaimLost,
+    ClassifyWeighingClaimChanged,
+    ClassifyWeighingNeverWeighed,
+    ClassifyWeighingStartedBehind,
+    ClassifyWeighingStartedCurrent,
+    ClassifyWeighingBehind,
+    ClassifyWeighingCurrent,
+    ClassifyWeighingNotActivePaused,
+    ClassifyWeighingNotActiveSuperseded,
+    ClassifyWeighingNotActiveStopped,
+    ObserveContinuityCarriedActive,
+    ObserveContinuityCarriedPaused,
+    ObserveContinuityCarriedSuperseded,
+    ObserveContinuityCarriedStopped,
+    ObserveContinuityNotCarriedActive,
+    ObserveContinuityNotCarriedPaused,
+    ObserveContinuityNotCarriedSuperseded,
+    ObserveContinuityNotCarriedStopped,
+    ClassifyAttemptOptedOut,
+    ClassifyAttemptContinuityNotCarried,
+    ClassifyAttemptUntrusted,
+    ClassifyAttemptNotTheStandingStart,
+    ClassifyAttemptClaimLost,
+    ClassifyAttemptAnotherTarget,
+    ClassifyAttemptDoNotResubmit,
+    ClassifyAttemptHandOverAgain,
+    ClassifyAttemptNotActivePaused,
+    ClassifyAttemptNotActiveSuperseded,
+    ClassifyAttemptNotActiveStopped,
+    InitializeWeighingAtCreation,
+    InitializeWeighingOwed,
+    InitializeWeighingUnresolvedOverOwedWork,
+    InitializeWeighingUnresolved,
+    InitializeWeighingUnresolvedNotActivePaused,
+    InitializeWeighingUnresolvedNotActiveSuperseded,
+    InitializeWeighingUnresolvedNotActiveStopped,
+    MarkUnweighedClaimed,
+    MarkUnweighedUnclaimed,
+    WeighPursuerWriteBaselinedActive,
+    WeighPursuerWriteBaselinedPaused,
+    WeighPursuerWriteWeighedActive,
+    WeighPursuerWriteWeighedPaused,
+    BindClaimActive,
+    TurnStartFirst,
+    TurnCompletedActive,
+    TurnCompletedPaused,
+    TurnCompletedSuperseded,
+    TurnCompletedStopped,
+    WithdrawTurnStartActive,
+    WithdrawTurnStartPaused,
+    WithdrawTurnStartSuperseded,
+    WithdrawTurnStartStopped,
+    ReconcileWeighingActive,
+    ReconcileWeighingPaused,
+    ReconcileWeighingSuperseded,
+    ReconcileWeighingStopped,
+    TurnEndedIncomplete,
+    TurnEndedNeverStaged,
+    MarkAnothersWriteWhileStarted,
+    MarkAnothersWriteAfterIncompleteEnd,
+    ClassifyWeighingEndedIncomplete,
+    ClassifyWeighingOwedAfterIncompleteEnd,
+    TurnStartAfterIncompleteEnd,
+    ClassifyAttemptEndedIncomplete,
+    ReconcileAcknowledgingIncompleteEndActive,
+    ReconcileAcknowledgingIncompleteEndPaused,
+    ReconcileAcknowledgingIncompleteEndSuperseded,
+    ReconcileAcknowledgingIncompleteEndStopped,
+    AcknowledgeIncompleteEndActive,
+    AcknowledgeIncompleteEndPaused,
+    AcknowledgeIncompleteEndSuperseded,
+    AcknowledgeIncompleteEndStopped,
+    TurnCompletedKeepingAnothersMarkActive,
+    TurnCompletedKeepingAnothersMarkPaused,
+    TurnCompletedKeepingAnothersMarkSuperseded,
+    TurnCompletedKeepingAnothersMarkStopped,
+    MarkAnothersWriteWhileTheMarkerStands,
+    ClassifyWeighingClosedWhileTheMarkerStands,
+    ClassifyWeighingOwedWhileTheMarkerStands,
+    TurnStartWhileTheMarkerStands,
+    WithdrawTurnStartRestoringTheMark,
+    WithdrawTurnStartUnderTheMarker,
+    WithdrawTurnStartUnderTheMarkerNotActivePaused,
+    WithdrawTurnStartUnderTheMarkerNotActiveSuperseded,
+    WithdrawTurnStartUnderTheMarkerNotActiveStopped,
+    TurnEndedNeverStagedRestoringTheMark,
+    TurnEndedNeverStagedUnderTheMarker,
+    TurnEndedIncompleteOverItsOwnMark,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped,
+    AcknowledgeIncompleteEndKeepingAnothersMarkActive,
+    AcknowledgeIncompleteEndKeepingAnothersMarkPaused,
+    AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded,
+    AcknowledgeIncompleteEndKeepingAnothersMarkStopped,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartActive,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartPaused,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartStopped,
+    WeighPursuerWriteStartedActive,
+    WeighPursuerWriteStartedPaused,
+    TurnCompletedOverItsOwnWritesActive,
+    TurnCompletedOverItsOwnWritesPaused,
+    TurnCompletedOverItsOwnWritesSuperseded,
+    TurnCompletedOverItsOwnWritesStopped,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped,
+    MarkAnothersWriteWhileStartedPaused,
+    MarkAnothersWriteAfterIncompleteEndPaused,
+    MarkAnothersWriteWhileTheMarkerStandsPaused,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -414,5 +1381,15 @@ pub fn initial_state() -> State {
         paused_until_utc_ms: None,
         superseded_by_binding_key: None,
         terminal_at_utc_ms: None,
+        weighing_record: AttentionWeighingRecord::NoRecord,
+        weighed_item_revision: 0,
+        bound_claimed_at_utc_ms: 0,
+        weighing_starts: 0,
+        started_claimed_at_utc_ms: 0,
+        incomplete_end_starts: 0,
+        marked_item_revision: 0,
+        started_over_record: AttentionWeighingRecord::NoRecord,
+        started_over_item_revision: 0,
+        own_writes_through_item_revision: 0,
     }
 }

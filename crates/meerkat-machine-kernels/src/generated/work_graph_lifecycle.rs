@@ -824,6 +824,10 @@ pub enum WorkGraphErrorKind {
     UnpairedAdmissionIdentity,
     #[serde(rename = "SchemaMismatch")]
     SchemaMismatch,
+    #[serde(rename = "AttentionMarkNotMade")]
+    AttentionMarkNotMade,
+    #[serde(rename = "CommitNotKnown")]
+    CommitNotKnown,
 }
 impl WorkGraphErrorKind {
     pub fn as_str(&self) -> &'static str {
@@ -842,6 +846,8 @@ impl WorkGraphErrorKind {
             Self::BackingStoreUnavailable => "BackingStoreUnavailable",
             Self::UnpairedAdmissionIdentity => "UnpairedAdmissionIdentity",
             Self::SchemaMismatch => "SchemaMismatch",
+            Self::AttentionMarkNotMade => "AttentionMarkNotMade",
+            Self::CommitNotKnown => "CommitNotKnown",
         }
     }
 }
@@ -863,6 +869,8 @@ impl std::convert::TryFrom<&str> for WorkGraphErrorKind {
             "BackingStoreUnavailable" => Ok(Self::BackingStoreUnavailable),
             "UnpairedAdmissionIdentity" => Ok(Self::UnpairedAdmissionIdentity),
             "SchemaMismatch" => Ok(Self::SchemaMismatch),
+            "AttentionMarkNotMade" => Ok(Self::AttentionMarkNotMade),
+            "CommitNotKnown" => Ok(Self::CommitNotKnown),
             other => Err(format!("invalid WorkGraphErrorKind value `{other}`")),
         }
     }

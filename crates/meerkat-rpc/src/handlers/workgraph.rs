@@ -62,6 +62,9 @@ fn workgraph_service_or_error(
         .map_err(|err| RpcResponse::from_error(id.clone(), err))
 }
 
+/// `workgraph/get`: the item with its targets beside its released members,
+/// both from one store read, as the list, ready and snapshot methods
+/// answer an item.
 pub async fn handle_get(
     id: Option<RpcId>,
     params: Option<&RawValue>,
@@ -76,7 +79,7 @@ pub async fn handle_get(
         Err(response) => return response,
     };
     match service
-        .get(params.realm_id, params.namespace, params.id)
+        .get_view(params.realm_id, params.namespace, params.id)
         .await
     {
         Ok(item) => RpcResponse::success(id, item),

@@ -4541,6 +4541,9 @@ mod job_end_wakes_starter_rows {
         runtime_inbox: RuntimeDeliveryInbox,
         runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
         shell: meerkat_core::config::ShellDefaults,
+        /// The host's limits on shell processes: a host started again on
+        /// the same store is started with them.
+        shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
         stand_in: Arc<StandIn>,
         /// The model every session of the row asks for.
         model: String,
@@ -4570,6 +4573,37 @@ mod job_end_wakes_starter_rows {
             model: String,
             client: impl FnOnce(Arc<StandIn>) -> Arc<dyn LlmClient>,
         ) -> Self {
+            Self::open_with_limits(
+                row,
+                model,
+                client,
+                meerkat_tools::builtin::shell::ShellHostLimits::default(),
+            )
+            .await
+        }
+
+        /// As `open`, with at most `limit` operations of one session running
+        /// at once: a background call over it waits for a slot.
+        async fn open_with_session_limit(row: &'static str, limit: usize) -> Self {
+            let mut limits = meerkat_tools::builtin::shell::ShellHostLimits::default();
+            limits.max_concurrent_processes = limit;
+            let model = session_request().model;
+            Self::open_with_limits(
+                row,
+                model,
+                |stand_in| -> Arc<dyn LlmClient> { stand_in },
+                limits,
+            )
+            .await
+        }
+
+        /// As `open_answered_by`, with the host's limits on shell processes.
+        async fn open_with_limits(
+            row: &'static str,
+            model: String,
+            client: impl FnOnce(Arc<StandIn>) -> Arc<dyn LlmClient>,
+            shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
+        ) -> Self {
             let started = Instant::now();
             println!(
                 "OBS {row} row started at {} (UTC wall clock); every later time is milliseconds from here",
@@ -4579,7 +4613,7 @@ mod job_end_wakes_starter_rows {
             let results_dir = temp.path().join("results-used");
             std::fs::create_dir_all(&results_dir).expect("results directory");
             let stand_in = Arc::new(StandIn::new(results_dir));
-            Self::start(row, started, temp, stand_in, model, client).await
+            Self::start(row, started, temp, stand_in, model, client, shell_limits).await
         }
 
         /// Starts a host on the realm directory `temp`, every session
@@ -4593,6 +4627,7 @@ mod job_end_wakes_starter_rows {
             stand_in: Arc<StandIn>,
             model: String,
             client: impl FnOnce(Arc<StandIn>) -> Arc<dyn LlmClient>,
+            shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
         ) -> Self {
             let (_manifest, persistence) = meerkat::open_realm_persistence_in(
                 temp.path(),
@@ -4608,7 +4643,9 @@ mod job_end_wakes_starter_rows {
             let runtime_inbox = RuntimeDeliveryInbox::new(runtime_store.clone());
             let jobs = meerkat::DetachedJobService::new(job_store.clone());
 
-            let factory = AgentFactory::new(temp.path().join("sessions")).shell(true);
+            let factory = AgentFactory::new(temp.path().join("sessions"))
+                .shell(true)
+                .with_shell_limits(shell_limits.clone());
             let mut config = Config::default();
             config.shell.program = "sh".to_string();
             config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
@@ -4629,6 +4666,7 @@ mod job_end_wakes_starter_rows {
                 runtime_inbox,
                 runtime_store,
                 shell,
+                shell_limits,
                 stand_in,
                 model,
             }
@@ -4733,6 +4771,7 @@ mod job_end_wakes_starter_rows {
                 runtime_inbox,
                 runtime_store,
                 shell: _,
+                shell_limits,
                 stand_in,
                 model,
             } = self;
@@ -4769,6 +4808,7 @@ mod job_end_wakes_starter_rows {
                 stand_in,
                 model,
                 |stand_in| -> Arc<dyn LlmClient> { stand_in },
+                shell_limits,
             )
             .await
         }
@@ -5813,6 +5853,258 @@ mod job_end_wakes_starter_rows {
             host.stand_in.result_used_for(&hosts),
             None,
             "the agent acted on the host's job as on a result of its own"
+        );
+    }
+
+    /// A job that waited for a slot. The session may run one operation at a
+    /// time, and a job the host started for the session holds that place
+    /// when the agent starts a background job of its own: the agent's job
+    /// waits, and the agent goes idle. The host's job ends first: that end
+    /// is a notice, starts no run, and does not retire the registration,
+    /// which owes the waiting job its turn. The agent's job then starts,
+    /// runs and ends, and the idle agent gets one run whose first request
+    /// carries that job's record; the agent acts on the record's result with
+    /// no prompt, as it does for a job that started at once.
+    #[tokio::test]
+    async fn a_job_that_waited_for_a_slot_wakes_its_agent_into_a_turn_that_carries_the_result() {
+        const RESULT: &str = "q1-queued-result-7c2d";
+        let host = Host::open_with_session_limit("Q1", 1).await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.on_job_block(OnJobBlock::UseResult);
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+
+        // The host's own job holds the session's one place.
+        let release_holder = host.temp.path().join("RELEASE-holder");
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let holder = manager
+            .spawn_job_for_call(
+                &held_job(&release_holder, "q1-holder-result"),
+                None,
+                30,
+                "q1-host-call",
+            )
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+
+        // The agent's own job: over the limit, so it waits.
+        let release_own = host.temp.path().join("RELEASE-own");
+        let own = agent
+            .start_job("q1_start", &held_job(&release_own, RESULT))
+            .await;
+        let receipt = host.stand_in.answer("q1_start").unwrap_or_default();
+        let (own_record_waiting, _) = host.durable(&own).await;
+        let requests_idle = host.stand_in.calls();
+        let active_before = agent.is_active().await;
+        let from = host.now();
+        println!(
+            "OBS {row} the host's job {holder} holds the session's one place; the agent's own job {own} waits: {own_record_waiting}; is_active={active_before:?}"
+        );
+        assert!(
+            receipt.contains("It has not started"),
+            "the agent's own job did not wait for a slot: {}",
+            clip(&receipt)
+        );
+        assert_eq!(active_before, Some(false), "the agent was not idle");
+
+        // The host's job ends first, while the agent's job has not started.
+        std::fs::write(&release_holder, b"go").expect("release the host's job");
+        let holder_terminal = host.durable_terminal_within(&holder, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+        let (own_record_then, _) = host.durable(&own).await;
+        println!(
+            "OBS {row} the host's job ended first: {holder_terminal:?}; model requests since {unasked}; runs started {}; the session still has its registration: {registered}; the agent's own job then: {own_record_then}",
+            agent.events_named("run_started", from)
+        );
+
+        // Then the agent's own job, started by the queue, ends.
+        let released_at = host.now();
+        std::fs::write(&release_own, b"go").expect("release the agent's job");
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", released_at);
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let record: Vec<JobBlock> = job_blocks(new_part(&first))
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        let used = host.stand_in.result_used_for(&own);
+        println!(
+            "OBS {row} the agent's own job {own}: woke={woke}; runs started since its release {runs}; its record: {record:?}; user messages in the new part: {:?}; the result the agent used: {used:?}",
+            user_texts(new_part(&first))
+        );
+
+        assert!(
+            matches!(
+                holder_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the host's job did not end first"
+        );
+        assert_eq!(unasked, 0, "the host's job asked the model");
+        assert!(
+            registered,
+            "the end of the host's job retired the registration the waiting job is owed its turn in"
+        );
+        assert!(woke, "the job that waited ended and started no run");
+        assert_eq!(runs, 1, "the job that waited did not start exactly one run");
+        assert_eq!(
+            record.len(),
+            1,
+            "the new run's first request does not hold exactly one durable job record"
+        );
+        assert_eq!(record[0].job_id, own);
+        assert_eq!(record[0].status, JobEndStatus::Completed);
+        assert_eq!(
+            record[0].detail.as_deref(),
+            Some(RESULT),
+            "the record does not carry this job's result"
+        );
+        assert!(
+            user_texts(new_part(&first)).is_empty(),
+            "a user message is newer than the agent's last answer"
+        );
+        assert_eq!(
+            used.as_deref(),
+            Some(RESULT),
+            "the agent's next action did not use this job's result"
+        );
+        assert_eq!(
+            host.stand_in.result_used_for(&holder),
+            None,
+            "the agent acted on the host's job as on a result of its own"
+        );
+    }
+
+    /// The control of the row above. The agent's job waits for a slot, and
+    /// the session is taken down and built again before the job starts: the
+    /// registration that took the job's call is gone. The rebuilt session's
+    /// tools start the job at its first shell job call, and it runs and
+    /// ends. That end starts no run and nothing asks the model, and the
+    /// agent never acts on the job's result: a prompt that follows is given
+    /// no record of the job to act on. What that prompt's requests hold of
+    /// the end is printed and not judged here.
+    #[tokio::test]
+    async fn a_job_that_waited_for_a_slot_and_started_after_a_rebuild_starts_no_run() {
+        const RESULT: &str = "q2-queued-result-3e9a";
+        let host = Host::open_with_session_limit("Q2", 1).await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.on_job_block(OnJobBlock::UseResult);
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+
+        let release_holder = host.temp.path().join("RELEASE-holder");
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let holder = manager
+            .spawn_job_for_call(
+                &held_job(&release_holder, "q2-holder-result"),
+                None,
+                30,
+                "q2-host-call",
+            )
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        let release_own = host.temp.path().join("RELEASE-own");
+        let finished = host.temp.path().join("FINISHED-own");
+        let own = agent
+            .start_job(
+                "q2_start",
+                &held_job_with_marker(&release_own, RESULT, &finished),
+            )
+            .await;
+        let receipt = host.stand_in.answer("q2_start").unwrap_or_default();
+        assert!(
+            receipt.contains("It has not started"),
+            "the agent's own job did not wait for a slot: {}",
+            clip(&receipt)
+        );
+
+        // The registration that took the job's call is replaced while the
+        // job waits.
+        host.take_down(&agent.session_id).await;
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let (after_rebuild, _) = host.durable(&own).await;
+        println!(
+            "OBS {row} the host's job {holder} still runs; the waiting job's durable record after the rebuild: {after_rebuild}"
+        );
+
+        // The rebuilt session's first shell job call runs the pass over its
+        // queue: nothing of the new registration holds the place, so the
+        // job starts.
+        host.stand_in.push(
+            "q2_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": own }),
+        );
+        let outcome = rebuilt.host_prompt("read the job's status").await;
+        let status_answer = host.stand_in.answer("q2_status");
+        println!(
+            "OBS {row} the status answer on the rebuilt session: {}",
+            clip(status_answer.as_deref().unwrap_or("NO ANSWER"))
+        );
+        assert_eq!(outcome, "completed", "the host's turn did not complete");
+
+        // The job ends with the agent idle.
+        let requests_idle = host.stand_in.calls();
+        let released_at = host.now();
+        std::fs::write(&release_own, b"go").expect("release the agent's job");
+        let process_finished = host.wait_for_file(&finished, JOB_END_BOUND).await;
+        let terminal = host.durable_terminal_within(&own, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        rebuilt.print_events(released_at);
+        let runs = rebuilt.events_named("run_started", released_at);
+        println!(
+            "OBS {row} the job started after the rebuild: its process finished {process_finished:?}; the durable terminal {terminal:?}; runs started since its release {runs}; model requests since {unasked}; the result the agent used: {:?}",
+            host.stand_in.result_used_for(&own)
+        );
+
+        // A prompt that follows. An end outside a run retires an idle
+        // registration that is owed no turn, so the session is built again
+        // for that prompt, as a host builds it.
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        println!(
+            "OBS {row} the rebuilt session still has its registration after the end: {still_registered}"
+        );
+        let next = if still_registered {
+            rebuilt
+        } else {
+            host.rebuild(&agent.session_id).await
+        };
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let reported: Vec<JobBlock> = (requests_idle..host.stand_in.calls())
+            .filter_map(|index| host.stand_in.request(index))
+            .flat_map(|messages| job_blocks(&messages))
+            .filter(|block| block.job_id == own)
+            .collect();
+        println!("OBS {row} the job's end in the requests of the next prompt: {reported:?}");
+        std::fs::write(&release_holder, b"go").expect("release the host's job");
+
+        assert!(
+            process_finished.is_some(),
+            "the waiting job was not started by the rebuilt session"
+        );
+        assert!(
+            matches!(terminal, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+            "the job did not end"
+        );
+        assert_eq!(runs, 0, "the end started a run on the rebuilt session");
+        assert_eq!(unasked, 0, "the end asked the model");
+        assert!(
+            reported.iter().all(|block| !block.persisted),
+            "the end was given to the next prompt as a record to act on: {reported:?}"
+        );
+        assert_eq!(
+            host.stand_in.result_used_for(&own),
+            None,
+            "the agent acted on the job's result"
         );
     }
 

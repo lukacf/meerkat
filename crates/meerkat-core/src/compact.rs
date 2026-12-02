@@ -829,7 +829,12 @@ pub const MAX_HANDOVER_FIELD_BYTES: usize = 4 * 1024;
 /// it does not read, and a member of an id it does not know. So a handover
 /// a newer version wrote is carried whole: nothing in it makes it
 /// unreadable, and what this version reads of it, it uses.
+///
+/// A later version may read more members: the type is non-exhaustive, so
+/// outside this crate a handover is built from [`Default`] and its members
+/// are set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactionHandover {
     /// What the agent owes, to whom, and until when.
     pub obligations: Vec<String>,
@@ -1041,7 +1046,9 @@ struct CompactionHandoverBlock {
 /// Read tolerantly, like the handover that holds it: a member this version
 /// does not know is kept as it was read. The handover tool refuses a call
 /// whose id names one, so what an agent writes here is a label and an id.
+/// Non-exhaustive: outside this crate an id is built with [`HandoverId::new`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HandoverId {
     /// What the id names ("work item", "schedule").
     pub label: String,
@@ -1065,9 +1072,12 @@ impl HandoverId {
 
 /// One call of the handover tool: the fields the agent names. A field it
 /// names replaces that field of its handover (an empty list clears it); a
-/// field it does not name stays as it was.
+/// field it does not name stays as it was. Non-exhaustive: outside this
+/// crate a call is read from JSON or built from [`Default`] with its fields
+/// set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CompactionHandoverEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obligations: Option<Vec<String>>,
@@ -1089,8 +1099,10 @@ pub const COMPACTION_NEAR_NOTICE_CATEGORY: &str = "compaction_near";
 /// tool the agent writes its handover with, and the session boundary the
 /// notice was given at. One notice is given per compaction cycle: a notice
 /// counts for the current cycle when its boundary is past the boundary of
-/// the session's last compaction.
+/// the session's last compaction. Non-exhaustive: outside this crate it is
+/// built with [`CompactionNearNotice::new`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompactionNearNotice {
     /// Name of the handover tool.
     pub handover_tool: String,
@@ -1099,6 +1111,14 @@ pub struct CompactionNearNotice {
 }
 
 impl CompactionNearNotice {
+    /// A notice that names the handover tool and the boundary it is given at.
+    pub fn new(handover_tool: impl Into<String>, session_boundary_index: u64) -> Self {
+        Self {
+            handover_tool: handover_tool.into(),
+            session_boundary_index,
+        }
+    }
+
     /// The system notice that tells the model: a `Generic` notice whose body
     /// is the sentence the model reads, holding one runtime-notice block of
     /// category [`COMPACTION_NEAR_NOTICE_CATEGORY`] whose payload is this
@@ -1148,14 +1168,22 @@ impl CompactionNearNotice {
 /// What the handover tool answers an accepted call with, as structured data:
 /// the fields it recorded, as it validated them. The compaction that folds
 /// the call reads this answer of the tool, never the model's arguments.
+/// Non-exhaustive: outside this crate it is built with
+/// [`CompactionHandoverReceipt::new`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CompactionHandoverReceipt {
     /// The fields the call named, as the tool took them.
     pub recorded: CompactionHandoverEdit,
 }
 
 impl CompactionHandoverReceipt {
+    /// The receipt of a call that recorded `recorded`.
+    pub fn new(recorded: CompactionHandoverEdit) -> Self {
+        Self { recorded }
+    }
+
     /// The members a receipt recorded, when `data` is the structured answer
     /// of the handover tool. This is how a compaction reads a receipt: by
     /// its one member `recorded`, an object, and tolerantly, so that a
@@ -1175,8 +1203,10 @@ impl CompactionHandoverReceipt {
     }
 }
 
-/// Why a handover call is refused.
+/// Why a handover call is refused. Non-exhaustive: a later version may
+/// refuse a call for a reason this list does not hold.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum CompactionHandoverEditError {
     /// The call names no field.
     #[error(

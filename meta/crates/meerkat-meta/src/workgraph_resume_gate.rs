@@ -788,6 +788,8 @@ fn read_fault_kind(error: &WorkGraphError) -> &'static str {
         WorkGraphError::BackingStoreUnavailable { .. } => "backing store unavailable",
         WorkGraphError::UnpairedAdmissionIdentity { .. } => "unpaired admission identity",
         WorkGraphError::SchemaMismatch { .. } => "schema mismatch",
+        WorkGraphError::AttentionMarkNotMade { .. } => "attention mark not made",
+        WorkGraphError::CommitNotKnown { .. } => "commit not known",
     }
 }
 

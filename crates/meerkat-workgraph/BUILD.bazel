@@ -59,6 +59,7 @@ rust_library(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -97,6 +98,7 @@ rust_library(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = [
@@ -143,6 +145,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -201,6 +204,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = [
         "tests/attention_contracts.rs",
@@ -260,6 +264,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = [
         "tests/finish_by_caller_results.rs",
@@ -320,6 +325,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = [
         "tests/finish_by_contracts.rs",
@@ -380,6 +386,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = [
         "tests/keyed_finish_by_contracts.rs",
@@ -439,6 +446,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "skills/workgraph-workflow/SKILL.md",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
     srcs = [
         "tests/recent_evidence.rs",

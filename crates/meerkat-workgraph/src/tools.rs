@@ -39,6 +39,13 @@ pub enum WorkGraphToolErrorCode {
     InvalidTransition,
     StoreError,
     InternalError,
+    /// The write was valid and was not made: what it owes the attention
+    /// weighing ledger could not be recorded. Nothing was committed; the
+    /// same operation may be asked again later.
+    AttentionMarkNotMade,
+    /// The commit call of the write failed and whether the write was
+    /// committed is not known. Read the item again before asking again.
+    CommitNotKnown,
 }
 
 impl WorkGraphToolErrorCode {
@@ -54,6 +61,8 @@ impl WorkGraphToolErrorCode {
             Self::InvalidTransition => "invalid_transition",
             Self::StoreError => "store_error",
             Self::InternalError => "internal_error",
+            Self::AttentionMarkNotMade => "attention_mark_not_made",
+            Self::CommitNotKnown => "commit_not_known",
         }
     }
 }
@@ -611,6 +620,11 @@ fn map_error(error: WorkGraphError) -> WorkGraphToolError {
         | WorkGraphError::BackingStoreUnavailable { .. }
         | WorkGraphError::NamespaceAssignmentRequired { .. }
         | WorkGraphError::SchemaMismatch { .. } => WorkGraphToolErrorCode::StoreError,
+        // The two answers of a marked write keep a code each: they ask for
+        // opposite next steps, and the code is the one typed part of a
+        // tool error.
+        WorkGraphError::AttentionMarkNotMade { .. } => WorkGraphToolErrorCode::AttentionMarkNotMade,
+        WorkGraphError::CommitNotKnown { .. } => WorkGraphToolErrorCode::CommitNotKnown,
     };
     WorkGraphToolError::new(code, error.to_string())
 }
@@ -1174,6 +1188,47 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(defined, workgraph_tool_names());
+    }
+
+    /// The two answers of a marked write that does not simply commit reach
+    /// a tool caller each under a code of its own, never under the store
+    /// error's: "nothing was committed, ask again" and "not known, read the
+    /// item first" ask for opposite next steps. The code's wire token is its
+    /// serde form, and a store failure keeps the store error's code.
+    #[test]
+    fn marked_write_answers_keep_a_tool_error_code_each() {
+        let not_made = map_error(WorkGraphError::AttentionMarkNotMade {
+            binding_id: Some("binding".to_string()),
+            detail: "the record does not read".to_string(),
+        });
+        assert_eq!(not_made.code, WorkGraphToolErrorCode::AttentionMarkNotMade);
+        let not_known = map_error(WorkGraphError::CommitNotKnown {
+            detail: "the commit call failed".to_string(),
+        });
+        assert_eq!(not_known.code, WorkGraphToolErrorCode::CommitNotKnown);
+        assert_eq!(
+            map_error(WorkGraphError::Store("a store failure".to_string())).code,
+            WorkGraphToolErrorCode::StoreError
+        );
+        for (code, token) in [
+            (
+                WorkGraphToolErrorCode::AttentionMarkNotMade,
+                "attention_mark_not_made",
+            ),
+            (WorkGraphToolErrorCode::CommitNotKnown, "commit_not_known"),
+        ] {
+            assert_eq!(code.as_str(), token);
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(token));
+            assert_eq!(
+                serde_json::from_value::<WorkGraphToolErrorCode>(json!(token)).unwrap(),
+                code
+            );
+        }
+        // The serialized error is the code and the message, nothing else.
+        assert_eq!(
+            serde_json::to_value(&not_known).unwrap(),
+            json!({ "code": "commit_not_known", "message": not_known.message })
+        );
     }
 
     #[tokio::test]

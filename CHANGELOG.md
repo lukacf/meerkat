@@ -64,6 +64,152 @@ them.
   - Value kept, no longer answered: `LiveContextDeliveryReadiness` (the same two modules and the kernel `generated::meerkat`) keeps `Failed` in its released place, between `Pending` and `Revoked`, so no value is removed and no implicit discriminant moves. The machine no longer answers it: a failed bootstrap now reads `Ready`. A match over the four released values builds unchanged; its `Failed` arm is no longer reached from this machine.
   - Behaviour-only (not measured by the gate), `meerkat-runtime`: `MeerkatMachine::wait_live_context_ready_for_results`, and with it `authorize_live_delegation_result_delivery` and `authorize_live_bridge_submission`, answered `RuntimeDriverError::ValidationFailed` ("bootstrap delivery barrier failed") for a channel whose summary preparation had failed. They now proceed. `MeerkatMachine::fail_live_context_preparation` and a `resolve_live_context_bootstrap_append` that is not an acknowledgement now request the channel's context drain.
 
+- Rust API: the work attention lifecycle machine now holds, for each attention
+  binding, the record of what its target has weighed and of the turn started for
+  it, and its generated types grow. Code that builds one of the state structs
+  with a struct literal adds the fields; an exhaustive `match` over one of the
+  enums adds arms.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::State`
+    gains ten fields: `weighing_record`, `weighed_item_revision`,
+    `bound_claimed_at_utc_ms`, `weighing_starts`, `started_claimed_at_utc_ms`,
+    `incomplete_end_starts`, `marked_item_revision`, `started_over_record`,
+    `started_over_item_revision` and `own_writes_through_item_revision`.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Input` and
+    `generated::work_attention_lifecycle::InputKind` each gain twelve variants:
+    `ClassifyAttentionWeighing`, `MarkAttentionUnweighed`,
+    `WeighAttentionPursuerWrite`, `BindAttentionClaim`,
+    `RecordAttentionTurnStart`, `RecordAttentionTurnCompleted`,
+    `InitializeAttentionWeighing`, `WithdrawAttentionTurnStart`,
+    `ReconcileAttentionWeighing`, `ClassifyAttentionAttempt`,
+    `ObserveAttentionContinuity` and `RecordAttentionTurnEnded`.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Effect` and
+    `generated::work_attention_lifecycle::EffectKind` each gain nine variants:
+    `AttentionWeighingClassified`, `AttentionWeighingRecorded`,
+    `AttentionClaimBound`, `AttentionWeighingReconciled`,
+    `AttentionAttemptClassified`, `AttentionContinuityObserved`,
+    `AttentionAnothersWriteMarked`, `AttentionIncompleteEndAcknowledged` and
+    `AttentionIncompleteEndAcknowledgmentDeferred`.
+  - `meerkat-machine-kernels` adds 118 variants to
+    `generated::work_attention_lifecycle::TransitionId`:
+    `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
+    `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
+    `ClassifyWeighingUnresolved`, `ClassifyWeighingClaimLost`,
+    `ClassifyWeighingClaimChanged`, `ClassifyWeighingNeverWeighed`,
+    `ClassifyWeighingStartedBehind`, `ClassifyWeighingStartedCurrent`,
+    `ClassifyWeighingBehind`, `ClassifyWeighingCurrent`,
+    `ClassifyWeighingNotActivePaused`, `ClassifyWeighingNotActiveSuperseded`,
+    `ClassifyWeighingNotActiveStopped`, `ObserveContinuityCarriedActive`,
+    `ObserveContinuityCarriedPaused`, `ObserveContinuityCarriedSuperseded`,
+    `ObserveContinuityCarriedStopped`, `ObserveContinuityNotCarriedActive`,
+    `ObserveContinuityNotCarriedPaused`,
+    `ObserveContinuityNotCarriedSuperseded`,
+    `ObserveContinuityNotCarriedStopped`, `ClassifyAttemptOptedOut`,
+    `ClassifyAttemptContinuityNotCarried`, `ClassifyAttemptUntrusted`,
+    `ClassifyAttemptNotTheStandingStart`, `ClassifyAttemptClaimLost`,
+    `ClassifyAttemptAnotherTarget`, `ClassifyAttemptDoNotResubmit`,
+    `ClassifyAttemptHandOverAgain`, `ClassifyAttemptNotActivePaused`,
+    `ClassifyAttemptNotActiveSuperseded`, `ClassifyAttemptNotActiveStopped`,
+    `InitializeWeighingAtCreation`, `InitializeWeighingOwed`,
+    `InitializeWeighingUnresolvedOverOwedWork`, `InitializeWeighingUnresolved`,
+    `InitializeWeighingUnresolvedNotActivePaused`,
+    `InitializeWeighingUnresolvedNotActiveSuperseded`,
+    `InitializeWeighingUnresolvedNotActiveStopped`, `MarkUnweighedClaimed`,
+    `MarkUnweighedUnclaimed`, `WeighPursuerWriteBaselinedActive`,
+    `WeighPursuerWriteBaselinedPaused`, `WeighPursuerWriteWeighedActive`,
+    `WeighPursuerWriteWeighedPaused`, `BindClaimActive`, `TurnStartFirst`,
+    `TurnCompletedActive`, `TurnCompletedPaused`, `TurnCompletedSuperseded`,
+    `TurnCompletedStopped`, `WithdrawTurnStartActive`,
+    `WithdrawTurnStartPaused`, `WithdrawTurnStartSuperseded`,
+    `WithdrawTurnStartStopped`, `ReconcileWeighingActive`,
+    `ReconcileWeighingPaused`, `ReconcileWeighingSuperseded`,
+    `ReconcileWeighingStopped`, `TurnEndedIncomplete`, `TurnEndedNeverStaged`,
+    `MarkAnothersWriteWhileStarted`, `MarkAnothersWriteAfterIncompleteEnd`,
+    `ClassifyWeighingEndedIncomplete`, `ClassifyWeighingOwedAfterIncompleteEnd`,
+    `TurnStartAfterIncompleteEnd`, `ClassifyAttemptEndedIncomplete`,
+    `ReconcileAcknowledgingIncompleteEndActive`,
+    `ReconcileAcknowledgingIncompleteEndPaused`,
+    `ReconcileAcknowledgingIncompleteEndSuperseded`,
+    `ReconcileAcknowledgingIncompleteEndStopped`,
+    `AcknowledgeIncompleteEndActive`, `AcknowledgeIncompleteEndPaused`,
+    `AcknowledgeIncompleteEndSuperseded`, `AcknowledgeIncompleteEndStopped`,
+    `TurnCompletedKeepingAnothersMarkActive`,
+    `TurnCompletedKeepingAnothersMarkPaused`,
+    `TurnCompletedKeepingAnothersMarkSuperseded`,
+    `TurnCompletedKeepingAnothersMarkStopped`,
+    `MarkAnothersWriteWhileTheMarkerStands`,
+    `ClassifyWeighingClosedWhileTheMarkerStands`,
+    `ClassifyWeighingOwedWhileTheMarkerStands`, `TurnStartWhileTheMarkerStands`,
+    `WithdrawTurnStartRestoringTheMark`, `WithdrawTurnStartUnderTheMarker`,
+    `WithdrawTurnStartUnderTheMarkerNotActivePaused`,
+    `WithdrawTurnStartUnderTheMarkerNotActiveSuperseded`,
+    `WithdrawTurnStartUnderTheMarkerNotActiveStopped`,
+    `TurnEndedNeverStagedRestoringTheMark`,
+    `TurnEndedNeverStagedUnderTheMarker`, `TurnEndedIncompleteOverItsOwnMark`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkActive`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkPaused`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkStopped`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartActive`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartPaused`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`,
+    `WeighPursuerWriteStartedActive`, `WeighPursuerWriteStartedPaused`,
+    `TurnCompletedOverItsOwnWritesActive`,
+    `TurnCompletedOverItsOwnWritesPaused`,
+    `TurnCompletedOverItsOwnWritesSuperseded`,
+    `TurnCompletedOverItsOwnWritesStopped`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`,
+    `MarkAnothersWriteWhileStartedPaused`,
+    `MarkAnothersWriteAfterIncompleteEndPaused` and
+    `MarkAnothersWriteWhileTheMarkerStandsPaused`.
+  - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
+    `WorkAttentionLifecycleMachineState` gains the same ten fields,
+    `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
+    same twelve variants, and `WorkAttentionLifecycleEffect` and
+    `WorkAttentionLifecycleEffectVariant` the same nine.
+
+- Rust API: a WorkGraph item write that carries a mark for the attention
+  weighing ledger and does not simply commit now answers one of two typed
+  errors, and three published exhaustive enums gain two variants each,
+  appended last. An exhaustive `match` on one of them no longer compiles
+  until it has an arm for each new variant (or a wildcard arm):
+  - `meerkat_workgraph::WorkGraphError` gains
+    `AttentionMarkNotMade { binding_id: Option<String>, detail: String }` (the
+    write was valid and was not made, because its part in the ledger could
+    not be recorded; nothing was committed, and the operation may be asked
+    again) and `CommitNotKnown { detail: String }` (the commit call failed
+    and whether the write was committed is not known; read the item before
+    asking again). A `From<AttentionMarkedWriteError>` maps the answers of
+    the store's `_written_by` methods onto them; the methods without the
+    suffix answer as before.
+  - the generated `WorkGraphErrorKind`
+    (`meerkat_machine_schema::catalog::dsl::workgraph_lifecycle` and
+    `meerkat_machine_kernels::generated::work_graph_lifecycle`) gains
+    `AttentionMarkNotMade` and `CommitNotKnown`, both classified
+    `store_error`; existing discriminants and ordering positions are
+    unchanged.
+  - `meerkat_workgraph::WorkGraphToolErrorCode` gains `AttentionMarkNotMade`
+    and `CommitNotKnown`, with the wire tokens `attention_mark_not_made` and
+    `commit_not_known`: a WorkGraph tool call answers them for the two
+    cases, in the tool error's `code`; the agent tool surface also puts
+    the token into the error's message as `(code <token>)`. A client that
+    takes the token as a closed set must add the two values. The MCP
+    server answers both with the JSON-RPC number it answers a store error
+    with, so the protocol number a client receives does not change; an
+    MCP client receives that number and the error's own sentence, and no
+    token. Only a write that carries a mark for the
+    ledger can answer either, and only a host that opted in to attention
+    turn starts makes such a write: a host that did not opt in makes the
+    plain write, never answers either code, and answers a failed commit
+    call as a store error, as before.
+
 ### Added
 
 - **A peer message can carry optional delivery marks.** Rust API of `meerkat-core`, for hosts and for the features that build on it; the one tool argument that sets a mark is `attachments` of the send tools (see "A peer message can attach files of the sender's blob store"). `meerkat_core::comms::PeerMessageMarks` is an open struct of the optional marks a sender puts on its own message (a brief, attachments); a runtime that carries them sends them signed in the message's envelope, and they are never routing or authority. `CommsRuntime::send_marked` is a provided method that sends a command with its marks and returns the new `MarkedSendReceipt`: the receipt every send returns, and `PeerMessageMarksDelivery`, what the sender knows of each mark's delivery. Its default passes a send without a mark to the plain send and refuses a marked one as unsupported, so a runtime that does not carry marks never sends a marked message without them. On the receiver `PeerIngressQueueClaim::message_marks` reads the marks a comms queue gave its claim; the claim keeps them only when its sender is authenticated (a verified signature, or a sender in the same process), so a claim of any other sender has none. Reading is tolerant and writing is closed: a mark this release does not know, or one whose value it does not accept, is absent and the marks beside it are read (each by its members' names, never by position), so a message that carries one still arrives as an ordinary message, and a sender can only build a mark this release would read. The command, the send receipt and the interaction content keep their released forms. New public items of `meerkat_core::comms`: `PeerMessageMarks`, `PeerMessageMarksDelivery`, `MarkedSendReceipt`, `PeerBrief`, `PeerBriefTopic` with `PeerBriefTopicError`, `PeerAttachment` and `PeerAttachmentContent`; each is non-exhaustive, or has no public member (`PeerBriefTopic`), so a later release can extend it.
@@ -112,6 +258,123 @@ them.
   - Rust, stores: the two facts are recorded by the store. `WorkGraphStore` gains one provided method, `attributed()`, that answers the store's attributed face, a new trait `WorkGraphAttributedStore`: `for_actor(key)` answers a view of the same store whose writes record `key` with every event they append, the events the store builds itself included (a claim, a readiness observation, a parent's end by its children), in the write's own mutation; `actor()` says whom a view writes for, and is what `WorkGraphService::caller()` reads; `list_public_event_records(filter)` reads the public events as recorded. A store with that face also records, by itself, the labels an item carried before an update that changes them. The memory and SQLite stores have it. The provided `attributed()` answers none, and no released method changes: a store written against the earlier trait compiles as it stands and is served as before, its events are nobody's own, and an event read with `exclude_own` or `labels` is refused on it with the store's unsupported-operation error, never answered in part. Stored form: an event row written under a bound caller, or by an update that changes an item's labels, holds two more members in its JSON (`actor`, `previous_labels`) beside the event's own; every other row is byte for byte what an earlier release stored. An earlier release reads past the two members and reads the event; the SQLite event table has no new column and no migration, and an event an earlier release wrote reads as before.
   - JSON-RPC and REST: the parameters of `workgraph/events` and the query of `GET /workgraph/events` are unchanged; the two filters are arguments of the `workgraph_events` tool. The answer of `workgraph/events`, of `GET /workgraph/events`, of `rkat workgraph events --json` and of Meta's `meta/workgraph/events` carries `actor` and `previous_labels` beside an event's own members where the store recorded them; nothing else in it changes, and a reader of the earlier answer reads past the two members. They are typed by a new schema entry, `WorkGraphFeedPage`, whose definitions hold `WorkGraphEventRecord`; the entry `WorkGraphEventsResponse` and its `WorkGraphEvent` are unchanged.
   - SDKs: `list_workgraph_event_records` (Python) and `listWorkGraphEventRecords` (TypeScript) read that answer as a `WorkGraphFeedPage` of `WorkGraphEventRecord`, beside `list_workgraph_events` and `listWorkGraphEvents`, which are unchanged and answer the events alone. On a server that predates the two members both are absent. The generated `WorkGraphEvent`, `WorkGraphEventsResponse` and `WorkEventsResult` types are unchanged.
+
+- `meerkat-machine-schema` and `meerkat-machine-kernels`: the work attention
+  lifecycle's catalog and its generated kernel have two new
+  enums, `AttentionRunTerminal` (how the run of a started attention turn ended,
+  as the runtime's receipt says it) and `AttentionWriteAttribution` (whether the
+  write a mark is sent for names its writer), and `AttentionWeighingRecord` and
+  `AttentionWeighingVerdict` have the value `EndedIncomplete`: a start whose
+  run ended without completing after a request was staged, with effects
+  unknown.
+- `meerkat-workgraph`: `AttentionLedgerHostStartOutcome` has the variant
+  `TakenAttentionTurnsClosed { reason }`, and its reason is the public enum
+  `AttentionTurnsClosed` (`LedgerExistsClosed`,
+  `LedgerCreatedClosedOverEarlierRows`, `ContinuityNotCarried`). A store
+  answers it to the start of a host that opted in to starting attention
+  turns and goes on with them closed: a state of its attention weighing
+  ledger, not a failure of the start. An exhaustive `match` on the answer
+  has an arm for it.
+- `meerkat-workgraph`: `WorkGraphStore` has five methods that take what an
+  item write carries for the attention weighing ledger,
+  `update_item_cas_written_by`, `update_item_with_targets_cas_written_by`,
+  `claim_item_atomically_written_by`,
+  `observe_readiness_atomically_written_by` and
+  `update_item_and_attention_cas_written_by`, and the public types
+  `AttentionItemWriteMark`, which they take, and
+  `AttentionMarkedWriteError`, which they answer. It also has
+  `insert_goal_with_targets_created_by`, which creates a goal with its
+  targets and a stated creator in one write. A store that keeps the
+  ledger does the write's part in the ledger in the write's own
+  transaction, so the write and that part commit together or not at all,
+  at exactly the revisions the write made, even when the process is killed
+  right after the answer. It moves the named writer's own records with the
+  write: a record of a binding whose target is the writer, whatever the
+  binding's mode, stands at the written revision when the write is
+  answered, with no mark, moved once for each revision the write made (a
+  claim or a readiness observation that first refreshes the item makes
+  two); a host never infers this after the commit and tells no weighing
+  for it, and a record of the writer's own that already owed a turn is
+  left as stored and still owes it. A record of the writer's own whose
+  turn is started stays started: the store records the written revision
+  beside it while every revision since the start was the writer's own,
+  and the completion of that turn leaves the record weighed at the last
+  revision so recorded, so a turn's own writes owe no second turn. A
+  completion clears only what the store recorded: the value its caller
+  passes for how far the turn wrote decides nothing, a write the store
+  could not attribute to the writer still owes a turn, and a mark
+  another's write left during the turn is kept through the completion,
+  with its writer's name, and owes one more turn. It moves nobody else's
+  record: every
+  named writer is another for every record but its own, whoever it is (a
+  member that pursues the item, a holder of a binding of another mode, a
+  member with no binding of the item, the host's operator), so another
+  binding's record takes the mark of another's write, a started one
+  included, and a turn is owed for it; two writers of one item may so owe
+  each other a turn after each one's write. A pause stops turn starts and
+  nothing else: on a paused binding another's named write is still marked
+  wherever a stored mark is what owes the turn, and the turn starts after
+  the resume. A mark records that another
+  wrote: it gives no binding a right to act and proves nothing about who
+  is entitled when a turn is later asked for. The error has three
+  variants: `Write(WorkGraphError)`, the write's own refusal or a storage
+  failure before its commit call, as the method without the suffix answers
+  it; `MarkNotMade { binding_id, detail }`, a valid write that was not
+  committed because its part in the ledger could not be told or recorded
+  (a weighing record of the item, its binding or the ledger's head does
+  not read); and `CommitNotKnown { detail }`, the commit call of the
+  write's transaction failing, after which whether the write and its part
+  in the ledger were committed is not known: the item read again tells
+  which, and a caller neither reports the write as not made nor makes it
+  again. While the ledger's head does not read, every write that carries a
+  mark through a handle that holds a witness answers `MarkNotMade`: the
+  caller refuses its operation and may ask again later; the methods
+  without the suffix are no way around it, since they commit the write
+  without what it owes the ledger. Nothing that is missing or does not
+  read is taken as permission: a weighing record of the item that does not
+  read, the writer's own included, and a stored binding that has a record
+  of the item and does not decode, answer `MarkNotMade` naming the
+  binding, for the writes on that one item and on no other. A stored
+  binding with no weighing record is read by no such write: it refuses
+  nothing, and no turn is ever started for it. A writer whose own binding
+  has no weighing record has nothing to move, and a move or a mark the
+  ledger's rules leave on purpose is no error: the write is made. The
+  claim and the readiness observation keep the answer `Ok(None)` of the
+  methods they are named after: nothing written, nothing moved, nothing
+  marked. Each
+  method has a default that drops the mark and calls the method it is named
+  after, so an existing implementation compiles unchanged; a store that
+  wraps a store with a ledger forwards them. `AttentionItemWriteMark` has
+  no public constructor: this crate builds one from the operation that
+  makes the write. A store handle that holds no continuity witness marks
+  nothing, and the methods without the suffix mark nothing and are never
+  failed by the ledger. A write that carries a mark that names its writer
+  records that writer as the actor of every event it appends (a member by
+  its own key, the host operator by the key of its principal, kind
+  `Principal`; a principal that is no valid owner key is recorded as
+  nobody's and the write is made); a write whose mark names nobody is
+  recorded for the caller of the store view it is made through, as an
+  unmarked write is. A view of the SQLite store made for a caller holds
+  the store's own continuity witness, so a marked write through it marks
+  as through the store. A binding can name a member's session while the
+  member writes under its own key: such a write is the member's own, and
+  owes it no turn, when the host says the session is that member's (the
+  session the call was made in, or one the host's session resolver
+  answers with the member's key). Where the host cannot say it, the write
+  is another's for that binding and owes it a turn: bind the member by
+  its key, or install the resolver. Members that pursue one item answer
+  each other's named writes, each write owing the others a turn. Such a
+  chain of turns is held to a limit, for any number of members: a turn
+  started for a write that was made inside another member's turn is one
+  link further down the chain, and past the limit the next start is not
+  made, its caller is told so with the depth and the limit, and the turn
+  stays owed. The next write of the item that is no link of the chain
+  owes a turn that starts: a pursuing member writing outside any turn, a
+  named writer that does not pursue the item, or a write that names
+  nobody. A chain is counted only through writers the host names and
+  ties to their bindings: a member that writes through a helper under
+  the helper's own key is not counted through it, and a host that names
+  no writer has no such limit.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

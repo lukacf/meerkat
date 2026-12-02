@@ -462,7 +462,7 @@ async fn a_member_admitted_without_one_tool_of(
     kind: meerkat_core::ToolSourceKind,
     preferred: &str,
     mob_tools: bool,
-) {
+) -> String {
     let open = |keeps: Option<meerkat_core::ToolNameSet>| async move {
         let start = CLASS_PROFILE_MOUNTS_MOB_TOOLS.scope(
             mob_tools,
@@ -512,6 +512,7 @@ async fn a_member_admitted_without_one_tool_of(
         "{left_out} is not shown: {held:?}"
     );
     assert!(unchanged, "the later host reads the admission as written");
+    left_out
 }
 
 /// A comms tool: the family every member of an installed host mounts.
@@ -542,6 +543,26 @@ async fn a_member_admitted_without_one_mob_tool_wakes_without_it_on_a_runtime_th
         true,
     )
     .await;
+}
+
+/// The member inbox tool by its own name: a member whose record does not
+/// name `mob_member_inbox` is built without it on a runtime that mounts it.
+/// The shared body leaves out another tool of the family when the runtime
+/// does not mount the preferred one, so this row also checks that the tool
+/// left out was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_inbox_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_inbox",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_inbox",
+        "this runtime mounts the member inbox tool for a member whose profile mounts the mob tools"
+    );
 }
 
 /// A member admitted by a host of this runtime recorded every native tool

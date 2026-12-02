@@ -610,6 +610,22 @@ fn every_binary_blob_store_says_what_it_does_about_the_stored_size() {
             "BinaryBlobStoreAdapter".to_string(),
             ("src/blob_store.rs".to_string(), false),
         ),
+        // The store of one mob a host created, over a directory of its
+        // own: it wraps an `ObjectStoreBlobStore` it opens at the mob's
+        // first write and forwards the question to it; a mob that wrote
+        // nothing holds no blob and has no size to state.
+        (
+            "HostedMobBlobStore".to_string(),
+            ("src/host_blob_stores.rs".to_string(), true),
+        ),
+        // The raw-bytes store of one mob a host created, which reads
+        // through to the launch's store for a blob the mob's own does not
+        // hold: it asks the mob's own store, and where that states no size
+        // or holds no such blob, the launch's.
+        (
+            "ReadsThroughToTheLaunch".to_string(),
+            ("src/host_blob_stores.rs".to_string(), true),
+        ),
     ]);
     assert_eq!(
         found, expected,

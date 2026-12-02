@@ -1058,10 +1058,14 @@ impl UnifiedRuntime {
         console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         if let Some(binary) = mob_runtime.binary_blob_store() {
             // The session store's own adapter: content-addressed image ids
-            // match the ones persisted history carries.
-            console_events.install_blob_store(Arc::new(
-                crate::blob_store::Base64BlobStoreAdapter::new(binary),
-            ));
+            // match the ones persisted history carries. Where the host
+            // keeps a mob's blobs apart it is the host's face of its
+            // stores, which answers each mob's own: an event's images go
+            // where that mob's sessions keep them.
+            console_events.install_blob_store(match mob_runtime.host_blob_stores() {
+                Some(stores) => stores.core(),
+                None => Arc::new(crate::blob_store::Base64BlobStoreAdapter::new(binary)),
+            });
         }
         // Agent-tool spawns (mob_spawn_member/delegate) project their members
         // into this runtime's console event store so spawned workers are

@@ -2282,6 +2282,15 @@ impl FactoryAgentBuilder {
         if build_config.blob_store_override.is_none()
             && let Some(blob_store) = self.default_blob_store.clone()
         {
+            // A build that names no store takes the builder's, resolved for
+            // the member the build is of: a store that keeps a mob's blobs
+            // apart answers that mob's own (a session service that resolves
+            // the store itself names it on the build, and this is skipped).
+            let blob_store = meerkat_core::blob_store_of_member(
+                &blob_store,
+                build_config.mob_member_binding.as_ref(),
+            )
+            .map_err(|error| SessionError::Store(Box::new(error)))?;
             build_config.blob_store_override = Some(blob_store);
         }
         if build_config.realm_id.is_none()

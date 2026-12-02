@@ -2344,6 +2344,73 @@ for (const path of [
   assert.deepEqual(canaryRows(["static_check"]), [["--test canarybin -E test(/(^|::)(static_check)$/)"], []]);
 }
 
+// A reader of a test target whose named tests are all #[ignore]d runs
+// nothing: nextest skips an ignored test, and no lane passes a run-ignored
+// setting for a reader row. The plan plans no row for it, leaves none to the
+// push and names it with the attributes' reasons (reader_ignored), on a pull
+// request and on a push, in the meerkat-mob chain or outside it. A named
+// test that runs, or one the target's sources do not declare, keeps the row.
+// A reader that names no test is never judged: a test made by a macro, or
+// declared through an attribute this reading does not know, leaves no line
+// it could count.
+{
+  const sources = {
+    held: "#[test]\n#[ignore] // needs a Python environment\nfn sdk_parity_contracts() {}\n\n#[test]\nfn runs_always() {}\n\nfn helper() {}\n",
+    lane: '#[tokio::test(flavor = "multi_thread")]\n#[ignore = "lane:e2e-live"]\nasync fn first() {}\n\n#[test]\n/// A doc comment between the attributes and the function.\n#[ignore = "lane:e2e-live"]\nfn second() {}\n',
+    wrapped: '#[tokio::test(\n    flavor = "multi_thread"\n)]\nasync fn runs_under_a_wrapped_attribute() {}\n\n#[test]\n#[ignore]\nfn ignored_one() {}\n',
+  };
+  const ignoredRows = ({ target, tests, deferToPush = true, heavy = false }) => {
+    const deferred = { reader_rows: [] };
+    const result = { main_unit_shards: [], unit_packages: [], unit_shards: [], integration_suites: [] };
+    const rows = readerRows({
+      selections: [{ package: "facade", target: `test:${target}`, scope: "target", tests, features: [], paths: ["sdk/x.py"], reads: ["sdk/"] }],
+      result,
+      byName: new Map([["facade", { name: "facade", targets: [{ name: "facade", kind: ["lib"] }, ...Object.keys(sources).map((name) => ({ name, kind: ["test"] }))] }]]),
+      heavyChain: new Set(heavy ? ["facade"] : []),
+      deferToPush,
+      deferred,
+      compiledInDocs: new Set(),
+      unified: new Map([["facade", new Set()]]),
+      targetTexts: (pkg, entry) => [sources[entry.name]],
+    });
+    return [rows.map((row) => row.test_flags), deferred.reader_rows, result.reader_ignored];
+  };
+  for (const deferToPush of [true, false]) {
+    for (const heavy of [true, false]) {
+      const where = `pull request ${deferToPush}, meerkat-mob chain ${heavy}`;
+      assert.deepEqual(
+        ignoredRows({ target: "held", tests: ["sdk_parity_contracts"], deferToPush, heavy }),
+        [[], [], ["facade:test:held (ignored: needs a Python environment)"]],
+        `a reader row on an ignored test is named, not planned and not left to the push (${where})`,
+      );
+      assert.deepEqual(
+        ignoredRows({ target: "lane", tests: ["first", "second"], deferToPush, heavy }),
+        [[], [], ["facade:test:lane (ignored: lane:e2e-live)"]],
+        `so is a reader that names two ignored tests, a doc comment standing between one's attributes (${where})`,
+      );
+    }
+  }
+  // The row stays wherever a selected test runs or cannot be judged.
+  assert.deepEqual(
+    ignoredRows({ target: "held", tests: ["runs_always"] }),
+    [["--test held -E test(/(^|::)(runs_always)$/)"], [], []],
+    "a named test that runs keeps its row",
+  );
+  assert.deepEqual(ignoredRows({ target: "held", tests: ["runs_always", "sdk_parity_contracts"] })[2], [], "so does a row that names one test that runs beside an ignored one");
+  assert.deepEqual(ignoredRows({ target: "held", tests: null }), [["--test held"], [], []], "and a whole target with one test that runs");
+  assert.deepEqual(ignoredRows({ target: "held", tests: ["made_by_a_macro"] })[2], [], "a named test the target's sources do not declare is not judged");
+  assert.deepEqual(ignoredRows({ target: "held", tests: ["helper"] })[2], [], "nor is a function of that name that is no test");
+  assert.deepEqual(
+    ignoredRows({ target: "wrapped", tests: ["runs_under_a_wrapped_attribute"] })[2],
+    [],
+    "nor is a named test whose test attribute this reading cannot tie to it (one written over several lines)",
+  );
+  // A reader that names no test: its whole target runs as before, even where
+  // every test this reading can see is ignored.
+  assert.deepEqual(ignoredRows({ target: "lane", tests: null }), [["--test lane"], [], []], "a reader of a whole target is not judged");
+  assert.deepEqual(ignoredRows({ target: "lane", tests: null, heavy: true }), [[], ["facade:test:lane"], []], "and is left to the push as before in the meerkat-mob chain");
+}
+
 // Compiled-in documentation is a crate's reader of a doc in its own
 // directory: another crate's reader of that doc, a test-only reader and a
 // reader of a doc outside every crate are ordinary readers.

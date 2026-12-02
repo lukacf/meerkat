@@ -89,7 +89,13 @@
 // unit lane (no Rust-relevant path) gets reader rows for the lib, bin and
 // example targets. A reader that needs a live-provider feature
 // (LIVE_ONLY_FEATURES) runs in no CI lane: the plan names it
-// (reader_not_run) instead of planning or deferring it. Documentation
+// (reader_not_run) instead of planning or deferring it. So does a reader
+// of a test target whose named tests are all #[ignore]d: nextest skips an
+// ignored test and no lane passes a run-ignored setting for a reader row,
+// so the row would select nothing. The plan names it with the attributes'
+// reasons (reader_ignored) and plans, defers and leaves to the push no row
+// for it. A reader that names no test (its whole target) is not judged.
+// Documentation
 // inside a crate directory is no build input, except documentation the
 // crate compiles in (include_str!/include_bytes! in library, binary or
 // build-script code, which the inventory lists): that selects the crate
@@ -318,6 +324,7 @@ import {
   packagesForFile,
   readMetadata,
   root,
+  testSourcePaths,
   workspacePackages,
 } from "./rust-test-selector.mjs";
 
@@ -2001,6 +2008,56 @@ export function compiledInDocKeys(entries, ownerOf) {
 // them on demand, no CI lane does.
 export const LIVE_ONLY_FEATURES = ["integration-real-tests", "openai-live-e2e"];
 
+// The tests a reader row of a test target names that are #[ignore]d.
+// `tests` are the names the inventory gives the reader, `texts` the target's
+// sources. Returns { tests, reasons } (the number of named tests and their
+// ignore reasons: the attribute's string, else a comment after it on its
+// line, else "") when every named test is declared there with a test
+// attribute and an ignore attribute of its own right above it, so the row
+// would run nothing; null otherwise. It answers null wherever it cannot
+// tell: a reader that names no test (a test made by a macro, or declared
+// through an attribute this reading does not know, leaves no line it could
+// count, so a whole target is never judged), a named test the sources do not
+// declare, a function of that name without a test attribute right above it
+// (one written over several lines included), an ignore under cfg_attr. A
+// module the source walk does not reach is not read. A row that is not
+// judged is planned as before.
+const READER_TEST_ATTRIBUTE = /^[ \t]*#\[(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest|test_case)\b/;
+const READER_IGNORE_ATTRIBUTE = /^[ \t]*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\s*\][ \t]*(?:\/\/+[ \t]*(.*?))?[ \t]*$/;
+const READER_FN = /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)/;
+export function readerRowIgnored(tests, texts) {
+  if (!tests?.length) return null;
+  const wanted = new Set(tests.map((test) => test.split("::").pop()));
+  const judged = new Set();
+  const reasons = [];
+  let selected = 0;
+  for (const text of texts) {
+    const lines = text.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const name = READER_FN.exec(lines[index])?.[1];
+      if (!name || !wanted.has(name)) continue;
+      // The attributes right above the function, with the comments between.
+      let isTest = false;
+      let ignored = null;
+      for (let back = index - 1; back >= 0; back -= 1) {
+        if (/^[ \t]*\/\//.test(lines[back])) continue;
+        if (!/^[ \t]*#\[/.test(lines[back])) break;
+        if (READER_TEST_ATTRIBUTE.test(lines[back])) isTest = true;
+        const ignore = READER_IGNORE_ATTRIBUTE.exec(lines[back]);
+        if (ignore) ignored = ignore[1] ?? ignore[2] ?? "";
+      }
+      // A function of a named test that this reading cannot call a test,
+      // or a named test that runs.
+      if (!isTest || ignored === null) return null;
+      selected += 1;
+      judged.add(name);
+      reasons.push(ignored);
+    }
+  }
+  if ([...wanted].some((name) => !judged.has(name))) return null;
+  return { tests: selected, reasons: [...new Set(reasons)].sort() };
+}
+
 // The reader rows of a plan (see the header): for each reader selection
 // (scripts/ci-non-rust-readers.mjs) the targets no other lane of the plan
 // runs, as one integration-lane row. A pull request leaves the readers that
@@ -2008,7 +2065,9 @@ export const LIVE_ONLY_FEATURES = ["integration-real-tests", "openai-live-e2e"];
 // integration lane waits for ci.yml's stagger job (the rest wave), so a
 // reader row, such as the whole-checkout one every push plans, never takes
 // a runner before the long rows.
-export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null, entries = [] }) {
+// `targetTexts(pkg, target)` gives a test target's sources (none when the
+// caller cannot read them: no reader is then judged ignored).
+export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null, entries = [], targetTexts = () => [] }) {
   const mainUnit = result.main_unit_shards.length > 0;
   // The unit lane of this plan runs the package's lib and bins (default
   // features): a pull request's unit lane, a push's main unit lane (every
@@ -2033,6 +2092,7 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
   // required features are off.
   const closureBuilds = (selection) => selection.features.every((feature) => unified.get(selection.package)?.has(feature));
   const notRun = [];
+  const ignoredReaders = [];
   const wholeLibrary = [];
   const rows = [];
   for (const selection of selections) {
@@ -2063,6 +2123,17 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     if (selection.features.some((feature) => LIVE_ONLY_FEATURES.includes(feature))) {
       notRun.push(label);
       continue;
+    }
+    // Every test the reader names is #[ignore]d (readerRowIgnored):
+    // no row here, on the push or in its closure-tests rows runs it, so
+    // the plan names the reader instead of planning or deferring it.
+    if (!whole && kind === "test") {
+      const target = pkg.targets.find((entry) => entry.name === name && entry.kind.includes("test"));
+      const ignored = readerRowIgnored(selection.tests, target ? targetTexts(pkg, target) : []);
+      if (ignored) {
+        ignoredReaders.push(`${label} (ignored: ${ignored.reasons.map((reason) => reason || "no reason given").join("; ")})`);
+        continue;
+      }
     }
     const unitCovered = selection.features.length === 0 && unitRuns(selection.package);
     let targets;
@@ -2167,6 +2238,7 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     (target.startsWith("--bin ") && wide.has("--bins")) ||
     (target.startsWith("--test ") && wide.has("--tests"));
   result.reader_not_run = [...new Set(notRun)].sort();
+  result.reader_ignored = [...new Set(ignoredReaders)].sort();
   result.reader_whole_library = [...new Set(wholeLibrary)].sort();
   const unique = [...new Map(rows.map((row) => [`${row.package_flags}\0${row.test_flags}`, row])).values()];
   return unique
@@ -3163,6 +3235,7 @@ function plan(args) {
   };
   const downstreamRows = [];
   result.reader_not_run = [];
+  result.reader_ignored = [];
   result.reader_whole_library = [];
 
   const archivedPackages = new Map(
@@ -3709,6 +3782,7 @@ function plan(args) {
     unified: laneFeatures,
     canary: canaryGroup(nextestText),
     entries: readerInventory.entries,
+    targetTexts: (pkg, target) => [...testSourcePaths(target, pkg)].map((path) => readFileSync(resolve(root, path), "utf8")),
   });
   // A product's published-floor check runs when its own packages changed
   // (by path, by a scoped lock entry or by its build configuration), or
@@ -4277,7 +4351,7 @@ function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   }
   process.stderr.write(
-    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} reader_whole_library=[${result.reader_whole_library.join("; ")}] feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
+    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} reader_ignored=[${result.reader_ignored.join("; ")}] reader_whole_library=[${result.reader_whole_library.join("; ")}] feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
   );
 }
 

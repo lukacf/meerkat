@@ -421,6 +421,11 @@ pub struct Router {
     /// Host-set config, not machine state: installed via
     /// [`Router::set_outbound_content_taint`].
     outbound_content_taint: RwLock<Option<SenderContentTaint>>,
+    /// The blob store of the runtime that sends through this router, where
+    /// a send tool reads what a message attaches. Host-set, not machine
+    /// state: installed with the runtime's own blob store
+    /// (`Router::set_attachment_blob_store`).
+    attachment_blob_store: RwLock<Option<Arc<dyn meerkat_core::BlobStore>>>,
     /// Legacy uncorrelated one-shot reply endpoints for responses to peers the
     /// trust store does not know (see [`DeclaredReplyEndpoint`]). Only
     /// machine-authorized stored endpoint truth may enter this map. It grants
@@ -478,6 +483,7 @@ impl Router {
             )),
             private_peer_sources: Arc::new(RwLock::new(std::collections::BTreeMap::new())),
             outbound_content_taint: RwLock::new(None),
+            attachment_blob_store: RwLock::new(None),
             staged_reply_endpoints: RwLock::new(std::collections::BTreeMap::new()),
             staged_correlated_reply_endpoints: RwLock::new(std::collections::BTreeMap::new()),
             config,
@@ -499,6 +505,49 @@ impl Router {
     /// The currently-installed host-owned outbound content-taint declaration.
     pub fn outbound_content_taint(&self) -> Option<SenderContentTaint> {
         *self.outbound_content_taint.read()
+    }
+
+    /// Install the blob store of the runtime that sends through this
+    /// router: the store a send tool reads what a message attaches from.
+    pub(crate) fn set_attachment_blob_store(&self, blob_store: Arc<dyn meerkat_core::BlobStore>) {
+        *self.attachment_blob_store.write() = Some(blob_store);
+    }
+
+    /// The blob store a send tool reads what a message attaches from, when
+    /// the sending runtime has one.
+    pub(crate) fn attachment_blob_store(&self) -> Option<Arc<dyn meerkat_core::BlobStore>> {
+        self.attachment_blob_store.read().clone()
+    }
+
+    /// The most bytes one frame of this router's stream transport carries:
+    /// the limit the codec applies to its sends.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn frame_limit_bytes(&self) -> u64 {
+        u64::from(
+            self.config
+                .max_message_bytes
+                .min(crate::transport::MAX_PAYLOAD_SIZE),
+        )
+    }
+
+    /// The most bytes one message to `dest` carries: one frame, for a peer
+    /// this router reaches over a socket. `None` for a peer of this process,
+    /// which is handed its message without a frame, and for a peer this
+    /// router holds no trusted route to, where a send answers for itself.
+    pub(crate) fn one_message_bound(&self, dest: &PeerId) -> Option<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let peer = self.trusted_peer_by_peer_id(dest)?;
+            match PeerAddr::parse(&peer.address.to_string()).ok()? {
+                PeerAddr::Inproc(_) => None,
+                PeerAddr::Uds(_) | PeerAddr::Tcp(_) => Some(self.frame_limit_bytes()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = dest;
+            None
+        }
     }
 
     /// Returns `true` if the peer is currently marked private.
@@ -815,11 +864,7 @@ impl Router {
         envelope: &Envelope,
         marked_frame: Option<&EnvelopeFrame>,
     ) -> Result<(), SendError> {
-        let limit_bytes = u64::from(
-            self.config
-                .max_message_bytes
-                .min(crate::transport::MAX_PAYLOAD_SIZE),
-        );
+        let limit_bytes = self.frame_limit_bytes();
         match written_frame_bytes(envelope, marked_frame) {
             Some(actual_bytes) if actual_bytes > limit_bytes => Err(SendError::MessageTooLarge {
                 limit_bytes,
@@ -3649,5 +3694,61 @@ mod tests {
             sent_id,
             "the frame reached the peer"
         );
+    }
+
+    /// The most one message to a peer carries is the limit this router's own
+    /// frame check refuses a send at: the configured limit where that is
+    /// lower than the transport's, for a peer reached over a socket. A peer
+    /// of this process has none, and a peer this router holds no trusted
+    /// route to has none to tell.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn the_bound_of_one_message_is_the_limit_the_frame_check_refuses_a_send_at() {
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        let router = Router::new(
+            Keypair::generate(),
+            CommsConfig {
+                max_message_bytes: 4096,
+                ..CommsConfig::default()
+            },
+            inbox_sender,
+            true,
+        );
+        let over_a_socket = Keypair::generate().public_key();
+        let in_process = Keypair::generate().public_key();
+        for (name, pubkey, address) in [
+            ("over-a-socket", over_a_socket, "tcp://127.0.0.1:9"),
+            ("in-process", in_process, "inproc://in-process"),
+        ] {
+            router
+                .add_trusted_peer_for_source(
+                    peer(name, pubkey.0, address),
+                    GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                    false,
+                )
+                .expect("trust add");
+        }
+
+        assert_eq!(
+            router.one_message_bound(&over_a_socket.to_peer_id()),
+            Some(4096)
+        );
+        assert_eq!(router.one_message_bound(&in_process.to_peer_id()), None);
+        assert_eq!(
+            router.one_message_bound(&Keypair::generate().public_key().to_peer_id()),
+            None
+        );
+
+        // The frame check refuses at the same number, before any dial.
+        let refused = router
+            .send(over_a_socket.to_peer_id(), plain_message("a".repeat(8192)))
+            .await;
+        match refused {
+            Err(SendError::MessageTooLarge { limit_bytes, .. }) => assert_eq!(limit_bytes, 4096),
+            other => panic!(
+                "a message over the configured limit is refused as too large: {:?}",
+                other.map(|outcome| outcome.delivery)
+            ),
+        }
     }
 }

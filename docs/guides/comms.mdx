@@ -623,9 +623,13 @@ Each of these refuses the call before anything is sent:
   sender's blob store. The wording is the same for a blob the store does not
   hold, a store that cannot be read and a sender with no blob store, with
   `inline` or without, and it is asked before any size is looked at. A mob
-  member placed on another host is such a sender: its comms runtime is built
-  by the mob's host, not by the session's factory, and is given no blob
-  store, so every attachment it names is refused this way.
+  member placed on another host attaches from that host's blob store: the
+  host gives the comms runtime it builds for the member the blob store of
+  its own runtime. That is the blob store of the realm of the host the
+  member is placed on, the one store every session of that realm reads by
+  blob id: nothing scopes it to the member or to its mob. A host whose
+  runtime is ephemeral has no blob store to give, and every attachment a
+  member placed on it names is refused this way.
 - `invalid attachments`: the message is steered; it names more than 16
   attachments; an entry that is not an image sets `inline`; or a name or a
   stored media type is longer than 255 bytes.

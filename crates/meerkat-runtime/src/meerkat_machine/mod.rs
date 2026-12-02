@@ -14486,7 +14486,11 @@ impl MeerkatMachine {
     /// a peer message's attachments against. An ephemeral machine has none,
     /// and a persistent one built without blobs has a store that reads
     /// nothing.
-    pub(crate) fn peer_attachment_blob_store(&self) -> Option<&Arc<dyn BlobStore>> {
+    ///
+    /// A member host gives this store to the comms runtime it builds for a
+    /// member placed on it, so that the member's own sends read what they
+    /// attach from the host machine's store.
+    pub fn peer_attachment_blob_store(&self) -> Option<&Arc<dyn BlobStore>> {
         self.blob_store.as_ref()
     }
 

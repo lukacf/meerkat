@@ -1,0 +1,902 @@
+//! `workgraph_wait` on rkat's own schedule host.
+//!
+//! rkat's schedule host runs in the persistent surface of a process. While
+//! it runs it lends the realm's WorkGraph store its timer, so an agent of
+//! that process is offered `workgraph_wait`; at a wait's deadline it
+//! delivers the wake to the waiter's session as one turn of that session,
+//! made live as a scheduled delivery makes it live. A wake it cannot
+//! deliver stays owed in the store, under its key; the wake of a session
+//! that was archived ends.
+
+use super::schedule_into_unbuilt_session_rows::{
+    Surface, a_help_session_an_earlier_process_stored, a_run_and_the_surface_it_builds,
+    a_session_an_earlier_process_stored,
+    a_session_an_earlier_process_stored_with_the_workgraph_tools, the_persistent_surface_over,
+    the_persistent_surface_with,
+};
+use super::*;
+
+const WAIT: &str = "workgraph_wait";
+
+/// The realm's persistence, rkat's persistent surface over it with its
+/// schedule host started, and the realm's WorkGraph service over the same
+/// store.
+struct WaitHost {
+    surface: Surface,
+    workgraph: meerkat::WorkGraphService,
+    waits: meerkat::WorkWaitHost,
+}
+
+async fn the_wait_host(scope: &RuntimeScope) -> WaitHost {
+    let (manifest, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
+    let surface = the_persistent_surface_over(scope, manifest, persistence).await;
+    WaitHost {
+        surface,
+        workgraph,
+        waits,
+    }
+}
+
+fn wait_is_offered(service: &meerkat::WorkGraphService) -> bool {
+    meerkat::offered_workgraph_tools_list(service)
+        .iter()
+        .any(|tool| tool["name"] == WAIT)
+}
+
+impl WaitHost {
+    /// An open item and a wait of `waiter` on it that ends `after` from now,
+    /// opened through the timer the host lends.
+    async fn a_wait_of(&self, waiter: &SessionId, after: std::time::Duration) -> meerkat::WorkWait {
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &self.workgraph,
+            "workgraph_create",
+            &serde_json::json!({ "title": "an item that stays open" }),
+        )
+        .await
+        .expect("the item is created");
+        let request: meerkat::OpenWorkWaitRequest = serde_json::from_value(serde_json::json!({
+            "id": created["item"]["id"],
+            "until": "closed",
+            "deadline_at": (chrono::Utc::now()
+                + chrono::Duration::from_std(after).expect("a short duration"))
+            .to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": waiter.to_string() },
+        }))
+        .expect("wait request");
+        self.workgraph
+            .open_wait_with_timer(request)
+            .await
+            .expect("the wait is opened while rkat's schedule host lends its timer")
+            .wait
+    }
+
+    /// How the wait stands now, read by its id.
+    async fn row_of(&self, wait: &meerkat::WorkWait) -> meerkat::WorkWaitStatusRow {
+        let mut request = meerkat::WorkWaitStatusRequest::default();
+        request.wait_id = Some(wait.wait_id.clone());
+        self.workgraph
+            .wait_status(request)
+            .await
+            .expect("the wait is read by its id")
+            .waits
+            .into_iter()
+            .next()
+            .expect("the wait's row")
+    }
+
+    /// Read the wait until its waiter's wake stands as `wanted`, for at most
+    /// a minute, and answer the row as last read.
+    async fn row_once_the_waiter_wake_is(
+        &self,
+        wait: &meerkat::WorkWait,
+        wanted: meerkat::WorkWaitWakeState,
+    ) -> meerkat::WorkWaitStatusRow {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            let row = self.row_of(wait).await;
+            if row.waiter_wake == wanted || tokio::time::Instant::now() >= deadline {
+                return row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The wakes the store still owes.
+    async fn owed(&self) -> Vec<String> {
+        self.waits
+            .owed_wakes(None, 10)
+            .await
+            .expect("the owed wakes")
+            .wakes
+            .into_iter()
+            .map(|owed| owed.wake.wake_key)
+            .collect()
+    }
+
+    /// The wakes the store still owes, each with the carrier schedule its
+    /// wait's record names.
+    async fn owed_carriers(&self) -> Vec<(String, Option<String>)> {
+        self.waits
+            .owed_wakes(None, 10)
+            .await
+            .expect("the owed wakes")
+            .wakes
+            .into_iter()
+            .map(|owed| (owed.wake.wake_key, owed.carrier_schedule_id))
+            .collect()
+    }
+}
+
+/// A realm no rkat schedule host serves offers no `workgraph_wait`: nothing
+/// would fire its deadline. Once rkat's schedule host runs over the realm's
+/// store, the wait is offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rkat_offers_the_wait_once_its_schedule_host_runs() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-offered");
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    assert!(
+        !wait_is_offered(&workgraph),
+        "no host serves the realm's waits before rkat's schedule host starts"
+    );
+    let _surface = the_persistent_surface_over(&scope, manifest, persistence).await;
+    assert!(
+        wait_is_offered(&workgraph),
+        "rkat's schedule host lends the wait its timer while it runs"
+    );
+}
+
+/// A session an earlier rkat process stored waits on an item. At the
+/// deadline rkat's schedule host makes the session live, as it does for a
+/// scheduled delivery, and delivers the wake as one turn of it: the
+/// transcript then holds what it held and the wake, once, and the wait's
+/// waiter wake reads as delivered. Later delivery passes add nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_of_a_stored_session_ends_at_its_deadline_as_one_turn_of_that_session() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-one-turn");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+    let host = the_wait_host(&scope).await;
+    let before = host.surface.stored_user_texts(&session_id).await;
+    assert_eq!(
+        before,
+        vec!["seed".to_string()],
+        "what the earlier process stored"
+    );
+
+    let wait = host
+        .a_wait_of(&session_id, std::time::Duration::from_millis(300))
+        .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Delivered)
+        .await;
+    eprintln!("the wait once its wake was delivered: {row:?}");
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Delivered,
+        "the waiter's wake is delivered: {row:?}"
+    );
+    assert_eq!(row.state, meerkat::WorkWaitState::TimedOut, "{row:?}");
+
+    // The turn the wake started ends; the host delivers again and again.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    let mut after = host.surface.stored_user_texts(&session_id).await;
+    while after.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        after = host.surface.stored_user_texts(&session_id).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let after = host.surface.stored_user_texts(&session_id).await;
+    eprintln!("stored user messages after the wake: {after:?}");
+    assert_eq!(
+        after.len(),
+        2,
+        "the seed and the wake, exactly one turn: {after:?}"
+    );
+    assert_eq!(after[0], "seed", "{after:?}");
+    assert!(
+        host.owed().await.is_empty(),
+        "nothing is owed once the wake was delivered"
+    );
+}
+
+/// A wait whose waiter is a session the realm does not hold: the wait ends
+/// at its deadline and its waiter's wake stays owed in the store, the same
+/// one under its key, through the host's further delivery passes. The host
+/// makes no session for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_rkat_cannot_deliver_stays_owed_under_its_key() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-undelivered");
+    let host = the_wait_host(&scope).await;
+    let nobody = SessionId::new();
+    let wait = host
+        .a_wait_of(&nobody, std::time::Duration::from_millis(300))
+        .await;
+
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Owed)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the timed-out wait owes its waiter a wake: {row:?}"
+    );
+    let owed = host.owed().await;
+    assert_eq!(owed.len(), 1, "one wake is owed: {owed:?}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let later = host.owed().await;
+    eprintln!("owed after further delivery passes: {later:?}");
+    assert_eq!(later, owed, "nothing is lost: the same wake under its key");
+    assert_eq!(
+        host.row_of(&wait).await.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the wake still reads as owed"
+    );
+    assert!(
+        !host.surface.holds_live(&nobody).await,
+        "no session was made for the wake"
+    );
+}
+
+/// A waiter that is durably gone: a stored session waits and is archived, as
+/// `rkat session delete` archives it, before the wait's deadline. Its wake
+/// can never be delivered, so it ends: it reads as undeliverable, nothing
+/// stays owed, and the archived session is not made live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_rkat() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-archived");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+    let host = the_wait_host(&scope).await;
+    let wait = host
+        .a_wait_of(&session_id, std::time::Duration::from_millis(1500))
+        .await;
+    host.surface
+        .state
+        .service
+        .archive_with_machine_protocol(
+            &session_id,
+            meerkat::MachineSessionArchiveProtocol::from_machine(
+                host.surface.state.runtime_adapter.as_ref(),
+            ),
+        )
+        .await
+        .expect("the session is archived before the deadline");
+
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Undeliverable)
+        .await;
+    let still_owed = host.owed().await;
+    eprintln!("the archived waiter's wait: {row:?} still_owed={still_owed:?}");
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Undeliverable,
+        "the wake of an archived session ends: {row:?}"
+    );
+    assert!(still_owed.is_empty(), "nothing stays owed: {still_owed:?}");
+    assert!(
+        !host.surface.holds_live(&session_id).await,
+        "the archived session is not made live for the wake"
+    );
+}
+
+/// A run of the same process waits. The wake is delivered into the session
+/// the run holds live, as a scheduled prompt for it is: one turn of that
+/// session, and the host builds no second live copy of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_the_session_of_a_run_in_the_same_process_is_delivered_into_it() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-run-session");
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
+    let (surface, run) = a_run_and_the_surface_it_builds(&scope, manifest, persistence).await;
+    let registration = surface.state.run_sessions.register(
+        run.session_id.clone(),
+        CliRunSessionServing {
+            service: Arc::clone(&run.service),
+            runtime_adapter: Arc::clone(&run.runtime_adapter),
+        },
+    );
+    let host = WaitHost {
+        surface,
+        workgraph,
+        waits,
+    };
+
+    let wait = host
+        .a_wait_of(&run.session_id, std::time::Duration::from_millis(300))
+        .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Delivered)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Delivered,
+        "the wake of the run's session is delivered: {row:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    let mut texts = host.surface.stored_user_texts(&run.session_id).await;
+    while texts.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        texts = host.surface.stored_user_texts(&run.session_id).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let texts = host.surface.stored_user_texts(&run.session_id).await;
+    eprintln!("the run's stored user messages after the wake: {texts:?}");
+    assert_eq!(
+        texts.len(),
+        2,
+        "the seed and the wake, exactly one turn: {texts:?}"
+    );
+    assert!(
+        !host.surface.holds_live(&run.session_id).await,
+        "the host built no second live copy of the run's session"
+    );
+    drop(registration);
+    run.end().await;
+}
+
+/// rkat's schedule host over the realm, a wait of the stored session
+/// `session_id` that ends at once, and the names of the tools the turn of
+/// its wake was offered: the session is only stored, so the host makes it
+/// live for the wake, and its model records what it was sent.
+async fn the_tools_of_the_turn_a_wake_starts(
+    scope: &RuntimeScope,
+    session_id: &SessionId,
+) -> (WaitHost, Vec<String>) {
+    let (manifest, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
+    let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let model: Arc<dyn LlmClient> = Arc::new(CapturingLlmClient::new(
+        Arc::clone(&offered),
+        Arc::new(Mutex::new(None)),
+    ));
+    let surface = the_persistent_surface_with(
+        scope,
+        manifest,
+        persistence,
+        CliScheduledResumeSeams {
+            llm_override: Some(model),
+            load: None,
+        },
+    )
+    .await;
+    let host = WaitHost {
+        surface,
+        workgraph,
+        waits,
+    };
+    assert!(
+        wait_is_offered(&host.workgraph),
+        "the store the host opened has its timer"
+    );
+
+    let wait = host
+        .a_wait_of(session_id, std::time::Duration::from_millis(300))
+        .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Delivered)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Delivered,
+        "the waiter's wake is delivered: {row:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    let mut texts = host.surface.stored_user_texts(session_id).await;
+    while texts.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        texts = host.surface.stored_user_texts(session_id).await;
+    }
+    assert_eq!(texts.len(), 2, "the wake's turn ran: {texts:?}");
+    assert!(
+        host.surface.holds_live(session_id).await,
+        "the host made the stored session live for the wake"
+    );
+
+    let offered = offered.lock().expect("the captured tool names").clone();
+    eprintln!("the tools the woken turn was offered: {offered:?}");
+    (host, offered)
+}
+
+/// A session rkat makes live for a wake has the tools its record names. One
+/// stored with the WorkGraph tools on is offered them in the turn its wake
+/// starts, over the store that holds the host's timer: the read of its
+/// waits, and the wait itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_stored_with_the_workgraph_tools_is_offered_the_wait_once_rkat_makes_it_live() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-resumed-tools");
+    let session_id = a_session_an_earlier_process_stored_with_the_workgraph_tools(&scope).await;
+
+    let (host, offered) = the_tools_of_the_turn_a_wake_starts(&scope, &session_id).await;
+
+    assert_eq!(
+        host.surface.stored_workgraph_tools(&session_id).await,
+        meerkat_core::ToolCategoryOverride::Enable,
+        "the session's record holds the WorkGraph tools as on"
+    );
+    let missing: Vec<&str> = ["workgraph_wait_status", WAIT]
+        .into_iter()
+        .filter(|wanted| !offered.iter().any(|name| name == wanted))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the woken turn is offered the read of its waits and the wait; missing {missing:?} of {offered:?}"
+    );
+}
+
+/// A stored session whose record holds no choice for the WorkGraph tools
+/// follows the realm's configuration when rkat makes it live. The default
+/// configuration leaves them off: the turn its wake starts is offered the
+/// schedule tools and no WorkGraph tool, the wait among those it lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_stored_with_no_choice_for_the_workgraph_tools_is_made_live_without_them() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-resumed-no-tools");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+
+    let (host, offered) = the_tools_of_the_turn_a_wake_starts(&scope, &session_id).await;
+
+    assert_eq!(
+        host.surface.stored_workgraph_tools(&session_id).await,
+        meerkat_core::ToolCategoryOverride::Inherit,
+        "the session's record holds no choice for the WorkGraph tools"
+    );
+    assert!(
+        offered.iter().any(|name| name == "meerkat_schedule_list"),
+        "the woken turn's tools were recorded, the schedule tools among them: {offered:?}"
+    );
+    let workgraph: Vec<&String> = offered
+        .iter()
+        .filter(|name| name.starts_with("workgraph_"))
+        .collect();
+    assert!(
+        workgraph.is_empty(),
+        "under the default configuration the woken turn is offered no WorkGraph tool: {workgraph:?}"
+    );
+}
+
+/// A stored session rkat does not resume, by a typed fact of its record, is
+/// one its schedule host never delivers a wake to, and the host states so
+/// when it is asked how the session stands, before any delivery. A help
+/// session is such a session: its tools exist only in the live session that
+/// ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rkat_states_that_it_never_delivers_a_wake_to_a_stored_help_session() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-standing-help");
+    let session_id = a_help_session_an_earlier_process_stored(&scope).await;
+    let host = the_wait_host(&scope).await;
+
+    let standing = host.surface.wake_standing(&session_id).await;
+    eprintln!("the standing of a stored help session: {standing:?}");
+    let meerkat::surface::WakeSessionStanding::NeverDeliveredHere { detail } = standing else {
+        panic!("the host states it never delivers a wake to a stored help session: {standing:?}");
+    };
+    assert!(
+        detail.contains(&session_id.to_string()) && detail.contains("cannot be resumed"),
+        "the detail names the session and the reason: {detail}"
+    );
+    assert!(
+        !host.surface.holds_live(&session_id).await,
+        "stating it made nothing live"
+    );
+}
+
+/// A load of the stored record that answers with `refusal`, whatever the
+/// store holds.
+fn a_load_that_answers(refusal: fn(&SessionId) -> CliResumeLoadRefusal) -> CliResumeLoad {
+    Arc::new(move |_store, session_id| Box::pin(async move { Err(refusal(session_id)) }))
+}
+
+/// rkat's schedule host over a realm with one stored session, the load of a
+/// stored record answered by `load` (`None`: the realm's store), and what
+/// the host states about that session.
+async fn the_standing_of_a_stored_session(
+    realm: &str,
+    load: Option<CliResumeLoad>,
+) -> (SessionId, meerkat::surface::WakeSessionStanding) {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), realm);
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    let surface = the_persistent_surface_with(
+        &scope,
+        manifest,
+        persistence,
+        CliScheduledResumeSeams {
+            llm_override: None,
+            load,
+        },
+    )
+    .await;
+    let standing = surface.wake_standing(&session_id).await;
+    assert!(
+        !surface.holds_live(&session_id).await,
+        "stating it made nothing live"
+    );
+    (session_id, standing)
+}
+
+/// The other facts of a stored record by which rkat does not resume a
+/// session, each put in the way of the record's load: a record with no
+/// session metadata, a mob member's session, and a record the store says it
+/// cannot read. For each the host states that it never delivers a wake to
+/// the session. A stored session it resumes, and a store that does not
+/// answer the load, are not such a statement: the session stands as present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rkat_states_the_same_for_each_record_it_does_not_resume_and_for_no_other() {
+    let never: [(&str, fn(&SessionId) -> CliResumeLoadRefusal, &str); 3] = [
+        (
+            "cli-wait-standing-no-metadata",
+            |_| CliResumeLoadRefusal::MissingMetadata,
+            "holds no session metadata",
+        ),
+        (
+            "cli-wait-standing-member",
+            |_| CliResumeLoadRefusal::MobMember {
+                member: "worker".to_string(),
+                mob_id: "team".to_string(),
+            },
+            "belongs to member 'worker' of mob 'team'",
+        ),
+        (
+            "cli-wait-standing-unreadable",
+            |session_id| {
+                CliResumeLoadRefusal::Load(meerkat::SessionStoreError::Corrupted(
+                    session_id.clone(),
+                ))
+            },
+            "cannot be read",
+        ),
+    ];
+    for (realm, refusal, words) in never {
+        let (session_id, standing) =
+            the_standing_of_a_stored_session(realm, Some(a_load_that_answers(refusal))).await;
+        eprintln!("{realm}: {standing:?}");
+        let meerkat::surface::WakeSessionStanding::NeverDeliveredHere { detail } = standing else {
+            panic!("{realm}: the host states it never delivers a wake here: {standing:?}");
+        };
+        assert!(
+            detail.contains(&session_id.to_string()) && detail.contains(words),
+            "{realm}: the detail names the session and the reason: {detail}"
+        );
+    }
+
+    let (_, resumed) = the_standing_of_a_stored_session("cli-wait-standing-resumed", None).await;
+    assert_eq!(
+        resumed,
+        meerkat::surface::WakeSessionStanding::Present,
+        "a stored session the host resumes is present"
+    );
+    let (_, busy) = the_standing_of_a_stored_session(
+        "cli-wait-standing-busy",
+        Some(a_load_that_answers(|_| {
+            CliResumeLoadRefusal::Load(meerkat::SessionStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "database is locked",
+            )))
+        })),
+    )
+    .await;
+    assert_eq!(
+        busy,
+        meerkat::surface::WakeSessionStanding::Present,
+        "a store that does not answer the load says nothing final about the session"
+    );
+}
+
+/// A wait of a stored help session on rkat. At the deadline the wait times
+/// out and owes the wake; rkat asks no delivery for it and makes nothing
+/// live, the session gets no turn, the wake stays owed, and the wait's
+/// carrier is armed for the time the wake may end at, seven days after the
+/// deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_a_stored_help_session_stays_owed_and_waits_for_its_age_on_rkat() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-help-ages");
+    let session_id = a_help_session_an_earlier_process_stored(&scope).await;
+    let host = the_wait_host(&scope).await;
+    let wait = host
+        .a_wait_of(&session_id, std::time::Duration::from_millis(300))
+        .await;
+
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Owed)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the timed-out wait owes its waiter a wake: {row:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut owed = host.owed_carriers().await;
+    while owed.iter().all(|(_, carrier)| carrier.is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        owed = host.owed_carriers().await;
+    }
+    eprintln!("the owed wake and the carrier its wait names: {owed:?}");
+    let [(_, Some(carrier))] = &owed[..] else {
+        panic!("one wake is owed and its wait names an armed carrier: {owed:?}");
+    };
+    let due = host
+        .surface
+        .next_due(carrier)
+        .await
+        .expect("the carrier has an occurrence yet to fire");
+    let age = due - wait.deadline_at;
+    assert!(
+        age >= chrono::Duration::days(7)
+            && age < chrono::Duration::days(7) + chrono::Duration::minutes(1),
+        "the carrier is armed for seven days after the deadline, not for now: due {due}, deadline {}",
+        wait.deadline_at
+    );
+
+    let texts = host.surface.stored_user_texts(&session_id).await;
+    assert_eq!(texts.len(), 1, "the help session got no turn: {texts:?}");
+    assert!(
+        !host.surface.holds_live(&session_id).await,
+        "nothing was made live for the wake"
+    );
+    assert_eq!(
+        host.row_of(&wait).await.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the wake still reads as owed"
+    );
+}
+
+/// One call of a schedule tool over `service`, answered as text: the
+/// result's JSON, or the refusal as it is rendered.
+async fn a_schedule_tool_call(
+    service: &meerkat::ScheduleService,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<String, String> {
+    meerkat::handle_schedule_tools_call(service, name, &arguments)
+        .await
+        .map(|value| value.to_string())
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// The schedule tools of a run stand on a schedule service the run makes
+/// for itself, beside the one its schedule host holds. Over the run's
+/// service, as over the host's, the host's carrier is not listed, a read
+/// and every write of it answer as for an id that names nothing, and a
+/// create on the carrier's name is refused.
+#[cfg(feature = "mob")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schedule_tools_of_a_run_do_not_show_or_write_the_hosts_carrier() {
+    let carrier = meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE;
+    let on_the_carrier = || {
+        serde_json::json!({
+            "name": "a schedule on the carrier's name",
+            "trigger": {
+                "type": "once",
+                "due_at_utc": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+            },
+            "target": { "target_kind": "host_runnable", "runnable": carrier },
+            "planning_horizon_days": 1,
+            "planning_horizon_occurrences": 1,
+        })
+    };
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-run-tools");
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    // The service a run's schedule tools stand on, as the run makes it.
+    let run_service = persistence.schedule_service();
+    let surface = the_persistent_surface_over(&scope, manifest, persistence).await;
+    let host_service = surface
+        .state
+        .mob_state_cache
+        .schedule_service
+        .clone()
+        .expect("the surface's schedule service");
+
+    let request: meerkat::CreateScheduleRequest =
+        serde_json::from_value(on_the_carrier()).expect("create request");
+    let own = host_service
+        .create(request)
+        .await
+        .expect("the host's own schedule, through its service");
+    let own_id = own.schedule_id.to_string();
+    let unknown_id = meerkat::ScheduleId::new().to_string();
+
+    for (whose, service) in [("the host's", &host_service), ("the run's", &run_service)] {
+        let listed = a_schedule_tool_call(service, "meerkat_schedule_list", serde_json::json!({}))
+            .await
+            .expect("the list");
+        assert!(
+            !listed.contains(&own_id),
+            "over {whose} service the carrier is not listed: {listed}"
+        );
+        for (tool, arguments) in [
+            ("meerkat_schedule_get", serde_json::json!({})),
+            (
+                "meerkat_schedule_update",
+                serde_json::json!({ "name": "renamed by a caller" }),
+            ),
+            ("meerkat_schedule_pause", serde_json::json!({})),
+            ("meerkat_schedule_resume", serde_json::json!({})),
+            ("meerkat_schedule_delete", serde_json::json!({})),
+        ] {
+            let of = |id: &str| {
+                let mut arguments = arguments.clone();
+                arguments["schedule_id"] = serde_json::json!(id);
+                arguments
+            };
+            let nothing = a_schedule_tool_call(service, tool, of(&unknown_id))
+                .await
+                .expect_err("an id that names nothing");
+            let hidden = a_schedule_tool_call(service, tool, of(&own_id)).await;
+            assert_eq!(
+                hidden,
+                Err(nothing),
+                "over {whose} service {tool} of the carrier answers as for an id that names nothing"
+            );
+        }
+        let created =
+            a_schedule_tool_call(service, "meerkat_schedule_create", on_the_carrier()).await;
+        assert!(
+            created.is_err(),
+            "over {whose} service a create on the carrier's name is refused: {created:?}"
+        );
+    }
+    assert_eq!(
+        host_service.get(&own.schedule_id).await.expect("stored"),
+        own,
+        "the host's carrier is as it was"
+    );
+}
+
+/// A realm whose store answers no session hosting claims (the locks beside
+/// it cannot be trusted on its filesystem): rkat cannot tell whether another
+/// process serves a stored session there, so it makes none live, for a
+/// scheduled prompt or for a wake. Its schedule host states that for an
+/// ordinary stored session that is not live in the process: the wake of a
+/// wait of that session stays owed, the session gets no turn, and the wait's
+/// carrier is armed for seven days after the deadline. A session a run of
+/// the process holds live is present on the same realm.
+///
+/// The realm is opened as the facade opens a SQLite realm, with one
+/// difference: its runtime store is given no hosting paths, which is what a
+/// store on such a filesystem answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_realm_without_hosting_claims_a_stored_sessions_wake_stays_owed_and_waits_for_its_age()
+{
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-no-claims");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+
+    let (manifest, opened) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    drop(opened);
+    let paths =
+        meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new_head_canonical(
+            paths.sessions_sqlite_path.clone(),
+        )
+        .expect("the realm's runtime store, with no hosting paths"),
+    );
+    assert!(
+        matches!(
+            runtime_store.hosting_capability(),
+            meerkat_runtime::HostingCapability::None
+        ),
+        "the store answers no hosting claims"
+    );
+    let persistence = PersistenceBundle::new_with_subsystem_stores(
+        Arc::new(
+            meerkat::SqliteSessionStore::open(paths.sessions_sqlite_path.clone())
+                .expect("the realm's session store"),
+        ),
+        runtime_store,
+        Arc::new(meerkat_store::FsBlobStore::new(paths.root.join("blobs"))),
+        Arc::new(
+            meerkat::SqliteScheduleStore::open(paths.sessions_sqlite_path.clone())
+                .expect("the realm's schedule store"),
+        ),
+        Arc::new(
+            meerkat::SqliteWorkGraphStore::open(paths.root.join("workgraph.sqlite3"))
+                .expect("the realm's WorkGraph store"),
+        ),
+    )
+    .expect("the realm composed over a store without hosting claims");
+    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
+    let (surface, run) = a_run_and_the_surface_it_builds(&scope, manifest, persistence).await;
+    let registration = surface.state.run_sessions.register(
+        run.session_id.clone(),
+        CliRunSessionServing {
+            service: Arc::clone(&run.service),
+            runtime_adapter: Arc::clone(&run.runtime_adapter),
+        },
+    );
+    let host = WaitHost {
+        surface,
+        workgraph,
+        waits,
+    };
+
+    let standing = host.surface.wake_standing(&session_id).await;
+    eprintln!("the standing of a stored session on a realm without hosting claims: {standing:?}");
+    let meerkat::surface::WakeSessionStanding::NeverDeliveredHere { detail } = standing else {
+        panic!("the host states it never delivers a wake to a stored session here: {standing:?}");
+    };
+    assert!(
+        detail.contains(&session_id.to_string()) && detail.contains("no session hosting claims"),
+        "the detail names the session and the reason: {detail}"
+    );
+    assert_eq!(
+        host.surface.wake_standing(&run.session_id).await,
+        meerkat::surface::WakeSessionStanding::Present,
+        "a session a run of the process holds live is present"
+    );
+
+    let wait = host
+        .a_wait_of(&session_id, std::time::Duration::from_millis(300))
+        .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Owed)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the timed-out wait owes its waiter a wake: {row:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut owed = host.owed_carriers().await;
+    while owed.iter().all(|(_, carrier)| carrier.is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        owed = host.owed_carriers().await;
+    }
+    eprintln!("the owed wake and the carrier its wait names: {owed:?}");
+    let [(_, Some(carrier))] = &owed[..] else {
+        panic!("one wake is owed and its wait names an armed carrier: {owed:?}");
+    };
+    let due = host
+        .surface
+        .next_due(carrier)
+        .await
+        .expect("the carrier has an occurrence yet to fire");
+    let age = due - wait.deadline_at;
+    assert!(
+        age >= chrono::Duration::days(7)
+            && age < chrono::Duration::days(7) + chrono::Duration::minutes(1),
+        "the carrier is armed for seven days after the deadline, not for now: due {due}, deadline {}",
+        wait.deadline_at
+    );
+    let texts = host.surface.stored_user_texts(&session_id).await;
+    assert_eq!(texts.len(), 1, "the stored session got no turn: {texts:?}");
+    assert!(
+        !host.surface.holds_live(&session_id).await,
+        "nothing was made live for the wake"
+    );
+    drop(registration);
+    run.end().await;
+}

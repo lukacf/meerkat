@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
     ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
+    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery,
+    accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -1050,6 +1050,51 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
         self.context.session_target_probe(binding).await
     }
 
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; a committed session is present; any other session gets no
+    /// such fact and is probed.
+    ///
+    /// One committed session is never delivered a wake by this host: a help
+    /// session it holds only as a stored record. Its help tools exist only
+    /// in the live session that ran it, so the host does not rebuild it from
+    /// storage, and the standing states that from the pair of facts that
+    /// refusal reads: the committed record carries the help marker and this
+    /// process holds no live session for it.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, ScheduleDomainError> {
+        let service = &self.context.service;
+        let standing =
+            meerkat::surface::observed_wake_session_standing(service, session_id).await?;
+        if !matches!(standing, meerkat::surface::WakeSessionStanding::Present) {
+            return Ok(standing);
+        }
+        let live = service
+            .has_live_session(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        if live {
+            return Ok(standing);
+        }
+        let committed = service
+            .load_committed_session_tolerating_tail(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        Ok(
+            match committed
+                .as_ref()
+                .and_then(|session| meerkat::help::HelpSessionNotResumable::check(session).err())
+            {
+                Some(refusal) => meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                    detail: refusal.to_string(),
+                },
+                None => standing,
+            },
+        )
+    }
+
     async fn recover_session_target_identity(
         &self,
         binding: &SessionTargetBinding,
@@ -1107,6 +1152,33 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         deliver_scheduled_event(&self.context, session_id, occurrence, identity, dispatch).await
     }
+
+    /// The same session delivery as [`Self::deliver_prompt`], for a wake no
+    /// occurrence fired: the session is readied as for a scheduled prompt
+    /// and the prompt is admitted under the wake's own key. A wake delivered
+    /// again under that key finds the first admission and admits nothing.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let context = &self.context;
+        context.ensure_session_target_exists(session_id).await?;
+        context
+            .ingress_context()
+            .ensure_session(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        update_peer_ingress_context(context, session_id).await?;
+        admit_wake_prompt(identity, dispatch, |input| {
+            context
+                .runtime_adapter
+                .accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(WakePromptDelivery::admitted)
+    }
 }
 
 impl MeerkatMcpState {
@@ -1128,11 +1200,12 @@ impl MeerkatMcpState {
             McpScheduleTargetAdapter::new(McpScheduleContext::from_state(self)),
         );
         let mob_host = mcp_schedule_mob_host(self);
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            self.schedule_service.clone(),
-            session_host,
-            mob_host,
-        ));
+        // The host serves the waits of the store its agents' WorkGraph
+        // tools write to: while it runs, it lends that store its timer.
+        let shared_adapter = Arc::new(
+            SharedScheduleTargetAdapter::new(self.schedule_service.clone(), session_host, mob_host)
+                .with_workgraph_waits(Arc::clone(self.workgraph_service.store())),
+        );
         *slot = Some(spawn_schedule_host(
             self.schedule_service.clone(),
             shared_adapter,
@@ -1313,6 +1386,8 @@ async fn deliver_scheduled_event(
         handling_mode: HandlingMode::Queue,
         render_metadata: dispatch.render_metadata,
     });
+    // The wake's typed facts, as a scheduled prompt's turn gets them.
+    let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
     accept_schedule_runtime_input_with_reconciliation(
         context.runtime_adapter.as_ref(),
         session_id,
@@ -1323,7 +1398,11 @@ async fn deliver_scheduled_event(
         |input| {
             context
                 .runtime_adapter
-                .accept_input_with_completion(session_id, input)
+                .accept_queued_external_event_with_turn_context(
+                    session_id,
+                    input,
+                    turn_context.clone(),
+                )
         },
     )
     .await
@@ -1924,3 +2003,8 @@ mod tests {
         mcp_schedule_fire_into_a_running_session(false).await;
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "schedule_host_wait_rows.rs"]
+mod wait_rows;

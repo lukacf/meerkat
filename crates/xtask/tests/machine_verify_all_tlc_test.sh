@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -32,6 +32,7 @@ set -euo pipefail
 #   audits-z        hand-written audit shard Z
 #   audits-aa       hand-written audit shard AA
 #   audits-ab       hand-written audit shard AB
+#   audits-ac       hand-written audit shard AC
 #   audits-ad       hand-written audit shard AD
 #   audits-ah       hand-written audit shard AH
 #   audits-at       hand-written audit shard AT
@@ -44,7 +45,7 @@ set -euo pipefail
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the thirty-seven parts as separate targets
+# Bazel runs the thirty-eight parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -59,18 +60,19 @@ set -euo pipefail
 # machine_verify_audits_w_tlc_test, machine_verify_audits_x_tlc_test,
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
 # machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
-# machine_verify_audits_ad_tlc_test, machine_verify_audits_ah_tlc_test,
-# machine_verify_audits_at_tlc_test, machine_verify_audits_av_tlc_test,
+# machine_verify_audits_ac_tlc_test, machine_verify_audits_ad_tlc_test,
+# machine_verify_audits_ah_tlc_test, machine_verify_audits_at_tlc_test,
+# machine_verify_audits_av_tlc_test,
 # machine_verify_audits_az_tlc_test, machine_verify_audits_ba_tlc_test,
 # machine_verify_audits_bb_tlc_test, machine_verify_audits_bc_tlc_test,
 # machine_verify_audits_bd_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the thirty-six audit shards, one
+# exactly `all`. CI's tlc-audits job runs the thirty-seven audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -79,13 +81,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ad, audits-ah, audits-at, audits-av, audits-az or audits-ba..audits-bd may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az or audits-ba..audits-bd may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -1013,6 +1015,42 @@ fi
 if run_part audits-aa; then
   echo "running bounded grant custody end TLC audit"
   TLC_WORKERS="${tlc_workers}" "${grant_custody_end_audit}" "${GRANT_CUSTODY_END_AUDIT_MAX_STEPS:-6}" --mutants
+fi
+
+# The AuthMachine stored-publication adoption (a shell that read the
+# credential's stored record asks ResolveStoredPublicationAdoption with the
+# record's publication time and restores the lease from the record only on
+# Take) needs two publication times to tell a later record from the lease's
+# own, which the auth ci sweep (one time) never has. A hand-written audit
+# over the same generated model explores every AuthMachine action over two
+# times, OAuth flow membership left out, under every generated invariant plus
+# two invariants: exactly one verdict is enabled, and it is Take exactly for
+# a lease that requires a new sign-in for a credential it holds that was
+# published strictly earlier; and no record published at or before the
+# lease's own time is taken. Three action properties complete "a record is
+# taken at most once" and bind the restore: a restore of a refused lease
+# makes the record's time the lease's own; a refusal keeps the lease's
+# publication; and a restore that gives a lease another publication than the
+# last one it carried (the credential it holds, or the one it withdrew)
+# advances the lease's generation, so a late refusal of the earlier
+# publication names a superseded one. It requires its two witnesses reached
+# (a refused lease restored from a later record by a restore arm; a lease
+# that took a later publication and was refused again) and with --mutants
+# refuses six seeded defects, each by one named property, so every property
+# fails on a defect of its own: the Take arm without its strict order, the
+# Keep arm that misses the record at the lease's own time, a restore that
+# keeps the lease's own time, a refusal that advances the generation, a
+# restore that keeps the generation, and a restore that advances it only
+# over a held credential. 4 steps reach every witness and every mutant.
+# It runs alone in shard audits-ac.
+stored_publication_adoption_audit="${workspace_root}/specs/machines/auth/stored_publication_adoption_audit.sh"
+if [[ ! -x "${stored_publication_adoption_audit}" ]]; then
+  echo "error: stored-publication adoption audit runner is missing from workspace runfiles: ${stored_publication_adoption_audit}" >&2
+  exit 1
+fi
+if run_part audits-ac; then
+  echo "running bounded AuthMachine stored-publication adoption TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${stored_publication_adoption_audit}" "${STORED_PUBLICATION_ADOPTION_AUDIT_MAX_STEPS:-4}" --mutants
 fi
 
 # The requester batch rule (inputs of different requesters never share a
@@ -2006,7 +2044,12 @@ run_machine_verify() {
 # audit then moved to audits-ba, audits-bb, audits-bc and audits-bd, with its
 # whole-space runs over every content kind: the two audits left took
 # 181-207 s locally with 8 TLC workers, about 175-270 s hosted by the figures
-# above (an estimate);
+# above (an estimate); with the retired drain starts the retained-run settle
+# audit runs twenty-six TLC runs at bound 11 where it ran twenty at bound 10:
+# 181-200 s alone locally with 8 TLC workers on a loaded host, against
+# 138-146 s before (two readings under load 294 and 200 at their end, not
+# counted), 43-54 s more; the two audits then take about 225-260 s locally,
+# about 220-340 s hosted at the same factors (an estimate, not a measurement);
 # audits-c = materialization-rollback keep with --mutants 267-309, live
 # worker start after close 25-29, approval entered-step with --mutants
 # 20-24: 656-663 s with the run-start hold audit (242-293), which moved to
@@ -2081,6 +2124,10 @@ run_machine_verify() {
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
+# audits-ac = the AuthMachine stored-publication adoption audit with
+# --mutants, alone (nine runs: 227 s locally with 4 TLC workers on a
+# loaded host, 200 s of it the whole-space run; not yet measured on a
+# hosted runner);
 # audits-ad = the starter continuation chain audit with --mutants
 # (forty-two runs of the MeerkatMachine model; its whole-space run, which
 # compares states without the reservation serial and by the sum of the

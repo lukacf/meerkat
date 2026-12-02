@@ -17986,6 +17986,75 @@ impl MeerkatMachine {
             .await
     }
 
+    /// [`Self::accept_input_with_completion`] for one external event on the
+    /// queue lane whose turn carries `turn_context` as request-only context
+    /// (a scheduled event's wake facts): the context is handed to the turn
+    /// that takes the event and never becomes session history.
+    ///
+    /// The context is no part of the event. It is kept on the event's
+    /// runtime row until the event is terminal, so it survives a restart
+    /// between the admission and the turn, and it enters no replay identity:
+    /// the same event admitted again under its idempotency key is a
+    /// duplicate whatever context it carries, and the first admission's
+    /// context stands. Events that share a turn each bring their context,
+    /// in admission order.
+    ///
+    /// Anything but an external event with queue handling is refused with
+    /// [`RuntimeDriverError::ValidationFailed`] and admits nothing: a prompt
+    /// carries its context in its own turn metadata, and a steer event joins
+    /// a running turn, where a row's context is not read.
+    pub async fn accept_queued_external_event_with_turn_context(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        turn_context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        Self::require_queued_external_event(&input)?;
+        match self
+            .execute_meerkat_machine_ingress_command_with_turn_context(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id: session_id.clone(),
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency: MemberResidencyExpectation::Unfenced,
+                    expected_attachment: None,
+                    // An external event is no peer message: it carries none.
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                },
+                turn_context,
+            )
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected accept result for a queued event with turn context: {other:?}"
+            ))),
+        }
+    }
+
+    /// The one input an admission beside a turn context takes: an external
+    /// event on the queue lane.
+    fn require_queued_external_event(input: &Input) -> Result<(), RuntimeDriverError> {
+        if matches!(
+            input,
+            Input::ExternalEvent(event)
+                if event.handling_mode == meerkat_core::types::HandlingMode::Queue
+        ) {
+            return Ok(());
+        }
+        Err(RuntimeDriverError::ValidationFailed {
+            reason: "an admission beside a turn context takes a queued external event only"
+                .to_string(),
+        })
+    }
+
     /// [`Self::accept_input_with_completion`] for a keyed prompt whose
     /// process-local resource owner (for example a trusted host's custody of
     /// the original the prompt binds) is settled by native admission, as
@@ -18505,6 +18574,58 @@ impl MeerkatMachine {
             crate::accept::AdmissionRequirement::Any,
         )
         .await
+    }
+
+    /// [`Self::accept_queued_external_event_with_turn_context`] under the
+    /// attachment and member-residency fences of
+    /// [`Self::accept_input_with_completion_for_attachment_and_member_residency`].
+    pub async fn accept_queued_external_event_with_turn_context_for_attachment_and_member_residency(
+        &self,
+        witness: &RuntimeExecutorAttachmentWitness,
+        input: Input,
+        expected_member: Option<
+            &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
+        >,
+        turn_context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        Self::require_queued_external_event(&input)?;
+        if !witness.belongs_to(self) {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: "input admission attachment witness belongs to another machine".to_string(),
+            });
+        }
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
+        match self
+            .execute_meerkat_machine_ingress_command_with_turn_context(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id: witness.session_id().clone(),
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency,
+                    expected_attachment: Some(witness.clone()),
+                    // An external event is no peer message: it carries none.
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                },
+                turn_context,
+            )
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected exact-attachment accept result for a queued event with turn \
+                 context: {other:?}"
+            ))),
+        }
     }
 
     /// The deduplicate-only admission of

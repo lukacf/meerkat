@@ -447,10 +447,19 @@ from .types import (
     WorkItemFilter,
     WorkItemOwner,
     WorkItemView,
+    WorkWaitCondition,
+    WorkWaitState,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
+    WorkWaitStatusRow,
+    WorkWaitWakeState,
 )
 
 # Error hierarchy
 from .reasoning_effort import (
+    REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
     REASONING_EFFORT_CLEAR,
     REASONING_EFFORT_LEVELS,
     REASONING_EFFORT_REFUSAL_REASONS,
@@ -1008,6 +1017,9 @@ __all__ = [
     "MOB_QUARANTINE_CLASSES",
     "MobQuarantinedRefusal",
     "mob_quarantined",
+    "REASONING_CAUSE_NEW_SIGN_IN_REQUIRED",
+    "REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED",
+    "REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE",
     "REASONING_EFFORT_CLEAR",
     "REASONING_EFFORT_LEVELS",
     "REASONING_EFFORT_REFUSAL_REASONS",

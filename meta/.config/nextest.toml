@@ -117,3 +117,12 @@ retries = 2
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & test(converged_idle_gateway_consumes_near_zero_cpu)'
 threads-required = "num-cpus"
+
+# The SDK productization row waits on no runtime: it builds and tests the
+# TypeScript SDK, makes a venv, installs the Python SDK and runs four scripts
+# against a gateway. Its time is measured nowhere yet, and the 300-second
+# kill above could end it while it installs packages: thirty one-minute
+# periods for this one binary.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(sdk_productization)'
+slow-timeout = { period = "60s", terminate-after = 30 }

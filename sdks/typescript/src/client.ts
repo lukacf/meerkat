@@ -590,6 +590,7 @@ import {
   parseWorkGraphFeedPage,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkWaitStatusPage,
   type WorkGraphFeedPage,
   type AttentionListRequest,
   type AttentionListResult,
@@ -597,6 +598,8 @@ import {
   type GoalStatusResult,
   type WorkGraphSnapshot,
   type WorkItem,
+  type WorkWaitStatusPage,
+  type WorkWaitStatusRequest,
 } from "./generated/types.js";
 
 // Runtime domains mirror the generated unions, which are erased by TypeScript.
@@ -3089,6 +3092,23 @@ export class MeerkatClient {
   ): Promise<AttentionListResult> {
     const result = await this.request("workgraph/attention/list", params);
     return parseAttentionListResult(result);
+  }
+
+  /**
+   * Read how WorkGraph waits and their wakes stand.
+   *
+   * With no params the answer lists, newest first, the waits that are still
+   * waiting and the waits that owe a wake. `waiter` keeps the waits of one
+   * waiter, `item_id` the waits on one item and `owed_only` the waits that
+   * owe a wake. A wait that ended and owes nothing is read by its `wait_id`.
+   * A row holds the wait's own facts: what it waits for, its deadline, how
+   * it stands, and how each of its two wakes stands.
+   */
+  async listWorkGraphWaits(
+    params: WorkWaitStatusRequest = {},
+  ): Promise<WorkWaitStatusPage> {
+    const result = await this.request("workgraph/waits", params);
+    return parseWorkWaitStatusPage(result);
   }
 
   async subscribeSessionEvents(sessionId: string): Promise<EventSubscription<AgentEventEnvelope>> {

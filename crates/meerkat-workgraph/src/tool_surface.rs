@@ -14,16 +14,18 @@ use meerkat_core::types::{
 };
 use meerkat_core::{
     AgentToolDispatcher, DeferredToolLoadAuthority, ToolCallArguments, ToolCatalogCapabilities,
-    ToolCatalogEntry, ToolDispatchContext, ToolVisibilityWitness,
+    ToolCatalogEntry, ToolDispatchContext, ToolUnavailableReason, ToolVisibilityWitness,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::tools::{LinkScope, MutationAnswer, run_workgraph_tools_call};
+use crate::tools::{
+    LinkScope, MutationAnswer, all_workgraph_tool_definitions, run_workgraph_tools_call,
+};
 use crate::{
     AttentionContextProjection, AttentionProjectionRequest, CloseWorkItemRequest,
-    GoalRequestCloseRequest, ProjectedAttentionAuthority, WorkEdgeKind, WorkGraphService,
-    workgraph_tools_list,
+    GoalRequestCloseRequest, ProjectedAttentionAuthority, WorkEdgeKind,
+    WorkGraphHostedToolContract, WorkGraphService,
 };
 
 pub const WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY: &str = "workgraph.attention_projection";
@@ -142,15 +144,25 @@ pub async fn validate_workgraph_attention_projection_current(
 
 pub struct WorkGraphToolSurface {
     service: WorkGraphService,
+    /// Every tool this surface was built with.
     tool_defs: Arc<[Arc<ToolDef>]>,
+    /// The same tools without the wait, offered while no host has a timer
+    /// installed for the service's store.
+    tool_defs_without_wait: Arc<[Arc<ToolDef>]>,
+    /// The same tools without any hosted tool, offered over a store that
+    /// keeps no waits a host can serve.
+    tool_defs_without_hosted: Arc<[Arc<ToolDef>]>,
     attention_projection: Option<AttentionContextProjection>,
 }
 
 impl WorkGraphToolSurface {
     pub fn new(service: WorkGraphService) -> Self {
+        let tool_defs = build_tool_defs();
         Self {
             service,
-            tool_defs: build_tool_defs(),
+            tool_defs_without_wait: without_wait(&tool_defs),
+            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs,
             attention_projection: None,
         }
     }
@@ -160,9 +172,12 @@ impl WorkGraphToolSurface {
         projection: AttentionContextProjection,
     ) -> Self {
         let allowed = allowed_tools_for_projection(&projection);
+        let tool_defs = build_filtered_tool_defs(&allowed);
         Self {
             service,
-            tool_defs: build_filtered_tool_defs(&allowed),
+            tool_defs_without_wait: without_wait(&tool_defs),
+            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs,
             attention_projection: Some(projection),
         }
     }
@@ -171,11 +186,27 @@ impl WorkGraphToolSurface {
         &self.service
     }
 
+    /// The tools this surface offers now. The definitions are built once;
+    /// which of the lists is offered is read from the store's timer slot
+    /// each time the list is asked for: every tool while a host has a timer
+    /// installed, every tool but the wait while the store keeps waits and
+    /// no timer is installed (the status read stays), and no hosted tool
+    /// over a store that keeps no waits.
+    fn offered_tool_defs(&self) -> &Arc<[Arc<ToolDef>]> {
+        if WorkGraphHostedToolContract::Wait.is_offered(&self.service) {
+            &self.tool_defs
+        } else if WorkGraphHostedToolContract::WaitStatus.is_offered(&self.service) {
+            &self.tool_defs_without_wait
+        } else {
+            &self.tool_defs_without_hosted
+        }
+    }
+
     pub fn turn_overlay_for_attention_projection(
         projection: &AttentionContextProjection,
     ) -> Result<TurnToolOverlay, crate::WorkGraphError> {
         let allowed = allowed_tools_for_projection(projection);
-        let blocked_tools = workgraph_tools_list()
+        let blocked_tools = all_workgraph_tool_definitions()
             .into_iter()
             .filter_map(|tool| {
                 tool["name"]
@@ -238,7 +269,7 @@ impl WorkGraphToolSurface {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for WorkGraphToolSurface {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        Arc::clone(&self.tool_defs)
+        Arc::clone(self.offered_tool_defs())
     }
 
     fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
@@ -249,7 +280,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
     }
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
-        self.tool_defs
+        self.offered_tool_defs()
             .iter()
             .map(|tool| {
                 if matches!(
@@ -296,6 +327,17 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             return Err(ToolError::NotFound {
                 name: call.name.into(),
             });
+        }
+        // The wait is a tool of this surface that is callable only while a
+        // host has a timer installed. Asked at every call, whatever the list
+        // said when the caller read it.
+        if WorkGraphHostedToolContract::from_name(call.name)
+            .is_some_and(|hosted| !hosted.is_offered(&self.service))
+        {
+            return Err(ToolError::unavailable(
+                call.name,
+                ToolUnavailableReason::NotCurrentlyCallable,
+            ));
         }
         let mut args: Value = ToolCallArguments::from_raw_json(call.args)
             .map_err(|error| ToolError::invalid_arguments(call.name, error.to_string()))?
@@ -470,13 +512,35 @@ async fn validate_attention_projection_current(
         })
 }
 
+/// Every definition a surface can be built with: the released catalog
+/// followed by the hosted tools.
 fn build_tool_defs() -> Arc<[Arc<ToolDef>]> {
-    tool_defs_from_values(workgraph_tools_list())
+    tool_defs_from_values(all_workgraph_tool_definitions())
+}
+
+/// `tool_defs` without the wait, sharing every other definition.
+fn without_wait(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
+    tool_defs
+        .iter()
+        .filter(|tool| tool.name != WorkGraphHostedToolContract::Wait.name())
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// `tool_defs` without any hosted tool, sharing every other definition.
+fn without_hosted(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
+    tool_defs
+        .iter()
+        .filter(|tool| WorkGraphHostedToolContract::from_name(tool.name.as_str()).is_none())
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 fn build_filtered_tool_defs(allowed: &BTreeSet<&'static str>) -> Arc<[Arc<ToolDef>]> {
     tool_defs_from_values(
-        workgraph_tools_list()
+        all_workgraph_tool_definitions()
             .into_iter()
             .filter(|tool| {
                 tool["name"]

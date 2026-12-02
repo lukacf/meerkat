@@ -114,6 +114,9 @@ meerkat-runtime = { workspace = true, features = ["test-support"] }
 # Held change-watch registrations for the delivery owner's store-watch tests
 # (tests/runtime_delivery_hosting.rs).
 meerkat-sqlite = { workspace = true, features = ["test-support"] }
+# The scripted Copilot HTTP transport for the factory row that builds on a
+# stored device sign-in (src/factory/reasoning_effort_build_tests.rs).
+meerkat-copilot = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 meerkat-core = { workspace = true, features = [
     "jsonschema",
@@ -277,6 +280,15 @@ test-support = ["meerkat-runtime/test-support"]
 # package compiles those tests out (ci/standalone-workspace-only.toml
 # names them).
 workspace-tests = []
+# Internal, not for consumers and not part of the supported API: compiles
+# `AgentFactory::with_scripted_copilot_answers_for_tests`, which puts a GitHub
+# Copilot runtime over scripted HTTP answers into a factory's own provider
+# registry, so that a surface crate's tests can run a Copilot route through
+# the factory's real client resolution without a provider. Turn it on from
+# [dev-dependencies] only: it is listed in scripts/non-shipping-features.json,
+# and the Bazel generator refuses a normal or build dependency, or an ordinary
+# feature, that reaches it.
+__meerkat-test-scripted-copilot = ["copilot", "meerkat-copilot/test-support"]
 
 [package.metadata.cargo-machete]
 ignored = ["which"]  # dev-dependency used in e2e tests

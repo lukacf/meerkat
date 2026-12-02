@@ -391,6 +391,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # property violated.
 # source_credential_publication_audit.sh (auth) requires each of its nine
 # reachability witnesses violated.
+# stored_publication_adoption_audit.sh (auth) requires its two witnesses
+# violated, and with --mutants each seeded defect's invariant or action
+# property violated.
 # tool_grant_expiry_audit.sh (tool_grant_lifecycle) requires its fifteen
 # witnesses violated, and with --mutants each seeded defect's invariant or
 # action property violated.
@@ -989,6 +992,13 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessReleasedBound is violated."' \
   'echo "Error: Action property AuditGenerationNeverDecreases is violated."' \
   'echo "Error: Invariant released_publication_only_without_credential is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLaterRecordTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTakenRecordRefused is violated."' \
+  'echo "Error: Invariant AuditRecordTakenAtMostOnce is violated."' \
+  'echo "Error: Invariant AuditAdoptionVerdict is violated."' \
+  'echo "Error: Action property AuditRestoreSetsOwnTime is violated."' \
+  'echo "Error: Action property AuditRefusalKeepsPublication is violated."' \
+  'echo "Error: Action property AuditReplacingRestoreAdvancesGeneration is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredByTimer is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredAtDispatch is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredWhileDownSettledOnRead is violated."' \
@@ -1632,7 +1642,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ad audits-ah audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ah audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

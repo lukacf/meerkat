@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use meerkat::surface::{
     NoopScheduleMobHost, ScheduledEventDispatch, ScheduledPromptDispatch,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
+    WakePromptDelivery, accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -199,6 +199,57 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             .deliver_scheduled_event(session_id, occurrence, identity, dispatch)
             .await
     }
+
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; a committed session is present; any other session gets no
+    /// such fact and is probed.
+    ///
+    /// One committed session is never delivered a wake by this runtime: a
+    /// help session it holds only as a stored record. Its help tools exist
+    /// only in the live session that ran it, so the runtime does not rebuild
+    /// it from storage (`SessionRuntime::refuse_cold_help_session`), and a
+    /// wake admitted for it would be an input that ends without a turn. The
+    /// standing states that from the same read: the session is neither live
+    /// nor staged here and its stored record carries the help marker.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, ScheduleDomainError> {
+        let runtime = self.upgrade_runtime()?;
+        let standing =
+            meerkat::surface::observed_wake_session_standing(&runtime.service, session_id).await?;
+        if !matches!(standing, meerkat::surface::WakeSessionStanding::Present) {
+            return Ok(standing);
+        }
+        let stored = runtime
+            .stored_session_not_live_here(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.message))?;
+        Ok(
+            match stored
+                .as_ref()
+                .and_then(|session| meerkat::help::HelpSessionNotResumable::check(session).err())
+            {
+                Some(refusal) => meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                    detail: refusal.to_string(),
+                },
+                None => standing,
+            },
+        )
+    }
+
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .deliver_wake_prompt(session_id, identity, dispatch)
+            .await
+    }
 }
 
 impl SessionRuntime {
@@ -223,11 +274,12 @@ impl SessionRuntime {
         let session_host: Arc<dyn SurfaceScheduleSessionHost> =
             Arc::new(RpcScheduleTargetAdapter::new(self));
         let mob_host = rpc_schedule_mob_host(self);
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            self.schedule_service(),
-            session_host,
-            mob_host,
-        ));
+        // The host serves the waits of the store its agents' WorkGraph
+        // tools write to: while it runs, it lends that store its timer.
+        let shared_adapter = Arc::new(
+            SharedScheduleTargetAdapter::new(self.schedule_service(), session_host, mob_host)
+                .with_workgraph_waits(self.workgraph_store()),
+        );
         *slot = Some(spawn_schedule_host(
             self.schedule_service(),
             shared_adapter,
@@ -345,13 +397,12 @@ impl SessionRuntime {
         .map_err(|error| ScheduleDomainError::Internal(error.message))
     }
 
-    async fn deliver_scheduled_prompt(
+    /// Ready a session for a delivery of the schedule host: its runtime
+    /// executor is attached, and its peer ingress is kept as it was.
+    async fn ready_session_for_scheduled_delivery(
         self: &Arc<Self>,
         session_id: &SessionId,
-        occurrence: &Occurrence,
-        identity: &ScheduleDeliveryIdentity,
-        dispatch: ScheduledPromptDispatch,
-    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+    ) -> Result<(), ScheduleDomainError> {
         self.ensure_runtime_executor(session_id)
             .await
             .map_err(rpc_to_schedule)?;
@@ -375,6 +426,39 @@ impl SessionRuntime {
                 .await
                 .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
         }
+        Ok(())
+    }
+
+    /// The same session delivery as [`Self::deliver_scheduled_prompt`], for
+    /// a wake no occurrence fired: the session is readied as for a scheduled
+    /// prompt and the prompt is admitted under the wake's own key. A wake
+    /// delivered again under that key finds the first admission and admits
+    /// nothing.
+    async fn deliver_wake_prompt(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        self.ready_session_for_scheduled_delivery(session_id)
+            .await?;
+        admit_wake_prompt(identity, dispatch, |input| {
+            self.runtime_adapter
+                .accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(WakePromptDelivery::admitted)
+    }
+
+    async fn deliver_scheduled_prompt(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        self.ready_session_for_scheduled_delivery(session_id)
+            .await?;
 
         let turn_metadata = Some(
             meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
@@ -458,29 +542,8 @@ impl SessionRuntime {
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-        self.ensure_runtime_executor(session_id)
-            .await
-            .map_err(rpc_to_schedule)?;
-
-        let comms_rt = self.service.comms_runtime(session_id).await;
-        #[cfg(feature = "comms")]
-        let peer_ingress_enabled = {
-            let keep_alive = self
-                .staged_or_persisted_keep_alive(session_id)
-                .await
-                .map_err(rpc_to_schedule)?;
-            self.preserve_existing_peer_ingress(session_id, keep_alive)
-                .await
-                .map_err(rpc_to_schedule)?
-        };
-        #[cfg(not(feature = "comms"))]
-        let peer_ingress_enabled = false;
-        if comms_rt.is_some() || peer_ingress_enabled {
-            self.runtime_adapter
-                .update_peer_ingress_context(session_id, peer_ingress_enabled, comms_rt)
-                .await
-                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        }
+        self.ready_session_for_scheduled_delivery(session_id)
+            .await?;
 
         let input = meerkat_runtime::Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
             objective_id: None,
@@ -514,6 +577,8 @@ impl SessionRuntime {
             handling_mode: meerkat_core::types::HandlingMode::Queue,
             render_metadata: dispatch.render_metadata,
         });
+        // The wake's typed facts, as a scheduled prompt's turn gets them.
+        let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
 
         accept_schedule_runtime_input_with_reconciliation(
             self.runtime_adapter.as_ref(),
@@ -524,7 +589,11 @@ impl SessionRuntime {
             dispatch.materialized_session_id,
             |input| {
                 self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
+                    .accept_queued_external_event_with_turn_context(
+                        session_id,
+                        input,
+                        turn_context.clone(),
+                    )
             },
         )
         .await
@@ -651,6 +720,18 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
         let host = self.current().map_err(redelivery_mob_host_unavailable)?;
         host.deliver_existing_identity_target(occurrence, identity, binding, existing)
             .await
+    }
+
+    /// Whether a member's mob is held is the current mob host's to state.
+    /// A gone runtime cannot say.
+    async fn identity_holding(
+        &self,
+        binding: &IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        match self.current() {
+            Ok(host) => host.identity_holding(binding).await,
+            Err(_) => meerkat::surface::MobIdentityHolding::CannotSay,
+        }
     }
 }
 
@@ -1009,6 +1090,94 @@ mod tests {
         assert_eq!(
             dispatch.completion.await.expect("replay completion").phase,
             meerkat::OccurrencePhase::Completed
+        );
+
+        runtime.try_shutdown().await.expect("shutdown");
+    }
+
+    /// The RPC host's mob host passes the question whether it holds a
+    /// member's mob on to the mob host it wraps: a mob of its mob state is
+    /// held, and a mob that state never held is not held here. Without a
+    /// mob state it cannot say, as the trait's default answers.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn the_rpc_mob_host_passes_on_whether_a_members_mob_is_held() {
+        use meerkat::surface::MobIdentityHolding;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-mob-holding",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                config_store,
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let host = rpc_schedule_mob_host(&runtime);
+        let member_of = |mob_id: &str| {
+            IdentityTargetBinding::resumable(
+                meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                    mob_id: mob_id.to_string(),
+                    role: "worker".to_string(),
+                    member: "deploy-monitor".to_string(),
+                }),
+                meerkat::ScheduledSessionAction::Prompt {
+                    prompt: "Your wait ended.".to_string().into(),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )
+        };
+        assert_eq!(
+            host.identity_holding(&member_of("ops")).await,
+            MobIdentityHolding::CannotSay,
+            "a runtime with no mob state cannot say"
+        );
+
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob the runtime's mob state holds");
+        runtime.set_mob_state(Arc::clone(&mob_state));
+        assert_eq!(
+            host.identity_holding(&member_of("ops")).await,
+            MobIdentityHolding::HeldHere,
+            "the mob state's answer for a mob it holds is passed on"
+        );
+        assert_eq!(
+            host.identity_holding(&member_of("never-made")).await,
+            MobIdentityHolding::NotHeldHere,
+            "and so is its answer for a mob it never held"
         );
 
         runtime.try_shutdown().await.expect("shutdown");
@@ -1911,3 +2080,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "schedule_host_wait_rows.rs"]
+mod wait_rows;

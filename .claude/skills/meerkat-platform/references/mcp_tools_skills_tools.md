@@ -287,8 +287,29 @@ and confinement still applies to a call it opens.
 `workgraph_snapshot`, `workgraph_events`, `workgraph_claim`,
 `workgraph_release`, `workgraph_update`, `workgraph_block`, `workgraph_close`,
 `workgraph_link`, `workgraph_add_evidence`; `workgraph_policy_escalate` and
-`workgraph_attention_reassign` only with a runtime-bound attention authority.
+`workgraph_attention_reassign` only with a runtime-bound attention authority;
+`workgraph_wait` only while a schedule host serves the waits of the WorkGraph
+store behind the tools; `workgraph_wait_status` wherever that store keeps waits
+a host can serve, with or without a timer.
 
+- `workgraph_wait {id, until: "closed", deadline_at}` records that the caller
+  wants to be told when the item closes, or when `deadline_at` passes first. It
+  answers at once with a receipt and never blocks the turn. The waiter is the
+  caller (the calling session or mob member), never an argument. When the item
+  closes first the waiter is woken once; when the deadline passes first the
+  waiter is woken once and, if an owner holds the item then, that owner too.
+  Where no host serves the store's waits the tool is absent from the list.
+- `workgraph_wait_status` reads how the caller's own waits and their wakes
+  stand: for each wait its item, what it waits for, its deadline, whether it is
+  waiting, satisfied or timed out, and for each of its two wakes (the waiter's,
+  and after a timeout the item owner's) whether it is not owed, owed,
+  delivered, undeliverable or owner-not-found. With no arguments it lists the
+  waits that still wait and the waits that owe a wake, newest first; a wait
+  that ended and owes nothing is read by its `wait_id`. Arguments: `wait_id`,
+  `id` (the item), `owed_only`, `limit`. It reads only the calling session's
+  waits (a mob member's: its own), takes no waiter, and another caller's wait
+  reads exactly as a wait that does not exist. It opens nothing and fires
+  nothing.
 - `finish_by` is an optional item time beside the existing `due_at`. `due_at` is
   "Available from": before it an item is not ready and takes no claim. `finish_by`
   is "Finish by", the target time; nothing is held back when it passes. An update

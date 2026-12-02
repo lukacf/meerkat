@@ -16146,6 +16146,9 @@ mod input_transition_wait_tests;
 mod queued_input_recall_tests;
 
 #[cfg(test)]
+mod admitted_turn_context_tests;
+
+#[cfg(test)]
 mod completion_cleanup_rule_tests;
 
 #[cfg(test)]

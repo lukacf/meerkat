@@ -378,7 +378,10 @@ the member declaration and tool grant families) is
 served with the identity context of the mob the request names: that mob's
 own agents, their bindings and their memory. A mob of a host that composed
 no identity context is served without one, as the launch mob of that host
-is. Only where the launch composed an identity context and the named mob
+is (see
+[Methods that need an identity runtime](#methods-that-need-an-identity-runtime)
+for what such a mob answers). Only where the launch composed an identity
+context and the named mob
 holds none is such a method refused: with `-32602` and `data`
 `{"kind": "foreign_mob_target", "requested_mob_id": "...", "gateway_mob_id": "...", "hosted": true, "identity_context": false}`.
 It is not the `-32601` of a method the gateway does not have, so no client
@@ -478,6 +481,79 @@ refusal of a mob id is `-32602` with `data.kind = "foreign_mob_target"`,
 with `data.hosted` where the gateway hosts the mob and the request is not
 served for it, and with `data.identity_context = false` where that is
 because the mob has no identity context.
+
+### Methods that need an identity runtime
+
+A gateway composes an identity runtime for its launch mob when the host that
+starts it supplies a roster provider (the roster provider of the SDK
+builders). The methods below work with that runtime, and `meta/capabilities`
+lists them in `methods` only where the mob it is asked about has an identity
+context:
+
+- The sends to an agent and their waits: `meta/send`, `meta/send_status`,
+  `meta/interact`, `meta/dispatch`, `meta/recover_delivery`,
+  `meta/registered_spec`, `meta/subscribe`, `meta/turn_result`,
+  `meta/wait_for_turn`, `meta/wait_for_completion` and
+  `meta/completion_cursor`.
+- The life of an agent: `meta/status_identity`, `meta/inspect_identity`,
+  `meta/respawn`, `meta/retire`, `meta/reset`, `meta/delete_identity`,
+  `meta/reconcile_identity`, `meta/identity/warm`,
+  `meta/status_identity_bootstrap` and `meta/wait_identity_bootstrap`.
+- The operator instructions: `meta/set_instruction`,
+  `meta/revoke_instruction`, `meta/instruction_status`,
+  `meta/member_activate_instruction` and
+  `meta/member_instruction_activations`.
+- The operator transcript verbs: `meta/compact_member`,
+  `meta/bound_member_transcript` and `meta/prune_member_system_rows`.
+
+Where the request's mob is served without an identity context (the launch
+mob of a gateway that composed none, and a mob that gateway hosts beside it,
+which is served as its launch mob is),
+each of these methods answers a request with the error `-32601` and the
+message `identity-first runtime not configured`, with no `data`. A
+notification gets no answer. The method did nothing: it read no agent and
+changed nothing, and the same request gets the same answer until the gateway
+is started with a roster provider. The code is the one of a method the
+gateway does not have, so a client cannot tell the two apart by the code;
+read the `methods` of `meta/capabilities` before calling one of them.
+
+A check the gateway makes before a method's own step still answers first. A
+candidate launch refuses several of these methods (`meta/send`,
+`meta/retire` and `meta/set_instruction` among them) with `-32047`
+`candidate_launch` (see
+[Meta-specific error codes](#meta-specific-error-codes)), and
+`meta/wait_for_turn` answers `-32602` for an invalid `timeout_ms`.
+
+The agent memory methods (`meta/agent_memory/remember`, `forget`, `recall`,
+`update` and `manifest`) work with the identity runtime too. Without an
+identity context they answer `-32601` with the message
+`agent memory is not configured`.
+
+Two families are served with the identity runtime as well and are not among
+the methods above: the scoped tool grant methods (`meta/tool_grants/grant`,
+`revoke`, `list` and `audit`, see [Scoped tool grants](#scoped-tool-grants))
+and the family that creates, changes and lists a mob's long-term agents
+(`meta/identity/create`, `meta/identity/list` and the rest of the family of
+[Agent changes](#agent-changes); `meta/identity/warm` is one of the methods
+above and is not of that family). For a mob without an identity runtime
+each method of the two families answers `-32601` with the plain message
+`Method not found`, and `meta/capabilities` lists neither family.
+
+Two member methods need an identity runtime and say so with another answer.
+`meta/reload_member` and `meta/member_health` answer `-32000` with a message
+that says the method requires identity-first runtime authority, where
+neither the request's identity context nor the mob holds an identity
+runtime. `meta/capabilities` lists both on every launch, so its `methods`
+do not tell a client beforehand.
+
+The member declaration methods (`mob/adopt_member_identity_declaration`,
+`mob/apply_member_tool_declaration` and `mob/member_tool_declaration`) do
+not need an identity runtime.
+
+Where the launch composed an identity context and the mob a request names
+holds none, the refusal is the `-32602` with
+`data.identity_context = false` described under
+[Addressing a mob](#addressing-a-mob), not this `-32601`.
 
 ### Meta-specific error codes
 

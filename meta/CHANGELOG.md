@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
   - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
   - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+- WorkGraph items in the Python and TypeScript SDKs carry an optional
+  informational finish-by target. Create and goal-create take a timestamp;
+  updates use explicit set/clear operations, with omission or null keeping
+  the target. TypeScript's `WorkGraphItem.finishBy` remains optional for
+  consumer-created items; decoding supplies a string or null. The Console
+  shows the target's day, in the viewer's own time zone, as "Finish by", with
+  "(passed)" after it on work that is not finished and whose target has
+  passed, beside the availability date, which keeps its labels
+  "Available from" / "From". The work item card now also shows its "From"
+  day and the day of its "updated" time in the viewer's own time zone; it
+  showed the UTC date. Finish-by changes no readiness, claim, ordering,
+  attention-authority, wake, or close rule.
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 
@@ -90,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
+- Docs: the RPC reference says which methods need the identity runtime and what a caller gets without it (`docs/api/rpc.mdx`, "Methods that need an identity runtime"). A gateway composes an identity runtime for its launch mob when its host supplies a roster provider. On a launch without one, 29 methods answer a request with `-32601`, the message `identity-first runtime not configured` and no `data`: the sends to an agent and their waits (`meta/send`, `meta/interact`, `meta/dispatch`, `meta/wait_for_turn` and the rest), the methods of an agent's life (`meta/status_identity`, `meta/reset`, `meta/delete_identity` and the rest), the operator instructions (`meta/instruction_status` among them) and the operator transcript verbs; the reference lists all of them. A notification gets no answer, and `meta/capabilities` lists none of the 29 for such a mob, so a client reads its `methods` to tell them from a method the gateway does not have, which answers the same code. A check that comes before a method's own step still answers first (a candidate launch's refusal of a change, an invalid `timeout_ms` of `meta/wait_for_turn`). The reference also states the other answers of a mob without an identity runtime: the five agent memory methods answer `-32601` with the message `agent memory is not configured`; the scoped tool grant methods and the methods that create, change and list a mob's long-term agents (`meta/identity/create`, `meta/identity/list` and the rest of that family) answer `-32601` `Method not found` and are not listed by `meta/capabilities`; and `meta/reload_member` and `meta/member_health`, which `meta/capabilities` lists on every launch, answer `-32000` with a message that says the method requires identity-first runtime authority. The methods answer as they did before: no behaviour, error code or SDK changes.
 - Console schedules: a `meta/schedule/resume` that another caller revised
   under is now refused. When another caller changed what the schedule
   sends, or when, after the resume had read the schedule, the resume could
@@ -503,6 +516,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   be removed.
 
 ### Upgrade notes
+
+- Finish-by mutation helpers confirm by presence and type only (a string
+  target after create, goal-create or set; none after clear; they read no
+  timestamp) and raise the existing `ContractMismatchError` when the request
+  is not confirmed, including when an older gateway ignores the field. The
+  write may already have committed;
+  the helpers do not retry. When the returned item has a valid id and revision,
+  the error carries `returned_item_id` / `returned_item_revision` in Python and
+  `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with
+  `workgraph_get` / `workgraphGet` to inspect the possibly committed resource
+  instead of repeating create or goal-create. Malformed responses leave the
+  pair absent. Older readers accept an absent target, but older
+  writers can drop it when rewriting an item.
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
 

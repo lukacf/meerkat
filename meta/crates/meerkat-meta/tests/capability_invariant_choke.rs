@@ -15,6 +15,11 @@
 //! the composition returns. Not seen by it either: a root that builds the
 //! spec by a struct literal, and a root built in another file than the two
 //! gateways' sources.
+//!
+//! The rows on wrappers that must forward a provided trait method stand
+//! here too: the session service wrappers' forwards, and the list of every
+//! `BinaryBlobStore` implementor in this package with what it does about
+//! `stored_size`, which reads the package's source tree when it runs.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -439,5 +444,220 @@ fn every_wrapper_forwards_the_owed_compaction_settle() {
         occurrences(&production_source(RPC_GATEWAY_SOURCE), FINALIZE),
         1,
         "the stdin-RPC gateway's agent builder forwards the compaction stage finalization"
+    );
+}
+
+/// Every `.rs` file below `dir`, with its text.
+fn rust_sources(dir: &std::path::Path, into: &mut Vec<(std::path::PathBuf, String)>) {
+    for entry in std::fs::read_dir(dir).expect("a source directory") {
+        let path = entry.expect("a directory entry").path();
+        if path.is_dir() {
+            rust_sources(&path, into);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            into.push((path, text));
+        }
+    }
+}
+
+/// The start of the `impl` header that holds the text at `at`: the nearest
+/// line at or before it that begins, after its indentation, with `impl`,
+/// with no brace and no semicolon between that line's start and `at`. A
+/// comment line is no header.
+fn impl_header_start(text: &str, at: usize) -> Option<usize> {
+    let mut line_start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    if text[line_start..at].trim_start().starts_with("//") {
+        return None;
+    }
+    loop {
+        let span = &text[line_start..at];
+        if span.contains(['{', '}', ';']) {
+            return None;
+        }
+        if span.trim_start().starts_with("impl") {
+            return Some(line_start);
+        }
+        if line_start == 0 {
+            return None;
+        }
+        line_start = text[..line_start - 1]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+    }
+}
+
+/// The `impl ... BinaryBlobStore for <Name>` headers this reading sees in
+/// `text`: where each one's `impl` line starts and where the implementor's
+/// name starts. The trait's name stands as a whole word, and any
+/// whitespace, a line break included, may stand between it and `for`:
+/// rustfmt breaks a long header there. The `impl` line may stand above the
+/// trait's name, where rustfmt broke a long parameter list over lines. Not
+/// seen: a header whose text before the trait's name holds a brace or a
+/// semicolon (an array type with its length in the parameters, for one).
+fn binary_blob_store_headers(text: &str) -> Vec<(usize, usize)> {
+    const TRAIT: &str = "BinaryBlobStore";
+    let mut headers = Vec::new();
+    for (at, _) in text.match_indices(TRAIT) {
+        let whole_word = !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &text[at + TRAIT.len()..];
+        let Some(after_for) = after.trim_start().strip_prefix("for") else {
+            continue;
+        };
+        let spaced =
+            after.starts_with(char::is_whitespace) && after_for.starts_with(char::is_whitespace);
+        let Some(impl_line) = impl_header_start(text, at) else {
+            continue;
+        };
+        if whole_word && spaced {
+            let name = text.len() - after_for.trim_start().len();
+            headers.push((impl_line, name));
+        }
+    }
+    headers
+}
+
+/// The implementors of `BinaryBlobStore` in the production text of
+/// `source`, each with whether its impl block defines `stored_size`. An
+/// implementor is an `impl` header that names `BinaryBlobStore for <Name>`
+/// ([`binary_blob_store_headers`]); its block ends at the first later line
+/// that is a closing brace at the `impl` line's own indentation, as rustfmt
+/// writes it. A mention in a comment is no implementor. Test modules are
+/// cut by [`production_source`]; a test double in an out-of-line test
+/// module's own file is not cut and is found.
+fn binary_blob_store_impls(source: &str) -> Vec<(String, bool)> {
+    if binary_blob_store_headers(source).is_empty() {
+        return Vec::new();
+    }
+    let production = production_source(source);
+    let mut found = Vec::new();
+    for (impl_line, name) in binary_blob_store_headers(&production) {
+        let header = &production[impl_line..];
+        let indentation = &header[..header.len() - header.trim_start().len()];
+        let rest = &production[name..];
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let block_end = format!("\n{indentation}}}\n");
+        let block = rest.split(block_end.as_str()).next().unwrap_or(rest);
+        found.push((
+            rest[..name_len].to_string(),
+            block.contains("fn stored_size("),
+        ));
+    }
+    found
+}
+
+/// Every implementor of `BinaryBlobStore` that this row's reading finds
+/// below this package's `src` is named here with what it does about
+/// `stored_size`. The method's provided body states no size, which is right
+/// for a store that cannot know one without reading and wrong for a store
+/// that wraps another `BinaryBlobStore`: such a wrapper compiles without
+/// the method and then hides the size its inner store states, so every
+/// bounded read through the base64 face reads the blob. An implementor the
+/// reading finds fails this row until it is named here with its decision; a
+/// wrapper of another `BinaryBlobStore` is named with `true` and forwards.
+///
+/// Not seen: an implementor in another package, or in this package's
+/// `tests` or `examples`; an implementor of the trait imported under
+/// another name (`use ... BinaryBlobStore as Store`); an impl written by a
+/// macro call; a header whose text before the trait's name holds a brace or
+/// a semicolon; and whether a body that defines the method forwards rightly
+/// (the behavioural rows are in `blob_store::tests`).
+#[test]
+fn every_binary_blob_store_says_what_it_does_about_the_stored_size() {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || env!("CARGO_MANIFEST_DIR").into(),
+        std::path::PathBuf::from,
+    );
+    let mut sources = Vec::new();
+    rust_sources(&manifest_dir.join("src"), &mut sources);
+    assert!(
+        sources.len() > 50,
+        "the package's sources are read: {} files below {}",
+        sources.len(),
+        manifest_dir.display()
+    );
+    let mut found = std::collections::BTreeMap::new();
+    for (path, text) in &sources {
+        for (name, defines_stored_size) in binary_blob_store_impls(text) {
+            let file = path
+                .strip_prefix(&manifest_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            assert!(
+                found
+                    .insert(name.clone(), (file.clone(), defines_stored_size))
+                    .is_none(),
+                "{name} implements BinaryBlobStore twice ({file})"
+            );
+        }
+    }
+    let expected = std::collections::BTreeMap::from([
+        // Knows a blob's size without its bytes, and states it.
+        (
+            "ObjectStoreBlobStore".to_string(),
+            ("src/blob_store.rs".to_string(), true),
+        ),
+        // The binary face over a meerkat `BlobStore`. It wraps no
+        // `BinaryBlobStore`, and the store it wraps has no size question to
+        // forward to: it cannot know a size without reading.
+        (
+            "BinaryBlobStoreAdapter".to_string(),
+            ("src/blob_store.rs".to_string(), false),
+        ),
+    ]);
+    assert_eq!(
+        found, expected,
+        "an implementor of BinaryBlobStore is not named here, or changed what it does about \
+         stored_size (name, file, whether it defines the method). A store that wraps another \
+         BinaryBlobStore must forward stored_size to it; name every implementor here with its \
+         decision"
+    );
+}
+
+/// The implementors are found by their headers, with their decision: a
+/// header on one line, a header rustfmt broke before `for`, a header whose
+/// parameter list is broken over lines so that its `impl` line stands above
+/// the trait's name, a header with a where clause that names the trait
+/// again, and a header inside a module. No implementors: a mention in a
+/// comment, a bound, a trait whose longer name ends in this trait's name, a
+/// mention on a line below a closed item (the reading stops at the brace
+/// and does not take an `impl` line further up), and a test module's
+/// double.
+#[test]
+fn binary_blob_store_impls_are_found_with_their_decision() {
+    let source = concat!(
+        "/// A wrapper: `impl BinaryBlobStore for Mentioned` is only named here.\n",
+        "#[async_trait]\nimpl BinaryBlobStore for Knows {\n    async fn get_bytes(&self) {}\n",
+        "    async fn stored_size(&self, blob_id: &BlobId) -> Size {\n        self.size()\n    }\n}\n",
+        "impl BinaryBlobStore for Keeps {\n    async fn get_bytes(&self) {}\n}\n",
+        "impl<S: BinaryBlobStore + Send + Sync + 'static> BinaryBlobStore\n",
+        "    for Broken<S>\n{\n    async fn get_bytes(&self) {}\n}\n",
+        "impl<\n    S: BinaryBlobStore + Send + Sync + 'static,\n    T: Clone,\n",
+        "> BinaryBlobStore for Wide<S, T>\n{\n    async fn get_bytes(&self) {}\n}\n",
+        "impl<S> BinaryBlobStore for Bounded<S>\nwhere\n    S: BinaryBlobStore,\n{\n",
+        "    async fn stored_size(&self, blob_id: &BlobId) -> Size {\n        self.inner.size()\n    }\n}\n",
+        "impl OtherBinaryBlobStore for NotThisTrait {}\n",
+        "impl Unrelated for Thing {\n}\ntype Alias = dyn BinaryBlobStore for BelowAClosedItem;\n",
+        "mod inner {\n    impl<S: Store> crate::BinaryBlobStore for Wraps<S> {\n",
+        "        async fn get_bytes(&self) {}\n    }\n",
+        "    fn stored_size(later: Item) {}\n}\n",
+        "#[cfg(test)]\nmod tests {\n    impl BinaryBlobStore for Double {\n",
+        "        async fn get_bytes(&self) {}\n    }\n}\n",
+    );
+    assert_eq!(
+        binary_blob_store_impls(source),
+        vec![
+            ("Knows".to_string(), true),
+            ("Keeps".to_string(), false),
+            ("Broken".to_string(), false),
+            ("Wide".to_string(), false),
+            ("Bounded".to_string(), true),
+            ("Wraps".to_string(), false),
+        ]
     );
 }

@@ -169,11 +169,15 @@ pub(super) async fn recover_created_identity_entries(
                 if record.pending_role_migration.is_some() {
                     recovered.role_migrations_owed.insert(identity.clone());
                 }
-                if record.label_restamp_owed {
-                    recovered.label_restamps_owed.insert(identity.clone());
-                }
-                if record.adopted_from_roster() {
-                    recovered.adopted_from_roster.insert(identity.clone());
+                // What the row says of its member's seat labels, by the one
+                // reading a cold read of the stored roster makes too.
+                if let Some(row) = observation.seat_label_row() {
+                    if row.label_restamp_owed {
+                        recovered.label_restamps_owed.insert(identity.clone());
+                    }
+                    if row.adopted_from_roster {
+                        recovered.adopted_from_roster.insert(identity.clone());
+                    }
                 }
             }
             if let CreatedIdentityObservation::Created(record) = observation

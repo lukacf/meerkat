@@ -949,6 +949,8 @@ struct MockCommsBehavior {
     fail_send_peer_unwired: bool,
     peer_lifecycle_delay_ms: u64,
     peer_message_delay_ms: u64,
+    /// Every wake contact set is refused (and still counted).
+    refuse_wake_contact: bool,
 }
 
 struct MockCommsRuntime {
@@ -976,6 +978,9 @@ struct MockCommsRuntime {
     trust_mutation_gate: std::sync::RwLock<Option<TrustMutationGate>>,
     trust_removal_gate: std::sync::RwLock<Option<Arc<TrustRemovalGate>>>,
     outbound_content_taint: std::sync::RwLock<Option<meerkat_core::comms::SenderContentTaint>>,
+    /// Every `set_peer_wake_contact` this runtime was asked for, in order,
+    /// a refused one included.
+    wake_contact_sets: std::sync::Mutex<Vec<(PeerId, Option<TrustedPeerDescriptor>)>>,
 }
 
 /// Parks every trusted-peer removal on this runtime until released.
@@ -1061,6 +1066,7 @@ impl MockCommsRuntime {
             trust_mutation_gate: std::sync::RwLock::new(None),
             trust_removal_gate: std::sync::RwLock::new(None),
             outbound_content_taint: std::sync::RwLock::new(None),
+            wake_contact_sets: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1316,6 +1322,28 @@ impl CoreCommsRuntime for MockCommsRuntime {
             .outbound_content_taint
             .write()
             .expect("poisoned taint lock in mock runtime") = taint;
+        Ok(())
+    }
+
+    fn set_peer_wake_contact(
+        &self,
+        peer: PeerId,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), meerkat_core::comms::SendError> {
+        self.wake_contact_sets
+            .lock()
+            .expect("poisoned wake contact lock in mock runtime")
+            .push((peer, contact));
+        if self
+            .behavior
+            .read()
+            .expect("poisoned behavior lock in mock runtime")
+            .refuse_wake_contact
+        {
+            return Err(meerkat_core::comms::SendError::Unsupported(
+                "mock set_peer_wake_contact refusal".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -4269,6 +4297,26 @@ impl MockSessionService {
                 .read()
                 .expect("poisoned taint lock in mock runtime")
         })
+    }
+
+    /// Every wake contact set the session's comms runtime was asked for.
+    async fn wake_contact_sets(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<(PeerId, Option<TrustedPeerDescriptor>)> {
+        let runtime = {
+            let sessions = self.sessions.read().await;
+            sessions.get(session_id).cloned()
+        };
+        runtime
+            .map(|runtime| {
+                runtime
+                    .wake_contact_sets
+                    .lock()
+                    .expect("poisoned wake contact lock in mock runtime")
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     async fn max_concurrent_peer_lifecycle_sends(&self, session_id: &SessionId) -> u64 {
@@ -77500,6 +77548,655 @@ async fn declare_member_outbound_taint_installs_on_member_comms_runtime() {
     assert!(
         matches!(err, MobError::MemberNotFound(_)),
         "expected MemberNotFound, got {err:?}"
+    );
+}
+
+/// A member wired to an external peer, and the pieces the wake contact rows
+/// read: the member's session, the peer and a contact for it.
+async fn a_member_wired_to_an_external_peer(
+    handle: &MobHandle,
+    local: &str,
+) -> (SessionId, TrustedPeerDescriptor, TrustedPeerDescriptor) {
+    let session = handle
+        .spawn(ProfileName::from("lead"), AgentIdentity::from(local), None)
+        .await
+        .expect("spawn lead")
+        .bridge_session_id()
+        .expect("session-backed")
+        .clone();
+    let external = test_trusted_peer_descriptor(
+        "remote-mob/worker/agent-b",
+        "inproc://remote-mob/worker/agent-b",
+    );
+    handle
+        .wire(
+            AgentIdentity::from(local),
+            PeerTarget::External(external.clone()),
+        )
+        .await
+        .expect("wire external");
+    let contact = test_trusted_peer_descriptor("remote-mob/supervisor", "tcp://127.0.0.1:9");
+    (session, external, contact)
+}
+
+/// The wake contact a host gives for a wired external peer is set on the
+/// member's comms runtime at once, and set again when that peer's trust row
+/// is installed again.
+#[tokio::test]
+async fn a_recorded_wake_contact_is_set_again_with_the_peers_trust_row() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+    let at_the_record = service.wake_contact_sets(&session).await;
+
+    service
+        .force_remove_trust_by_peer_id(&session, &external.peer_id.to_string())
+        .await;
+    handle
+        .wire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("the wire installs the peer's trust row again");
+    let after_the_trust_row = service.wake_contact_sets(&session).await;
+
+    let set = (external.peer_id, Some(contact));
+    assert_eq!(at_the_record, vec![set.clone()]);
+    assert_eq!(after_the_trust_row, vec![set.clone(), set]);
+}
+
+/// A contact the member's comms runtime refuses is not recorded: the call
+/// answers the refusal, and a later install of the peer's trust row sets
+/// nothing.
+#[tokio::test]
+async fn a_wake_contact_the_members_runtime_refuses_leaves_no_record() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior {
+                refuse_wake_contact: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+    let refused = handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await;
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior::default(),
+        )
+        .await;
+
+    service
+        .force_remove_trust_by_peer_id(&session, &external.peer_id.to_string())
+        .await;
+    handle
+        .wire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("the wire installs the peer's trust row again");
+    let sets = service.wake_contact_sets(&session).await;
+
+    assert!(
+        matches!(&refused, Err(MobError::CommsError(_))),
+        "the runtime's refusal is the call's answer: {refused:?}"
+    );
+    assert_eq!(
+        sets,
+        vec![(external.peer_id, Some(contact))],
+        "the refused set is the only one: nothing was recorded to set again"
+    );
+}
+
+/// A wake contact ends with its edge: an unwire clears it on the member's
+/// comms runtime, and the same peer wired again gets none.
+#[tokio::test]
+async fn a_wake_contact_ends_with_its_edge() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+    handle
+        .unwire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("unwire external");
+    let after_the_unwire = service.wake_contact_sets(&session).await;
+
+    handle
+        .wire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("wire external again");
+    let wired_again = service.wake_contact_sets(&session).await;
+
+    let ended = vec![(external.peer_id, Some(contact)), (external.peer_id, None)];
+    assert_eq!(
+        after_the_unwire, ended,
+        "the unwire clears the contact on the member's runtime"
+    );
+    assert_eq!(
+        wired_again, ended,
+        "the peer wired again is given no contact"
+    );
+}
+
+/// An unwire that fails leaves the edge, and the wake contact with it:
+/// nothing is cleared on the member's comms runtime, and the mob's record
+/// stays, so the contact is set again when the peer's trust row is
+/// installed again.
+#[tokio::test]
+async fn an_unwire_that_fails_leaves_the_wake_contact_with_its_edge() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior {
+                fail_remove_trust: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+    let refused = handle
+        .unwire(local.clone(), PeerTarget::External(external.clone()))
+        .await;
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior::default(),
+        )
+        .await;
+    let after_the_failed_unwire = service.wake_contact_sets(&session).await;
+
+    service
+        .force_remove_trust_by_peer_id(&session, &external.peer_id.to_string())
+        .await;
+    handle
+        .wire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("the wire installs the peer's trust row again");
+    let after_the_trust_row = service.wake_contact_sets(&session).await;
+
+    let set = (external.peer_id, Some(contact));
+    assert!(
+        refused.is_err(),
+        "the unwire whose trust removal fails is refused: {refused:?}"
+    );
+    assert_eq!(
+        after_the_failed_unwire,
+        vec![set.clone()],
+        "a failed unwire clears nothing on the member's runtime"
+    );
+    assert_eq!(
+        after_the_trust_row,
+        vec![set.clone(), set],
+        "the record stayed with the edge: the contact is set again with the trust row"
+    );
+}
+
+/// A wake contact ends with its member's edge when the member is retired
+/// by the retire command: the mob's record of it is gone, so a new member
+/// of the same name wired to a peer of the same name is given no contact.
+/// The record is the mob's own cache; what shows of it is whether it is set
+/// again.
+#[tokio::test]
+async fn a_retired_members_wake_contact_is_not_given_to_a_new_member_of_its_name() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (first_session, external, contact) =
+        a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact))
+        .await
+        .expect("record the contact");
+
+    handle
+        .retire(local.clone())
+        .await
+        .expect("retire the member");
+
+    let (session, again, _) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    let sets = service.wake_contact_sets(&session).await;
+
+    assert_ne!(
+        session, first_session,
+        "a new member, in a session of its own"
+    );
+    assert_eq!(again.name, external.name, "a peer of the same name");
+    assert_eq!(
+        sets,
+        Vec::new(),
+        "the retired member's contact was not recorded for this edge"
+    );
+}
+
+/// An unwire that answers a failure after its edge was gone ends the wake
+/// contact all the same: the member's trust removal fails, the machine
+/// refuses to take the edge back (a test fault), and the contact is cleared
+/// on the member's comms runtime and given to no later wire of the peer.
+#[tokio::test]
+async fn an_unwire_that_fails_after_its_edge_was_gone_ends_the_wake_contact() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-rollback-refused");
+    let (session, external, contact) =
+        a_member_wired_to_an_external_peer(&handle, "l-rollback-refused").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-rollback-refused"),
+            MockCommsBehavior {
+                fail_remove_trust: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+    super::actor::unwire_rollback_test_fault::refuse_next_for("l-rollback-refused");
+    let refused = handle
+        .unwire(local.clone(), PeerTarget::External(external.clone()))
+        .await;
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-rollback-refused"),
+            MockCommsBehavior::default(),
+        )
+        .await;
+    let after_the_failed_unwire = service.wake_contact_sets(&session).await;
+    let ended = vec![(external.peer_id, Some(contact)), (external.peer_id, None)];
+    assert!(
+        refused.is_err(),
+        "the unwire whose trust removal fails is refused: {refused:?}"
+    );
+    assert_eq!(
+        after_the_failed_unwire, ended,
+        "the edge is gone, and its contact with it, whatever the unwire answered"
+    );
+
+    service
+        .force_remove_trust_by_peer_id(&session, &external.peer_id.to_string())
+        .await;
+    handle
+        .wire(local.clone(), PeerTarget::External(external.clone()))
+        .await
+        .expect("wire the peer again");
+    let wired_again = service.wake_contact_sets(&session).await;
+    assert_eq!(
+        wired_again, ended,
+        "the peer wired again is given no contact"
+    );
+}
+
+/// A member whose session was lost while its mob was stopped is built again
+/// by the mob's resume, which installs its external peer's trust row again:
+/// the recorded wake contact is set on the new comms runtime with it.
+#[tokio::test]
+async fn a_recorded_wake_contact_is_set_again_when_a_resume_builds_the_member_again() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(sample_definition(), MobStorage::in_memory())
+        .with_session_service(service.clone())
+        // The resume builds the member whose session is gone, itself.
+        .with_member_restore_policy(MemberRestorePolicy::Eager)
+        .create()
+        .await
+        .expect("create mob");
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+    let first_runtime = service
+        .sessions
+        .read()
+        .await
+        .get(&session)
+        .cloned()
+        .expect("the member's comms runtime");
+
+    handle.stop().await.expect("stop the mob");
+    MobSessionService::discard_live_session(service.as_ref(), &session)
+        .await
+        .expect("discard the member's live session");
+    handle.resume().await.expect("resume the mob");
+
+    let restored = handle
+        .get_member(&local)
+        .await
+        .expect("read the roster")
+        .expect("the member stands")
+        .bridge_session_id()
+        .cloned()
+        .expect("session-backed member");
+    let runtime = service
+        .sessions
+        .read()
+        .await
+        .get(&restored)
+        .cloned()
+        .expect("the member has a comms runtime after the resume");
+    let trusted = service.trusted_peer_names(&restored).await;
+    let sets = service.wake_contact_sets(&restored).await;
+
+    assert!(
+        !Arc::ptr_eq(&first_runtime, &runtime),
+        "the resume built the member again, with a comms runtime of its own"
+    );
+    assert!(
+        trusted.iter().any(|name| name == external.name.as_str()),
+        "the resume installed the peer's trust row again: {trusted:?}"
+    );
+    assert_eq!(
+        sets,
+        vec![(external.peer_id, Some(contact))],
+        "the recorded contact is set on the runtime that took the trust row"
+    );
+}
+
+/// While a retirement has taken a member's external edge out of the machine
+/// and that edge's trust removal is still pending, another member's wire
+/// ends no wake contact of the retiring member. When the removal then
+/// fails, the edge is put back, and its contact was never cleared.
+#[tokio::test]
+async fn another_members_wire_leaves_the_wake_contact_of_an_edge_a_retirement_holds() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+    let other = AgentIdentity::from("l-2");
+    handle
+        .spawn(ProfileName::from("lead"), other.clone(), None)
+        .await
+        .expect("spawn another member");
+
+    let gate = Arc::new(TrustRemovalGate::new());
+    service
+        .sessions
+        .read()
+        .await
+        .get(&session)
+        .cloned()
+        .expect("the retiring member's comms runtime")
+        .park_trust_removals(Arc::clone(&gate));
+    let retire = tokio::spawn({
+        let handle = handle.clone();
+        let local = local.clone();
+        async move { handle.retire(local).await }
+    });
+    gate.wait_for_entry().await;
+    // The parked removal fails once it is let through.
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior {
+                fail_remove_trust: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+
+    let another_peer = test_trusted_peer_descriptor(
+        "remote-mob/worker/agent-c",
+        "inproc://remote-mob/worker/agent-c",
+    );
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.wire(other.clone(), PeerTarget::External(another_peer)),
+    )
+    .await
+    .expect("another member's wire is not held behind the retirement")
+    .expect("wire another member");
+    let during_the_retirement = service.wake_contact_sets(&session).await;
+
+    gate.release.release_all();
+    let retired = tokio::time::timeout(Duration::from_secs(30), retire)
+        .await
+        .expect("the retire answers")
+        .expect("retire task");
+    let after_the_retirement = service.wake_contact_sets(&session).await;
+
+    let set = (external.peer_id, Some(contact));
+    assert_eq!(
+        during_the_retirement,
+        vec![set.clone()],
+        "another member's wire clears no contact of an edge the retirement holds"
+    );
+    assert!(
+        retired.is_err(),
+        "the retirement whose trust removal fails is refused: {retired:?}"
+    );
+    assert_eq!(
+        after_the_retirement,
+        vec![set],
+        "the edge was put back and its contact was never cleared"
+    );
+}
+
+/// The same for a wire of the retiring member itself to another peer in
+/// that window: that wire waits for the retirement (the row asserts it has
+/// not answered while the trust removal is parked), and it ends no contact
+/// of the edge the retirement holds.
+#[tokio::test]
+async fn the_retiring_members_own_wire_leaves_the_wake_contact_of_an_edge_its_retirement_holds() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let local = AgentIdentity::from("l-1");
+    let (session, external, contact) = a_member_wired_to_an_external_peer(&handle, "l-1").await;
+    handle
+        .record_external_peer_wake_contact(&local, external.name.as_str(), Some(contact.clone()))
+        .await
+        .expect("record the contact");
+
+    let gate = Arc::new(TrustRemovalGate::new());
+    service
+        .sessions
+        .read()
+        .await
+        .get(&session)
+        .cloned()
+        .expect("the retiring member's comms runtime")
+        .park_trust_removals(Arc::clone(&gate));
+    let retire = tokio::spawn({
+        let handle = handle.clone();
+        let local = local.clone();
+        async move { handle.retire(local).await }
+    });
+    gate.wait_for_entry().await;
+    // The parked removal fails once it is let through.
+    service
+        .set_comms_behavior(
+            &test_comms_name("lead", "l-1"),
+            MockCommsBehavior {
+                fail_remove_trust: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+
+    let another_peer = test_trusted_peer_descriptor(
+        "remote-mob/worker/agent-c",
+        "inproc://remote-mob/worker/agent-c",
+    );
+    let mut wire = tokio::spawn({
+        let handle = handle.clone();
+        let local = local.clone();
+        async move { handle.wire(local, PeerTarget::External(another_peer)).await }
+    });
+    // A wire that is taken in the window answers well inside this wait; one
+    // that waits for the retirement is still out after it.
+    let taken_in_the_window = tokio::time::timeout(Duration::from_secs(2), &mut wire)
+        .await
+        .is_ok();
+    eprintln!("the retiring member's own wire was taken in the window: {taken_in_the_window}");
+    let during_the_retirement = service.wake_contact_sets(&session).await;
+
+    gate.release.release_all();
+    let retired = tokio::time::timeout(Duration::from_secs(30), retire)
+        .await
+        .expect("the retire answers")
+        .expect("retire task");
+    if !taken_in_the_window {
+        let _answered = tokio::time::timeout(Duration::from_secs(30), wire)
+            .await
+            .expect("the member's own wire answers once the retirement has");
+    }
+    let after_the_retirement = service.wake_contact_sets(&session).await;
+
+    let set = (external.peer_id, Some(contact));
+    assert!(
+        !taken_in_the_window,
+        "the retiring member's own wire waits for the retirement: it has not answered while \
+         the trust removal is parked"
+    );
+    assert_eq!(
+        during_the_retirement,
+        vec![set.clone()],
+        "the member's own wire to another peer clears no contact of the edge its retirement \
+         holds (taken in the window: {taken_in_the_window})"
+    );
+    assert!(
+        retired.is_err(),
+        "the retirement whose trust removal fails is refused: {retired:?}"
+    );
+    assert_eq!(
+        after_the_retirement,
+        vec![set],
+        "the edge was put back and its contact was never cleared (the wire was taken in the \
+         window: {taken_in_the_window})"
+    );
+}
+
+/// The functions of `source` that hold `needle`, as `file::function`.
+fn functions_holding(
+    file: &str,
+    source: &str,
+    needle: &str,
+    found: &mut std::collections::BTreeSet<String>,
+) {
+    let mut function = String::from("(no function)");
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(at) = trimmed.find("fn ")
+            && trimmed[..at]
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || " ():".contains(c))
+        {
+            function = trimmed[at + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+        }
+        if trimmed.contains(needle) {
+            found.insert(format!("{file}::{function}"));
+        }
+    }
+}
+
+/// A wake contact ends with its edge, in one function, and that function is
+/// called wherever the mob actor ends an external edge. This row names the
+/// functions that end one (they submit the machine's unwire or its
+/// retiring-member cleanup) and the functions that call the end, so a new
+/// place that ends an edge fails here until its end is decided.
+///
+/// The row reads the five source files that hold such a place today; the
+/// call before a wire (`prepare_external_peer_wire`) is what covers an edge
+/// that ended anywhere else.
+#[test]
+fn every_end_of_an_external_edge_has_the_wake_contact_sweep() {
+    let sources = [
+        ("actor.rs", include_str!("actor.rs")),
+        (
+            "actor/dormant_wiring.rs",
+            include_str!("actor/dormant_wiring.rs"),
+        ),
+        (
+            "actor/placed_external_routes.rs",
+            include_str!("actor/placed_external_routes.rs"),
+        ),
+        (
+            "actor/retirement_io.rs",
+            include_str!("actor/retirement_io.rs"),
+        ),
+        ("actor/wiring_io.rs", include_str!("actor/wiring_io.rs")),
+    ];
+    let holding = |needles: &[&str]| {
+        let mut found = std::collections::BTreeSet::new();
+        for (file, source) in sources {
+            for needle in needles {
+                functions_holding(file, source, needle, &mut found);
+            }
+        }
+        found.into_iter().collect::<Vec<_>>()
+    };
+
+    let ends = holding(&[
+        "MobMachineInput::UnwireExternalPeer {",
+        "self.apply_unwire_external_peer_idempotent(",
+        "self.apply_cleanup_retiring_external_peer(",
+        "self.apply_cleanup_retiring_external_peer_observed_absent(",
+    ]);
+    let sweeps = holding(&["self.end_wake_contacts_of_ended_edges("]);
+
+    assert_eq!(
+        ends,
+        vec![
+            // The unwire's own submit, called by the functions below.
+            "actor.rs::apply_unwire_external_peer_idempotent",
+            // A retiring member's edges in the disposal step: `execute_step`
+            // sweeps after it.
+            "actor.rs::cleanup_retiring_external_peer_edges",
+            // The rollback of a wire that added an edge: sweeps itself.
+            "actor.rs::rollback_external_wire_dsl",
+            // An explicit unwire: `handle_unwire_external` sweeps after it.
+            "actor.rs::unwire_external_edge",
+            // A probe of the machine's verdict: it ends nothing.
+            "actor/dormant_wiring.rs::external_wiring_awaits_wake",
+            // A placed member's unwire, called by `unwire_external_edge`.
+            "actor/placed_external_routes.rs::unwire_placed_member_external_peer",
+            // The retire command's staged path:
+            // `retirement_external_edge_removed` and `finish_retirement`
+            // sweep after it.
+            "actor/retirement_io.rs::retirement_next_external_edge",
+            // The rollback of a wire whose trust row was installed: sweeps
+            // itself.
+            "actor/wiring_io.rs::rollback_external_wire_effects",
+        ],
+        "a function that ends an external edge is not in this list: decide where its wake contact ends, then add it"
+    );
+    assert_eq!(
+        sweeps,
+        vec![
+            "actor.rs::execute_step",
+            "actor.rs::handle_unwire_external",
+            "actor.rs::prepare_external_peer_wire",
+            "actor.rs::rollback_external_wire_dsl",
+            "actor/retirement_io.rs::finish_retirement",
+            "actor/retirement_io.rs::retirement_external_edge_removed",
+            "actor/wiring_io.rs::rollback_external_wire_effects",
+        ],
+        "the functions that end the wake contacts of ended edges"
     );
 }
 

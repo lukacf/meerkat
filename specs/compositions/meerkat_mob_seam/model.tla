@@ -31935,6 +31935,7 @@ meerkat_DrainQueuedRunRetired(arg_run_id) ==
        /\ meerkat_phase = "Retired"
        /\ (IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))
        /\ (meerkat_run_start_holds = {})
+       /\ (meerkat_resumable_run_id = None)
        /\ meerkat_phase' = "Running"
        /\ meerkat_current_run_id' = Some(packet.payload.run_id)
        /\ meerkat_pre_run_phase' = Some("Retired")
@@ -31963,6 +31964,7 @@ meerkat_DrainQueuedRunRetiredRetainingUnsettledCompletion(arg_run_id) ==
        /\ meerkat_phase = "Retired"
        /\ ((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))
        /\ (meerkat_run_start_holds = {})
+       /\ (meerkat_resumable_run_id = None)
        /\ meerkat_phase' = "Running"
        /\ meerkat_current_run_id' = Some(packet.payload.run_id)
        /\ meerkat_pre_run_phase' = Some("Retired")
@@ -149652,6 +149654,26 @@ mob_RecoverIdentityLifeResetsDestroyed(arg_resets) ==
        /\ model_step_count' = model_step_count + 1
 
 
+mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "mob"
+       /\ packet.variant = "ResolvePeerWakeAdmission"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.signer_peer_id = arg_signer_peer_id
+       /\ ~HigherPriorityReady("mob_kernel")
+       /\ mob_phase = "Running"
+       /\ mob_phase' = "Running"
+       /\ UnchangedFrame_389c22cb0a9f2619
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "mob", variant |-> "PeerWakeAdmissionResolved", payload |-> [agent_identity |-> packet.payload.agent_identity, linked |-> (\E edge \in mob_external_peer_edges : ((mob__mob_machine_external_peer_edge_local(edge) = packet.payload.agent_identity) /\ (mob__mob_machine_external_peer_edge_peer_id(edge) = packet.payload.signer_peer_id))), signer_peer_id |-> packet.payload.signer_peer_id], effect_id |-> (model_step_count + 1), source_transition |-> "ResolvePeerWakeAdmissionRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "mob", transition |-> "ResolvePeerWakeAdmissionRunning", actor |-> "mob_kernel", step |-> (model_step_count + 1), from_phase |-> mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
 mob_stopped_mob_holds_member_run_starts == (IF (mob_phase # "Stopped") THEN TRUE ELSE (mob_member_run_starts_held = TRUE))
 mob_bindings_require_known_identity == (\A id \in DOMAIN mob_member_session_bindings : (id \in DOMAIN mob_identity_to_runtime))
 mob_placed_spawn_pending_attempt_is_complete == ((\A id \in DOMAIN mob_pending_placed_spawn_ids : ((id \in DOMAIN mob_pending_placed_spawn_generations) /\ (id \in DOMAIN mob_pending_placed_spawn_fence_tokens) /\ (id \in DOMAIN mob_pending_placed_spawn_hosts) /\ (id \in DOMAIN mob_pending_placed_spawn_host_binding_generations) /\ (id \in DOMAIN mob_pending_placed_spawn_spec_digests) /\ (id \in DOMAIN mob_pending_placed_spawn_provision_operation_ids) /\ (id \in DOMAIN mob_pending_placed_spawn_operation_owner_session_ids))) /\ (\A id \in DOMAIN mob_pending_placed_spawn_generations : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_fence_tokens : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_hosts : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_host_binding_generations : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_spec_digests : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_provision_operation_ids : (id \in DOMAIN mob_pending_placed_spawn_ids)) /\ (\A id \in DOMAIN mob_pending_placed_spawn_operation_owner_session_ids : (id \in DOMAIN mob_pending_placed_spawn_ids)))
@@ -150891,8 +150913,8 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {})) /\ ((IF (meerkat_resumable_run_id = None) THEN TRUE ELSE (meerkat_resumable_run_id = Some(packet.payload.run_id))))
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {})) /\ ((IF (meerkat_resumable_run_id = None) THEN TRUE ELSE (meerkat_resumable_run_id = Some(packet.payload.run_id))))
     \/ /\ (packet.variant = "Prepare") /\ (meerkat_phase = "Attached") /\ ((meerkat_run_start_holds # {}))
-    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {}))
-    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {}))
+    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((IF (meerkat_runtime_completion_result_run_id = None) THEN TRUE ELSE (meerkat_runtime_completion_result_resolved = TRUE))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
+    \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ (((meerkat_runtime_completion_result_run_id # None) /\ (meerkat_runtime_completion_result_resolved = FALSE))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
     \/ /\ (packet.variant = "DrainQueuedRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_run_start_holds # {}))
     \/ /\ (packet.variant = "StartConversationRun") /\ (meerkat_phase = "Idle") /\ ((meerkat_active_runtime_id # None)) /\ ((IF (meerkat_turn_phase = "Ready") THEN TRUE ELSE (IF (meerkat_turn_phase = "Completed") THEN TRUE ELSE (IF (meerkat_turn_phase = "Failed") THEN TRUE ELSE (meerkat_turn_phase = "Cancelled"))))) /\ (((packet.payload.primitive_kind = "ConversationTurn") /\ (IF (packet.payload.admitted_content_shape = "conversation") THEN TRUE ELSE (packet.payload.admitted_content_shape = "empty")))) /\ ((meerkat_run_start_holds = {})) /\ ((meerkat_resumable_run_id = None))
     \/ /\ (packet.variant = "StartConversationRun") /\ (meerkat_phase = "Idle") /\ ((meerkat_run_start_holds # {}))
@@ -155440,6 +155462,7 @@ EntryPacketAdmissible_mob(packet) ==
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (mob_phase = "Stopped") /\ ((mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (mob_phase = "Completed") /\ ((mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (mob_phase = "Destroyed") /\ ((mob_identity_generation_highwater_sealed = FALSE))
+    \/ /\ (packet.variant = "ResolvePeerWakeAdmission") /\ (mob_phase = "Running")
 
 EntryPacketAdmissible(packet) ==
     CASE
@@ -161559,6 +161582,7 @@ CoreNext ==
     \/ \E arg_resets \in 0..2 : mob_RecoverIdentityLifeResetsStopped(arg_resets)
     \/ \E arg_resets \in 0..2 : mob_RecoverIdentityLifeResetsCompleted(arg_resets)
     \/ \E arg_resets \in 0..2 : mob_RecoverIdentityLifeResetsDestroyed(arg_resets)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_signer_peer_id \in PeerIdValues : mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id)
     \/ OwnerFeedback_meerkat_ops_barrier_satisfaction_OpsBarrierSatisfied
     \/ OwnerFeedback_meerkat_surface_completion_SurfaceMarkPendingSucceeded
     \/ OwnerFeedback_meerkat_surface_completion_SurfaceMarkPendingFailed

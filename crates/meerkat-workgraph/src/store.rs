@@ -108,6 +108,7 @@ pub struct WorkGraphNamespaceRead {
 /// configured one. The default is a host that stated nothing: opted out, no
 /// place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionLedgerHostStart {
     /// `true` when the host opted in to starting attention turns. The store
     /// hands the fact on; whether anything starts is the machine's to say.
@@ -120,10 +121,28 @@ pub struct AttentionLedgerHostStart {
 /// witness's own directory (outside the data a restore puts back) and the
 /// label the host gives this store there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AttentionWitnessPlace {
     pub state_root: std::path::PathBuf,
     pub directory: std::path::PathBuf,
     pub store_label: String,
+}
+
+impl AttentionWitnessPlace {
+    /// The place, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        state_root: std::path::PathBuf,
+        directory: std::path::PathBuf,
+        store_label: String,
+    ) -> Self {
+        Self {
+            state_root,
+            directory,
+            store_label,
+        }
+    }
 }
 
 /// Who made a new attention binding, as the authenticated operation that
@@ -134,6 +153,7 @@ pub struct AttentionWitnessPlace {
 /// that pursues its item and was made by another than its target owes its
 /// first turn at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionBindingCreator {
     /// The creating act did not say. Nothing is owed by the creation. A
     /// replacement made so, in place of a binding that was owed a turn
@@ -151,6 +171,7 @@ pub enum AttentionBindingCreator {
 /// its ledger, not a failure of its start. Nothing starts until a declared
 /// restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionTurnsClosed {
     /// The ledger exists and no continuity witness is enrolled for it.
     LedgerExistsClosed,
@@ -166,6 +187,7 @@ pub enum AttentionTurnsClosed {
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttentionLedgerHostStartOutcome {
     /// The store keeps no attention weighing ledger of its own and took
     /// nothing: the host's opt-in was not read and no witness is held. A

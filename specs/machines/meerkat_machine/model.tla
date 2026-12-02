@@ -14205,6 +14205,7 @@ DrainQueuedRunRetired(run_id) ==
     /\ phase = "Retired"
     /\ (IF (runtime_completion_result_run_id = None) THEN TRUE ELSE (runtime_completion_result_resolved = TRUE))
     /\ (run_start_holds = {})
+    /\ (resumable_run_id = None)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ current_run_id' = Some(run_id)
@@ -14221,6 +14222,7 @@ DrainQueuedRunRetiredRetainingUnsettledCompletion(run_id) ==
     /\ phase = "Retired"
     /\ ((runtime_completion_result_run_id # None) /\ (runtime_completion_result_resolved = FALSE))
     /\ (run_start_holds = {})
+    /\ (resumable_run_id = None)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ current_run_id' = Some(run_id)

@@ -1671,6 +1671,9 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // variant 0.9.16 published.
             "AuthorizeExternalPeerReciprocalTrustRemovalRunning",
             "AuthorizeExternalPeerReciprocalTrustRemovalStopped",
+            // The verdict on a peer wake ask, after every variant
+            // 0.9.19 published.
+            "ResolvePeerWakeAdmissionRunning",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

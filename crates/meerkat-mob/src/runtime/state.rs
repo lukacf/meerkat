@@ -1457,6 +1457,13 @@ pub(super) enum MobCommand {
         peer: meerkat_core::comms::TrustedPeerDescriptor,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
+    /// Record, or clear with `None`, the wake contact of an external peer
+    /// of a member.
+    RecordExternalPeerWakeContact {
+        key: mob_dsl::ExternalPeerKey,
+        contact: Option<meerkat_core::comms::TrustedPeerDescriptor>,
+        reply_tx: oneshot::Sender<Result<(), MobError>>,
+    },
     ProjectMachineSignal {
         signal: mob_dsl::MobMachineSignal,
     },
@@ -2515,6 +2522,7 @@ impl MobCommand {
             #[cfg(test)]
             Self::StagePendingSpawnForRetireTest { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ApplyExternalPeerReciprocalTrust { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::RecordExternalPeerWakeContact { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(test)]
             Self::FlowTrackerCounts { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(test)]
@@ -2776,6 +2784,7 @@ impl MobCommand {
             #[cfg(test)]
             Self::StagePendingSpawnForRetireTest { .. } => "StagePendingSpawnForRetireTest",
             Self::ApplyExternalPeerReciprocalTrust { .. } => "ApplyExternalPeerReciprocalTrust",
+            Self::RecordExternalPeerWakeContact { .. } => "RecordExternalPeerWakeContact",
             Self::ProjectMachineSignal { .. } => "ProjectMachineSignal",
             Self::RecordMissingMemberBridgeSession { .. } => "RecordMissingMemberBridgeSession",
             Self::FlowFinished { .. } => "FlowFinished",

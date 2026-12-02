@@ -233,9 +233,29 @@ struct FenceControl {
     tool_hold: AtomicBool,
     /// The row's word to a call of `probe` that waits for it.
     tool_release: tokio::sync::Notify,
+    /// Every request the row's models received, in order, as it serializes.
+    model_requests: StdMutex<Vec<serde_json::Value>>,
 }
 
 impl FenceControl {
+    /// Keep `request` among the requests the row's models received.
+    fn keep_model_request(&self, request: &LlmRequest) {
+        let kept = serde_json::to_value(request)
+            .unwrap_or_else(|error| json!({ "not serialized": error.to_string() }));
+        self.model_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(kept);
+    }
+
+    /// The requests the row's models received so far, in order.
+    fn model_requests(&self) -> Vec<serde_json::Value> {
+        self.model_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Keep the next host commit unsettled ([`Self::unsettle_next_commit`]).
     fn unsettle_next_commit(&self, applied: bool) {
         *self
@@ -721,7 +741,7 @@ enum ModelStep {
 }
 
 /// Answers each request with the next step of its script, and with text past
-/// it. Counts its requests.
+/// it. Counts its requests, and keeps each with the row's control.
 struct FenceModel {
     requests: AtomicUsize,
     control: Arc<FenceControl>,
@@ -743,6 +763,7 @@ impl LlmClient for FenceModel {
         request: &'a LlmRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
         let index = self.requests.fetch_add(1, Ordering::SeqCst);
+        self.control.keep_model_request(request);
         let step = self.script.get(index).copied().unwrap_or(ModelStep::Text);
         let usage = meerkat_core::TurnUsage::host_declared(
             Provider::Anthropic,

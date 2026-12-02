@@ -4996,6 +4996,15 @@ Report one ticketed turn: `{identity, ticket, state, completion_cursor, ...}`.
   going first), or the gateway restarted since. It is never a guess in either
   direction.
 
+A graceful shutdown of the gateway does not end a durable member's turn that
+it cuts: Meerkat keeps the turn's input for the member's next start, which is
+when the restarted gateway builds the member again. When that start comes
+within the stop's requeue max age, the member runs the turn then, from its
+prompt when no round of it was committed and from its last committed round
+otherwise (Meerkat's durable runs guide says, under "Graceful stops and
+deploys", what a graceful stop keeps and for how long). The turn's ticket is
+not carried over: the restarted gateway answers `unknown` for it.
+
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|

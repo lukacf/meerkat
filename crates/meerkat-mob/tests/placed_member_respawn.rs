@@ -697,3 +697,74 @@ async fn a_placed_respawn_checks_its_successor_again_in_the_lane() {
 
     fixture.shutdown().await;
 }
+
+// ===========================================================================
+// The listed entry of a placed member: what a reader of the roster has of it
+// ===========================================================================
+
+/// A PLACED MEMBER'S LISTED ENTRY CARRIES ITS HOST'S SESSION, AND NOTHING
+/// HERE HOLDS THAT SESSION. The controlling mob lists a member another host
+/// serves with a session: the one its host materialized for it. The mob does
+/// not hold that member seated and waiting for a wake, and the controlling
+/// host's session service has no comms runtime for that session. A reader
+/// of the roster that takes a listed session for one this process holds is
+/// wrong about such a member; these three facts tell it apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_members_listed_entry_carries_a_session_nothing_here_holds() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("placed-entry-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("placed-entry").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn commits");
+    let member = AgentIdentity::from("b2");
+    let host_row = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 is materialized on its host");
+    let host_session =
+        meerkat_core::SessionId::parse(&host_row.session_id).expect("the host's session id");
+
+    let roster = controlling.handle.list_all_members().await;
+    let entry = roster
+        .iter()
+        .find(|entry| entry.agent_identity == member)
+        .expect("the placed member is listed");
+    let listed = entry.bridge_session_id().cloned();
+    let seated_waiting = controlling.handle.member_unmaterialized(&member);
+    let runtime_here = match &listed {
+        Some(session_id) => controlling
+            .service
+            .comms_runtime(session_id)
+            .await
+            .is_some(),
+        None => false,
+    };
+    println!(
+        "ROW a placed member's listed entry: session {listed:?}, its host's session \
+         {host_session}, seated waiting {seated_waiting}, a runtime here {runtime_here}"
+    );
+    assert_eq!(
+        listed.as_ref(),
+        Some(&host_session),
+        "the listed entry carries the session the member's host materialized"
+    );
+    assert!(
+        !seated_waiting,
+        "the mob does not hold a placed member seated and waiting for a wake"
+    );
+    assert!(
+        !runtime_here,
+        "no runtime of the controlling host holds the placed member's session"
+    );
+    fixture.shutdown().await;
+}

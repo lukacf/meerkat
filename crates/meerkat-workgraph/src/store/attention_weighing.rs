@@ -429,7 +429,9 @@ pub enum AttentionMarkedWriteError {
     /// neither reports the write as not made nor makes it again on this
     /// answer. `detail` is the storage engine's text, for a log; it
     /// decides nothing. The method without the suffix answers the same
-    /// failure as it always did, `WorkGraphError::Store` with that text.
+    /// failure as it always did, `WorkGraphError::Store` with that text,
+    /// and so does every method through a handle that holds no continuity
+    /// witness: nothing is marked through such a handle.
     #[error(
         "the commit call of the item write failed and whether the write and its mark were committed is not known; read the item again: {detail}"
     )]
@@ -485,6 +487,38 @@ pub(super) fn marked_write<T>(
     match typed {
         Some(typed) => Err(typed),
         None => written.map_err(AttentionMarkedWriteError::Write),
+    }
+}
+
+/// The typed answer of an item write whose commit call failed. Through a
+/// handle that holds the host's continuity witness, whether the write and
+/// its mark were committed is not known, and the answer says so. A handle
+/// that holds no witness is the handle of a host that did not opt in:
+/// nothing is marked through it, so its failed commit call has no typed
+/// answer and is answered the store's error, as the method without the
+/// suffix always answered it.
+pub(super) fn commit_call_failed(
+    handle_holds_witness: bool,
+    detail: &str,
+) -> Option<AttentionMarkedWriteError> {
+    handle_holds_witness.then(|| AttentionMarkedWriteError::CommitNotKnown {
+        detail: detail.to_string(),
+    })
+}
+
+/// Who made a binding, as a creating act states it through one handle.
+/// Only a handle that holds the host's continuity witness states a
+/// creator. A handle that holds none is the handle of a host that did not
+/// opt in: through it a binding begins as the method that states no
+/// creator begins it, also where a ledger is there.
+fn creator_stated_through(
+    handle_holds_witness: bool,
+    creator: AttentionBindingCreator,
+) -> AttentionBindingCreator {
+    if handle_holds_witness {
+        creator
+    } else {
+        AttentionBindingCreator::NotStated
     }
 }
 
@@ -2932,6 +2966,8 @@ impl MemoryWorkGraphState {
         replaces: Option<&WorkAttentionBindingId>,
     ) -> Option<AttentionLedgerRow> {
         let ledger_epoch = self.attention_ledger_epoch?;
+        // A store that holds no witness states no creator.
+        let creator = creator_stated_through(self.attention_continuity_witness.is_some(), creator);
         let creation = BindingCreation {
             recreated,
             item_older_than_ledger: self.attention_older_items.contains(&item_key(
@@ -4432,15 +4468,21 @@ fn write_ledger_row(
 /// written, it writes no row and says so in the log. The binding then has
 /// no record, which starts nothing, and a later binding of its item begins
 /// unresolved.
+///
+/// `handle_holds_witness` says whether the creating handle holds the
+/// host's continuity witness: a handle that holds none states no creator
+/// (`creator_stated_through`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn initialize_in_creating_transaction(
     conn: &Connection,
+    handle_holds_witness: bool,
     attention: &WorkAttentionBinding,
     item: Option<&WorkItem>,
     recreated: bool,
     creator: AttentionBindingCreator,
     replaces: Option<&WorkAttentionBindingId>,
 ) {
+    let creator = creator_stated_through(handle_holds_witness, creator);
     let ledger_epoch = match ledger_head(conn) {
         LedgerHead::Absent | LedgerHead::UnknownVersion { .. } | LedgerHead::Earlier { .. } => {
             return;
@@ -26447,5 +26489,469 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// A HANDLE THAT HOLDS NO CONTINUITY WITNESS IS ANSWERED AS THE METHODS
+    /// WITHOUT THE SUFFIX ANSWER, AT EVERY SITE. Such a handle is the handle
+    /// of a host that did not opt in, and nothing is marked through it. At
+    /// each of the five item-moving sites a write that carries a mark and
+    /// whose commit call the engine refuses is answered the store's error
+    /// through it, never "not known", and the item and the ledger's rows
+    /// are as they stood; the handle that holds the witness is answered
+    /// "not known" at the same site by the same refusal. At each of the
+    /// four creating forms a binding that another than its target makes
+    /// through it begins as the method that states no creator begins it,
+    /// baselined at the item's revision, in both stores and also where a
+    /// ledger is there; through a handle that holds the witness the same
+    /// act owes its first turn.
+    #[tokio::test]
+    async fn attention_handle_with_no_witness_is_answered_as_the_methods_without_the_suffix() {
+        use crate::WorkGraphStore;
+        use crate::store::AttentionBindingCreator as Creator;
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        /// A new goal through `store`, by the method that states no creator.
+        async fn goal_through<S: WorkGraphStore + ?Sized>(
+            store: &S,
+            title: &str,
+        ) -> (WorkItem, WorkAttentionBinding) {
+            let (item, item_event, attention, attention_event) = goal_parts(
+                "realm",
+                &WorkNamespace::default(),
+                title,
+                WorkAttentionMode::Pursue,
+            );
+            store
+                .insert_goal(item, item_event, attention, attention_event)
+                .await
+                .expect("the goal")
+        }
+
+        /// A reassignment made at the store by the method that states no
+        /// creator: `reassign_made_by` without its last argument.
+        async fn reassign_made_plainly<S: WorkGraphStore + ?Sized>(
+            store: &S,
+            item: &WorkItem,
+            binding: &WorkAttentionBinding,
+        ) -> (WorkAttentionBinding, WorkAttentionBinding) {
+            let now = Utc::now();
+            let (replacement, replacement_event) = binding_parts(item, binding.mode);
+            let expected_revision = binding.machine_state.revision;
+            let previous = crate::machine::WorkAttentionMachine::supersede(
+                binding.clone(),
+                expected_revision,
+                &replacement.binding_id,
+                now,
+            )
+            .expect("the replaced binding is superseded");
+            let previous_event = crate::types::WorkGraphEvent::graph(
+                previous.work_ref.realm_id.clone(),
+                previous.work_ref.namespace.clone(),
+                crate::types::WorkGraphEventKind::AttentionUpdated,
+                now,
+                serde_json::json!({ "attention": previous }),
+            );
+            store
+                .reassign_attention_cas(
+                    previous,
+                    expected_revision,
+                    previous_event,
+                    replacement,
+                    replacement_event,
+                )
+                .await
+                .expect("the reassignment")
+        }
+
+        /// Each of the four creating forms through `store`, made once by
+        /// the method that states no creator and once with "another than
+        /// the target" stated: the form's name and the two bindings.
+        async fn created_both_ways<S: WorkGraphStore + ?Sized>(
+            store: &S,
+        ) -> Vec<(&'static str, WorkAttentionBinding, WorkAttentionBinding)> {
+            let namespace = WorkNamespace::default();
+            let targets = || crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows());
+            let another = Creator::AnotherThanTheTarget;
+            let mut made = Vec::new();
+
+            let (_, plain) = goal_through(store, "a goal that states no creator").await;
+            let (item, item_event, attention, attention_event) = goal_parts(
+                "realm",
+                &namespace,
+                "a goal made by another",
+                WorkAttentionMode::Pursue,
+            );
+            let (_, stated) = store
+                .insert_goal_created_by(item, item_event, attention, attention_event, another)
+                .await
+                .expect("the goal made by another");
+            made.push(("insert_goal_created_by", plain, stated));
+
+            let (item, item_event, attention, attention_event) = goal_parts(
+                "realm",
+                &namespace,
+                "a goal with a target that states no creator",
+                WorkAttentionMode::Pursue,
+            );
+            let (_, plain) = store
+                .insert_goal_with_targets(item, item_event, attention, attention_event, targets())
+                .await
+                .expect("the goal with a target");
+            let (item, item_event, attention, attention_event) = goal_parts(
+                "realm",
+                &namespace,
+                "a goal with a target made by another",
+                WorkAttentionMode::Pursue,
+            );
+            let (_, stated) = store
+                .insert_goal_with_targets_created_by(
+                    item,
+                    item_event,
+                    attention,
+                    attention_event,
+                    targets(),
+                    another,
+                )
+                .await
+                .expect("the goal with a target made by another");
+            made.push(("insert_goal_with_targets_created_by", plain, stated));
+
+            let (item, _) = goal_through(store, "an item bound again with no creator stated").await;
+            let (beside, beside_event) = binding_parts(&item, WorkAttentionMode::Pursue);
+            let plain = store
+                .insert_attention_for_existing_item(beside, item.revision, beside_event)
+                .await
+                .expect("the binding beside");
+            let (item, _) = goal_through(store, "an item bound again by another").await;
+            let (beside, beside_event) = binding_parts(&item, WorkAttentionMode::Pursue);
+            let stated = store
+                .insert_attention_for_existing_item_created_by(
+                    beside,
+                    item.revision,
+                    beside_event,
+                    another,
+                )
+                .await
+                .expect("the binding beside, made by another");
+            made.push((
+                "insert_attention_for_existing_item_created_by",
+                plain,
+                stated,
+            ));
+
+            let (item, binding) = goal_through(store, "replaced with no creator stated").await;
+            let (_, plain) = reassign_made_plainly(store, &item, &binding).await;
+            let (item, binding) = goal_through(store, "replaced by another").await;
+            let (_, stated) = reassign_made_by(store, &item, &binding, another).await;
+            made.push(("reassign_attention_cas_created_by", plain, stated));
+            made
+        }
+
+        // Every site and form that is not answered as the method without
+        // the suffix answers it, so one run names them all.
+        let mut differences: Vec<String> = Vec::new();
+
+        // THE FIVE WRITE SITES, over a file that holds a ledger.
+        let gate = Utc::now() + Duration::hours(1);
+        for site in ITEM_WRITE_SITES {
+            let scene = Durable::new(true);
+            let (item, _) = scene
+                .gated_goal(
+                    "a commit call that fails for a host that did not opt in",
+                    gate,
+                )
+                .await;
+            let not_opted_in = scene.handle_with_no_witness();
+            assert!(!not_opted_in.holds_attention_continuity_witness());
+            let rows = scene.ledger_rows();
+            refuse_commit_calls_that_move_an_item(&scene);
+
+            let answer =
+                write_item_through(&not_opted_in, site, &item, gate, written_by(operator())).await;
+            match answer.map(|_| ()).map_err(WorkGraphError::from) {
+                Err(WorkGraphError::Store(_)) => {}
+                other => differences.push(format!(
+                    "{site:?}: a failed commit call through a handle with no witness is answered {other:?}"
+                )),
+            }
+            assert_eq!(scene.item_read_again(&item).await, item, "{site:?}");
+            assert_eq!(scene.ledger_rows(), rows, "{site:?}");
+
+            let held = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(
+                matches!(held, Err(AttentionMarkedWriteError::CommitNotKnown { .. })),
+                "{site:?}: the handle that holds the witness: {held:?}"
+            );
+        }
+
+        // THE FOUR CREATING FORMS. The durable store: a handle with no
+        // witness over a file that holds a ledger, then the handle that
+        // holds the witness.
+        let scene = Durable::new(true);
+        let not_opted_in = scene.handle_with_no_witness();
+        for (form, plain, stated) in created_both_ways(&not_opted_in).await {
+            let plain = scene.row(&plain).map(|row| row.weighing);
+            let stated = scene.row(&stated).map(|row| row.weighing);
+            assert_eq!(
+                plain.map(|weighing| weighing.record),
+                Some(Record::Baselined),
+                "sqlite, {form}: the method that states no creator"
+            );
+            if stated != plain {
+                differences.push(format!(
+                    "sqlite, {form}: through a handle with no witness the binding begins {stated:?}, not {plain:?}"
+                ));
+            }
+        }
+        let scene = Durable::new(true);
+        for (form, _, stated) in created_both_ways(scene.store.as_ref()).await {
+            assert_eq!(
+                scene.row(&stated).map(|row| row.weighing.record),
+                Some(Record::NeverWeighed),
+                "sqlite, {form}: through the handle that holds the witness the creator is taken"
+            );
+        }
+
+        // The memory store: a store with a ledger and no witness, then a
+        // store whose ledger its witness enrolled.
+        let weighing_in = |store: Arc<MemoryWorkGraphStore>, binding: WorkAttentionBinding| async move {
+            store
+                .attention_weighing(
+                    &binding.work_ref.realm_id,
+                    &binding.work_ref.namespace,
+                    &binding.binding_id,
+                )
+                .await
+        };
+        let not_opted_in = Arc::new(MemoryWorkGraphStore::new());
+        assert_eq!(
+            not_opted_in.ensure_attention_weighing_ledger().await,
+            AttentionLedgerCreation::CreatedClosed {
+                witness_refusal: None
+            }
+        );
+        for (form, plain, stated) in created_both_ways(not_opted_in.as_ref()).await {
+            let plain = weighing_in(not_opted_in.clone(), plain).await;
+            let stated = weighing_in(not_opted_in.clone(), stated).await;
+            assert_eq!(
+                plain.map(|weighing| weighing.record),
+                Some(Record::Baselined),
+                "memory, {form}: the method that states no creator"
+            );
+            if stated != plain {
+                differences.push(format!(
+                    "memory, {form}: through a store with no witness the binding begins {stated:?}, not {plain:?}"
+                ));
+            }
+        }
+        let held = Arc::new(MemoryWorkGraphStore::new());
+        held.hold_attention_continuity_witness(Arc::new(KeptWitness::default()))
+            .await;
+        assert_eq!(
+            held.ensure_attention_weighing_ledger().await,
+            AttentionLedgerCreation::CreatedEnrolled
+        );
+        for (form, _, stated) in created_both_ways(held.as_ref()).await {
+            assert_eq!(
+                weighing_in(held.clone(), stated)
+                    .await
+                    .map(|weighing| weighing.record),
+                Some(Record::NeverWeighed),
+                "memory, {form}: through a store that holds the witness the creator is taken"
+            );
+        }
+
+        assert!(
+            differences.is_empty(),
+            "a handle that holds no witness is answered as the method without the suffix answers: {differences:#?}"
+        );
+    }
+
+    /// THE PROVIDED GOAL FORM WITH TARGETS AND A CREATOR CALLS THE PLAIN
+    /// FORM. A host's own store that provides `insert_goal_with_targets`
+    /// and none of the forms that state a creator creates a goal whose
+    /// creator is stated: the provided method drops the creator and makes
+    /// the goal with its targets through the plain form, in that one
+    /// write, as the provided siblings call the methods they are named
+    /// after. It never refuses the goal for want of the creator form.
+    #[tokio::test]
+    async fn attention_goal_with_targets_and_a_creator_is_made_by_a_store_with_the_plain_form_only()
+    {
+        use crate::WorkGraphStore;
+        use crate::store::AttentionBindingCreator as Creator;
+
+        /// A host's own store: the plain goal form with targets, and
+        /// nothing of the forms that state a creator.
+        struct PlainFormOnly(MemoryWorkGraphStore);
+        #[async_trait::async_trait]
+        impl WorkGraphStore for PlainFormOnly {
+            fn kind(&self) -> crate::store::WorkGraphStoreKind {
+                crate::store::WorkGraphStoreKind::Custom
+            }
+
+            // The methods every store must provide, handed on as they are.
+            async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
+                self.0.get_store_time_utc().await
+            }
+
+            async fn insert_item(
+                &self,
+                item: WorkItem,
+                event: crate::types::WorkGraphEvent,
+            ) -> Result<WorkItem, WorkGraphError> {
+                self.0.insert_item(item, event).await
+            }
+
+            async fn update_item_cas(
+                &self,
+                item: WorkItem,
+                expected_previous_revision: u64,
+                event: crate::types::WorkGraphEvent,
+            ) -> Result<WorkItem, WorkGraphError> {
+                self.0
+                    .update_item_cas(item, expected_previous_revision, event)
+                    .await
+            }
+
+            async fn update_item_and_attention_cas(
+                &self,
+                item: WorkItem,
+                expected_previous_revision: u64,
+                item_event: crate::types::WorkGraphEvent,
+                attention_updates: Vec<(WorkAttentionBinding, u64, crate::types::WorkGraphEvent)>,
+            ) -> Result<WorkItem, WorkGraphError> {
+                self.0
+                    .update_item_and_attention_cas(
+                        item,
+                        expected_previous_revision,
+                        item_event,
+                        attention_updates,
+                    )
+                    .await
+            }
+
+            async fn get_item(
+                &self,
+                realm_id: &str,
+                namespace: &WorkNamespace,
+                id: &crate::types::WorkItemId,
+            ) -> Result<Option<WorkItem>, WorkGraphError> {
+                self.0.get_item(realm_id, namespace, id).await
+            }
+
+            async fn list_items(
+                &self,
+                filter: crate::types::WorkItemFilter,
+            ) -> Result<Vec<WorkItem>, WorkGraphError> {
+                self.0.list_items(filter).await
+            }
+
+            async fn list_attention_matching_bounded(
+                &self,
+                filter: crate::types::AttentionListRequest,
+                observed_at: DateTime<Utc>,
+                limit: usize,
+            ) -> Result<Vec<WorkAttentionBinding>, WorkGraphError> {
+                self.0
+                    .list_attention_matching_bounded(filter, observed_at, limit)
+                    .await
+            }
+
+            async fn insert_edge(
+                &self,
+                edge: crate::types::WorkEdge,
+                event: crate::types::WorkGraphEvent,
+            ) -> Result<crate::types::WorkEdge, WorkGraphError> {
+                self.0.insert_edge(edge, event).await
+            }
+
+            async fn list_edges(
+                &self,
+                realm_id: &str,
+                namespace: &WorkNamespace,
+            ) -> Result<Vec<crate::types::WorkEdge>, WorkGraphError> {
+                self.0.list_edges(realm_id, namespace).await
+            }
+
+            async fn list_events(
+                &self,
+                filter: crate::WorkGraphEventFilter,
+            ) -> Result<Vec<crate::types::WorkGraphEvent>, WorkGraphError> {
+                self.0.list_events(filter).await
+            }
+
+            async fn insert_goal_with_targets(
+                &self,
+                item: WorkItem,
+                item_event: crate::types::WorkGraphEvent,
+                attention: WorkAttentionBinding,
+                attention_event: crate::types::WorkGraphEvent,
+                targets: crate::WorkItemTargets,
+            ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+                self.0
+                    .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+                    .await
+            }
+        }
+
+        let store = PlainFormOnly(MemoryWorkGraphStore::new());
+        let (item, item_event, attention, attention_event) = goal_parts(
+            "realm",
+            &WorkNamespace::default(),
+            "a goal through a store with the plain form only",
+            WorkAttentionMode::Pursue,
+        );
+        let targets = crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows());
+        let made = store
+            .insert_goal_with_targets_created_by(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                targets.clone(),
+                Creator::AnotherThanTheTarget,
+            )
+            .await;
+        let (item, binding) =
+            made.expect("the provided method makes the goal through the plain form");
+        assert_eq!(
+            store
+                .0
+                .get_item(&item.realm_id, &item.namespace, &item.id)
+                .await
+                .expect("the item's read"),
+            Some(item.clone()),
+            "the plain form made the item"
+        );
+        assert_eq!(
+            store
+                .0
+                .get_attention(&item.realm_id, &item.namespace, &binding.binding_id)
+                .await
+                .expect("the binding's read"),
+            Some(binding),
+            "and its binding"
+        );
+        assert_eq!(
+            store
+                .0
+                .read_item_targets(&[crate::types::WorkItemRef {
+                    realm_id: item.realm_id.clone(),
+                    namespace: item.namespace.clone(),
+                    item_id: item.id.clone(),
+                }])
+                .await
+                .expect("the targets")
+                .pop(),
+            Some(targets),
+            "with its targets, in that one write"
+        );
     }
 }

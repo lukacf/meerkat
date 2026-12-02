@@ -359,10 +359,12 @@ pub enum InboundIdClaim {
 /// has claimed is waited for. The same call first ends the session for the
 /// records held marked, so that their answers are owed and sent while the
 /// wire stands; it is for a caller that ends the session, and the retire
-/// that follows finds no marked record left to end. It decides nothing by a
-/// read made without the session's gate, and its sends run in work the
-/// runtime owns, never in the caller, so a caller's bound drops no claimed
-/// send.
+/// that follows finds no marked record left to end. It never reads what is
+/// marked or owed without the session's gate: it waits for a holder of the
+/// gate within its caller's bound and, for its pass, within the bound of a
+/// pass, and on a session that needs a durability reload such a wait can
+/// end at once. Its sends run in work the runtime owns, never in the
+/// caller, so a caller's bound drops no claimed send.
 ///
 /// - The pass of a stop, of an unregister, of a destroy and of the sweep of
 ///   a retired runtime sends in work the runtime owns as well, and its

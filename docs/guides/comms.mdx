@@ -1062,9 +1062,13 @@ learned nothing about its input.
   in its caller, so a caller's bound drops no claimed send; where that
   cleanup runtime cannot be started it does nothing (no marked record is
   ended, nothing is claimed), the answers the session owes stay owed, and
-  the retirement does not send them at this stage. It decides nothing by a
-  read made without the session's mutation gate, so an end that is still
-  making its answers owed when it is called is waited for. A host that
+  the retirement does not send them at this stage. It never reads what is
+  marked or owed without the session's mutation gate: where an end still
+  holds that gate when it is called, the call waits for it, within its
+  caller's bound (the retirement's bound for this stage) and, for its pass,
+  within the bound of a pass (a pass that waits past it sends nothing); on a
+  session that needs a durability reload such a wait can end at once. A host
+  that
   detaches a session's peer ingress itself, ends the session and then takes
   the wire away is to call it the same way, with the session's comms
   runtime, and then wait.

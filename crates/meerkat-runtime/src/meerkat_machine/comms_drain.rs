@@ -601,8 +601,8 @@ impl MeerkatMachine {
     /// skipped; the observer's own send is counted too. So after this, a
     /// wait for the session's sends in flight covers whoever claimed.
     ///
-    /// Nothing here is decided by a read made without the session's
-    /// mutation gate. The step for the marked records takes the gate and the
+    /// What is marked or owed is never read without the session's mutation
+    /// gate. The step for the marked records takes the gate and the
     /// session's driver lock, and the pass takes the gate for its list,
     /// whether or not anything is marked or owed. That orders the call after
     /// an end that is still in flight: the terminal of a cancelled or failed

@@ -113,9 +113,10 @@ impl WorkGraphService {
     }
 
     /// `item`, which the caller already holds, with the targets it has now;
-    /// see [`Self::item_targets`]. This is how a write that names no target
-    /// answers its item: the item as the write left it, with its targets
-    /// read after the write.
+    /// see [`Self::item_targets`]. This is how a write that is no create and
+    /// no update answers its item: the item as the write left it, with its
+    /// targets read after the write. A create and an update answer from
+    /// their own write and do not come here.
     pub async fn item_view(&self, item: WorkItem) -> Result<WorkItemView, WorkGraphError> {
         let targets = self
             .item_targets(std::slice::from_ref(&item))
@@ -438,22 +439,34 @@ impl WorkGraphService {
     /// revision check. A terminal item takes no update, so it refuses a set
     /// and a clear as it refuses every other member, and nothing is written;
     /// an item that became terminal after it was read fails the revision
-    /// check inside the same write. With every target kept this is `update`.
+    /// check inside the same write.
+    ///
+    /// The answer is taken from that write: the item and the targets it
+    /// then has. With every target kept it writes what `update` writes,
+    /// with the same refusals, and leaves the targets as they were; nothing
+    /// is read after the commit, so a write that happened is never answered
+    /// as a failure of a later read. A store that keeps no targets has none
+    /// to answer: with every target kept this is `update` there, answered
+    /// with the item alone.
     ///
     /// A value the host bound to a caller ([`Self::for_caller`]) names that
-    /// caller as the writer of a set or a clear, so the write and what it
-    /// owes the attention weighing ledger are one store write
-    /// ([`crate::WorkGraphStore::update_item_with_targets_cas_written_by`]).
-    /// With every target kept the write is `update`'s, which names its
-    /// writer in the same way.
+    /// caller as the writer of a set, a clear and a keep that reaches the
+    /// store, so the write and what it owes the attention weighing ledger
+    /// are one store write
+    /// ([`crate::WorkGraphStore::update_item_with_targets_cas_written_by`]):
+    /// a keep writes the item's next revision and carries that write's
+    /// mark. On a store that keeps no targets a keep is `update`'s write,
+    /// which names its writer in the same way.
     pub async fn update_with_targets(
         &self,
         request: UpdateWorkItemRequest,
         targets: WorkItemTargetsUpdate,
     ) -> Result<WorkItemView, WorkGraphError> {
-        if targets.is_keep() {
+        if targets.is_keep() && !self.store.keeps_item_targets() {
+            // Such a store refuses the write that carries targets, and
+            // reads none: the released update, and no target to answer.
             let item = self.update(request).await?;
-            return self.item_view(item).await;
+            return Ok(WorkItemView::without_targets(item));
         }
         let now = self.store.get_store_time_utc().await?;
         let item = self

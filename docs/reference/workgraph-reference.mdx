@@ -128,12 +128,15 @@ store and from the same rows of one transaction on the SQLite store, so a read
 never shows an item beside the target of another revision, and never shows a
 created or updated item without the target that write gave it.
 
-The answer of a write that names no target (a claim, a release, a block, a
-close, added evidence, a policy escalation, an update that keeps the target,
-a goal's close request or confirmation) is the item as that write left it,
-with its target read after the write. A set or a clear that lands between the
-two is the target that answer shows. A create and an update that name a
-target answer the target they wrote.
+The answer of a write that is no create and no update (a claim, a release, a
+block, a close, added evidence, a policy escalation, a goal's close request or
+confirmation) is the item as that write left it, with its target read after
+the write. A set or a clear that lands between the two is the target that
+answer shows. A create and an update that name a target answer the target
+they wrote. An update that names no target, made through the service's
+`update_with_targets`, answers from its own write as well: the item with the
+target it keeps. Nothing is read after such a write, so its answer never
+fails for a later read.
 
 #### Rust
 

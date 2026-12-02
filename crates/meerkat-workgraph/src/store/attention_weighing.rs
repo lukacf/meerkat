@@ -26126,10 +26126,11 @@ pub(super) mod tests {
                     kept.name()
                 );
 
-                // The same caller's update that KEEPS the targets is the
-                // released update, which names its writer as every verb of
-                // the service does: the started record is marked at the
-                // revision that write made, beside the same name.
+                // The same caller's update that KEEPS the targets reaches the
+                // store through the same write as a set, which names its
+                // writer as every verb of the service does: the started
+                // record is marked at the revision that write made, beside
+                // the same name.
                 let (kept_as_they_were, targets) = callers
                     .update_with_targets(
                         rename_request(&again),

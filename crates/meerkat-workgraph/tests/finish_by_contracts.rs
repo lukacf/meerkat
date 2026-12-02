@@ -1075,6 +1075,211 @@ async fn sqlite_each_item_of_a_page_is_answered_beside_its_own_target() {
     each_item_of_a_page_is_answered_beside_its_own_target(store).await;
 }
 
+// ---- an update that keeps every target answers from its own write
+
+/// An update that names no target keeps the item's targets. Its answer is
+/// the item with those targets as the write left them, taken from the one
+/// write: no read of targets alone follows the commit, so a store that
+/// cannot make that read does not answer a write that happened as a
+/// failure.
+async fn an_update_that_keeps_the_target_answers_from_its_own_write(
+    store: Arc<dyn WorkGraphStore>,
+) {
+    let direct = WorkGraphService::new(store.clone());
+    let created = create(&direct, json!({"finish_by": FINISH})).await;
+    let held = finish_by_support::HeldSecondRead::over(store.clone());
+    held.fail_second_reads();
+    let service = WorkGraphService::new(held.clone());
+
+    let renamed = update(&service, &created.item, json!({"title": "Renamed"})).await;
+    // Whatever was answered, the write is committed.
+    let stored = direct
+        .get_view(None, None, created.item.id.clone())
+        .await
+        .expect("the item");
+    assert_eq!(stored.item.title, "Renamed");
+    assert_eq!(stored.item.revision, created.item.revision + 1);
+    assert_eq!(stored.targets, created.targets, "a keep leaves the target");
+    let renamed = renamed.expect("a committed update is not answered as a failure");
+    assert_eq!(
+        renamed, stored,
+        "the answer is the item and its target as the write left them"
+    );
+    assert_eq!(held.second_reads(), 0, "no read of targets alone was asked");
+}
+
+#[tokio::test]
+async fn memory_an_update_that_keeps_the_target_answers_from_its_own_write() {
+    an_update_that_keeps_the_target_answers_from_its_own_write(Arc::new(
+        MemoryWorkGraphStore::new(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_an_update_that_keeps_the_target_answers_from_its_own_write() {
+    let (_directory, store) = sqlite_store();
+    an_update_that_keeps_the_target_answers_from_its_own_write(store).await;
+}
+
+/// What an update of `item` with `extra`, which names no target, is refused
+/// with: by the released update, and by the update with targets.
+async fn refusals_of_an_update(
+    service: &WorkGraphService,
+    item: &WorkItem,
+    extra: Value,
+) -> (String, String) {
+    let released = service
+        .update(update_carrier(item, extra.clone()).request)
+        .await
+        .expect_err("the released update is refused");
+    let kept = update(service, item, extra)
+        .await
+        .expect_err("the update that keeps the targets is refused");
+    (format!("{released:?}"), format!("{kept:?}"))
+}
+
+/// An update that keeps every target is refused exactly as the released
+/// update is, and writes as little: for a revision that is not the item's,
+/// and for an item the store does not hold.
+async fn a_keep_update_is_refused_as_the_released_update_is(store: Arc<dyn WorkGraphStore>) {
+    let service = WorkGraphService::new(store.clone());
+    let created = create(&service, json!({"finish_by": FINISH})).await;
+    let before = events(store.as_ref()).await;
+
+    let mut stale = created.item.clone();
+    stale.revision += 7;
+    let (released, kept) = refusals_of_an_update(&service, &stale, json!({"title": "Stale"})).await;
+    assert_eq!(kept, released, "a revision that is not the item's");
+
+    let elsewhere = create(
+        &WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())),
+        json!({}),
+    )
+    .await;
+    let (released, kept) =
+        refusals_of_an_update(&service, &elsewhere.item, json!({"title": "Missing"})).await;
+    assert_eq!(kept, released, "an item the store does not hold");
+
+    assert_eq!(
+        events(store.as_ref()).await,
+        before,
+        "a refused update writes nothing"
+    );
+    assert_eq!(
+        service
+            .get_view(None, None, created.item.id.clone())
+            .await
+            .expect("the item"),
+        created,
+        "the item and its target are as they were"
+    );
+}
+
+#[tokio::test]
+async fn memory_a_keep_update_is_refused_as_the_released_update_is() {
+    a_keep_update_is_refused_as_the_released_update_is(Arc::new(MemoryWorkGraphStore::new())).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_keep_update_is_refused_as_the_released_update_is() {
+    let (_directory, store) = sqlite_store();
+    a_keep_update_is_refused_as_the_released_update_is(store).await;
+}
+
+/// The store's own revision check answers an update that keeps every
+/// target as it answers the released update. A write that lands after the
+/// service read the item and before its own write reaches the store is met
+/// there with a stale revision; the late update writes nothing, and the
+/// item and its target are as the first write left them.
+async fn a_keep_update_that_meets_a_write_is_refused_by_the_store(store: Arc<dyn WorkGraphStore>) {
+    let direct = WorkGraphService::new(store.clone());
+    for with_targets in [false, true] {
+        let created = create(&direct, json!({"finish_by": FINISH})).await;
+        let held = finish_by_support::HeldSecondRead::over(store.clone());
+        let first = {
+            let direct = direct.clone();
+            let item = created.item.clone();
+            Box::pin(async move {
+                // The released update, whichever form the late one takes.
+                direct
+                    .update(update_carrier(&item, json!({"title": "Landed first"})).request)
+                    .await
+                    .expect("the write that lands first");
+            })
+        };
+        held.land_before_update(first).await;
+        let service = WorkGraphService::new(held.clone());
+
+        let late = if with_targets {
+            update(&service, &created.item, json!({"title": "Late"}))
+                .await
+                .map(|view| view.item)
+        } else {
+            service
+                .update(update_carrier(&created.item, json!({"title": "Late"})).request)
+                .await
+        };
+        let refused = late.expect_err("the store refuses the late update");
+        assert!(
+            matches!(
+                refused,
+                WorkGraphError::StaleRevision { expected, actual, .. }
+                    if expected == created.item.revision && actual == created.item.revision + 1
+            ),
+            "with targets {with_targets}: {refused:?}"
+        );
+        let stored = direct
+            .get_view(None, None, created.item.id.clone())
+            .await
+            .expect("the item");
+        assert_eq!(
+            stored.item.title, "Landed first",
+            "with targets {with_targets}"
+        );
+        assert_eq!(stored.item.revision, created.item.revision + 1);
+        assert_eq!(stored.targets, created.targets, "the target is kept");
+        assert_eq!(held.second_reads(), 0, "with targets {with_targets}");
+    }
+}
+
+#[tokio::test]
+async fn memory_a_keep_update_that_meets_a_write_is_refused_by_the_store() {
+    a_keep_update_that_meets_a_write_is_refused_by_the_store(Arc::new(MemoryWorkGraphStore::new()))
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_a_keep_update_that_meets_a_write_is_refused_by_the_store() {
+    let (_directory, store) = sqlite_store();
+    a_keep_update_that_meets_a_write_is_refused_by_the_store(store).await;
+}
+
+/// On a store that keeps no targets an update that names none is the
+/// released update, answered with the item and no target: nothing is read
+/// after the write, so a store that cannot read targets alone still
+/// answers the write that happened.
+#[tokio::test]
+async fn a_keep_update_on_a_store_without_targets_reads_nothing_after_its_write() {
+    let store = finish_by_support::host_store();
+    let direct = WorkGraphService::new(store.clone());
+    let plain = create(&direct, json!({})).await;
+    let held = finish_by_support::HeldSecondRead::over(store.clone());
+    held.fail_second_reads();
+    let service = WorkGraphService::new(held.clone());
+
+    let renamed = update(&service, &plain.item, json!({"title": "Renamed"})).await;
+    let stored = direct
+        .get(None, None, plain.item.id.clone())
+        .await
+        .expect("the item");
+    assert_eq!(stored.title, "Renamed", "the update is committed");
+    let renamed = renamed.expect("a committed update is not answered as a failure");
+    assert_eq!(renamed.item, stored);
+    assert!(renamed.targets.is_none());
+    assert_eq!(held.second_reads(), 0, "no read of targets alone was asked");
+}
+
 // ---- a host's own store, written before targets existed
 
 /// A store that keeps no targets answers a read with none and refuses a

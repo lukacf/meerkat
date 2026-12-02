@@ -387,6 +387,12 @@ pub fn release_copy(record: &MemoryRecord) -> NewMemoryRecord {
 /// tombstone-recreation guard never sees the copy), then the origin's
 /// tombstone. A quarantined update supersedes its prior; the validator
 /// refuses the batch when that prior is no longer active.
+///
+/// Trust: a released update holds the lower of the trust the held update
+/// was written with and `agent_observed`. A field edit that keeps a body
+/// is held at that body's trust when it is lower (the store's field edit),
+/// and its release does not raise it. A released fresh write holds
+/// `agent_observed`.
 pub fn quarantine_release_ops(
     origin: &MemoryRecord,
     create_rationale: String,
@@ -400,7 +406,7 @@ pub fn quarantine_release_ops(
             id: successor,
             prior: prior.clone(),
             record,
-            trust: TrustTier::AgentObserved,
+            trust: origin.trust.min(TrustTier::AgentObserved),
             derived_from,
             rationale: Some(create_rationale),
         },

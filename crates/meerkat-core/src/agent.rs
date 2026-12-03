@@ -4744,10 +4744,28 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AgentToolDispatcher for Filtered
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
         if !self.inner.tool_catalog_capabilities().exact_catalog {
+            // The inner reports no exact catalog: the listing is the
+            // filtered tool list, as inline session entries. A tool's
+            // execution contract is the one the inner's own catalog states
+            // for that name, and the default where it states none.
+            let stated = self.inner.tool_catalog();
+            let mut contracts: std::collections::HashMap<&str, &crate::ToolExecutionContract> =
+                std::collections::HashMap::new();
+            for entry in stated.iter() {
+                contracts
+                    .entry(entry.tool.name.as_str())
+                    .or_insert(&entry.execution);
+            }
             return self
                 .tools()
                 .iter()
-                .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+                .map(|tool| {
+                    let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                    match contracts.get(tool.name.as_str()) {
+                        Some(contract) => entry.with_execution_contract((*contract).clone()),
+                        None => entry,
+                    }
+                })
                 .collect::<Vec<_>>()
                 .into();
         }

@@ -1010,3 +1010,114 @@ async fn a_later_holder_of_a_retired_sources_name_gives_its_copy_nothing() {
     );
     handle.shutdown().await.expect("shutdown");
 }
+
+/// A member reads the same seat from its mob's store as from the running
+/// mob: the cold rows of [`MobStorage::stored_roster_with_seats`] hold, for
+/// each member the roster holds seated, the seat record
+/// [`MobHandle::member_seat`] answers, each kind at its door. The host's
+/// attested seat, a seat nobody attested, the calling member the host
+/// seats, and the members that member's own spawn tools seat
+/// (`spawn_member`, `spawn_many_members`), which name it as their creator.
+/// The cold rows are the roster's members, each once, and the read builds
+/// no mob.
+#[tokio::test]
+async fn a_stored_roster_reads_each_members_seat_as_the_running_mob_does() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let handle = MobBuilder::new(sample_definition_with_mob_tools(), storage.clone())
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the mob");
+    handle
+        .spawn_spec(worker_spec("attested").attest_host_seat())
+        .await
+        .expect("the host seats a member as its own");
+    handle
+        .spawn_spec(worker_spec("plain"))
+        .await
+        .expect("a seat nobody attested");
+    let parent = id("calling-member");
+    handle
+        .spawn(ProfileName::from("worker"), parent.clone(), None)
+        .await
+        .expect("the host seats the calling member");
+    let parent_session = handle
+        .resolve_bridge_session_id(&parent)
+        .await
+        .expect("the calling member's session");
+    let tools: Arc<dyn AgentToolDispatcher> =
+        Arc::new(super::super::tools::MobOperatorToolDispatcher::new(
+            handle.clone(),
+            true,
+            generated_mob_operator_authority_with_scope(
+                handle.mob_id().as_str(),
+                handle.live_incarnation(),
+            ),
+        ));
+    let dispatcher = super::dispatched_from_session(tools, parent_session);
+    for (tool, args) in [
+        (
+            "spawn_member",
+            serde_json::json!({"profile":"worker", "member_id":"single"}),
+        ),
+        (
+            "spawn_many_members",
+            serde_json::json!({"specs":[{"profile":"worker", "member_id":"batch"}]}),
+        ),
+    ] {
+        let args = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+        dispatcher
+            .dispatch(ToolCallView {
+                id: "stored-seat",
+                name: tool,
+                args: &args,
+            })
+            .await
+            .expect("the spawn tool seats the member");
+    }
+
+    let cold: std::collections::BTreeMap<AgentIdentity, Option<MemberSeat>> = storage
+        .stored_roster_with_seats(handle.mob_id())
+        .await
+        .expect("the stored roster reads")
+        .into_iter()
+        .map(|seated| (seated.member.agent_identity, seated.seat))
+        .collect();
+    let mut names = ["attested", "plain", "calling-member", "single", "batch"];
+    names.sort_unstable();
+    assert_eq!(
+        cold.keys().map(AgentIdentity::as_str).collect::<Vec<_>>(),
+        names,
+        "the cold rows are the roster's members, each once"
+    );
+    for name in names {
+        let loaded = seat_of(&handle, name).await;
+        println!(
+            "ROW {name}: the running mob reads {:?}, the store reads {:?}",
+            loaded.kind(),
+            cold[&id(name)].as_ref().map(MemberSeat::kind)
+        );
+        assert_eq!(
+            cold[&id(name)],
+            Some(loaded),
+            "{name}: the store reads the seat the running mob reads"
+        );
+    }
+    let kind_of = |name: &str| cold[&id(name)].as_ref().map(MemberSeat::kind);
+    assert_eq!(kind_of("attested"), Some(MemberSeatKind::Host));
+    assert_eq!(kind_of("plain"), Some(MemberSeatKind::Unproven));
+    for name in ["single", "batch"] {
+        assert_eq!(kind_of(name), Some(MemberSeatKind::Member), "{name}");
+        assert_eq!(
+            cold[&id(name)]
+                .as_ref()
+                .and_then(MemberSeat::recorded)
+                .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+            Some((handle.mob_id(), &parent)),
+            "{name}: the stored seat names the calling member and its mob"
+        );
+    }
+    handle.shutdown().await.expect("shutdown");
+}

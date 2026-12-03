@@ -1322,6 +1322,8 @@ async fn prepare_workgraph_attention_turn_overlay_from_labels(
     labels: &BTreeMap<String, String>,
     request: &mut meerkat_core::StartTurnRequest,
 ) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    use meerkat_core::service::TurnToolOverlay;
+
     // Read before anything is composed: a carrier this build cannot read
     // ends the preparation, and the turn is not run. The value that ends
     // the turn is made only once the preparation has succeeded, so a
@@ -1329,49 +1331,39 @@ async fn prepare_workgraph_attention_turn_overlay_from_labels(
     // becomes of a start the request carries.
     let existing_overlay = request_turn_tool_overlay(request);
     workgraph_attention_turn_end_of(workgraph_service, existing_overlay.as_ref())?.prepared_again();
-    let Some(overlay) = compose_workgraph_attention_turn_overlay_from_labels(
+    let projection = resolve_workgraph_attention_projection_for_session(
         workgraph_service,
         Some(session_service),
         session_id,
         labels,
-        existing_overlay,
     )
-    .await?
-    else {
-        return workgraph_attention_turn_end(workgraph_service, request);
+    .await?;
+    let metadata_overlay = request
+        .runtime
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref());
+    let split_selection = request.runtime.turn_tool_overlay.is_some()
+        && metadata_overlay.is_some_and(TurnToolOverlay::holds_only_turn_statements);
+    let writeback = match projection {
+        Some(projection) => {
+            let attention =
+                crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)?;
+            Some(compose_turn_tool_overlay(existing_overlay, attention)?)
+        }
+        // Without a projection, copying the flat selection into statement-only
+        // metadata would make it take precedence over the host's next flat edit.
+        None if split_selection => None,
+        None => existing_overlay,
     };
     let turn_end = workgraph_attention_turn_end(workgraph_service, request)?;
-    if let Some(metadata) = request.runtime.turn_metadata.as_mut() {
-        metadata.turn_tool_overlay = Some(overlay.clone());
+    if let Some(overlay) = writeback {
+        if let Some(metadata) = request.runtime.turn_metadata.as_mut() {
+            metadata.turn_tool_overlay = Some(overlay.clone());
+        }
+        request.runtime.turn_tool_overlay = Some(overlay);
     }
-    request.runtime.turn_tool_overlay = Some(overlay);
     Ok(turn_end)
-}
-
-async fn compose_workgraph_attention_turn_overlay_from_labels(
-    workgraph_service: &crate::WorkGraphService,
-    session_service: Option<&dyn meerkat_core::SessionService>,
-    session_id: &meerkat_core::SessionId,
-    labels: &BTreeMap<String, String>,
-    existing_overlay: Option<meerkat_core::service::TurnToolOverlay>,
-) -> Result<Option<meerkat_core::service::TurnToolOverlay>, WorkGraphAttentionTurnOverlayError> {
-    if workgraph_service.store().kind() == crate::WorkGraphStoreKind::Disabled {
-        return Ok(existing_overlay);
-    }
-    let Some(projection) = resolve_workgraph_attention_projection_for_session(
-        workgraph_service,
-        session_service,
-        session_id,
-        labels,
-    )
-    .await?
-    else {
-        return Ok(existing_overlay);
-    };
-    let attention_overlay =
-        crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)?;
-    let overlay = compose_turn_tool_overlay(existing_overlay, attention_overlay)?;
-    Ok(Some(overlay))
 }
 
 async fn resolve_workgraph_attention_projection_for_session(
@@ -1380,6 +1372,9 @@ async fn resolve_workgraph_attention_projection_for_session(
     session_id: &meerkat_core::SessionId,
     labels: &BTreeMap<String, String>,
 ) -> Result<Option<crate::AttentionContextProjection>, WorkGraphAttentionTurnOverlayError> {
+    if workgraph_service.store().kind() == crate::WorkGraphStoreKind::Disabled {
+        return Ok(None);
+    }
     let active = workgraph_service
         .list_attention(crate::AttentionListRequest {
             realm_id: None,
@@ -4090,6 +4085,63 @@ mod tests {
             ),
             "expected a refusal of a value that is no carrier"
         );
+    }
+
+    #[tokio::test]
+    async fn without_an_attention_projection_the_host_can_clear_its_flat_selection_before_dispatch()
+    {
+        use meerkat_core::service::{TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY, TurnToolOverlay};
+
+        let statements = TurnToolOverlay {
+            dispatch_context: BTreeMap::from([(
+                TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                serde_json::json!(true),
+            )]),
+            ..Default::default()
+        };
+        let flat = TurnToolOverlay {
+            blocked_tools: Some(vec![tool("alpha")]),
+            ..Default::default()
+        };
+        let sessions = RespawnOverlapSessionService {
+            summaries: Vec::new(),
+            labels: BTreeMap::new(),
+        };
+        let session_id = meerkat_core::SessionId::new();
+        for workgraph in [
+            crate::WorkGraphService::new(std::sync::Arc::new(crate::DisabledWorkGraphStore)),
+            crate::WorkGraphService::new(std::sync::Arc::new(crate::MemoryWorkGraphStore::new())),
+        ] {
+            let mut request = empty_start_turn_request();
+            request.runtime.turn_metadata = Some(
+                meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                    turn_tool_overlay: Some(statements.clone()),
+                    ..Default::default()
+                },
+            );
+            request.runtime.turn_tool_overlay = Some(flat.clone());
+            inject_workgraph_attention_turn_overlay(
+                &sessions,
+                Some(&workgraph),
+                &session_id,
+                &mut request,
+            )
+            .await
+            .expect("no attention projection applies");
+
+            // The host clears its flat selection after injection. At dispatch
+            // the session must see the statement, not the previous tool block.
+            let cleared = request.runtime.turn_tool_overlay.take();
+            let at_dispatch = TurnToolOverlay::of_turn_metadata_or_request(
+                request
+                    .runtime
+                    .turn_metadata
+                    .and_then(|m| m.turn_tool_overlay),
+                request.runtime.turn_tool_overlay,
+            );
+            assert_eq!(at_dispatch.as_ref(), Some(&statements));
+            assert_eq!(cleared.as_ref(), Some(&flat));
+        }
     }
 
     /// The tools the overlay's deferred-tool authorities name.

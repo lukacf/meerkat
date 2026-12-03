@@ -73,6 +73,15 @@ fn trim_partial_utf8_suffix(bytes: &[u8]) -> &[u8] {
 /// What replaces a value a launch keeps out of its output.
 pub(super) const REDACTED: &str = "[REDACTED]";
 
+/// `value` without the line ends it ends with, when it ends with one and
+/// holds more than line ends. A command substitution, and a reader that
+/// takes a line, hand a value on in that form, so a launch keeps it out of
+/// its output beside the value itself.
+pub(super) fn without_trailing_line_ends(value: &str) -> Option<&str> {
+    let kept = value.trim_end_matches(['\r', '\n']);
+    (!kept.is_empty() && kept.len() < value.len()).then_some(kept)
+}
+
 /// `text` with every occurrence of every one of `values` replaced by
 /// [`REDACTED`]; occurrences that touch or overlap are replaced once.
 ///
@@ -83,6 +92,11 @@ pub(super) const REDACTED: &str = "[REDACTED]";
 /// cannot tell a split value from text that only happens to end with a
 /// value's first characters, so that is replaced as well, at an end that
 /// was cut and nowhere else.
+///
+/// An end the command did not make is a cut end too: where the launch ended
+/// the stream (it stopped the command at a timeout, or a monitor's frame
+/// completed it), the command may have been writing a value, and `text`
+/// then ends with that value's first characters.
 ///
 /// Exact text only.
 pub(super) fn redact_values(
@@ -228,9 +242,14 @@ fn proper_end_at_start(text: &str, value: &str) -> usize {
 /// `lost_start` says that `data` is not the stream from its start: a value
 /// split there is replaced as [`redact_values`] does at a cut start. A
 /// character the cut would split is left out.
+///
+/// `ended_by_launch` says that the launch ended the stream, not the
+/// command: a value the command was writing then is replaced as
+/// [`redact_values`] does at a cut end.
 pub(super) fn redacted_tail(
     data: &[u8],
     lost_start: bool,
+    ended_by_launch: bool,
     max_bytes: usize,
     values: &[String],
 ) -> String {
@@ -239,7 +258,12 @@ pub(super) fn redacted_tail(
     } else {
         data
     };
-    let redacted = redact_values(&String::from_utf8_lossy(data), values, lost_start, false);
+    let redacted = redact_values(
+        &String::from_utf8_lossy(data),
+        values,
+        lost_start,
+        ended_by_launch,
+    );
     let mut start = redacted.len().saturating_sub(max_bytes);
     while !redacted.is_char_boundary(start) {
         start += 1;
@@ -422,7 +446,7 @@ impl CapturedStream {
     /// losing its tail, so neither end is dropped.
     #[cfg(test)]
     pub(super) fn bounded_text(&self, max_chars: usize) -> String {
-        self.bounded_text_redacted(max_chars, &[])
+        self.bounded_text_redacted(max_chars, &[], false)
     }
 
     /// The stream bounded to `max_chars` characters as `bounded_text` bounds
@@ -432,13 +456,24 @@ impl CapturedStream {
     /// the cap. Where the capture itself dropped the middle of the stream, a
     /// value split by that gap is replaced on both sides of it. The marker's
     /// character counts are of the shown, replaced text.
-    pub(super) fn bounded_text_redacted(&self, max_chars: usize, values: &[String]) -> String {
+    ///
+    /// `ended_by_launch` says that the launch ended the stream, not the
+    /// command: the stream's own end is then a cut end too
+    /// ([`redact_values`]).
+    pub(super) fn bounded_text_redacted(
+        &self,
+        max_chars: usize,
+        values: &[String],
+        ended_by_launch: bool,
+    ) -> String {
         let cut = self.is_cut();
+        // The head ends at the capture's gap when the stream was cut, and at
+        // the stream's own end when it was not.
         let head_text = redact_values(
             &String::from_utf8_lossy(self.head_bytes()),
             values,
             false,
-            cut,
+            cut || ended_by_launch,
         );
         if !cut && head_text.chars().count() <= max_chars {
             return head_text;
@@ -451,7 +486,7 @@ impl CapturedStream {
                 &String::from_utf8_lossy(self.tail_bytes()),
                 values,
                 true,
-                false,
+                ended_by_launch,
             );
             (tail_text.as_str(), false)
         } else {
@@ -1003,7 +1038,7 @@ mod tests {
         // start inside the second.
         let text = format!("aaaa{value}{}{value}bbbb", "f".repeat(60));
         let captured = capture(text.as_bytes(), capture_bytes_for_chars(40));
-        let bounded = captured.bounded_text_redacted(40, &values);
+        let bounded = captured.bounded_text_redacted(40, &values, false);
         assert_eq!(
             shown_ends(&bounded),
             ("aaaa[REDACTED]ffffff", "ffffff[REDACTED]bbbb"),
@@ -1012,7 +1047,7 @@ mod tests {
 
         // Without values the result is `bounded_text`'s, byte for byte.
         assert_eq!(
-            captured.bounded_text_redacted(40, &[]),
+            captured.bounded_text_redacted(40, &[], false),
             captured.bounded_text(40)
         );
         assert_eq!(
@@ -1025,8 +1060,87 @@ mod tests {
             format!("a {value} b\n").as_bytes(),
             capture_bytes_for_chars(40),
         );
-        assert_eq!(whole.bounded_text_redacted(40, &values), "a [REDACTED] b\n");
-        assert_eq!(whole.bounded_text_redacted(40, &[]), whole.bounded_text(40));
+        assert_eq!(
+            whole.bounded_text_redacted(40, &values, false),
+            "a [REDACTED] b\n"
+        );
+        assert_eq!(
+            whole.bounded_text_redacted(40, &[], false),
+            whole.bounded_text(40)
+        );
+    }
+
+    #[test]
+    fn a_value_that_ends_with_line_ends_has_a_form_without_them() {
+        assert_eq!(without_trailing_line_ends("Qz7Jx4\n"), Some("Qz7Jx4"));
+        assert_eq!(without_trailing_line_ends("Qz7Jx4\r\n\n"), Some("Qz7Jx4"));
+        // A line end inside the value stays.
+        assert_eq!(without_trailing_line_ends("Qz7\nJx4\n"), Some("Qz7\nJx4"));
+        // A value that ends with no line end, and one that is line ends
+        // only, have no second form.
+        assert_eq!(without_trailing_line_ends("Qz7Jx4"), None);
+        assert_eq!(without_trailing_line_ends("\r\n"), None);
+
+        // Both forms kept out: the value where a command wrote it whole, and
+        // what a command substitution leaves of it.
+        let values = kept_out(&["Qz7Jx4\n", "Qz7Jx4"]);
+        assert_eq!(
+            redact_values("sub:Qz7Jx4:end\nraw:Qz7Jx4\n:end\n", &values, false, false),
+            "sub:[REDACTED]:end\nraw:[REDACTED]:end\n"
+        );
+    }
+
+    #[test]
+    fn a_stream_the_launch_ended_shows_no_first_part_of_a_value_at_its_end() {
+        let value = "Qz7Jx4Vw9Kp2Mb6Td8Rg1Y";
+        let values = kept_out(&[value]);
+
+        // Output within the cap that stops inside the value.
+        let whole = capture(b"out:Qz7Jx4Vw9Kp2", capture_bytes_for_chars(40));
+        assert_eq!(
+            whole.bounded_text_redacted(40, &values, true),
+            "out:[REDACTED]"
+        );
+        // The command's own end is not a cut: what it wrote last is kept.
+        assert_eq!(
+            whole.bounded_text_redacted(40, &values, false),
+            "out:Qz7Jx4Vw9Kp2"
+        );
+        // An end that holds no first part of a value is kept either way.
+        let plain = capture(b"out:done\n", capture_bytes_for_chars(40));
+        assert_eq!(plain.bounded_text_redacted(40, &values, true), "out:done\n");
+
+        // Output past the capture (thirty bytes kept from each end of 114):
+        // the kept tail is the stream's end.
+        let text = format!("aaaa{}bbbbQz7Jx4", "f".repeat(100));
+        let captured = capture(text.as_bytes(), 30);
+        assert_eq!(
+            shown_ends(&captured.bounded_text_redacted(40, &values, true)).1,
+            "ffffffbbbb[REDACTED]"
+        );
+        assert_eq!(
+            shown_ends(&captured.bounded_text_redacted(40, &values, false)).1,
+            "ffffffffffbbbbQz7Jx4"
+        );
+
+        // Output within the capture and past the cap: the shown tail is cut
+        // out of the text whose end is already replaced.
+        let text = format!("aaaa{}bbbbQz7Jx4", "f".repeat(60));
+        let captured = capture(text.as_bytes(), 200);
+        assert_eq!(
+            shown_ends(&captured.bounded_text_redacted(40, &values, true)).1,
+            "ffffffbbbb[REDACTED]"
+        );
+
+        // The kept tail of a stream read with a limit.
+        assert_eq!(
+            redacted_tail(b"err:Qz7Jx4Vw9Kp2", false, true, 64, &values),
+            "err:[REDACTED]"
+        );
+        assert_eq!(
+            redacted_tail(b"err:Qz7Jx4Vw9Kp2", false, false, 64, &values),
+            "err:Qz7Jx4Vw9Kp2"
+        );
     }
 
     #[test]
@@ -1043,7 +1157,7 @@ mod tests {
             "the row's capture splits the value"
         );
         assert_eq!(
-            shown_ends(&captured.bounded_text_redacted(100, &kept_out(&[value]))),
+            shown_ends(&captured.bounded_text_redacted(100, &kept_out(&[value]), false)),
             ("aaaaaa[REDACTED]", "[REDACTED]bbbbbb")
         );
     }
@@ -1058,30 +1172,33 @@ mod tests {
         // replaced, and the result is within the limit.
         let kept = format!("Mb6Td8Rg1Y{pad}");
         assert_eq!(
-            redacted_tail(kept.as_bytes(), true, 64, &values),
+            redacted_tail(kept.as_bytes(), true, false, 64, &values),
             format!("[REDACTED]{pad}")
         );
         // The kept bytes hold the whole value and more than the limit: the
         // value is replaced first, then the text is cut to the limit, so
         // the cut never falls inside a value.
         let kept = format!("dddddddddddddd{value}{pad}");
-        let tail = redacted_tail(kept.as_bytes(), false, 64, &values);
+        let tail = redacted_tail(kept.as_bytes(), false, false, 64, &values);
         assert_eq!(tail, format!("[REDACTED]{pad}"));
         assert!(tail.len() <= 64);
         // A cut inside the replacement shows a part of the marker, never of
         // the value.
         assert_eq!(
-            redacted_tail(kept.as_bytes(), false, 60, &values),
+            redacted_tail(kept.as_bytes(), false, false, 60, &values),
             format!("ACTED]{pad}")
         );
         // The whole stream, never cut: its start is not replaced.
         assert_eq!(
-            redacted_tail(b"Mb6Td8Rg1Y end", false, 64, &values),
+            redacted_tail(b"Mb6Td8Rg1Y end", false, false, 64, &values),
             "Mb6Td8Rg1Y end"
         );
         // Without values: the last bytes of the text, as before.
-        assert_eq!(redacted_tail(b"0123456789", false, 4, &[]), "6789");
+        assert_eq!(redacted_tail(b"0123456789", false, false, 4, &[]), "6789");
         // The cut keeps whole characters.
-        assert_eq!(redacted_tail("a\u{e4}b".as_bytes(), false, 2, &[]), "b");
+        assert_eq!(
+            redacted_tail("a\u{e4}b".as_bytes(), false, false, 2, &[]),
+            "b"
+        );
     }
 }

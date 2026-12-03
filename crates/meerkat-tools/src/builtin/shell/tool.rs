@@ -427,11 +427,21 @@ impl ShellTool {
         }
 
         // A secret slot's value never reaches the result: the launch's own
-        // list holds exactly the values it injected.
+        // list holds the values it injected. A call that timed out
+        // was stopped by the launch, so its streams did not end where the
+        // command ended them.
         Ok(ShellOutput {
             exit_code,
-            stdout: stdout_bytes.bounded_text_redacted(caps.stdout_chars, &environment.slot_values),
-            stderr: stderr_bytes.bounded_text_redacted(caps.stderr_chars, &environment.slot_values),
+            stdout: stdout_bytes.bounded_text_redacted(
+                caps.stdout_chars,
+                &environment.slot_values,
+                timed_out,
+            ),
+            stderr: stderr_bytes.bounded_text_redacted(
+                caps.stderr_chars,
+                &environment.slot_values,
+                timed_out,
+            ),
             timed_out,
             duration_secs,
             stdout_lossy: stdout_bytes.lossy(),

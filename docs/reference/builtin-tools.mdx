@@ -1854,7 +1854,11 @@ and status, and in what a monitor keeps, before the output is shortened to
 its bound. Exact text only. A monitor's standard output is read line by
 line: a value that holds line ends is replaced on each line where the split
 of the stream at its line ends left a line of it, and the text of a frame is
-replaced again after the frame is decoded. A
+replaced again after the frame is decoded. A value that ends with line ends
+is also replaced without them, the form a command substitution leaves. Where
+the launch itself ended a stream (a call that timed out, a monitor that its
+`complete` frame ended), text at that end that is the first characters of a
+value is replaced too. A
 background command, or its standard-input text, that contains a slot's value
 is refused before anything is stored.
 

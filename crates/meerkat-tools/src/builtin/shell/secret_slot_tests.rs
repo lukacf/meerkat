@@ -507,6 +507,111 @@ async fn a_slot_value_at_the_edge_of_shortened_output_is_not_shown_in_part() {
     );
 }
 
+// ==================== An end the command did not make ====================
+
+/// A call that runs into its timeout is ended there, and each of its streams
+/// ends where the command stood. The first characters of a slot's value at
+/// such an end are replaced, as at any cut.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_calls_output_shows_no_first_part_of_a_slots_value_at_its_end() {
+    let project = tempfile::tempdir().unwrap();
+    let tool = declaring(
+        sh_config(project.path()),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", CUT_CANARY)])),
+    )
+    .tool();
+
+    // On each stream the value less its last eight characters, then a wait
+    // that only the timeout ends.
+    let output = tool
+        .call(json!({
+            "command": "printf 'out:%s' \"${ROW_SLOT%????????}\"; \
+                        printf 'err:%s' \"${ROW_SLOT%????????}\" >&2; /bin/sleep 30",
+            "timeout_secs": 1,
+        }))
+        .await
+        .expect("the call ran into its timeout");
+    let (value, text) = shown(output);
+
+    assert_eq!(
+        value["timed_out"],
+        json!(true),
+        "the row's call timed out: {value}"
+    );
+    assert_eq!(
+        part_shown(CUT_CANARY, &format!("{value} {text}")),
+        None,
+        "the timed out call's result shows a part of the slot's value: {value}"
+    );
+    assert_eq!(value["stdout"], json!("out:[REDACTED]"));
+    assert_eq!(value["stderr"], json!("err:[REDACTED]"));
+}
+
+/// A command that ends by itself made its own end: what it wrote last is
+/// its output, and the same characters there are not a cut value.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_calls_output_keeps_what_it_wrote_last() {
+    let project = tempfile::tempdir().unwrap();
+    let tool = declaring(
+        sh_config(project.path()),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", CUT_CANARY)])),
+    )
+    .tool();
+
+    let output = tool
+        .call(json!({"command": "printf 'out:%s' \"${ROW_SLOT%????????}\""}))
+        .await
+        .expect("the call ran");
+    let (value, _text) = shown(output);
+
+    assert_eq!(value["timed_out"], json!(false));
+    assert_eq!(
+        value["stdout"],
+        json!(format!("out:{}", &CUT_CANARY[..CUT_CANARY.len() - 8])),
+        "a finished command's own last characters stay"
+    );
+}
+
+// ==================== A value that ends with a line end ====================
+
+/// A value read from a file often ends with a line end, and a command that
+/// takes it through a command substitution prints it without that end. The
+/// value is replaced in both forms.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slots_value_that_ends_with_a_line_end_is_replaced_without_it_too() {
+    let project = tempfile::tempdir().unwrap();
+    let with_line_end = format!("{CANARY}\n");
+    let tool = declaring(
+        sh_config(project.path()),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", &with_line_end)])),
+    )
+    .tool();
+
+    let output = tool
+        .call(json!({
+            "command": "v=$(printf '%s' \"$ROW_SLOT\"); printf 'sub:%s:end\\n' \"$v\"; \
+                        printf 'raw:%s:end\\n' \"$ROW_SLOT\"",
+        }))
+        .await
+        .expect("the call ran");
+    let (value, text) = shown(output);
+
+    assert!(
+        !format!("{value} {text}").contains(CANARY),
+        "the call's result holds the slot's value: {value}"
+    );
+    assert_eq!(
+        value["stdout"],
+        json!("sub:[REDACTED]:end\nraw:[REDACTED]:end\n")
+    );
+}
+
 // ==================== Detached jobs ====================
 
 #[derive(Debug)]
@@ -1138,6 +1243,35 @@ async fn a_framed_monitor_keeps_no_slots_value_that_a_frame_carried_escaped() {
     assert!(
         read.contains("m [REDACTED] end"),
         "the notification's decoded message holds the replacement: {read}"
+    );
+}
+
+/// A monitor that completes by its frame is ended there, while its script
+/// may still be writing. The first characters of a slot's value at the end
+/// of the error output it keeps are replaced, as at any cut.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_completed_monitors_kept_stderr_shows_no_first_part_of_a_slots_value_at_its_end() {
+    let jobs = Jobs::new();
+    // The value less its last eight characters on stderr, the frame that
+    // completes the monitor, then a wait that only the monitor's end ends.
+    let read = monitor_read(
+        &jobs,
+        CUT_CANARY,
+        "printf 'err:%s' \"${ROW_SLOT%????????}\" >&2; \
+         printf '%s\\n' '{\"type\":\"complete\"}'; /bin/sleep 30",
+        super::MonitorOutputProtocol::FramedJsonl,
+        "complete-stderr-row",
+    )
+    .await;
+    assert!(
+        read.contains("err:[REDACTED]"),
+        "the kept stderr ends with the replacement: {read}"
+    );
+    assert_eq!(
+        part_shown(CUT_CANARY, &read),
+        None,
+        "the completed monitor's kept stderr shows a part of the slot's value: {read}"
     );
 }
 

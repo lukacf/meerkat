@@ -203,8 +203,9 @@ pub(super) struct LaunchEnvironment {
     /// The launch starts from an empty environment: its session declares
     /// secret slots.
     pub(super) clear_host_environment: bool,
-    /// The slot values this launch injected, longest first. Its output and
-    /// its records never show them: each is replaced before the output is
+    /// The slot values this launch injected, longest first, and each value
+    /// that ends with line ends once more without them. Its output and its
+    /// records never show them: each is replaced before the output is
     /// bounded (`CapturedStream::bounded_text_redacted`), and in each line of
     /// a stream that is read by line (`redact_line`). Exact text only.
     pub(super) slot_values: Vec<String>,
@@ -321,6 +322,9 @@ pub(super) async fn environment(
                 Some(value) if !value.is_empty() => {
                     variables.insert(OsString::from(slot.as_str()), OsString::from(*value));
                     slot_values.push((*value).to_owned());
+                    if let Some(kept) = super::output::without_trailing_line_ends(value) {
+                        slot_values.push(kept.to_owned());
+                    }
                 }
                 _ => return Err(ShellSecretSlotRefusal::NotStored { slot: slot.clone() }),
             }

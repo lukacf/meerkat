@@ -4639,8 +4639,10 @@ class MeerkatClient:
         ``SubscribeEvents`` scopes.
         The answer holds ``job``, as :meth:`jobs_get` answers it, and
         ``cancel_cause``: why the job's cancel was requested, where the
-        request named a cause (``"origin_session_archived"`` for a job ended
-        with the archived session that started it), else ``None``. The
+        request named a cause (``"origin_session_archived"`` where the
+        archive of the session that started the job was the first to ask
+        it to end, from that request on, before the job has ended as well
+        as after), else ``None``. The
         vocabulary may grow; a word this SDK does not know is kept as it
         came.
         A server of an earlier release answers it as an unknown method.

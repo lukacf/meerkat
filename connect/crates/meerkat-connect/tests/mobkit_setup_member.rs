@@ -561,8 +561,9 @@ impl LlmClient for Probe {
                         // profile's memory switch says: the session's own
                         // handover at compaction, with no store of its own.
                         meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
-                        // Meta's stock tool, offered to the members of a Meta runtime.
-                        "ask_user"
+                        // Meta's stock tools, offered to the members of a Meta runtime.
+                        "ask_user",
+                        "alert_user",
                     ]
                     .contains(name),
                 "unexpected helper, provider or tool family: {name}"
@@ -749,8 +750,9 @@ impl LlmClient for RecipeProbe {
                         // The compaction handover tool, as for the setup
                         // member above.
                         meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
-                        // Meta's stock tool, offered to the members of a Meta runtime.
+                        // Meta's stock tools, offered to the members of a Meta runtime.
                         "ask_user",
+                        "alert_user",
                     ]
                     .contains(name),
                 "unexpected recipe-member tool: {name}"

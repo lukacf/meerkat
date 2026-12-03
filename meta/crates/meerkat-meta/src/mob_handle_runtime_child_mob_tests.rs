@@ -4303,6 +4303,8 @@ async fn a_socket_composition_serves_one_member_across_the_root_and_the_child_mo
 
 /// The stock tool the rows below deny.
 const ASK_USER: &str = "ask_user";
+/// Meta's other stock tool, mounted where `ask_user` is.
+const ALERT_USER: &str = "alert_user";
 /// The comms tools every member of the rows' mob has, and the tool catalog's
 /// control tools, which every member has but one whose spawn carries
 /// external tools of its own.
@@ -4384,6 +4386,9 @@ struct DenyNameCase {
 struct DenyNameBuilt {
     /// The member's spawn carried the host's own tool named `ask_user`.
     hosts_own_tool: bool,
+    /// Meta mounted its stock tools on the member's build: its host decides
+    /// no surface, and the build has no tool of its own named `ask_user`.
+    stock_mounted: bool,
     /// The tools the member's session lists for its model, sorted.
     listed: Vec<String>,
     /// The tool names of each prepared surface the host's hook decided:
@@ -4485,6 +4490,7 @@ async fn build_deny_name_member(case: DenyNameCase) -> Result<DenyNameBuilt, Str
     stand_down_released(runtime, 0).await;
     Ok(DenyNameBuilt {
         hosts_own_tool: case.hosts_own_tool,
+        stock_mounted: !case.host_decides_surface && !case.hosts_own_tool,
         listed,
         host_decided,
         host_offered,
@@ -4493,7 +4499,9 @@ async fn build_deny_name_member(case: DenyNameCase) -> Result<DenyNameBuilt, Str
 }
 
 /// The tools the built member has beside any tool named `ask_user`, with
-/// `ask_user` when `with_ask_user`, sorted.
+/// `ask_user` when `with_ask_user`, sorted. A member Meta mounted its stock
+/// tools on has the other stock tool, `alert_user`, with the deny of
+/// `ask_user` or without it: the deny names one tool.
 fn deny_name_tools(built: &DenyNameBuilt, with_ask_user: bool) -> Vec<String> {
     let mut tools: Vec<String> = DENY_NAME_COMMS_TOOLS
         .iter()
@@ -4502,6 +4510,9 @@ fn deny_name_tools(built: &DenyNameBuilt, with_ask_user: bool) -> Vec<String> {
     tools.push(DENY_NAME_HANDOVER_TOOL.to_string());
     if !built.hosts_own_tool {
         tools.extend(DENY_NAME_CATALOG_TOOLS.iter().map(ToString::to_string));
+    }
+    if built.stock_mounted {
+        tools.push(ALERT_USER.to_string());
     }
     if with_ask_user {
         tools.push(ASK_USER.to_string());

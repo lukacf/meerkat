@@ -974,13 +974,14 @@ args = [{server:?}]
         .map(|tool| tool.split('=').next().unwrap_or(tool))
         .collect();
     offered.sort_unstable();
+    // Meta's two stock tools, mounted together.
     let mut expected: Vec<&str> = WITHOUT_ASK_USER.to_vec();
-    expected.push("ask_user");
+    expected.extend(["ask_user", "alert_user"]);
     expected.sort_unstable();
     assert_eq!(
         offered, expected,
-        "the member is offered its own tool list and ask_user, the catalog's control tools \
-         included: {first:?}"
+        "the member is offered its own tool list, ask_user and alert_user, the catalog's \
+         control tools included: {first:?}"
     );
     let lookup = format!("{LOOKUP}=Mcp:{LISTING}");
     assert!(

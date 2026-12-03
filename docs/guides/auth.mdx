@@ -757,13 +757,11 @@ know (from a newer server) is still this refusal; read `kind`.
 The text says what the account stated and keeps the ids it offers. It names
 the account by the binding the request named (`account model refused: the
 account behind global/copilot_openai does not offer model ...; it offers:
-...`), never by the credential's identity, and the typed data holds no
-credential identity either. For a catalog model the account is asked only
-after its route did not build its client, and the answer replaces that
-route's own error. The table's last two rows keep their answers: a model list
-that is not available is not the caller's choice (the error stays internal
-and says to retry once the list loads), and a missing route is the credential
-account's refusal.
+...`). For a catalog model the account is asked only after its route did not
+build its client, and the answer replaces that route's own error. The table's
+last two rows keep their answers: a model list that is not available is not
+the caller's choice (the error stays internal and says to retry once the list
+loads), and a missing route is the credential account's refusal.
 
 Over JSON-RPC the typed answer goes to the request that admitted the turn.
 The typed refusal is kept in the serving process for that request: a request

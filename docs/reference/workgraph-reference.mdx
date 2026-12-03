@@ -479,20 +479,21 @@ host reads the wakes a store owes (`WorkWaitHost::owed_wakes`), each
 recipient, the waiter and at a timeout the item's owner, is judged as a
 reader of the item as the item stands at that read, by the audiences the host
 gives it then: a session as its own tool calls are bound, an owner key as a
-bound caller. A recipient that is not given the item gets the wake with the
-reason `item_not_readable` in the place of what ended the wait. The stock
-hosts then tell it that its wait on that item id ended. Three things are
-withheld from it: the reason the wait ended, the time of the end as a fact
-of the wake, and every word about the item (that it closed, that evidence
-was added, what the wait was for). Two things such a wake still tells, by
-how a wake is owed and when it comes. The item's owner is owed a wake only
-at a timeout, so a reduced wake to an owner says that the deadline passed
-with the condition not met. And the facts keep the wait's deadline, and the
-wake arrives when the wait ended, so a waiter that is woken before its
-deadline knows that its condition was met or the item closed first, and
-about when. A recipient whose membership the host cannot read
-belongs to no audience for this judgment, and a judgment the store cannot
-make gives the reduced wake. The reason is decided at each read and stored
+bound caller. If the recipient is not given the item, the wake reason is
+`item_not_readable`. For a checklist wait, reading the parent item alone is
+not enough: on a store that keeps audiences, checklist facts require a
+reader of every audience, just as they do on a wait status read. A recipient
+that can read the parent but not checklist facts gets `details_not_readable`.
+A store that cannot decide visibility also gives `details_not_readable`.
+
+In either reduced form the prompt names the item ID and says the wait ended.
+It gives no item contents or details of what ended the wait. The facts retain
+the recipient kind and deadline but omit the original cause and the end
+timestamp. An owner receives a wake only on timeout, so an owner wake implies
+the condition was unmet at the deadline. A waiter notified before the
+deadline knows its condition was met or the item closed first, no later than
+receipt; delivery may be delayed. A recipient whose membership cannot be
+read is judged as belonging to no audience. The reason is decided at each read and stored
 nowhere, so a wake that is read again after the item's audience or the
 recipient's membership changed is judged again. A host that installs a
 membership source hands its service value to its wait host

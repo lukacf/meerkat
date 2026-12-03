@@ -3021,19 +3021,12 @@ impl WorkGraphService {
     /// wait, where a failed read taken for "keeps none" would have let it
     /// through. Both opens of a wait and the status read decide here.
     fn reads_waits_on_a_checklist(&self) -> Result<bool, WorkGraphError> {
-        if self.reader_grant().reads_every_audience() {
-            return Ok(true);
-        }
-        match self.store.audience_keeping() {
-            crate::store::WorkGraphAudienceKeeping::NotKept => Ok(true),
-            crate::store::WorkGraphAudienceKeeping::Kept => Ok(false),
-            crate::store::WorkGraphAudienceKeeping::NotKnown => {
-                Err(WorkGraphError::BackingStoreUnavailable {
-                    backend: self.store.kind().to_string(),
-                    reason: "the store could not say whether it keeps named audiences".to_string(),
-                })
-            }
-        }
+        self.reader_grant()
+            .reads_checklist_waits(|| self.store.audience_keeping())
+            .ok_or_else(|| WorkGraphError::BackingStoreUnavailable {
+                backend: self.store.kind().to_string(),
+                reason: "the store could not say whether it keeps named audiences".to_string(),
+            })
     }
 
     /// A wait on a checklist is opened by a reader that is answered one

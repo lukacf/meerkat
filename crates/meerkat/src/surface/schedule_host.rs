@@ -277,9 +277,8 @@ struct WorkWaitWakeFacts<'a> {
     reason: meerkat_workgraph::WorkWaitWakeReason,
     recipient: meerkat_workgraph::WorkWaitWakeRecipientKind,
     deadline_at: chrono::DateTime<chrono::Utc>,
-    /// When the wait ended. Absent in the wake of a recipient that is not
-    /// given the item: for a wait that its item's close ended, that time is
-    /// a fact of the item.
+    /// When the wait ended. Omitted whenever the cause is withheld, including
+    /// a checklist wait whose recipient may read the parent but not its entries' facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -304,10 +303,7 @@ fn work_wait_wake_turn_context(
         reason: owed.wake.reason,
         recipient: owed.wake.recipient.kind(),
         deadline_at: owed.deadline_at,
-        ended_at: match owed.wake.reason {
-            meerkat_workgraph::WorkWaitWakeReason::ItemNotReadable => None,
-            _ => Some(owed.ended_at),
-        },
+        ended_at: (!owed.wake.reason.withholds_cause()).then_some(owed.ended_at),
     })
     .map_err(|error| {
         ScheduleDomainError::Internal(format!(
@@ -1583,8 +1579,9 @@ impl SharedScheduleTargetAdapter {
     /// ([`meerkat_workgraph::WorkGraphService::with_audience_membership`])
     /// and its session resolver. A wake's recipient is bound on a copy of
     /// it as the recipient's own tool calls are, and a recipient that is
-    /// not given the wake's item as the item stands is told that its wait
-    /// ended and nothing of the item. With [`Self::with_workgraph_waits`]
+    /// not given the wake's item or the facts of its checklist is told
+    /// that the wait on that item ID ended, without the stored cause or end
+    /// timestamp. With [`Self::with_workgraph_waits`]
     /// every recipient is judged as belonging to no audience: the right
     /// answer for a host that installs no membership source, and too
     /// little for one that does.

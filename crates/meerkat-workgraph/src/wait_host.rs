@@ -347,18 +347,15 @@ pub struct WorkWaitSweep {
 /// One wake a store owes, with what a host needs to deliver it and to report
 /// the delivery.
 ///
-/// A wake whose reason is [`WorkWaitWakeReason::ItemNotReadable`] is for a
-/// recipient that is not given the item: a host tells that recipient that
-/// its wait ended and nothing of the item. `ended_at`, `until` and `on` are
-/// still here, because the host itself paces and ends a delivery by them;
-/// they are not for such a recipient to read.
+/// If the projected reason [`withholds_cause`](WorkWaitWakeReason::withholds_cause),
+/// the host tells the recipient only that the wait on this item ID ended.
+/// `ended_at`, `until` and `on` remain available to the delivery host, not
+/// to the recipient of a reduced wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkWaitOwedWake {
     /// The wake: its stable key, wait, item, recipient and reason. The
-    /// reason is the wait machine's cause, or
-    /// [`WorkWaitWakeReason::ItemNotReadable`] for a recipient that is not
-    /// given the item as it stands.
+    /// reason is the wait machine's cause unless its details are withheld.
     pub wake: WorkWaitWake,
     pub realm_id: String,
     pub namespace: WorkNamespace,
@@ -435,17 +432,17 @@ impl WorkWaitHost {
     /// of the item as the item stands now, by the audiences the host gives
     /// it now. A recipient that is not given the item gets the wake with
     /// [`WorkWaitWakeReason::ItemNotReadable`] in the place of the machine's
-    /// cause: the wait ended, and the wake says nothing else. The wait's own
-    /// record is not changed: it ended as its machine says, and the wake is
+    /// cause. Checklist-wide facts additionally need a reader of every audience;
+    /// if only those facts are withheld the reason is [`WorkWaitWakeReason::DetailsNotReadable`].
+    /// The wait's own record is not changed: it ended as its machine says, and the wake is
     /// owed and delivered once as before.
     ///
     /// What cannot be decided is decided against the recipient. A store
     /// that could not say whether it keeps audiences
     /// ([`crate::WorkGraphStore::audience_keeping`]) gives the
     /// reduced wake. A recipient whose membership cannot be read belongs to
-    /// no audience, so it keeps the whole wake of an item that has no
-    /// audience and gets the reduced one of a confidential item; a judgment
-    /// the store cannot make gives the reduced wake.
+    /// no audience: it may receive the cause of an ordinary wait on a public
+    /// item, but not checklist-wide facts on a store that keeps audiences.
     async fn as_its_recipient_is_given(
         &self,
         wait: &WorkWait,
@@ -454,7 +451,8 @@ impl WorkWaitHost {
         // The store is asked in the form that keeps a failed read apart
         // from "keeps none": a store that could not say may hold an item
         // with an audience, so its wakes are handed reduced.
-        match self.store.audience_keeping() {
+        let keeping = self.store.audience_keeping();
+        match keeping {
             crate::store::WorkGraphAudienceKeeping::NotKept => return wake,
             crate::store::WorkGraphAudienceKeeping::Kept => {}
             crate::store::WorkGraphAudienceKeeping::NotKnown => {
@@ -462,28 +460,31 @@ impl WorkWaitHost {
                     wake_key = %wake.wake_key,
                     "the store could not say whether it keeps named audiences; the wake says only that the wait ended"
                 );
-                wake.reason = WorkWaitWakeReason::ItemNotReadable;
+                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
                 return wake;
             }
         }
         let reader = self.recipient_grant(&wake.recipient).await;
-        let given = match self
+        match self
             .store
             .reader_is_given_item(&wait.realm_id, &wait.namespace, &wait.item_id, &reader)
             .await
         {
-            Ok(given) => given,
+            Ok(false) => wake.reason = WorkWaitWakeReason::ItemNotReadable,
+            Ok(true)
+                if !wait.on.is_item() && reader.reads_checklist_waits(|| keeping) != Some(true) =>
+            {
+                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
+            }
+            Ok(true) => {}
             Err(error) => {
                 tracing::warn!(
                     wake_key = %wake.wake_key,
                     error = %error,
-                    "whether a wake's recipient is given its item could not be decided; the wake says only that the wait ended"
+                    "whether a wake's recipient is given its item could not be decided; withholding wait details"
                 );
-                false
+                wake.reason = WorkWaitWakeReason::DetailsNotReadable;
             }
-        };
-        if !given {
-            wake.reason = WorkWaitWakeReason::ItemNotReadable;
         }
         wake
     }
@@ -588,8 +589,10 @@ impl WorkWaitHost {
     /// On a store that keeps audiences each wake is handed as its recipient
     /// may be told it: a recipient that is not given the wake's item as the
     /// item stands gets [`WorkWaitWakeReason::ItemNotReadable`] for the
-    /// reason ([`Self::judging_recipients_as`] says by whose word a
-    /// recipient is judged). It is decided here, at every read, and stored
+    /// reason. A recipient that can read the parent but not checklist-wide
+    /// facts gets [`WorkWaitWakeReason::DetailsNotReadable`]. See
+    /// [`Self::judging_recipients_as`] for how the recipient is bound.
+    /// This projection is decided here, at every read, and stored
     /// nowhere: a wake read again after the item's audience or the
     /// recipient's membership changed is judged again.
     pub async fn owed_wakes(

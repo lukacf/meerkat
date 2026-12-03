@@ -4834,7 +4834,7 @@ impl WorkGraphStore for StoreThatCouldNotSay {
 /// REDUCED. The rows are those of the store above that keeps none: the
 /// item has no audience and its waiter's wake is whole there. Read through
 /// a store that answers "could not say" to the question, the same wake is
-/// told `item_not_readable`: an answer that is not known is not taken for
+/// told `details_not_readable`: an answer that is not known is not taken for
 /// "keeps none". The membership source is not asked.
 #[tokio::test]
 async fn a_store_that_could_not_say_whether_it_keeps_audiences_hands_every_wake_reduced() {
@@ -4873,7 +4873,7 @@ async fn a_store_that_could_not_say_whether_it_keeps_audiences_hands_every_wake_
     let unsaid = WorkWaitHost::new(could_not_say).judging_recipients_as(&sourced);
     assert_eq!(
         told(&wake_reasons_of(&unsaid, &item.id).await, recipient),
-        WorkWaitWakeReason::ItemNotReadable,
+        WorkWaitWakeReason::DetailsNotReadable,
         "the store that could not say hands the wake reduced"
     );
     assert_eq!(

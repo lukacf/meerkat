@@ -792,6 +792,20 @@ const SCHEDULE_TOOLS_BY_ID: &[&str] = &[
 /// The agent schedule tools that write a target.
 const SCHEDULE_TOOLS_WITH_TARGET: &[&str] = &["meerkat_schedule_create", "meerkat_schedule_update"];
 
+/// The agent schedule tools that write a schedule and answer a receipt of
+/// the write, or the whole schedule when the call asks for it.
+const SCHEDULE_TOOLS_THAT_WRITE: &[&str] = &[
+    "meerkat_schedule_create",
+    "meerkat_schedule_update",
+    "meerkat_schedule_pause",
+    "meerkat_schedule_resume",
+    "meerkat_schedule_delete",
+];
+
+/// How many times this gate asks the tools for a schedule whose answer and
+/// its own read of the schedule do not agree, before it answers no schedule.
+const READS_OF_ONE_SCHEDULE: usize = 3;
+
 /// Which schedules beside console schedules the agent calling the schedule
 /// tools may not know of, decided per call from the turn's dispatch context
 /// (the schedules aimed at a member private to a person the agent does not
@@ -835,11 +849,14 @@ enum GateVerdict {
 /// agent are on no surface of its tools either: its list leaves them out,
 /// and every verb that names one by its id is answered exactly as the same
 /// call about an id no schedule holds is, and touches nothing. Every other
-/// call reaches the tools unchanged, but for one argument: a create or an
-/// update that asks for the whole schedule in its answer is asked of the
-/// tools for its receipt, and is answered as the calling agent's own read of
-/// that schedule answers right after the write; where that read is not
-/// answered, with the receipt without the target.
+/// call reaches the tools unchanged, but for the whole schedule in an
+/// answer. A whole schedule is passed on to the calling agent only as a
+/// read this gate judged ([`Self::judged_read`]): the answer of a
+/// `meerkat_schedule_get`, and the answer of a write (create, update,
+/// pause, resume, delete) that asks for the whole schedule, which is asked
+/// of the tools for its receipt and answered as the calling agent's own
+/// read of that schedule answers right after the write; where that read is
+/// not answered, with the receipt without the target.
 pub(crate) struct ConsoleScheduleToolGate {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
     service: ScheduleService,
@@ -1118,14 +1135,17 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
                 GateVerdict::Absent => return self.dispatch_as_absent(call, args, context).await,
                 GateVerdict::Pass => {}
             }
-            if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name) && asks_the_whole_schedule(&args) {
+            if SCHEDULE_TOOLS_THAT_WRITE.contains(&call.name) && asks_the_whole_schedule(&args) {
                 return self
                     .whole_answer_as_the_callers_read(call, args, context)
                     .await;
             }
+            if call.name == "meerkat_schedule_get" {
+                return self.get_as_judged(call, args, context).await;
+            }
         }
         let outcome = self.inner.dispatch_with_context(call, context).await?;
-        if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name) {
+        if SCHEDULE_TOOLS_THAT_WRITE.contains(&call.name) {
             return self
                 .receipt_as_the_callers_read(outcome, call.name, call.id, context)
                 .await;
@@ -1134,13 +1154,27 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
     }
 }
 
-/// The refusal of a write whose successful answer is no JSON object: this
+/// The refusal of a call whose successful answer is no JSON object: this
 /// gate can read neither a receipt nor a schedule out of such an answer, so
 /// it passes nothing of it on.
 fn answer_not_read(name: &str) -> meerkat_core::ToolError {
+    if name == "meerkat_schedule_get" {
+        return meerkat_core::ToolError::execution_failed(format!(
+            "{name}: the answer could not be read and is not passed on; read the schedule again"
+        ));
+    }
     meerkat_core::ToolError::execution_failed(format!(
         "{name}: the answer of the write could not be read and is not passed on; the write may \
          have been made, so read the schedules before writing again"
+    ))
+}
+
+/// The refusal of a `meerkat_schedule_get` whose schedule was written again
+/// each time this gate read it: the gate answers no schedule it did not
+/// judge, and the refusal holds nothing of the schedule.
+fn schedule_kept_changing(name: &str) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed(format!(
+        "{name}: the schedule was written while it was read; read it again"
     ))
 }
 
@@ -1171,9 +1205,10 @@ const MEMBERS_A_RECEIPT_SHARES_WITH_THE_SCHEDULE: &[&str] = &[
 ];
 
 impl ConsoleScheduleToolGate {
-    /// A create or an update that asks for the whole schedule in its
-    /// answer, answered as the calling agent's own `meerkat_schedule_get`
-    /// of that schedule answers right after the write.
+    /// A write (create, update, pause, resume, delete) that asks for the
+    /// whole schedule in its answer, answered as the calling agent's own
+    /// `meerkat_schedule_get` of that schedule answers right after the
+    /// write.
     ///
     /// The tools are asked for the write's receipt, once. The gate then
     /// makes the read the agent itself would make
@@ -1184,10 +1219,9 @@ impl ConsoleScheduleToolGate {
     /// they refuse it, and a successful answer that is no JSON object is
     /// refused ([`answer_not_read`]).
     ///
-    /// The answers of pause, resume and delete are not judged here; those
-    /// calls reach the tools unchanged: this gate's verdict for an id is the
-    /// same for every verb, and only a create or an update that sets the
-    /// target can move a schedule out of the calling agent's sight.
+    /// Pause, resume and delete are answered the same way as create and
+    /// update: their whole answer is the calling agent's own read after the
+    /// write, and so is a deleted schedule's, which that read still answers.
     ///
     /// The whole answer is the agent's read after the write, so it can show
     /// the revision of a later write; and a read that fails for a passing
@@ -1267,7 +1301,8 @@ impl ConsoleScheduleToolGate {
 
     /// The calling agent's own `meerkat_schedule_get` of `schedule_id`, as
     /// this gate answers that call: `None` unless the gate lets the read
-    /// through and the tools answer the schedule.
+    /// through and the tools answer the schedule as a read this gate judged
+    /// ([`Self::judged_read`]).
     async fn read_as_the_caller(
         &self,
         call_id: &str,
@@ -1282,25 +1317,161 @@ impl ConsoleScheduleToolGate {
             return None;
         }
         let asked = serde_json::value::RawValue::from_string(args.to_string()).ok()?;
-        let read = self
-            .inner
-            .dispatch_with_context(
-                meerkat_core::types::ToolCallView {
-                    id: call_id,
-                    name: "meerkat_schedule_get",
-                    args: &asked,
-                },
-                context,
-            )
-            .await
-            .ok()?;
-        (!read.result.is_error).then_some(read)
+        match self.judged_read(call_id, &asked, context).await {
+            Ok(JudgedRead::Shown(read)) => Some(read),
+            Ok(JudgedRead::ToolsError(_) | JudgedRead::Withheld | JudgedRead::KeptChanging)
+            | Err(_) => None,
+        }
+    }
+
+    /// A `meerkat_schedule_get` this gate's verdict let through, answered
+    /// only as a read this gate judged ([`Self::judged_read`]). An error of
+    /// the tools is the answer as it is. A schedule the gate does not answer
+    /// to the calling agent by the time it is read is answered exactly as an
+    /// id no schedule holds is ([`Self::dispatch_as_absent`]). A schedule
+    /// that was written again at each of the gate's reads is refused
+    /// ([`schedule_kept_changing`]), and so is a successful answer that is
+    /// no JSON object ([`answer_not_read`]).
+    async fn get_as_judged(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        args: Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        match self.judged_read(call.id, call.args, context).await? {
+            JudgedRead::Shown(read) | JudgedRead::ToolsError(read) => Ok(read),
+            JudgedRead::Withheld => self.dispatch_as_absent(call, args, context).await,
+            JudgedRead::KeptChanging => Err(schedule_kept_changing(call.name)),
+        }
+    }
+
+    /// One `meerkat_schedule_get` of the tools, passed on only as a read
+    /// this gate judged.
+    ///
+    /// The tools read the schedule themselves, so what they answer is not
+    /// by itself the schedule a verdict of this gate judged. The gate
+    /// therefore reads the schedule once more, by the id the answer names,
+    /// and passes the answer on only when that read holds the schedule at
+    /// the answer's own revision with the answer's own target (a target can
+    /// change at an unchanged revision, so the revision alone does not say
+    /// so) and is a schedule this gate answers to the agent calling with
+    /// `context` ([`JudgedRead::Shown`]). A schedule it does not answer to
+    /// that agent, or cannot read, is [`JudgedRead::Withheld`]. Where the
+    /// gate's read holds another revision or another target than the answer
+    /// (the schedule was redefined between the two reads), the tools are
+    /// asked again, [`READS_OF_ONE_SCHEDULE`] times in all, and then the
+    /// read is [`JudgedRead::KeptChanging`]. A write that is no new revision
+    /// and sets no target (a pause, a resume, a new name) is not told apart:
+    /// the answer then is the schedule as the tools read it, of the revision
+    /// and target this gate judged.
+    ///
+    /// # Errors
+    /// The tools' own refusal of the call, and [`answer_not_read`] for a
+    /// successful answer that is no JSON object.
+    async fn judged_read(
+        &self,
+        call_id: &str,
+        args: &serde_json::value::RawValue,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<JudgedRead, meerkat_core::ToolError> {
+        for _ in 0..READS_OF_ONE_SCHEDULE {
+            let read = self
+                .inner
+                .dispatch_with_context(
+                    meerkat_core::types::ToolCallView {
+                        id: call_id,
+                        name: "meerkat_schedule_get",
+                        args,
+                    },
+                    context,
+                )
+                .await?;
+            if read.result.is_error {
+                return Ok(JudgedRead::ToolsError(read));
+            }
+            let Ok(Value::Object(answer)) =
+                serde_json::from_str::<Value>(&read.result.text_content())
+            else {
+                return Err(answer_not_read("meerkat_schedule_get"));
+            };
+            match self.judges_the_answered_schedule(&answer, context).await {
+                AnsweredSchedule::Judged => return Ok(JudgedRead::Shown(read)),
+                AnsweredSchedule::NotAnswered => return Ok(JudgedRead::Withheld),
+                AnsweredSchedule::WrittenSince => {}
+            }
+        }
+        Ok(JudgedRead::KeptChanging)
+    }
+
+    /// Whether the whole schedule `answer`, which the tools read
+    /// themselves, is the schedule as one read of this gate holds it, and
+    /// one this gate answers to the agent calling with `context`.
+    async fn judges_the_answered_schedule(
+        &self,
+        answer: &serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> AnsweredSchedule {
+        let Some(schedule_id) = answer
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return AnsweredSchedule::NotAnswered;
+        };
+        let Ok(schedule) = self.service.get(&schedule_id).await else {
+            return AnsweredSchedule::NotAnswered;
+        };
+        if is_console_schedule(&schedule)
+            || is_steward_schedule(&schedule)
+            || is_source_runner_schedule(&schedule)
+            || self.hides(&schedule, context).await
+        {
+            return AnsweredSchedule::NotAnswered;
+        }
+        let at_the_answers_revision = serde_json::to_value(schedule.revision)
+            .ok()
+            .is_some_and(|revision| answer.get("revision") == Some(&revision));
+        if at_the_answers_revision && names_the_stored_target(answer.get("target"), &schedule) {
+            AnsweredSchedule::Judged
+        } else {
+            AnsweredSchedule::WrittenSince
+        }
     }
 }
 
+/// What [`ConsoleScheduleToolGate::judged_read`] made of one
+/// `meerkat_schedule_get`.
+enum JudgedRead {
+    /// The tools' answer, a whole schedule this gate judged and answers to
+    /// the calling agent.
+    Shown(meerkat_core::ToolDispatchOutcome),
+    /// The tools answered an error: no schedule is in it.
+    ToolsError(meerkat_core::ToolDispatchOutcome),
+    /// The schedule is one this gate does not answer to the calling agent,
+    /// or one it cannot read.
+    Withheld,
+    /// The schedule was written again at each of the gate's reads.
+    KeptChanging,
+}
+
+/// What one read of this gate says of a whole schedule the tools answered.
+enum AnsweredSchedule {
+    /// The read holds the answered schedule, and the gate answers it to the
+    /// calling agent.
+    Judged,
+    /// The gate does not answer the schedule to the calling agent, or
+    /// cannot read it.
+    NotAnswered,
+    /// The read holds another revision or another target than the answer.
+    WrittenSince,
+}
+
 impl ConsoleScheduleToolGate {
-    /// The receipt of a create or an update, as the calling agent's own
-    /// `meerkat_schedule_get` of that schedule reads it.
+    /// The receipt of a write, as the calling agent's own
+    /// `meerkat_schedule_get` of that schedule reads it. Only a create and
+    /// an update that sets the target answer a receipt with a target; the
+    /// receipt of a pause, a resume or a delete names none and is passed on
+    /// as it is.
     ///
     /// A receipt of a write that stated a target carries the target the
     /// schedule holds after it. The gate reads the schedule once, by the id
@@ -1382,25 +1553,27 @@ impl ConsoleScheduleToolGate {
         // so the revision alone does not say that the receipt's target is
         // the one this read holds: every member the receipt names must be
         // the stored target's.
-        let names_the_stored_target = match (
-            receipt.get("target"),
-            serde_json::to_value(&schedule.target),
-        ) {
-            (Some(Value::Object(told)), Ok(Value::Object(stored))) => {
-                told.iter().all(|(name, told)| {
-                    stored
-                        .get(name)
-                        .is_some_and(|stored| is_the_stored_member(stored, told))
-                })
-            }
-            _ => false,
-        };
         at_the_receipts_revision
-            && names_the_stored_target
+            && names_the_stored_target(receipt.get("target"), &schedule)
             && !is_console_schedule(&schedule)
             && !is_steward_schedule(&schedule)
             && !is_source_runner_schedule(&schedule)
             && !self.hides(&schedule, context).await
+    }
+}
+
+/// Whether `told`, the target an answer of the schedule tools names, is the
+/// target `schedule` holds: every member it names is the stored target's.
+fn names_the_stored_target(told: Option<&Value>, schedule: &Schedule) -> bool {
+    match (told, serde_json::to_value(&schedule.target)) {
+        (Some(Value::Object(told)), Ok(Value::Object(stored))) => {
+            told.iter().all(|(name, told)| {
+                stored
+                    .get(name)
+                    .is_some_and(|stored| is_the_stored_member(stored, told))
+            })
+        }
+        _ => false,
     }
 }
 
@@ -1427,6 +1600,12 @@ fn is_the_stored_member(stored: &Value, told: &Value) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "console_schedules_whole_answer_rows.rs"]
 mod whole_answer_rows;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "console_schedules_judged_read_rows.rs"]
+mod judged_read_rows;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

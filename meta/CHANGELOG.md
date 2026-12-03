@@ -268,6 +268,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   object is refused and not passed on: the write may have been made, so
   read the schedules before writing again. (Shown by tests over a stand-in
   for the schedule tools.)
+- Members' schedule tools: a whole schedule is answered to a member only
+  as a read the schedule tool gate judged. This holds for
+  `meerkat_schedule_get` and for the whole answer (`answer: "full"`) of
+  `meerkat_schedule_pause`, `meerkat_schedule_resume` and
+  `meerkat_schedule_delete`, which is now the calling member's own read
+  after the write, as for create and update; where that read is not
+  answered, the answer is the write's receipt. The gate passes a schedule
+  on when its own read holds the schedule at the answered revision with
+  the answered target and is one it answers to that member. A schedule it
+  does not answer to the member is answered as an id no schedule holds; a
+  schedule redefined at each of three reads is refused with
+  `the schedule was written while it was read; read it again`; a
+  successful answer of any of these tools that is no JSON object is
+  refused. Limit: the gate compares the revision and the target, so a
+  write that changes neither (a pause, a resume, a new name) is not told
+  apart; the answer is then the schedule as the tools read it, at the
+  revision and target the gate judged. (Shown by tests over a stand-in for
+  the schedule tools.)
 - Scheduled deliveries for a mob a gateway does not serve itself (a mob a member created, which Meerkat's own mob host holds under the gateway's two schedule lanes): two questions a schedule host asks beside a delivery now reach that host. One is the redelivery of a fire whose earlier attempt recorded its dispatch, the other is which session an identity is in. The two lanes (the launch mob's, and the lanes of the other mobs the gateway serves) left three provided methods of the schedule mob host unanswered, so the methods' defaults answered for the lane alone: a late fire whose admission nothing in the lane proves was answered as never admitted, and its occurrence ended misfired, without the wrapped host's own record being asked; and the wrapped host was not asked to resolve a session (Meerkat's own mob host resolves none today, so that forward changes no answer yet).
   - A redelivery is split by which host delivered the fire. A lane itself delivers two forms to a mob the gateway serves: a message for a member, and a plain prompt for a member's identity (one that brings no system prompt, skills or further instructions of its own). For those a lane keeps the default: an admitted fire is delivered again through the lane's own delivery, whose stable-key admission answers a replay, and a late fire nothing in the lane proves was admitted is never delivered fresh and loads no mob. Every other redelivery goes to the wrapped host, the host its delivery hands that fire to: one for a mob the mob set says the gateway does not serve, one for an identity that names no member of a mob, and, also for a mob the gateway serves, a flow's run, a helper, an identity prompt that brings a system prompt, skills or instructions of its own, and an identity target whose action is not a prompt. The one exception, a mob set that cannot be read, has its own point in this entry. One limit: a message or a plain prompt for a member name the lane finds no identity and no roster entry for is handed to the wrapped host's delivery after the lookup, and its late unproven redelivery still keeps the lane's default (never admitted).
   - Which session an identity is in stays split by the mob: a lane resolves none for a member of a mob the gateway serves, or of a mob the mob set cannot be read for.

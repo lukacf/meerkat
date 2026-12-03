@@ -17,13 +17,13 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 /// The runnable name the audience of these rows hides.
-const WITHHELD: &str = "made-up-withheld-runnable";
+pub(super) const WITHHELD: &str = "made-up-withheld-runnable";
 /// A runnable name it does not hide.
-const SHOWN: &str = "made-up-shown-runnable";
+pub(super) const SHOWN: &str = "made-up-shown-runnable";
 
 /// An audience that hides the schedules aimed at [`WITHHELD`] from every
 /// caller.
-struct HidesWithheld;
+pub(super) struct HidesWithheld;
 
 #[async_trait]
 impl AgentScheduleAudience for HidesWithheld {
@@ -124,7 +124,7 @@ impl AgentToolDispatcher for NotingTools {
     }
 }
 
-fn call<'a>(name: &'a str, args: &'a RawValue) -> ToolCallView<'a> {
+pub(super) fn call<'a>(name: &'a str, args: &'a RawValue) -> ToolCallView<'a> {
     ToolCallView {
         id: "call-1",
         name,
@@ -132,11 +132,11 @@ fn call<'a>(name: &'a str, args: &'a RawValue) -> ToolCallView<'a> {
     }
 }
 
-fn raw(value: &Value) -> Box<RawValue> {
+pub(super) fn raw(value: &Value) -> Box<RawValue> {
     RawValue::from_string(value.to_string()).unwrap()
 }
 
-fn every_hour() -> Value {
+pub(super) fn every_hour() -> Value {
     serde_json::to_value(TriggerSpec::Interval(IntervalTriggerSpec {
         start_at_utc: chrono::Utc::now() + chrono::Duration::hours(1),
         every_seconds: 3600,
@@ -145,13 +145,13 @@ fn every_hour() -> Value {
     .unwrap()
 }
 
-fn aimed_at(runnable: &str) -> Value {
+pub(super) fn aimed_at(runnable: &str) -> Value {
     json!({ "target_kind": "host_runnable", "runnable": runnable })
 }
 
 /// The text a call through `gate` answers; the call is taken and is no
 /// error.
-async fn answered(gate: &ConsoleScheduleToolGate, name: &str, args: Value) -> String {
+pub(super) async fn answered(gate: &ConsoleScheduleToolGate, name: &str, args: Value) -> String {
     let outcome = gate
         .dispatch(call(name, &raw(&args)))
         .await
@@ -164,20 +164,23 @@ async fn answered(gate: &ConsoleScheduleToolGate, name: &str, args: Value) -> St
     outcome.result.text_content()
 }
 
-fn object(text: &str) -> serde_json::Map<String, Value> {
+pub(super) fn object(text: &str) -> serde_json::Map<String, Value> {
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(object)) => object,
         other => panic!("an object is answered: {other:?} from {text}"),
     }
 }
 
-fn names(object: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+pub(super) fn names(object: &serde_json::Map<String, Value>) -> BTreeSet<String> {
     object.keys().cloned().collect()
 }
 
 /// Whether the calling agent's own `meerkat_schedule_get` of `schedule_id`
 /// through `gate` answers the schedule.
-async fn the_writer_reads(gate: &ConsoleScheduleToolGate, schedule_id: &Value) -> Option<String> {
+pub(super) async fn the_writer_reads(
+    gate: &ConsoleScheduleToolGate,
+    schedule_id: &Value,
+) -> Option<String> {
     let args = raw(&json!({ "schedule_id": schedule_id }));
     match gate.dispatch(call("meerkat_schedule_get", &args)).await {
         Ok(outcome) if !outcome.result.is_error => Some(outcome.result.text_content()),
@@ -515,7 +518,7 @@ async fn a_whole_schedule_the_tools_answer_unasked_is_judged_the_same() {
 }
 
 /// Tools that answer every call as a success with one text.
-struct AnswersText(&'static str);
+pub(super) struct AnswersText(pub(super) &'static str);
 
 #[async_trait]
 impl AgentToolDispatcher for AnswersText {

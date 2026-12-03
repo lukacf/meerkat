@@ -238,7 +238,9 @@ pub(crate) struct MobEntries {
     /// pass is dropped half way. So a mob the host serves is at every
     /// moment in one of the three, for whoever reads them in that order.
     making: Mutex<BTreeSet<MobId>>,
-    /// The passes that run now, each on a task of its own ([`Self::pass`]).
+    /// The passes that run now, each on a task of its own ([`Self::pass`]),
+    /// and what is owed after a destroy and runs to its end on such a task
+    /// ([`Self::to_its_end`]).
     /// The table keeps each task's handle until the task ended, and its
     /// close joins every one of them before it ends the entries: no pass
     /// outlives the table's close, with whatever it holds of a mob.
@@ -467,21 +469,27 @@ impl MobEntries {
     /// under the one hold of the table's passes: no entry is built in
     /// between, so a mob created under the id meanwhile opens its state
     /// file only after the removal ended.
+    ///
+    /// The three run on a task of the table's own
+    /// ([`Self::release_under_the_hold`]): a caller that is dropped while
+    /// it waits leaves them to run to their end.
     pub(super) async fn release_topology_state(&self, mob_id: &MobId) -> std::io::Result<()> {
         let Some(set) = self.set() else {
             return Ok(());
         };
-        let _one_at_a_time = self.pass.lock().await;
-        self.pass_under_the_hold().await;
-        if self.hosts_under_the_hold(&set, mob_id).await? {
-            return Err(std::io::Error::other(format!(
-                "the mob {mob_id} is hosted: its topology state is kept"
-            )));
-        }
-        match set.persistent_mob_store_path(mob_id) {
-            Some(store) => super::mob_topology::remove_state_files_beside(&store),
-            None => Ok(()),
-        }
+        let mob_id = mob_id.clone();
+        self.release_under_the_hold(move |table: Arc<Self>| async move {
+            if table.hosts_under_the_hold(&set, &mob_id).await? {
+                return Err(std::io::Error::other(format!(
+                    "the mob {mob_id} is hosted: its topology state is kept"
+                )));
+            }
+            match set.persistent_mob_store_path(&mob_id) {
+                Some(store) => super::mob_topology::remove_state_files_beside(&store),
+                None => Ok(()),
+            }
+        })
+        .await
     }
 
     /// Remove, after the mob set destroyed the mob `mob_id`, the stores of
@@ -500,25 +508,39 @@ impl MobEntries {
     /// call fails and removes nothing. A launch that keeps its stores in
     /// memory, and a table no runtime is bound to yet, have no directory to
     /// release. It loads no mob and opens no store.
+    ///
+    /// The pass, the check and the removal run on a task of the table's
+    /// own ([`Self::release_under_the_hold`]): a caller that is dropped
+    /// while it waits leaves them to run to their end.
     pub(super) async fn release_stores(&self, mob_id: &MobId) -> std::io::Result<()> {
-        let Some(state) = self
+        if self
             .host
             .get()
             .and_then(|host| host.launch_mob.hosted_mob_state())
-        else {
+            .is_none()
+        {
             return Ok(());
-        };
+        }
         let Some(set) = self.set() else {
             return Ok(());
         };
-        let _one_at_a_time = self.pass.lock().await;
-        self.pass_under_the_hold().await;
-        if self.hosts_under_the_hold(&set, mob_id).await? {
-            return Err(std::io::Error::other(format!(
-                "the mob {mob_id} is hosted: its stores are kept"
-            )));
-        }
-        state.release_at_destroy(mob_id)
+        let mob_id = mob_id.clone();
+        self.release_under_the_hold(move |table: Arc<Self>| async move {
+            if table.hosts_under_the_hold(&set, &mob_id).await? {
+                return Err(std::io::Error::other(format!(
+                    "the mob {mob_id} is hosted: its stores are kept"
+                )));
+            }
+            match table
+                .host
+                .get()
+                .and_then(|host| host.launch_mob.hosted_mob_state())
+            {
+                Some(state) => state.release_at_destroy(&mob_id),
+                None => Ok(()),
+            }
+        })
+        .await
     }
 
     /// Whether the mob set hosts a mob under `mob_id` now (it manages it,
@@ -592,6 +614,10 @@ impl MobEntries {
     ///
     /// Whether a destroyed mob's memory goes with the mob is said in one
     /// place, [`MEMORY_OF_A_DESTROYED_MOB`], and read here alone.
+    ///
+    /// The pass, the check and the release run on a task of the table's
+    /// own ([`Self::release_under_the_hold`]): a caller that is dropped
+    /// while it waits leaves them to run to their end.
     pub(super) async fn release_memory(
         &self,
         mob_id: &MobId,
@@ -623,22 +649,24 @@ impl MobEntries {
                  under the id cannot be read, and nothing was released",
             ));
         };
-        let _one_at_a_time = self.pass.lock().await;
-        self.pass_under_the_hold().await;
-        match self.stands_under_the_hold(&set, mob_id).await? {
-            UnderTheId::Nothing => {}
-            UnderTheId::AMobOfTheSet => {
-                return Ok(DestroyedMobMemory::KeptForTheMobUnderTheId);
+        let mob_id = mob_id.clone();
+        self.release_under_the_hold(move |table: Arc<Self>| async move {
+            match table.stands_under_the_hold(&set, &mob_id).await? {
+                UnderTheId::Nothing => {}
+                UnderTheId::AMobOfTheSet => {
+                    return Ok(DestroyedMobMemory::KeptForTheMobUnderTheId);
+                }
+                UnderTheId::AnEntryAlone => {
+                    return Err(std::io::Error::other(format!(
+                        "the runtime still holds an entry under the id of the mob {mob_id}, \
+                         which the mob set hosts no more: nothing of its memory was released"
+                    )));
+                }
             }
-            UnderTheId::AnEntryAlone => {
-                return Err(std::io::Error::other(format!(
-                    "the runtime still holds an entry under the id of the mob {mob_id}, which \
-                     the mob set hosts no more: nothing of its memory was released"
-                )));
-            }
-        }
-        memory.release_mob(mob_id).map_err(std::io::Error::other)?;
-        Ok(DestroyedMobMemory::Done)
+            memory.release_mob(&mob_id).map_err(std::io::Error::other)?;
+            Ok(DestroyedMobMemory::Done)
+        })
+        .await
     }
 
     /// The launch says how it composes the identity context of a mob of
@@ -889,6 +917,111 @@ impl MobEntries {
                 Some(pass_done)
             }
             _ => None,
+        }
+    }
+
+    /// One release after a destroy, under one hold of the table's passes:
+    /// a pass first (the entry of a mob the set no longer manages goes),
+    /// then `release` (the check that the set hosts no mob under the id,
+    /// and the removal), with no entry built in between.
+    ///
+    /// Both run on a task of the table's own ([`Self::to_its_end`]), as a
+    /// pass does ([`Self::pass`]), and the caller waits for the release's
+    /// answer. A caller that is dropped while it waits (a destroy whose
+    /// request was abandoned) leaves them to run to their end: a pass that
+    /// took a mob's wiring puts that mob's entry in, an entry the pass
+    /// took out of the table is ended, and the release is made once. What
+    /// the release does is read from the mob set's records under the hold
+    /// and not from its caller, so it is the same release with a caller
+    /// that waits and without one.
+    ///
+    /// A table that is closing starts no task: the pass and the release
+    /// then run in the caller, and that pass builds no entry.
+    async fn release_under_the_hold<T, Release, Running>(
+        &self,
+        release: Release,
+    ) -> std::io::Result<T>
+    where
+        T: Send + 'static,
+        Release: FnOnce(Arc<Self>) -> Running + Send + 'static,
+        Running: std::future::Future<Output = std::io::Result<T>> + Send + 'static,
+    {
+        let Some(table) = self.this.upgrade() else {
+            return Err(std::io::Error::other(
+                "the table of the host's other mobs is gone: nothing was released",
+            ));
+        };
+        let under_the_hold = async move {
+            let _one_at_a_time = table.pass.lock().await;
+            table.pass_under_the_hold().await;
+            release(Arc::clone(&table)).await
+        };
+        self.to_its_end(under_the_hold, |_unheard| {})
+            .await
+            .unwrap_or_else(|| {
+                Err(std::io::Error::other(
+                    "the release was ended before it answered: nothing is known to be released",
+                ))
+            })
+    }
+
+    /// Run `work` to its end on a task of the table's own and answer what
+    /// it answered: for work that must not stop half way when its caller
+    /// is dropped (what is owed after a destroy). The task is started as a
+    /// pass's is ([`Self::start_a_pass`]): in one step under the lock of
+    /// `passes`, for a table that is not closing, with its handle among
+    /// the table's passes before the work begins, so the close joins it. A
+    /// table that is closing starts none, and the work runs in its caller.
+    ///
+    /// A caller that is dropped while it waits leaves the work to its end;
+    /// what the work answered then goes to `unheard`, which says in the
+    /// host's log what the caller would have. A panic of the work reaches
+    /// a caller that waits. `None` when the task ended without an answer:
+    /// what the work did is then not known.
+    pub(super) async fn to_its_end<T, Work, Unheard>(
+        &self,
+        work: Work,
+        unheard: Unheard,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        Work: std::future::Future<Output = T> + Send + 'static,
+        Unheard: FnOnce(T) + Send + 'static,
+    {
+        use futures::FutureExt as _;
+
+        let started = {
+            let (done, work_done) = tokio::sync::oneshot::channel();
+            let mut passes = locked(&self.passes);
+            passes.retain(|pass| !pass.is_finished());
+            match (
+                self.closed.load(Ordering::SeqCst),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                (false, Ok(executor)) => {
+                    passes.push(executor.spawn(async move {
+                        let outcome = std::panic::AssertUnwindSafe(work).catch_unwind().await;
+                        match done.send(outcome) {
+                            Ok(()) => {}
+                            Err(Ok(answer)) => unheard(answer),
+                            Err(Err(_panic)) => tracing::error!(
+                                "work of the table of a host's other mobs panicked, and nobody \
+                                 waited for it"
+                            ),
+                        }
+                    }));
+                    Ok(work_done)
+                }
+                _ => Err(work),
+            }
+        };
+        match started {
+            Ok(work_done) => match work_done.await {
+                Ok(Ok(answer)) => Some(answer),
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(_ended_unanswered) => None,
+            },
+            Err(work) => Some(work.await),
         }
     }
 
@@ -2107,6 +2240,13 @@ impl HostMobEntryWiring for MobEntries {
     /// the place of the earlier mob's and forgets the members it held
     /// under the id, once every release passed; each member of the new mob
     /// is recorded by its own build.
+    ///
+    /// The end of an earlier entry under the id runs here, in the create's
+    /// own future, and not on a task of the table's as a pass's does: a
+    /// create that is dropped while that end waits leaves that entry out
+    /// of the table and not ended to its last step. It was the entry of a
+    /// mob whose actor closed, and the console events it named with the
+    /// host end at the next create under the id.
     async fn release_before_create(&self, mob_id: &MobId) -> Result<(), MobError> {
         let Some(host) = self.host.get() else {
             return Err(MobError::WiringError(format!(

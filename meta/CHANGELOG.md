@@ -800,6 +800,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   candidate's identity bootstrap over a stored roster of two members; the
   first also shows the authoritative launch that follows lifting the mob
   and journaling one resume.
+- The releases owed after a hosted mob's destroy run to their end when the
+  destroy's request is abandoned. `meta/mobs/destroy` releases what the host
+  kept for the mob after the mob set destroyed it: the mob's topology state,
+  the stores that go with it and its agent memory. Each release begins with
+  a pass over the host's other mobs. The releases and their passes now run
+  on a task of the runtime's own, which the runtime's shutdown joins, and
+  the request waits for their answers: a request that is dropped while it
+  waits leaves them to finish. The entry of another mob that such a pass was
+  making is put in, and each release is made once. The answers of a destroy
+  whose request waits are unchanged, and so is what a request that is
+  dropped before the releases begin leaves.
 
 ### Security
 

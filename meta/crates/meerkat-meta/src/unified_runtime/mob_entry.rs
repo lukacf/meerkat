@@ -1784,6 +1784,97 @@ impl MobResolver {
             ))),
         }
     }
+
+    /// The releases owed after the mob set destroyed the mob `mob_id`: its
+    /// topology state
+    /// ([`Self::release_topology_state_of_a_destroyed_mob`]), then the
+    /// stores that go with it
+    /// ([`Self::release_stores_of_a_destroyed_mob`]), then its memory
+    /// ([`Self::release_memory_of_a_destroyed_mob`]). Each is asked
+    /// whatever the one before answered, and each answers what that
+    /// function answers.
+    ///
+    /// They run on a task of the runtime's table of its other mobs, which
+    /// the runtime's shutdown joins, and the caller waits for the answers.
+    /// A caller that is dropped while it waits (a destroy whose request was
+    /// abandoned) leaves every release to run to its end: the mob set's
+    /// records decide each of them, not the caller. A release that fails
+    /// then says so in the host's log. A runtime that is gone answers as
+    /// each function does.
+    pub(crate) async fn release_what_the_host_kept_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> ReleasesAfterADestroy {
+        let resolver = self.clone();
+        let named = mob_id.clone();
+        let releases = async move {
+            let topology_state = resolver
+                .release_topology_state_of_a_destroyed_mob(&named)
+                .await;
+            let stores = resolver.release_stores_of_a_destroyed_mob(&named).await;
+            let memory = resolver.release_memory_of_a_destroyed_mob(&named).await;
+            ReleasesAfterADestroy {
+                topology_state,
+                stores,
+                memory,
+            }
+        };
+        let Some(other_mobs) = self.hosted_mobs.upgrade() else {
+            return releases.await;
+        };
+        let unheard_of = mob_id.clone();
+        let unheard = move |released: ReleasesAfterADestroy| {
+            let failed = [
+                ("topology state", released.topology_state.err()),
+                ("stores", released.stores.err()),
+                (
+                    "memory",
+                    match released.memory {
+                        Ok(DestroyedMobMemory::Done) => None,
+                        Ok(DestroyedMobMemory::KeptForTheMobUnderTheId) => Some(
+                            std::io::Error::other("a mob stands under the id: its memory is kept"),
+                        ),
+                        Err(error) => Some(error),
+                    },
+                ),
+            ];
+            for (release, error) in failed {
+                if let Some(error) = error {
+                    tracing::warn!(
+                        mob_id = %unheard_of,
+                        release,
+                        error = %error,
+                        "a release owed after a mob's destroy failed, and its caller was gone"
+                    );
+                }
+            }
+        };
+        let ended_unanswered = || {
+            std::io::Error::other(format!(
+                "the releases owed after the destroy of the mob {mob_id} were ended before \
+                 they answered: nothing is known to be released"
+            ))
+        };
+        match other_mobs.to_its_end(releases, unheard).await {
+            Some(released) => released,
+            None => ReleasesAfterADestroy {
+                topology_state: Err(ended_unanswered()),
+                stores: Err(ended_unanswered()),
+                memory: Err(ended_unanswered()),
+            },
+        }
+    }
+}
+
+/// What each release owed after a mob's destroy answered
+/// ([`MobResolver::release_what_the_host_kept_of_a_destroyed_mob`]).
+pub(crate) struct ReleasesAfterADestroy {
+    /// The answer of [`MobResolver::release_topology_state_of_a_destroyed_mob`].
+    pub(crate) topology_state: std::io::Result<()>,
+    /// The answer of [`MobResolver::release_stores_of_a_destroyed_mob`].
+    pub(crate) stores: std::io::Result<()>,
+    /// The answer of [`MobResolver::release_memory_of_a_destroyed_mob`].
+    pub(crate) memory: std::io::Result<DestroyedMobMemory>,
 }
 
 /// Test builds only: the second mob a fixture resolver serves, and the mob

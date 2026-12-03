@@ -4351,3 +4351,534 @@ async fn a_wait_is_opened_and_read_only_on_an_item_its_caller_is_given_in_the_sq
     let store = with_a_wait_timer(an_opted_in_sqlite_store(&dir).await);
     a_wait_is_opened_and_read_only_on_an_item_its_caller_is_given_rows(scene_in(store).await).await;
 }
+
+/// The host's membership source of the wake rows: one member and one
+/// session are in "finance", one member and one session the host cannot
+/// answer for, and every other caller is in no audience. It counts what it
+/// is asked.
+#[derive(Default)]
+struct WakeMembership {
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+const MEMBER_OUTSIDE: &str = "ops/courier";
+const MEMBER_HOLDING_THE_ITEM: &str = "ops/holder";
+
+#[async_trait::async_trait]
+impl WorkGraphAudienceMembership for WakeMembership {
+    async fn grant_for(
+        &self,
+        caller: &WorkOwnerKey,
+    ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match caller.id.as_str() {
+            MEMBER_IN_FINANCE | SESSION_INSIDE => {
+                Ok(WorkGraphAudienceGrant::member_of([audience()]))
+            }
+            CALLER_THE_HOST_CANNOT_ANSWER_FOR | SESSION_THE_HOST_CANNOT_ANSWER_FOR => Err(
+                WorkGraphError::Store("the host's membership source is not readable".to_string()),
+            ),
+            _ => Ok(WorkGraphAudienceGrant::outside_every_audience()),
+        }
+    }
+}
+
+fn a_member_waiter(id: &str) -> Value {
+    json!({ "kind": "owner", "owner_key": { "kind": "agent", "id": id } })
+}
+
+fn a_session_waiter(id: &str) -> Value {
+    json!({ "kind": "session", "session_id": id })
+}
+
+/// A wait for the close of `item`, opened by the host for `waiter`, with a
+/// deadline an hour from now.
+async fn a_wait_for(host: &WorkGraphService, item: &WorkItemId, waiter: Value) {
+    let request: meerkat_workgraph::OpenWorkWaitRequest = serde_json::from_value(json!({
+        "id": item,
+        "until": "closed",
+        "deadline_at": chrono::Utc::now() + chrono::Duration::hours(1),
+        "waiter": waiter,
+    }))
+    .expect("a wait request");
+    host.open_wait(request).await.expect("the wait");
+}
+
+/// The reason of every wake `waits` hands out for `item`, by its recipient
+/// as the wake spells it.
+async fn wake_reasons_of(
+    waits: &meerkat_workgraph::WorkWaitHost,
+    item: &WorkItemId,
+) -> std::collections::BTreeMap<String, meerkat_workgraph::WorkWaitWakeReason> {
+    let page = waits.owed_wakes(None, 64).await.expect("the owed wakes");
+    assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
+    page.wakes
+        .iter()
+        .filter(|owed| &owed.wake.item_id == item)
+        .map(|owed| {
+            (
+                // Through a `Value`, so that the key reads as `told` spells
+                // a recipient.
+                serde_json::to_value(&owed.wake.recipient)
+                    .expect("a recipient")
+                    .to_string(),
+                owed.wake.reason,
+            )
+        })
+        .collect()
+}
+
+fn told(
+    reasons: &std::collections::BTreeMap<String, meerkat_workgraph::WorkWaitWakeReason>,
+    recipient: Value,
+) -> meerkat_workgraph::WorkWaitWakeReason {
+    let key = recipient.to_string();
+    *reasons
+        .get(&key)
+        .unwrap_or_else(|| panic!("no wake for {key} among {reasons:?}"))
+}
+
+fn waiter_recipient(target: Value) -> Value {
+    json!({ "kind": "waiter", "target": target })
+}
+
+/// A WAKE TELLS A RECIPIENT THAT IS NO LONGER GIVEN ITS ITEM ONLY THAT THE
+/// WAIT ENDED. The host opens waits on an item everybody is given: for a
+/// member and a session outside every audience, for a member and a session
+/// in "finance", and for a member and a session its membership source
+/// cannot answer for. It then moves the item into "finance" and closes it,
+/// which ends every wait as satisfied. The wakes the store owes, read by a
+/// handle that judges recipients by the host's source: the two recipients
+/// in "finance" are told that the condition was met; the four others are
+/// told `item_not_readable`, and their wait's own record still says that
+/// it was satisfied. Read by a handle with no source, every recipient
+/// belongs to no audience and all six are told `item_not_readable`. The
+/// host then clears the item's audience: the same six wakes, read again,
+/// all say that the condition was met, because the reason is decided at
+/// each read and stored nowhere.
+async fn a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended_rows(scene: Scene) {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let store = Arc::clone(scene.host.store());
+    let source = Arc::new(WakeMembership::default());
+    let sourced = scene
+        .host
+        .clone()
+        .with_audience_membership(Arc::clone(&source) as Arc<dyn WorkGraphAudienceMembership>);
+    let judged = WorkWaitHost::new(Arc::clone(&store)).judging_recipients_as(&sourced);
+    let unjudged = WorkWaitHost::new(Arc::clone(&store));
+
+    let item = scene
+        .host
+        .create(request("a report everybody waits for"))
+        .await
+        .expect("the waited item");
+    let waiters = [
+        a_member_waiter(MEMBER_OUTSIDE),
+        a_session_waiter(SESSION_OUTSIDE),
+        a_member_waiter(MEMBER_IN_FINANCE),
+        a_session_waiter(SESSION_INSIDE),
+        a_member_waiter(CALLER_THE_HOST_CANNOT_ANSWER_FOR),
+        a_session_waiter(SESSION_THE_HOST_CANNOT_ANSWER_FOR),
+    ];
+    for waiter in &waiters {
+        a_wait_for(&scene.host, &item.id, waiter.clone()).await;
+    }
+    assert!(
+        wake_reasons_of(&judged, &item.id).await.is_empty(),
+        "a wait that has not ended owes no wake"
+    );
+
+    let moved = scene
+        .host
+        .set_audience(None, None, item.id.clone(), item.revision, Some(audience()))
+        .await
+        .expect("the item, moved into the audience");
+    call(
+        &scene.host,
+        "workgraph_close",
+        json!({ "id": moved.id, "expected_revision": moved.revision, "status": "cancelled" }),
+    )
+    .await;
+    scene
+        .host
+        .observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let reasons = wake_reasons_of(&judged, &item.id).await;
+    assert_eq!(reasons.len(), waiters.len(), "{reasons:?}");
+    for inside in [
+        a_member_waiter(MEMBER_IN_FINANCE),
+        a_session_waiter(SESSION_INSIDE),
+    ] {
+        assert_eq!(
+            told(&reasons, waiter_recipient(inside.clone())),
+            WorkWaitWakeReason::ConditionMet,
+            "{inside} is in the item's audience"
+        );
+    }
+    for outside in [
+        a_member_waiter(MEMBER_OUTSIDE),
+        a_session_waiter(SESSION_OUTSIDE),
+        a_member_waiter(CALLER_THE_HOST_CANNOT_ANSWER_FOR),
+        a_session_waiter(SESSION_THE_HOST_CANNOT_ANSWER_FOR),
+    ] {
+        assert_eq!(
+            told(&reasons, waiter_recipient(outside.clone())),
+            WorkWaitWakeReason::ItemNotReadable,
+            "{outside} is not given the item as it stands"
+        );
+    }
+    // The wait's own record is the machine's: every wait was satisfied.
+    for waiter in &waiters {
+        let waits = call(&scene.host, WAIT_STATUS, json!({ "waiter": waiter })).await;
+        let of_the_item: Vec<&Value> = waits["waits"]
+            .as_array()
+            .expect("the waits")
+            .iter()
+            .filter(|wait| wait["item_id"] == json!(item.id))
+            .collect();
+        assert_eq!(of_the_item.len(), 1, "{waits}");
+        assert_eq!(of_the_item[0]["state"], json!("satisfied"), "{waits}");
+    }
+
+    let with_no_source = wake_reasons_of(&unjudged, &item.id).await;
+    assert_eq!(with_no_source.len(), waiters.len(), "{with_no_source:?}");
+    assert!(
+        with_no_source
+            .values()
+            .all(|reason| *reason == WorkWaitWakeReason::ItemNotReadable),
+        "a handle with no source judges every recipient as in no audience: {with_no_source:?}"
+    );
+
+    let shown = scene
+        .host
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item, as it stands");
+    scene
+        .host
+        .set_audience(None, None, shown.id.clone(), shown.revision, None)
+        .await
+        .expect("the item, with its audience cleared");
+    for (who, waits) in [("judged", &judged), ("with no source", &unjudged)] {
+        let again = wake_reasons_of(waits, &item.id).await;
+        assert_eq!(again.len(), waiters.len(), "{who}: {again:?}");
+        assert!(
+            again
+                .values()
+                .all(|reason| *reason == WorkWaitWakeReason::ConditionMet),
+            "{who}: a wake read again after the item lost its audience: {again:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended() {
+    a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended_rows(scene().await).await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended_in_the_sqlite_store()
+{
+    let dir = tempfile::tempdir().expect("a directory for the store");
+    let store = an_opted_in_sqlite_store(&dir).await;
+    a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended_rows(
+        scene_in(Arc::new(store)).await,
+    )
+    .await;
+}
+
+/// THE OWNER'S WAKE IS JUDGED AS THE WAITER'S IS. A member claims an item
+/// everybody is given and another member waits for its close. The host
+/// moves the item into "finance", where neither of them is, and the wait's
+/// deadline passes with the item still open: the wait owes its waiter and
+/// the item's owner one wake each, and both are told `item_not_readable`.
+/// A second item is claimed and waited for in the same way and keeps no
+/// audience: both of its wakes say that the deadline passed.
+async fn the_owners_wake_is_judged_as_the_waiters_is_rows(scene: Scene) {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let store = Arc::clone(scene.host.store());
+    let sourced = scene
+        .host
+        .clone()
+        .with_audience_membership(Arc::new(WakeMembership::default()));
+    let judged = WorkWaitHost::new(Arc::clone(&store)).judging_recipients_as(&sourced);
+    let holder = json!({ "kind": "agent", "id": MEMBER_HOLDING_THE_ITEM });
+
+    let mut items = Vec::new();
+    for title in ["held, then confidential", "held, and public"] {
+        let created = scene
+            .host
+            .create(request(title))
+            .await
+            .expect("an item to hold");
+        let claimed = call(
+            &scene.host,
+            "workgraph_claim",
+            json!({
+                "id": created.id,
+                "expected_revision": created.revision,
+                "owner": { "key": holder },
+            }),
+        )
+        .await;
+        let claimed: WorkItem =
+            serde_json::from_value(claimed["item"].clone()).expect("the claimed item");
+        a_wait_for(&scene.host, &claimed.id, a_member_waiter(MEMBER_OUTSIDE)).await;
+        items.push(claimed);
+    }
+    scene
+        .host
+        .set_audience(
+            None,
+            None,
+            items[0].id.clone(),
+            items[0].revision,
+            Some(audience()),
+        )
+        .await
+        .expect("the first item, moved into the audience");
+    let sweep = judged
+        .observe_due(chrono::Utc::now() + chrono::Duration::hours(2), 64)
+        .await
+        .expect("the sweep past the deadlines");
+    assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
+
+    let recipients = [
+        waiter_recipient(a_member_waiter(MEMBER_OUTSIDE)),
+        json!({ "kind": "owner", "owner_key": holder }),
+    ];
+    let hidden = wake_reasons_of(&judged, &items[0].id).await;
+    let public = wake_reasons_of(&judged, &items[1].id).await;
+    for recipient in recipients {
+        assert_eq!(
+            told(&hidden, recipient.clone()),
+            WorkWaitWakeReason::ItemNotReadable,
+            "{recipient} is not given the item that was moved into the audience"
+        );
+        assert_eq!(
+            told(&public, recipient.clone()),
+            WorkWaitWakeReason::DeadlinePassed,
+            "{recipient} is given the item that has no audience"
+        );
+    }
+}
+
+on_both_stores!(
+    the_owners_wake_is_judged_as_the_waiters_is,
+    the_owners_wake_is_judged_as_the_waiters_is_in_the_sqlite_store,
+    the_owners_wake_is_judged_as_the_waiters_is_rows
+);
+
+/// A STORE THAT KEEPS NO AUDIENCES HANDS EVERY WAKE WHOLE AND ASKS NOBODY.
+/// On a memory store its host did not opt into named audiences no item has
+/// an audience, so no recipient can be outside one: the wake carries the
+/// machine's cause, and the host's membership source is not asked.
+#[tokio::test]
+async fn a_store_that_keeps_no_audiences_hands_every_wake_whole_and_asks_no_membership() {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    assert!(!store.keeps_audiences());
+    let host = WorkGraphService::with_scope(Arc::clone(&store), REALM, WorkNamespace::default())
+        .with_audience_grant(WorkGraphAudienceGrant::host());
+    let source = Arc::new(WakeMembership::default());
+    let sourced = host
+        .clone()
+        .with_audience_membership(Arc::clone(&source) as Arc<dyn WorkGraphAudienceMembership>);
+    let judged = WorkWaitHost::new(Arc::clone(&store)).judging_recipients_as(&sourced);
+
+    let item = host
+        .create(request("a report on a store with no audiences"))
+        .await
+        .expect("the waited item");
+    a_wait_for(&host, &item.id, a_member_waiter(MEMBER_OUTSIDE)).await;
+    call(
+        &host,
+        "workgraph_close",
+        json!({ "id": item.id, "expected_revision": item.revision, "status": "cancelled" }),
+    )
+    .await;
+    host.observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let reasons = wake_reasons_of(&judged, &item.id).await;
+    assert_eq!(
+        told(&reasons, waiter_recipient(a_member_waiter(MEMBER_OUTSIDE))),
+        WorkWaitWakeReason::ConditionMet
+    );
+    assert_eq!(
+        source.asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the membership source was asked on a store that keeps no audiences"
+    );
+}
+
+/// A store that holds its rows in another store, lists the waits that owe a
+/// wake from there, and could not say whether it keeps audiences.
+struct StoreThatCouldNotSay {
+    rows: Arc<dyn WorkGraphStore>,
+}
+
+#[async_trait::async_trait]
+impl WorkGraphStore for StoreThatCouldNotSay {
+    fn kind(&self) -> WorkGraphStoreKind {
+        WorkGraphStoreKind::Custom
+    }
+
+    async fn get_store_time_utc(&self) -> Result<chrono::DateTime<chrono::Utc>, WorkGraphError> {
+        self.rows.get_store_time_utc().await
+    }
+
+    async fn insert_item(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.rows.insert_item(item, event).await
+    }
+
+    async fn update_item_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.rows
+            .update_item_cas(item, expected_previous_revision, event)
+            .await
+    }
+
+    async fn update_item_and_attention_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.rows
+            .update_item_and_attention_cas(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+            )
+            .await
+    }
+
+    async fn get_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.rows.get_item(realm_id, namespace, id).await
+    }
+
+    async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
+        self.rows.list_items(filter).await
+    }
+
+    async fn list_attention_matching_bounded(
+        &self,
+        filter: AttentionListRequest,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<WorkAttentionBinding>, WorkGraphError> {
+        self.rows
+            .list_attention_matching_bounded(filter, observed_at, limit)
+            .await
+    }
+
+    async fn insert_edge(
+        &self,
+        edge: WorkEdge,
+        event: WorkGraphEvent,
+    ) -> Result<WorkEdge, WorkGraphError> {
+        self.rows.insert_edge(edge, event).await
+    }
+
+    async fn list_edges(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        self.rows.list_edges(realm_id, namespace).await
+    }
+
+    async fn list_events(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        self.rows.list_events(filter).await
+    }
+
+    fn audience_keeping(&self) -> meerkat_workgraph::WorkGraphAudienceKeeping {
+        meerkat_workgraph::WorkGraphAudienceKeeping::NotKnown
+    }
+
+    async fn list_waits_with_undelivered_wakes_store_wide(
+        &self,
+        after: Option<&meerkat_workgraph::WorkWaitPageCursor>,
+        limit: usize,
+    ) -> Result<meerkat_workgraph::WorkWaitPage, WorkGraphError> {
+        self.rows
+            .list_waits_with_undelivered_wakes_store_wide(after, limit)
+            .await
+    }
+}
+
+/// A STORE THAT COULD NOT SAY WHETHER IT KEEPS AUDIENCES HANDS EVERY WAKE
+/// REDUCED. The rows are those of the store above that keeps none: the
+/// item has no audience and its waiter's wake is whole there. Read through
+/// a store that answers "could not say" to the question, the same wake is
+/// told `item_not_readable`: an answer that is not known is not taken for
+/// "keeps none". The membership source is not asked.
+#[tokio::test]
+async fn a_store_that_could_not_say_whether_it_keeps_audiences_hands_every_wake_reduced() {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let rows: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    let host = WorkGraphService::with_scope(Arc::clone(&rows), REALM, WorkNamespace::default())
+        .with_audience_grant(WorkGraphAudienceGrant::host());
+    let source = Arc::new(WakeMembership::default());
+    let sourced = host
+        .clone()
+        .with_audience_membership(Arc::clone(&source) as Arc<dyn WorkGraphAudienceMembership>);
+
+    let item = host
+        .create(request("a report on a store that could not say"))
+        .await
+        .expect("the waited item");
+    a_wait_for(&host, &item.id, a_member_waiter(MEMBER_OUTSIDE)).await;
+    call(
+        &host,
+        "workgraph_close",
+        json!({ "id": item.id, "expected_revision": item.revision, "status": "cancelled" }),
+    )
+    .await;
+    host.observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let recipient = waiter_recipient(a_member_waiter(MEMBER_OUTSIDE));
+    let said = WorkWaitHost::new(Arc::clone(&rows)).judging_recipients_as(&sourced);
+    assert_eq!(
+        told(&wake_reasons_of(&said, &item.id).await, recipient.clone()),
+        WorkWaitWakeReason::ConditionMet,
+        "the store that says it keeps none hands the wake whole"
+    );
+    let could_not_say: Arc<dyn WorkGraphStore> = Arc::new(StoreThatCouldNotSay { rows });
+    let unsaid = WorkWaitHost::new(could_not_say).judging_recipients_as(&sourced);
+    assert_eq!(
+        told(&wake_reasons_of(&unsaid, &item.id).await, recipient),
+        WorkWaitWakeReason::ItemNotReadable,
+        "the store that could not say hands the wake reduced"
+    );
+    assert_eq!(
+        source.asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the membership source was asked for a store that could not say"
+    );
+}

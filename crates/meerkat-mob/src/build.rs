@@ -4873,6 +4873,33 @@ mod tests {
         );
     }
 
+    /// A member's WorkGraph owner key is one key by both of its roads. A
+    /// host's session resolver reads the member from its session's `mob_id`
+    /// and `agent_identity` labels, and that key is what the member's
+    /// WorkGraph calls are bound with; the member's waits name the key of
+    /// its member binding as their waiter. Both are stamped from the one
+    /// binding, so a wake's recipient is judged by the host under the key
+    /// its own calls are judged under.
+    #[test]
+    fn a_members_labels_and_its_binding_name_one_workgraph_owner_key() {
+        let binding = meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "scouting".to_string(),
+            member: "scout".to_string(),
+        };
+        let labels = stamp_standard_mob_member_labels(PeerMeta::default(), &binding).labels;
+        let by_its_labels = meerkat::WorkOwnerKey::mob_agent(
+            labels.get("mob_id").expect("the mob label"),
+            labels
+                .get("agent_identity")
+                .expect("the member's identity label"),
+        )
+        .expect("the key its labels resolve to");
+        let by_its_binding = meerkat::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member)
+            .expect("the key of its binding");
+        assert_eq!(by_its_labels, by_its_binding);
+    }
+
     #[test]
     fn test_resumed_metadata_accepts_exact_identity_runtime_alias() {
         let canonical_binding = meerkat_core::MobMemberBinding {

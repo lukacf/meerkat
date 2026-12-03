@@ -819,8 +819,12 @@ impl WorkGraphWaitHost {
     /// and hosts. Nothing is lent to the store yet: the timer enters its
     /// slot when the schedule host starts. A store that keeps no timer slot
     /// can hold no armed wait, and no wait host is composed for it.
+    /// `recipients` is the host's WorkGraph service value by which the
+    /// recipient of a wake is judged ([`WorkWaitHost::judging_recipients_as`]);
+    /// without one every recipient belongs to no audience.
     pub(super) fn compose(
         store: Arc<dyn WorkGraphStore>,
+        recipients: Option<&meerkat_workgraph::WorkGraphService>,
         schedule_service: ScheduleService,
         session_host: Arc<dyn SurfaceScheduleSessionHost>,
         mob_host: Arc<dyn SurfaceScheduleMobHost>,
@@ -838,7 +842,10 @@ impl WorkGraphWaitHost {
             notice: Arc::clone(&notice),
         });
         Some(Arc::new(Self {
-            waits: WorkWaitHost::new(store),
+            waits: match recipients {
+                Some(host) => WorkWaitHost::new(store).judging_recipients_as(host),
+                None => WorkWaitHost::new(store),
+            },
             slot,
             timer,
             notice,
@@ -2606,6 +2613,23 @@ fn wake_not_written(error: &ScheduleDomainError) -> WakeOutcome {
 /// is the words it had.
 fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     let wake = &owed.wake;
+    // A recipient that is not given the item is told that the wait ended
+    // and nothing of the item: not what ended the wait, not what the wait
+    // was on, and not to read an item it cannot read. These words come
+    // before every other, so that no word about the item is ever chosen
+    // for such a recipient.
+    if wake.reason == WorkWaitWakeReason::ItemNotReadable {
+        return match wake.recipient.kind() {
+            WorkWaitWakeRecipientKind::Owner => format!(
+                "A wait on work item {} ended. You can no longer read that item, so nothing more is said of it.",
+                wake.item_id
+            ),
+            _ => format!(
+                "Your wait on work item {} ended. You can no longer read that item, so nothing more is said of it.",
+                wake.item_id
+            ),
+        };
+    }
     let ended = match (wake.reason, owed.until, owed.on) {
         (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Closed, WorkWaitOn::Item) => {
             "the item closed"
@@ -2948,7 +2972,7 @@ mod wake_prompt_rows {
     };
     use serde_json::json;
 
-    use super::{READ_THE_ITEM, wake_prompt};
+    use super::{READ_THE_ITEM, wake_prompt, work_wait_wake_turn_context};
 
     struct Rows {
         store: Arc<dyn WorkGraphStore>,
@@ -3128,6 +3152,116 @@ mod wake_prompt_rows {
                 )),
             )
         );
+    }
+
+    /// A recipient that is not given the wake's item is told that the wait
+    /// ended and nothing of the item, whatever the wait was for and however
+    /// it ended: no word of a close, of evidence, of a checklist or of a
+    /// deadline, and no advice to read an item it cannot read. Its facts
+    /// line carries the reason `item_not_readable` and no time of the
+    /// wait's end. The three waits here end in three ways (the item's
+    /// close, the close before any evidence, the deadline of a wait on a
+    /// checklist) and every one of their wakes reads the same.
+    #[tokio::test]
+    async fn the_wake_of_a_recipient_not_given_its_item_says_only_that_the_wait_ended() {
+        use meerkat_workgraph::{WorkAudience, WorkGraphAudienceGrant};
+
+        let store = MemoryWorkGraphStore::new();
+        store
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(store);
+        let finance = WorkAudience::new("finance").expect("an audience name");
+        let rows = Rows {
+            service: WorkGraphService::with_scope(
+                Arc::clone(&store),
+                "prompt-realm",
+                WorkNamespace::default(),
+            )
+            .with_audience_grant(WorkGraphAudienceGrant::host().assigning([finance.clone()])),
+            store,
+        };
+
+        let closed = rows.held_item("report that closed, then hidden").await;
+        let for_the_close = rows.wait(&closed, "closed", None).await;
+        let unsourced = rows.held_item("report closed with no source").await;
+        let for_evidence = rows.wait(&unsourced, "evidence", None).await;
+        let (list, _entry) = rows.held_checklist("list that ran late").await;
+        let on_the_checklist = rows.wait(&list, "closed", Some("checklist")).await;
+        for item in [&closed, &unsourced, &list] {
+            let current = rows.current(item).await;
+            rows.service
+                .set_audience(
+                    None,
+                    None,
+                    current.id,
+                    current.revision,
+                    Some(finance.clone()),
+                )
+                .await
+                .expect("the item, moved into the audience");
+        }
+        rows.close(&closed).await;
+        rows.close(&unsourced).await;
+        rows.time_out(&on_the_checklist).await;
+
+        // No membership source: every recipient belongs to no audience, and
+        // each of the three items is now confidential to one.
+        let reduced = |item: &WorkItem, whose: &str| {
+            format!(
+                "{whose} wait on work item {} ended. You can no longer read that item, so nothing more is said of it.",
+                item.id
+            )
+        };
+        assert_eq!(
+            rows.prompts(&for_the_close).await,
+            (reduced(&closed, "Your"), None)
+        );
+        assert_eq!(
+            rows.prompts(&for_evidence).await,
+            (reduced(&unsourced, "Your"), None)
+        );
+        assert_eq!(
+            rows.prompts(&on_the_checklist).await,
+            (reduced(&list, "Your"), Some(reduced(&list, "A")))
+        );
+
+        let page = WorkWaitHost::new(Arc::clone(&rows.store))
+            .owed_wakes(None, 64)
+            .await
+            .expect("the wakes the store owes");
+        assert_eq!(page.wakes.len(), 4, "{:?}", page.wakes);
+        for owed in &page.wakes {
+            let line = work_wait_wake_turn_context(owed).expect("the facts line");
+            let facts: serde_json::Value = serde_json::from_str(
+                line.as_str()
+                    .strip_prefix("Work wait wake: ")
+                    .expect("the facts line's label"),
+            )
+            .expect("the facts");
+            assert_eq!(facts["reason"], json!("item_not_readable"), "{facts}");
+            let mut members: Vec<&str> = facts
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            members.sort_unstable();
+            assert_eq!(
+                members,
+                [
+                    "deadline_at",
+                    "item_id",
+                    "namespace",
+                    "realm_id",
+                    "reason",
+                    "recipient",
+                    "wait_id"
+                ],
+                "the facts of a recipient that is not given the item: {facts}"
+            );
+        }
     }
 
     /// A wait for evidence on an item says which of its three endings came:

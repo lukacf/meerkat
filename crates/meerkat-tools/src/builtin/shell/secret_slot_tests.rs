@@ -576,6 +576,56 @@ async fn a_finished_calls_output_keeps_what_it_wrote_last() {
     );
 }
 
+/// What the rows of a process the launch ended run: the value less its last
+/// eight characters on the error stream (and, with `on_stdout`, on standard
+/// output), then a wait started in the background with `kept` as its
+/// redirections, then the shell's own exit. The shell ended; the launch ends
+/// the wait, and with it the streams the wait held.
+#[cfg(unix)]
+fn command_that_leaves_a_process(on_stdout: bool, kept: &str) -> String {
+    let out = if on_stdout {
+        "printf 'out:%s' \"${ROW_SLOT%????????}\"; "
+    } else {
+        ""
+    };
+    format!("{out}printf 'err:%s' \"${{ROW_SLOT%????????}}\" >&2; /bin/sleep 30 {kept} & exit 0")
+}
+
+/// A command's shell can end while a process it started still holds the
+/// streams. The launch ends that process, so the streams end where the launch
+/// ended them: the first characters of a slot's value there are replaced, as
+/// at any cut.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_call_whose_started_process_the_launch_ended_shows_no_first_part_of_a_slots_value() {
+    let project = tempfile::tempdir().unwrap();
+    let tool = declaring(
+        sh_config(project.path()),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", CUT_CANARY)])),
+    )
+    .tool();
+
+    let output = tool
+        .call(json!({"command": command_that_leaves_a_process(true, "")}))
+        .await
+        .expect("the call ran");
+    let (value, text) = shown(output);
+
+    assert_eq!(
+        (&value["timed_out"], &value["exit_code"]),
+        (&json!(false), &json!(0)),
+        "the row's shell ended by itself: {value}"
+    );
+    assert_eq!(
+        part_shown(CUT_CANARY, &format!("{value} {text}")),
+        None,
+        "the call's result shows a part of the slot's value: {value}"
+    );
+    assert_eq!(value["stdout"], json!("out:[REDACTED]"));
+    assert_eq!(value["stderr"], json!("err:[REDACTED]"));
+}
+
 // ==================== A value that ends with a line end ====================
 
 /// A value read from a file often ends with a line end, and a command that
@@ -809,6 +859,45 @@ async fn ended(status: &super::ShellJobStatusTool, job_id: &str) -> (serde_json:
     })
     .await
     .expect("the job ends")
+}
+
+/// A detached job whose shell ended while a process it started still held
+/// the streams: the job completed, the launch ended that process, and what
+/// the job's status returns and its stored result hold shows no first
+/// characters of a slot's value at the end of either stream.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_detached_job_whose_started_process_the_launch_ended_keeps_no_first_part_of_a_slots_value()
+ {
+    let jobs = Jobs::new();
+    let (shell, status) = jobs.tools(declaring(
+        sh_config(&jobs.work),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", CUT_CANARY)])),
+    ));
+
+    let submitted = shell
+        .call(json!({"command": command_that_leaves_a_process(true, ""), "background": true}))
+        .await
+        .expect("the job was submitted");
+    let job_id = shown(submitted).0["job_id"].as_str().unwrap().to_owned();
+    let (value, text) = ended(&status, &job_id).await;
+
+    let read = format!("{value} {text}");
+    assert_eq!(
+        value["status"]["status"],
+        json!("completed"),
+        "the row's shell ended by itself: {read}"
+    );
+    assert!(
+        read.contains("out:[REDACTED]") && read.contains("err:[REDACTED]"),
+        "each stream ends with the replacement: {read}"
+    );
+    assert_eq!(
+        part_shown(CUT_CANARY, &format!("{read}\n{}", jobs.stored_results())),
+        None,
+        "the job's status or its stored result shows a part of the slot's value: {read}"
+    );
 }
 
 /// A finished detached job over `config` whose two streams were each
@@ -1275,6 +1364,35 @@ async fn a_completed_monitors_kept_stderr_shows_no_first_part_of_a_slots_value_a
     );
 }
 
+/// A monitor whose script ended while a process it started still held the
+/// error stream: the monitor ended with its script, the launch ended that
+/// process, and the error output the monitor keeps shows no first characters
+/// of a slot's value at its end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_monitor_whose_started_process_the_launch_ended_keeps_no_first_part_of_a_slots_value() {
+    let jobs = Jobs::new();
+    // The wait keeps the error stream only: the monitor's standard output
+    // closes with the script, which is what ends the monitor.
+    let read = monitor_read(
+        &jobs,
+        CUT_CANARY,
+        &command_that_leaves_a_process(false, ">/dev/null"),
+        super::MonitorOutputProtocol::Lines,
+        "left-process-stderr-row",
+    )
+    .await;
+    assert!(
+        read.contains("err:[REDACTED]"),
+        "the kept stderr ends with the replacement: {read}"
+    );
+    assert_eq!(
+        part_shown(CUT_CANARY, &read),
+        None,
+        "what the monitor keeps shows a part of the slot's value: {read}"
+    );
+}
+
 /// A detached command, or its standard-input text, that holds a slot's value
 /// is refused before the job is stored; so is a job whose slot has no value.
 #[cfg(unix)]
@@ -1299,6 +1417,23 @@ async fn a_detached_job_is_refused_before_it_is_stored() {
             "the refusal repeats the slot's value"
         );
     }
+
+    // A value that ends with a line end is also refused in the form a
+    // command would hold it, without that end.
+    let with_line_end = format!("{CANARY}\n");
+    let (line_ended, _status) = jobs.tools(declaring(
+        sh_config(&jobs.work),
+        &["ROW_SLOT"],
+        Some(HeldValues::holding(&[("ROW_SLOT", &with_line_end)])),
+    ));
+    let refused = line_ended
+        .call(json!({"command": format!("printf '%s' '{CANARY}'"), "background": true}))
+        .await
+        .expect_err("the text holds the slot's value without its line end");
+    assert!(
+        !refused.to_string().contains(CANARY),
+        "the refusal repeats the slot's value"
+    );
 
     let (unserved, _status) = jobs.tools(declaring(
         sh_config(&jobs.work),

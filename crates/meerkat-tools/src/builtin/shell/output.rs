@@ -70,6 +70,17 @@ fn trim_partial_utf8_suffix(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// The bytes a stream ended with, read as whole characters: an end the
+/// launch made can fall inside a character, as a cut can, and that partial
+/// character is left out. A command's own end is read as it is.
+fn whole_at_end(bytes: &[u8], ended_by_launch: bool) -> &[u8] {
+    if ended_by_launch {
+        trim_partial_utf8_suffix(bytes)
+    } else {
+        bytes
+    }
+}
+
 /// What replaces a value a launch keeps out of its output.
 pub(super) const REDACTED: &str = "[REDACTED]";
 
@@ -245,7 +256,9 @@ fn proper_end_at_start(text: &str, value: &str) -> usize {
 ///
 /// `ended_by_launch` says that the launch ended the stream, not the
 /// command: a value the command was writing then is replaced as
-/// [`redact_values`] does at a cut end.
+/// [`redact_values`] does at a cut end, and a character that end left
+/// incomplete is left out first, so the text ends with what was written
+/// whole.
 pub(super) fn redacted_tail(
     data: &[u8],
     lost_start: bool,
@@ -258,6 +271,7 @@ pub(super) fn redacted_tail(
     } else {
         data
     };
+    let data = whole_at_end(data, ended_by_launch);
     let redacted = redact_values(
         &String::from_utf8_lossy(data),
         values,
@@ -459,7 +473,8 @@ impl CapturedStream {
     ///
     /// `ended_by_launch` says that the launch ended the stream, not the
     /// command: the stream's own end is then a cut end too
-    /// ([`redact_values`]).
+    /// ([`redact_values`]), and a character it left incomplete is left out
+    /// as at the capture's cut.
     pub(super) fn bounded_text_redacted(
         &self,
         max_chars: usize,
@@ -470,7 +485,7 @@ impl CapturedStream {
         // The head ends at the capture's gap when the stream was cut, and at
         // the stream's own end when it was not.
         let head_text = redact_values(
-            &String::from_utf8_lossy(self.head_bytes()),
+            &String::from_utf8_lossy(whole_at_end(self.head_bytes(), ended_by_launch)),
             values,
             false,
             cut || ended_by_launch,
@@ -483,7 +498,7 @@ impl CapturedStream {
         let tail_text;
         let (tail_source, tail_source_starts_stream) = if cut {
             tail_text = redact_values(
-                &String::from_utf8_lossy(self.tail_bytes()),
+                &String::from_utf8_lossy(whole_at_end(self.tail_bytes(), ended_by_launch)),
                 values,
                 true,
                 ended_by_launch,
@@ -1087,6 +1102,47 @@ mod tests {
         assert_eq!(
             redact_values("sub:Qz7Jx4:end\nraw:Qz7Jx4\n:end\n", &values, false, false),
             "sub:[REDACTED]:end\nraw:[REDACTED]:end\n"
+        );
+    }
+
+    #[test]
+    fn a_launch_made_end_inside_a_character_of_a_value_shows_no_first_part_of_it() {
+        // The value holds a two-byte character; each stream stops after that
+        // character's first byte.
+        let value = "Qz7\u{e4}Jx4Vw9Kp2";
+        let values = kept_out(&[value]);
+        let mut bytes = b"err:Qz7".to_vec();
+        bytes.push(0xC3);
+
+        // The kept tail of a stream read with a limit.
+        assert_eq!(
+            redacted_tail(&bytes, false, true, 64, &values),
+            "err:[REDACTED]"
+        );
+        // Output within the cap.
+        let whole = capture(&bytes, capture_bytes_for_chars(40));
+        assert_eq!(
+            whole.bounded_text_redacted(40, &values, true),
+            "err:[REDACTED]"
+        );
+        // Output past the capture: the kept tail ends with the partial
+        // character.
+        let mut long = format!("aaaa{}bbbbQz7", "f".repeat(100)).into_bytes();
+        long.push(0xC3);
+        let captured = capture(&long, 30);
+        assert_eq!(
+            shown_ends(&captured.bounded_text_redacted(40, &values, true)).1,
+            "ffffffbbbb[REDACTED]"
+        );
+
+        // The command's own end is decoded as the bytes are.
+        assert_eq!(
+            redacted_tail(&bytes, false, false, 64, &values),
+            "err:Qz7\u{fffd}"
+        );
+        assert_eq!(
+            whole.bounded_text_redacted(40, &values, false),
+            "err:Qz7\u{fffd}"
         );
     }
 

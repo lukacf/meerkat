@@ -4570,6 +4570,10 @@ fn spawn_monitor_attempt_task(
                 }
             }
         }
+        // A script that exited can have left a process that still held the
+        // error stream: containment then signalled a group with a member
+        // left, and that member did not end its writing itself.
+        let containment_ended_a_member = process_group.signalled_live_group();
         let mut cancellation_was_requested = matches!(&wait_outcome, MonitorWaitOutcome::Cancelled);
         // Containment is the cancellation acknowledgement boundary. Commit it
         // before bounded reader drains, diagnostic processing, or any other
@@ -4696,12 +4700,13 @@ fn spawn_monitor_attempt_task(
         // are the stream from its start, and anything else may have lost it.
         // Only a process that exited by itself ended the stream itself: any
         // other outcome (the frame that completes the monitor among them)
-        // had the launch stop it.
+        // had the launch stop it, and so did containment that ended a
+        // process the script left.
         let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
         let stderr = redacted_tail(
             &stderr,
             stderr.len() >= stderr_limit,
-            !matches!(wait_outcome, MonitorWaitOutcome::Exited(_)),
+            containment_ended_a_member || !matches!(wait_outcome, MonitorWaitOutcome::Exited(_)),
             stderr_limit,
             &redactions,
         );
@@ -5286,8 +5291,12 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             join_output_bounded(stdout_task, "durable shell stdout"),
             join_output_bounded(stderr_task, "durable shell stderr")
         );
-        // Only a command that ran to its exit ended its streams itself.
-        let ended_by_launch = !matches!(wait_outcome, WaitOutcome::Completed(_));
+        // Only a command that ran to its exit, with every process it started,
+        // ended its streams itself: a command that did not complete was
+        // stopped by the launch, and containment that signalled a group with
+        // a member left ended a process the command's shell left behind.
+        let ended_by_launch = process_group.signalled_live_group()
+            || !matches!(wait_outcome, WaitOutcome::Completed(_));
         let stdout =
             stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions, ended_by_launch);
         let stderr =

@@ -33,6 +33,11 @@ pub(super) struct OwnedProcessGroup {
     kill_settle_timeout: Duration,
     #[cfg(unix)]
     kill_already_requested: bool,
+    /// A signal of this guard reached a group that still had a member. Kept
+    /// when the guard is disarmed: it is a fact about what ended the group's
+    /// processes, read after the termination.
+    #[cfg(unix)]
+    signalled_live_group: bool,
 }
 
 impl OwnedProcessGroup {
@@ -50,6 +55,8 @@ impl OwnedProcessGroup {
             kill_settle_timeout: KILL_SETTLE_TIMEOUT,
             #[cfg(unix)]
             kill_already_requested: false,
+            #[cfg(unix)]
+            signalled_live_group: false,
         }
     }
 
@@ -67,6 +74,28 @@ impl OwnedProcessGroup {
             poll_interval: Duration::from_millis(1),
             kill_settle_timeout,
             kill_already_requested: false,
+            signalled_live_group: false,
+        }
+    }
+
+    /// Whether a signal of this guard reached a group that still had a
+    /// member: the guard, not the command, ended what was still running in
+    /// it. A termination first reaps a leader that has exited and asks
+    /// whether the group still exists, so a command that ended with every
+    /// process it started answers false here, and a group with a member left
+    /// answers true once it was signalled. What such a process was writing
+    /// then did not end where the process would have ended it.
+    ///
+    /// Where process groups are not available the answer is false: nothing
+    /// is known of a process the command left.
+    pub(super) fn signalled_live_group(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.signalled_live_group
+        }
+        #[cfg(not(unix))]
+        {
+            false
         }
     }
 
@@ -113,6 +142,7 @@ impl OwnedProcessGroup {
                 self.disarm();
                 return Ok(());
             }
+            self.signalled_live_group = true;
             let deadline = Instant::now() + self.term_grace;
             while Instant::now() < deadline {
                 // Reap the leader as soon as it exits so its zombie does not make
@@ -133,6 +163,7 @@ impl OwnedProcessGroup {
             return Ok(());
         }
         self.kill_already_requested = true;
+        self.signalled_live_group = true;
         // A successfully dispatched SIGKILL is the containment fence. Waiting
         // for the numeric process-group identity itself to disappear is not:
         // an already-killed orphan/zombie descendant can keep killpg(pgid, 0)
@@ -159,7 +190,10 @@ impl OwnedProcessGroup {
         {
             if let Some(pgid) = self.pgid {
                 match self.control.signal(pgid, ProcessGroupSignal::Kill) {
-                    Ok(true) => self.kill_already_requested = true,
+                    Ok(true) => {
+                        self.kill_already_requested = true;
+                        self.signalled_live_group = true;
+                    }
                     Ok(false) => self.disarm(),
                     Err(_) => {}
                 }
@@ -428,6 +462,60 @@ mod tests {
         assert!(control.observed_absent.load(Ordering::SeqCst));
         assert_eq!(control.signals.load(Ordering::SeqCst), 0);
         assert!(group.pgid.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_termination_says_whether_it_signalled_a_group_with_a_member_left() {
+        // The group is gone once the leader is reaped: nothing is signalled.
+        let mut child = short_lived_child().await;
+        let control = Arc::new(FailingControl {
+            fail_probe: false,
+            fail_signal: false,
+            always_exists: false,
+            signals: AtomicUsize::new(0),
+        });
+        let mut group = OwnedProcessGroup::with_control(
+            &child,
+            control.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(!group.signalled_live_group());
+        group
+            .terminate(&mut child)
+            .await
+            .expect("the group is gone");
+        assert_eq!(control.signals.load(Ordering::SeqCst), 0);
+        assert!(
+            !group.signalled_live_group(),
+            "a command that ended with every process it started was not ended by the guard"
+        );
+
+        // The group still has a member: it is signalled, and the fact stays
+        // readable after the guard is disarmed.
+        let mut child = short_lived_child().await;
+        let control = Arc::new(FailingControl {
+            fail_probe: false,
+            fail_signal: false,
+            always_exists: true,
+            signals: AtomicUsize::new(0),
+        });
+        let mut group = OwnedProcessGroup::with_control(
+            &child,
+            control.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        group
+            .terminate(&mut child)
+            .await
+            .expect("the group is signalled");
+        assert!(control.signals.load(Ordering::SeqCst) > 0);
+        assert!(group.pgid.is_none(), "the guard is disarmed");
+        assert!(
+            group.signalled_live_group(),
+            "a group with a member left was ended by the guard"
+        );
     }
 
     #[tokio::test]

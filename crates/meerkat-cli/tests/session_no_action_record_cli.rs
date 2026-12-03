@@ -397,12 +397,17 @@ impl Fixture {
         let session = self.run_once();
         let asked_before = self.model.requests();
         let resume_flag = format!("--resume={session}");
+        // `--stdin lines` implies keep-alive, and a resumed run with
+        // keep-alive needs a comms name: a new run derives one from its
+        // session id, a resumed run does not.
         let mut child = self
             .rkat_command(&[
                 "run",
                 &resume_flag,
                 "--stdin",
                 "lines",
+                "--comms-name",
+                "no-action-wake",
                 "--output",
                 "json",
                 "Stand by for the nightly check.",

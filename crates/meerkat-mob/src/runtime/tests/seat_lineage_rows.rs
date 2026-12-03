@@ -1122,11 +1122,16 @@ async fn a_stored_roster_reads_each_members_seat_as_the_running_mob_does() {
     handle.shutdown().await.expect("shutdown");
 }
 
-/// The copy a member makes of itself inside its own turn (`fork_off`) reads
-/// the same seat from the store as from the running mob: the member itself,
-/// on its own turn, with the spawner the journal names for such a copy.
+/// A copy made of a member under the admission of that member's own turn
+/// (the admission `fork_off` asks for) reads the same seat from the store as
+/// from the running mob, with the spawner the journal names for such a copy.
+/// The copy is made here by a call on the handle, with no tool call of the
+/// member behind it, so the seat reads as the host's seat made for that
+/// member: it names the member and its mob, and it is not the member's own
+/// turn. What the row pins is that the store reads the very record the
+/// running mob reads, and the journal's spawner beside it.
 #[tokio::test]
-async fn a_stored_roster_reads_an_own_turn_copys_seat_as_the_running_mob_does() {
+async fn a_stored_roster_reads_a_caller_turn_copys_seat_as_the_running_mob_does() {
     let service = Arc::new(MockSessionService::new());
     let _ = service.enable_runtime_adapter();
     service.set_return_exact_run_result(true);
@@ -1150,7 +1155,7 @@ async fn a_stored_roster_reads_an_own_turn_copys_seat_as_the_running_mob_does() 
             None,
         )
         .await
-        .expect("the member copies itself inside its own turn");
+        .expect("the copy is made under the member's own turn's admission");
     assert_eq!(fork.agent_identity, id("own-copy"));
 
     let loaded = seat_of(&handle, "own-copy").await;
@@ -1162,14 +1167,19 @@ async fn a_stored_roster_reads_an_own_turn_copys_seat_as_the_running_mob_does() 
         .find(|seated| seated.member.agent_identity == id("own-copy"))
         .expect("the store holds the copy");
     println!(
-        "ROW own-copy: the running mob reads {:?} (own turn {}), the store reads {:?}",
+        "ROW own-copy: the running mob reads {:?} (own turn {}), the store reads {:?}; the seat names {:?}; the journal's spawner {:?}",
         loaded.kind(),
         loaded.own_turn(),
-        cold.seat.as_ref().map(MemberSeat::kind)
+        cold.seat.as_ref().map(MemberSeat::kind),
+        loaded
+            .recorded()
+            .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+        cold.member.spawned_by
     );
     assert_eq!(
         (loaded.kind(), loaded.own_turn()),
-        (MemberSeatKind::Member, true)
+        (MemberSeatKind::HostForMember, false),
+        "a copy made by a call on the handle is seated by the host for the member"
     );
     assert_eq!(
         loaded

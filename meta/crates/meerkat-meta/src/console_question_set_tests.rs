@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use meerkat_core::alert_user::ALERT_USER_TOOL;
 use meerkat_core::approval::ApprovalAssurance;
 use meerkat_core::approval::decision::{
     ApproverId, DECIDED_BY_PEOPLE_ONLY, DecisionAnswer, DecisionEvidence, DecisionHoldRequest,
@@ -29,13 +30,14 @@ use super::console_token_lapse_tests::{
 };
 use super::*;
 use crate::ask_user::{
-    AskUserDriver, AskUserSlot, AskUserSurface, MemberAskUserHost, ask_user_notice_key,
-    ask_user_result_input, spawn_ask_user_driver,
+    AskUserDriver, AskUserSlot, AskUserSurface, MemberAskUserHost, STOCK_MEMBER_TOOLS,
+    ask_user_notice_key, ask_user_result_input, spawn_ask_user_driver,
 };
 use crate::console_schedules::{
     ConsoleScheduleDoor, ConsoleScheduleDoorSlot, ConsoleScheduledSend,
 };
 use crate::durable_decisions::RuntimeDecisions;
+use crate::identity_creation::IDENTITY_TOOLS;
 
 const QUESTIONS: &str = "meta/gating/questions";
 const DECIDE: &str = "meta/gating/decide";
@@ -2305,6 +2307,12 @@ fn names_of(tools: Option<&Arc<dyn meerkat_core::AgentToolDispatcher>>) -> Vec<S
     names
 }
 
+/// The stock tools Meta mounts on a member build, by name, sorted: what the
+/// rows below pin as the host tools of a build Meta mounted them on.
+fn stock_names() -> Vec<String> {
+    vec![ALERT_USER_TOOL.to_string(), ASK_USER_TOOL.to_string()]
+}
+
 /// The build options of `request`.
 fn build_of(
     request: &meerkat_core::service::CreateSessionRequest,
@@ -2433,12 +2441,13 @@ impl meerkat_core::AgentToolDispatcher for Receiver {
     }
 }
 
-/// Every member build gets the tool in its host tools, and nothing else of
-/// the build changes: its external tools are the very dispatcher they were
-/// (or still none), whatever they are, so the factory binds and judges them
-/// as it does without the tool. A request that is not a member build gets
-/// none. The tool's own catalog is exact, of one inline entry, with nothing
-/// still connecting: what leaves a build's tool catalog as it is.
+/// Every member build gets the stock tools in its host tools, and nothing
+/// else of the build changes: its external tools are the very dispatcher
+/// they were (or still none), whatever they are, so the factory binds and
+/// judges them as it does without the stock tools. A request that is not a
+/// member build gets none. The stock tools' own catalog is exact, of inline
+/// entries, with nothing still connecting: what leaves a build's tool
+/// catalog as it is.
 #[test]
 fn every_member_build_gets_the_tool_in_its_host_tools() {
     let slot = AskUserSlot::default();
@@ -2468,16 +2477,15 @@ fn every_member_build_gets_the_tool_in_its_host_tools() {
             same_dispatcher(build.external_tools.as_ref(), external.as_ref()),
             "{case}: the build's external tools are the dispatcher they were"
         );
-        let mounted = build.host_tools.as_ref().expect("the tool is mounted");
-        assert_eq!(
-            names_of(Some(mounted)),
-            vec![ASK_USER_TOOL.to_string()],
-            "{case}"
-        );
+        let mounted = build
+            .host_tools
+            .as_ref()
+            .expect("the stock tools are mounted");
+        assert_eq!(names_of(Some(mounted)), stock_names(), "{case}");
         let capabilities = mounted.tool_catalog_capabilities();
         assert!(
             capabilities.exact_catalog && !capabilities.may_require_catalog_control_plane,
-            "{case}: the tool's catalog is exact and needs no control tools"
+            "{case}: the stock tools' catalog is exact and needs no control tools"
         );
         assert!(mounted.pending_catalog_sources().is_empty(), "{case}");
         assert!(
@@ -2501,8 +2509,9 @@ fn every_member_build_gets_the_tool_in_its_host_tools() {
 /// A build that already names `ask_user` keeps its own, and Meta mounts
 /// none: in its external tools as a tool they list or as an entry of their
 /// catalog that is not listed now, or in host tools a host layer put on the
-/// build before. Host tools of the host's own under other names stay, beside
-/// the tool.
+/// build before. A build that names `alert_user` keeps its own of that name
+/// and gets the other stock tool. Host tools of the host's own under other
+/// names stay, beside the stock tools.
 #[test]
 fn a_build_that_names_ask_user_keeps_its_own() {
     let slot = AskUserSlot::default();
@@ -2535,13 +2544,23 @@ fn a_build_that_names_ask_user_keeps_its_own() {
         "host tools that name ask_user stay as they are"
     );
 
+    let mut own_alert = build_request(Some("agent-a"), Some(Named::of(&[ALERT_USER_TOOL])));
+    slot.mount(&mut own_alert);
+    assert_eq!(
+        names_of(build_of(&own_alert).host_tools.as_ref()),
+        vec![ASK_USER_TOOL.to_string()],
+        "a build that names alert_user keeps its own and gets the other stock tool"
+    );
+
     let mut beside = build_request(Some("agent-a"), None);
     beside.build.as_mut().expect("build options").host_tools = Some(Named::of(&["host_probe"]));
     slot.mount(&mut beside);
+    let mut stock_beside_the_hosts_own = stock_names();
+    stock_beside_the_hosts_own.push("host_probe".to_string());
     assert_eq!(
         names_of(build_of(&beside).host_tools.as_ref()),
-        vec![ASK_USER_TOOL.to_string(), "host_probe".to_string()],
-        "the host's own host tools stay, beside the tool"
+        stock_beside_the_hosts_own,
+        "the host's own host tools stay, beside the stock tools"
     );
 }
 
@@ -2598,8 +2617,8 @@ async fn a_build_through_its_registrations_surface_gate_gets_no_tool() {
     slot.mount(&mut ungated);
     assert_eq!(
         names_of(build_of(&ungated).host_tools.as_ref()),
-        vec![ASK_USER_TOOL.to_string()],
-        "a build on a registration without a gate carries the tool"
+        stock_names(),
+        "a build on a registration without a gate carries the stock tools"
     );
 
     machine
@@ -2629,9 +2648,11 @@ async fn a_build_through_its_registrations_surface_gate_gets_no_tool() {
 /// tools already name `ask_user` (not mounted) and a build through its
 /// registration's tool-surface gate (not mounted). So a restriction that
 /// denies `ask_user` names a known tool on each. What is declared is the
-/// stock names, beside the vocabularies the restriction already had. A
-/// member build without a declared restriction gets none made for it, and
-/// a request that is not a member build is not touched.
+/// stock names and, with them, the identity tools' names (a member build
+/// can come without the identity tools, so its deny list may name those on
+/// every build too), beside the vocabularies the restriction already had.
+/// A member build without a declared restriction gets none made for it,
+/// and a request that is not a member build is not touched.
 #[tokio::test]
 async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     use meerkat_core::ToolVocabularySource;
@@ -2672,16 +2693,25 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
         names.sort();
         Some(names)
     }
-    let stock = Some(vec![ASK_USER_TOOL.to_string()]);
+    // What every member build is told as names of its host tools.
+    let told_names = {
+        let mut names = stock_names();
+        names.extend(IDENTITY_TOOLS.into_iter().map(str::to_string));
+        names.sort();
+        Some(names)
+    };
     let slot = AskUserSlot::default();
 
     let mut mounted = restricted(build_request(Some("agent-a"), None));
     slot.mount(&mut mounted);
     assert_eq!(
         names_of(build_of(&mounted).host_tools.as_ref()),
-        vec![ASK_USER_TOOL.to_string()]
+        stock_names()
     );
-    assert_eq!(declared(&mounted, &ToolVocabularySource::HostTools), stock);
+    assert_eq!(
+        declared(&mounted, &ToolVocabularySource::HostTools),
+        told_names
+    );
     assert_eq!(
         declared(&mounted, &ToolVocabularySource::MobOperator),
         Some(vec!["spawn_member".to_string()]),
@@ -2696,7 +2726,7 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     assert!(build_of(&own).host_tools.is_none());
     assert_eq!(
         declared(&own, &ToolVocabularySource::HostTools),
-        stock,
+        told_names,
         "a build with its own ask_user is told the stock names too"
     );
 
@@ -2728,7 +2758,7 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     assert!(build_of(&gated).host_tools.is_none());
     assert_eq!(
         declared(&gated, &ToolVocabularySource::HostTools),
-        stock,
+        told_names,
         "a build through its registration's gate is told the stock names too"
     );
 
@@ -2808,7 +2838,8 @@ fn the_capability_invariant_judges_a_build_with_the_tool_as_without_it() {
 /// A name two parts of a build offer is offered by neither. Three surfaces
 /// are composed after a build's host tools: the agent-facing mob tools, the
 /// tool catalog's control tools and, on a build with a grant gate, the grant
-/// request tool. None may ever name a tool `ask_user`, or every member with
+/// request tool. None may ever name a tool as a stock tool is named
+/// (`ask_user`, `alert_user`), or every member with
 /// that surface would lose the stock tool to it. (What comes before the host
 /// tools is the member's own configuration; `tests/member_mcp_surface.rs`
 /// pins what a profile MCP server's tool of that name does.) The row pins
@@ -2816,16 +2847,18 @@ fn the_capability_invariant_judges_a_build_with_the_tool_as_without_it() {
 /// composed after the host tools from some later change.
 #[test]
 fn no_tool_composed_after_a_builds_host_tools_is_named_ask_user() {
-    assert!(
-        !meerkat_mob::agent_mob_tool_names().contains(ASK_USER_TOOL),
-        "an agent-facing mob tool is named ask_user"
-    );
-    for composed_after in [
-        meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME,
-        meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME,
-        meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL,
-    ] {
-        assert_ne!(composed_after, ASK_USER_TOOL);
+    for stock in STOCK_MEMBER_TOOLS {
+        assert!(
+            !meerkat_mob::agent_mob_tool_names().contains(stock),
+            "an agent-facing mob tool is named {stock}"
+        );
+        for composed_after in [
+            meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME,
+            meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME,
+            meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL,
+        ] {
+            assert_ne!(composed_after, stock);
+        }
     }
 }
 

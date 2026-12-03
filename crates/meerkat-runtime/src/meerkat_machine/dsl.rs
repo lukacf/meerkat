@@ -3098,8 +3098,9 @@ pub enum LiveContextRowDisposition {
 }
 
 pub use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
-    CompactionRequestVerdict, EmptyResumeRetirementVerdict, NoActionReason,
-    QueuedInputAbandonDisposition, RetainedRunSettleVerdict, SessionResidencyOwner,
+    CompactionRequestVerdict, EmptyResumeRetirementVerdict, InputAcknowledgeDisposition,
+    NoActionReason, OperatorNoticePhase, QueuedInputAbandonDisposition, RetainedRunSettleVerdict,
+    SessionResidencyOwner,
 };
 pub use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
     DurableRecoveryOwnership, LiveContextDeliveryReadiness, LiveContextPayloadAvailability,

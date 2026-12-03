@@ -30,8 +30,8 @@ use meerkat_meta::identity_first::{
     MobSessionBridge, MutableRosterProvider, SessionBridge,
 };
 use meerkat_meta::mob_composition_manifest::{
-    CandidateDefinition, MobCompositionManifest, MobCompositionProvenanceError,
-    MobStorageProvenance, manifest_path, persistent_mob_storage,
+    CandidateDefinition, CompositionAuthority, MobCompositionManifest,
+    MobCompositionProvenanceError, MobStorageProvenance, manifest_path, persistent_mob_storage,
 };
 use meerkat_meta::mob_handle_runtime::{MobRuntimeError, auto_mark_declared_resume_overrides};
 use meerkat_meta::spec_update_ceremony::{
@@ -2542,6 +2542,15 @@ async fn declared_ephemeral_storage_may_resume_in_process() {
 }
 
 async fn boot_raw_activation_fixture(root: &Path, mob_id: &str) -> UnifiedRuntime {
+    boot_raw_activation_fixture_as(root, mob_id, CompositionAuthority::Authoritative).await
+}
+
+/// [`boot_raw_activation_fixture`] launched with `authority`.
+async fn boot_raw_activation_fixture_as(
+    root: &Path,
+    mob_id: &str,
+    authority: CompositionAuthority,
+) -> UnifiedRuntime {
     std::fs::create_dir_all(root).expect("activation fixture root");
     let definition = definition_with(&format!(
         r#"
@@ -2576,6 +2585,7 @@ comms = true
         // restart and complete-cleanup oracle, so this fixture does NOT test the
         // default-persistent shutdown (child-root retention until process exit).
         .with_child_mob_storage(meerkat_meta::ChildMobStorage::ProcessBound)
+        .with_composition_authority(authority)
         .with_options(options());
     UnifiedRuntime::bootstrap(
         spec,
@@ -3091,4 +3101,207 @@ async fn lazy_identity_restore_seats_both_members_and_wires_their_edge() {
             || report.retained_edges.contains(&expected_edge),
         "the edge between the seated members is wired: {report:?}"
     );
+}
+
+/// A candidate launch over a store whose launch mob reads Stopped, which is
+/// what a graceful shutdown of the launch that runs the mob leaves. The
+/// candidate resumes nothing: the mob reads Stopped while the candidate
+/// serves it, and the mob's journal holds after the candidate's launch and
+/// after its shutdown exactly what it held before. The launch that speaks
+/// for the composition lifts the same store as before.
+mod a_candidate_launch_over_a_stopped_launch_mob {
+    use super::*;
+
+    /// The journal entry a resume of a stopped mob writes: the end of the
+    /// Stop's quiesce.
+    const RESUMED: &str = "placed_completion_lifecycle_quiesce_ended";
+
+    /// The kinds of the events the mob store under `root` journals, in
+    /// order.
+    fn journal(root: &Path) -> Vec<String> {
+        let connection = rusqlite::Connection::open_with_flags(
+            root.join("mob.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open the mob store read-only");
+        let mut rows = connection
+            .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+            .expect("prepare the journal read");
+        rows.query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .expect("read the journal")
+            .map(|bytes| {
+                // A stored row is `{"schema_version": .., "event": <MobEvent>}`.
+                let stored: serde_json::Value =
+                    serde_json::from_slice(&bytes.expect("read one event"))
+                        .expect("decode one event");
+                stored["event"]["kind"]["type"]
+                    .as_str()
+                    .expect("an event names its kind")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Without an identity context: the candidate's own launch step, the
+    /// activation, is answered and lifts nothing, and its shutdown hands the
+    /// store back as it found it. Control: the authoritative launch that
+    /// follows finds the mob Stopped and lifts it, journaling the resume.
+    #[tokio::test]
+    async fn the_classic_launch_step_resumes_nothing_and_the_authoritative_one_still_lifts() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        const MOB_ID: &str = "candidate-over-stopped-classic";
+        let first = boot_raw_activation_fixture(temp.path(), MOB_ID).await;
+        let shutdown = first.shutdown().await;
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        drop(first);
+        let before = journal(temp.path());
+        assert!(
+            before.iter().any(|kind| kind == "mob_stopped"),
+            "this row must run over a store that holds a completed Stop: {before:?}"
+        );
+        assert!(
+            !before.iter().any(|kind| kind == RESUMED),
+            "and over one that was never resumed: {before:?}"
+        );
+
+        let mut candidate = boot_raw_activation_fixture_as(
+            temp.path(),
+            MOB_ID,
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await;
+        let activated = candidate.activate_without_identity_context().await;
+        let served = candidate.mob_handle().status().await;
+        let after_launch = journal(temp.path());
+        // Clean up before the decisive assertions so a red run does not
+        // keep a runtime or its process-global comms registration.
+        let shutdown = candidate.shutdown().await;
+        drop(candidate);
+        let after_shutdown = journal(temp.path());
+        assert!(activated.is_ok(), "{activated:?}");
+        assert_eq!(
+            served.expect("served state"),
+            meerkat_mob::MobState::Stopped,
+            "a candidate serves a stopped launch mob as stopped"
+        );
+        assert_eq!(
+            after_launch, before,
+            "a candidate's launch journals nothing in the mob store"
+        );
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        assert_eq!(
+            after_shutdown, before,
+            "a candidate's shutdown hands the mob store back as it found it"
+        );
+
+        let mut control = boot_raw_activation_fixture(temp.path(), MOB_ID).await;
+        let found = control.mob_handle().status().await;
+        let activated = control.activate_without_identity_context().await;
+        let lifted = control.mob_handle().status().await;
+        let after_lift = journal(temp.path());
+        let shutdown = control.shutdown().await;
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        assert_eq!(
+            found.expect("found state"),
+            meerkat_mob::MobState::Stopped,
+            "the launch after the candidate finds the mob stopped"
+        );
+        assert!(activated.is_ok(), "{activated:?}");
+        assert_eq!(
+            lifted.expect("lifted state"),
+            meerkat_mob::MobState::Running,
+            "an authoritative launch lifts a stopped launch mob"
+        );
+        assert_eq!(
+            after_lift[..before.len()],
+            before[..],
+            "the lift appends to the journal the candidate left"
+        );
+        assert_eq!(
+            after_lift[before.len()..]
+                .iter()
+                .filter(|kind| *kind == RESUMED)
+                .count(),
+            1,
+            "an authoritative lift journals one resume: {:?}",
+            &after_lift[before.len()..]
+        );
+    }
+
+    /// With an identity context over a stored roster: the candidate's
+    /// identity bootstrap, the launch step that would lift the mob, is
+    /// answered and lifts nothing.
+    #[tokio::test]
+    async fn the_identity_launch_step_resumes_nothing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        const MOB_ID: &str = "candidate-over-stopped-identity";
+        let roster = activation_identity_roster();
+        let mut first = boot_raw_activation_fixture(temp.path(), MOB_ID).await;
+        let (context, bridge) = activation_identity_context(
+            &first,
+            temp.path(),
+            &roster,
+            IdentityBootstrapMode::EagerMaterialize,
+        );
+        first
+            .install_and_bootstrap_identity_first_context(context.clone(), &roster)
+            .await
+            .expect("seed the identity roster");
+        let shutdown = first.shutdown().await;
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        drop(context);
+        drop(bridge);
+        drop(first);
+        let before = journal(temp.path());
+        assert!(
+            before.iter().any(|kind| kind == "mob_stopped"),
+            "this row must run over a store that holds a completed Stop: {before:?}"
+        );
+        assert!(
+            !before.iter().any(|kind| kind == RESUMED),
+            "and over one that was never resumed: {before:?}"
+        );
+
+        let mut candidate = boot_raw_activation_fixture_as(
+            temp.path(),
+            MOB_ID,
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await;
+        let (context, bridge) = activation_identity_context(
+            &candidate,
+            temp.path(),
+            &roster,
+            IdentityBootstrapMode::EagerMaterialize,
+        );
+        let bootstrapped = candidate
+            .install_and_bootstrap_identity_first_context(context.clone(), &roster)
+            .await;
+        let served = candidate.mob_handle().status().await;
+        let after_launch = journal(temp.path());
+        let shutdown = candidate.shutdown().await;
+        drop(context);
+        drop(bridge);
+        drop(candidate);
+        let after_shutdown = journal(temp.path());
+        assert!(
+            bootstrapped.is_ok(),
+            "a candidate's identity bootstrap over a stopped launch mob is answered: {:?}",
+            bootstrapped.err()
+        );
+        assert_eq!(
+            served.expect("served state"),
+            meerkat_mob::MobState::Stopped,
+            "a candidate serves a stopped launch mob as stopped"
+        );
+        assert_eq!(
+            after_launch, before,
+            "a candidate's launch journals nothing in the mob store"
+        );
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        assert_eq!(
+            after_shutdown, before,
+            "a candidate's shutdown hands the mob store back as it found it"
+        );
+    }
 }

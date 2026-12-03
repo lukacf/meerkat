@@ -9105,6 +9105,27 @@ impl MobBootstrapSpec {
             ))
     }
 
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, by the one rule every store of such a mob
+    /// follows
+    /// ([`HostedMobState::of_launch`](crate::hosted_mob_state::HostedMobState::of_launch)):
+    /// the state directory of the layout the launch was composed over
+    /// ([`Self::with_meta_storage_layout`]) when that layout is not declared
+    /// ephemeral; else the directory the launch declared for its WorkGraph
+    /// store ([`Self::with_workgraph_admission_sidecar`]); else nowhere.
+    pub(crate) fn hosted_mob_state(&self) -> Option<crate::hosted_mob_state::HostedMobState> {
+        let state_dir = self
+            .meta_storage_layout
+            .as_ref()
+            .filter(|layout| !layout.is_declared_ephemeral())
+            .map(crate::storage_layout::MetaStorageLayout::state_dir);
+        let workgraph_dir = self
+            .workgraph_admission_sidecar
+            .as_deref()
+            .and_then(Path::parent);
+        crate::hosted_mob_state::HostedMobState::of_launch(state_dir, workgraph_dir)
+    }
+
     /// Choose whether bootstrap migrates member-bound WorkGraph attention
     /// bindings that predate meerkat's mob-realm rescoping into the realm
     /// their owner key names (default: apply). The report lands on
@@ -12433,6 +12454,12 @@ struct MobRuntimeProcessPart {
     /// by a clean stand-down (see [`MobRuntime::stand_down_child_mobs`]) or when
     /// the last clone drops.
     state_dir_claims: Arc<std::sync::Mutex<Vec<Arc<crate::state_dir_claim::StateDirClaim>>>>,
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, settled once from the bootstrap spec
+    /// ([`MobBootstrapSpec::hosted_mob_state`]); `None` for a launch that
+    /// keeps its stores in memory. The table of those mobs' entries
+    /// releases a mob's directory through it.
+    hosted_mob_state: Option<crate::hosted_mob_state::HostedMobState>,
     /// Whether this launch speaks for the durable composition. Retained past
     /// bootstrap because it gates more than the pin: a launch that does not
     /// speak for the composition must not AUTHOR durable state either.
@@ -12631,7 +12658,8 @@ where
 /// This is that obligation made typed rather than left to a convention. It is
 /// only produced when a lift is genuinely owed, it is consumed by value so it
 /// cannot be discharged twice, and there is no boolean anywhere that says
-/// "skip the lift".
+/// "skip the lift". A candidate launch owes none: it lifts nothing, so none
+/// is produced for it.
 #[must_use = "a prepared mob stays Stopped until this activation is consumed, and a Stopped mob cannot spawn"]
 pub(crate) struct PendingMobActivation {
     handle: MobHandle,
@@ -13462,6 +13490,10 @@ impl MobRuntime {
     /// The honest wrapper: any caller that gets a `MobRuntime` from here can
     /// spawn into it. Identity-first composition uses `Self::prepare` instead,
     /// because it must interpose registration before the lift.
+    ///
+    /// One launch is the exception: a candidate
+    /// (`CompositionAuthority::NonAuthoritative`) over a stored mob that
+    /// reads `Stopped` lifts nothing and returns the mob stopped.
     pub async fn bootstrap(spec: MobBootstrapSpec) -> Result<Self, MobRuntimeError> {
         let (runtime, pending) = Self::prepare(spec).await?;
         if let Some(pending) = pending {
@@ -13523,6 +13555,7 @@ impl MobRuntime {
             .is_some_and(|machine| machine.has_native_work_authorization_host());
         auto_mark_declared_resume_overrides(&mut spec.definition);
         let ephemeral_dir = spec._ephemeral_dir.clone();
+        let hosted_mob_state = spec.hosted_mob_state();
         let state_dir_claims = std::mem::take(&mut spec.state_dir_claims);
         let child_mob_root_claim = spec.child_mob_root_claim.clone();
         let session_service = spec.session_service.clone();
@@ -13814,6 +13847,20 @@ impl MobRuntime {
             // leaving every downstream actuator to discover a stopped mob and
             // interpret it for itself. Any failure stays typed.
             match default_mob_phase_after_its_load(&handle).await? {
+                // A candidate launch lifts nothing: it stages no activation,
+                // so nothing carries one out. A resume would journal in the
+                // shared mob store, and the candidate's shutdown stops
+                // nothing, so the store would be handed back lifted. The
+                // stopped mob is served as it is.
+                meerkat_mob::MobState::Stopped
+                    if !spec.composition_authority.speaks_for_composition() =>
+                {
+                    tracing::info!(
+                        mob_id = %mob_id,
+                        "candidate launch: the stored mob reads Stopped and is served stopped; \
+                         nothing resumes it, and the authoritative launch lifts it"
+                    );
+                }
                 // Defer the lift until the resolver has its handle and the
                 // delivery owner is armed. Identity-first composition also
                 // needs its owners registered before machine-authorized
@@ -14058,6 +14105,7 @@ impl MobRuntime {
                 native_work_governed,
                 _ephemeral_dir: ephemeral_dir,
                 state_dir_claims: Arc::new(std::sync::Mutex::new(state_dir_claims)),
+                hosted_mob_state,
                 composition_authority: spec.composition_authority,
                 member_auth_binding: spec.member_auth_binding,
                 member_auth_binding_recorded: spec.member_auth_binding_recorded,
@@ -14151,6 +14199,7 @@ impl MobRuntime {
                 native_work_governed: false,
                 _ephemeral_dir: None,
                 state_dir_claims: Arc::default(),
+                hosted_mob_state: None,
                 member_auth_binding: None,
                 member_auth_binding_recorded: None,
                 child_mob_root: crate::child_mob_storage::ChildMobRootOwnership::default(),
@@ -14697,6 +14746,15 @@ impl MobRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, and their one release
+    /// ([`crate::hosted_mob_state::HostedMobState`]); `None` for a launch
+    /// that keeps its stores in memory. It is the same for every mob of the
+    /// launch.
+    pub(crate) fn hosted_mob_state(&self) -> Option<&crate::hosted_mob_state::HostedMobState> {
+        self.process.hosted_mob_state.as_ref()
     }
 
     /// Whether this runtime still holds a state-directory claim: it has one
@@ -16558,6 +16616,16 @@ pub(crate) async fn send_console_human_on_mob(
     )
     .await?;
     if status.external_member.is_some() {
+        // Remote work cannot carry the operator's urgent notice to the
+        // member's admission: refuse it instead of delivering the content as
+        // ordinary work.
+        if attribution.operator_notice.is_some() {
+            return Err(MobRuntimeError::HostHumanInput(
+                crate::identity_first::bridge::HostHumanInputError::Unsupported(
+                    crate::operator_notice::LANE_REFUSAL.to_string(),
+                ),
+            ));
+        }
         // Remote work has no native member-turn skill carrier: refuse a
         // selection instead of running the turn without it.
         if !skill_references.is_empty() {
@@ -16599,6 +16667,11 @@ pub(crate) async fn send_console_human_on_mob(
     }
     if let Some(label) = attribution.sender_label.as_ref() {
         spec = spec.with_sender_label(label.clone());
+    }
+    // The operator's urgent notice rides the host human input alone, to the
+    // member's admission.
+    if let Some(mark) = attribution.operator_notice {
+        spec = spec.with_operator_notice(mark);
     }
     let options = if skill_references.is_empty() {
         meerkat_mob::MemberTurnOptions::new()

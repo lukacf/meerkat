@@ -3129,6 +3129,7 @@ impl MeerkatMachine {
                     Arc::clone(&materialization_claim_state),
                     legacy_actor_materialization_generation,
                     release_materialization_claim_on_drop,
+                    Arc::downgrade(&self.shared),
                 )
             }
             SessionBindingPreparation::LocalSessionResources(_) => {
@@ -3141,6 +3142,7 @@ impl MeerkatMachine {
                     Arc::clone(&materialization_claim_state),
                     legacy_actor_materialization_generation,
                     release_materialization_claim_on_drop,
+                    Arc::downgrade(&self.shared),
                 )
             }
         };

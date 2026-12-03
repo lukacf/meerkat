@@ -902,7 +902,8 @@ async fn a_member_with_a_profile_mcp_server_keeps_its_tool_list_beside_ask_user(
     // The first-turn list of this member without `ask_user`: its server's
     // tool, the comms tools, the handover tool every member that can be
     // compacted has, and the catalog's control tools.
-    const WITHOUT_ASK_USER: [&str; 9] = [
+    const WITHOUT_ASK_USER: [&str; 10] = [
+        "acknowledge_arrival",
         "lookup",
         meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
         "peers",

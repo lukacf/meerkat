@@ -642,6 +642,15 @@ pub struct WorkSpec {
     /// [`Self::with_sender_label`]; never accepted from a wire.
     #[serde(skip)]
     pub(crate) sender_label: Option<SenderLabel>,
+    /// The host operator's notice mark on this host human input
+    /// ([`meerkat_runtime::OperatorNoticeMark`]): the member's next turn
+    /// takes it before its other queued inputs, and the operator can read
+    /// whether the member was told of it and acknowledged it. Only host
+    /// human input to a member this host serves carries one; other work
+    /// that carries one is refused. Set only through
+    /// [`Self::with_operator_notice`]; never accepted from a wire.
+    #[serde(skip)]
+    pub(crate) operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 /// The label a host gives the member's model for the person who sent host
@@ -685,6 +694,7 @@ impl WorkSpec {
             requester: None,
             request_only_context: None,
             sender_label: None,
+            operator_notice: None,
         }
     }
 
@@ -725,6 +735,19 @@ impl WorkSpec {
     /// The sender label this work carries, if any.
     pub fn sender_label(&self) -> Option<&SenderLabel> {
         self.sender_label.as_ref()
+    }
+
+    /// Mark this work as a notice of the host operator (see the
+    /// `operator_notice` field): only host human input may carry the mark.
+    #[must_use]
+    pub fn with_operator_notice(mut self, mark: meerkat_runtime::OperatorNoticeMark) -> Self {
+        self.operator_notice = Some(mark);
+        self
+    }
+
+    /// The operator's notice mark this work carries, if any.
+    pub fn operator_notice(&self) -> Option<meerkat_runtime::OperatorNoticeMark> {
+        self.operator_notice
     }
 
     /// Carry a live delegation admission's reasoning preference.

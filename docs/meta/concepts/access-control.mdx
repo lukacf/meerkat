@@ -4,7 +4,7 @@ description: "Optional ABAC for the console: control which users can see which a
 icon: "lock"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [e4d163cffd44](https://github.com/lukacf/meerkat/commit/e4d163cffd4424cb93f97e7a476fd10a591f3a4c) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 Meta ships an optional attribute-based access control (ABAC) layer for everything that flows through the console and observation surfaces. When it is off — the default — nothing changes. When it is on, every console caller only sees and operates exactly what their attributes grant: the agent sidebar, roster, topology, timeline, event streams, sends, and lifecycle actions are all filtered or gated per principal, invisibly. A restricted user doesn't see denied agents or disabled buttons explained; they just get a console shaped to what they're allowed.
 
@@ -33,7 +33,7 @@ There are no roles. Every check evaluates the caller's attributes (subject, grou
 | `memory.quarantine.review` | Read the quarantine queue and quarantined record bodies. Together with an identity's memory grants it also decides that identity's quarantined records; on its own it decides nothing |
 | `agent.spawn` | Create members: ensure/spawn/fork helpers, run flows |
 | `agent.respawn` | Respawn the agent |
-| `agent.retire` | Retire / force-cancel / delete the agent |
+| `agent.retire` | Retire / force-cancel / delete the agent; release a plain mob member (`meta/release_member`). A release under this right can also record the member's mob as kept (`mob_kept` in its answer): a durable record for the whole mob, by which a mob a member made stands past the gateway's next start after that member was retired. It keeps work and destroys nothing, and only the first release in such a mob records it |
 | `agent.reset` | Reset durable agent state |
 | `agent.tool_grants.manage` | Grant and revoke the agent's [scoped tool grants](/meta/api/rpc#scoped-tool-grants) (`meta/tool_grants/grant` and `revoke`); listing them and reading their audit needs `agent.view` |
 | `agent.identity.create` | From 0.9.15. Create long-term agents (`meta/identity/create`; see [Agent changes](/meta/api/rpc#agent-changes)). It names no agent, so a rule grants it without a resource selector. Which profiles a caller may create agents of, and under which outcome, is the host's [identity policy](/meta/reference/identity-policy) |

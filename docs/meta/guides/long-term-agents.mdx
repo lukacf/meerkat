@@ -4,7 +4,7 @@ description: "Move an agent your configuration declares to run-time changes, the
 icon: "users-gear"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [e4d163cffd44](https://github.com/lukacf/meerkat/commit/e4d163cffd4424cb93f97e7a476fd10a591f3a4c) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -323,8 +323,9 @@ it.
 
 One thing to know before you archive or remove an agent: an archive and a
 removal of an agent that still owns mobs it created are refused
-`owns_mobs`, until the agent has destroyed them (**Archive and unarchive**
-below). The agent in this block has created none.
+`owns_mobs`, until the agent has destroyed them; a mob a member release
+recorded as kept does not count (**Archive and unarchive** below). The
+agent in this block has created none.
 
 Each step uses the digest returned by the preceding change. If a step is
 pending, the example returns its outcome without starting the next change:
@@ -546,18 +547,21 @@ is already in the agent's record.
   member is left out otherwise. An archive of an agent that still owns
   mobs it created is refused `owns_mobs`, and nothing is changed: the
   refusal says how many mobs there are, and names them to the host and to
-  an administrator. Have the agent destroy its mobs (`mob_destroy`) and
+  an administrator. A mob a member release recorded as kept does not
+  count. Have the agent destroy its mobs (`mob_destroy`) and
   archive it then, or keep the agent. When the agent can no longer manage
   a mob its session owns, no Meta host method destroys that mob, and the
   agent's archive and its removal are refused through Meta while its
   session owns it; on a gateway the way out is a reset of the agent, which
-  costs its conversation and, by the gateway's next start, those mobs (the
+  costs its conversation and, by the gateway's next start, those mobs,
+  a mob a member release recorded as kept aside (the
   RPC reference lists the cases and the refusal's limits, under
   `meta/identity/archive`). The
   refusal is Meta's: a Rust host that calls Core's `archive_identity` or
   `remove_identity` itself is not refused, and there the mobs the agent
   created are removed with their stores when the host next starts, and
-  unarchiving the agent does not bring them back.
+  unarchiving the agent does not bring them back; a mob a member release
+  recorded as kept before that start is not removed.
 - **Remove.** Removal is permanent: the name is never available again
   (`name_taken`; in 0.9.15 a create under it that a rule holds for approval
   is refused only when the approved change is carried out, see Known

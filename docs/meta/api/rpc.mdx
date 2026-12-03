@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [e4d163cffd44](https://github.com/lukacf/meerkat/commit/e4d163cffd4424cb93f97e7a476fd10a591f3a4c) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -583,7 +583,7 @@ holds none, the refusal is the `-32602` with
 | `-32044` | A mob announcement method on a gateway that did not enable mob announcements (see [Mob announcements](#mob-announcements-optional)). `MobAnnouncementsUnavailableError` in both SDKs. | `{kind: "mob_announcements_unavailable"}` |
 | `-32045` | Mob announcement conflict: a source key already bound to other content, a stale subscription or source revision, a collector step from a cursor version another step already moved, a reused operation id, a batch that moved. `AnnouncementConflictError` in both SDKs; a source's stale revision is `SourceStaleRevisionError` and a moved cursor `SourceVersionConflictError`, both carrying the source's current position. | `{kind: "announcement_conflict", existing}`, `{kind: "stale_revision", current_revision}` (a subscription), `{kind: "stale_revision", current_revision, current_version, generation, cursor}` (a source), `{kind: "source_version_conflict", current_version, cursor, state, revision}`, `{kind: "operation_reused"}` or `{kind: "batch_moved", current}` |
 | `-32046` | `meta/mob_announcements/subscriptions/put` start frontier outside a mob's announcements: older than what is retained, or beyond its head (a mob that has announced nothing yet is at head 0). `AnnouncementFrontierError` in both SDKs. | `{kind: "gap", mob_id, earliest_retained}` or `{kind: "frontier_beyond_head", mob_id, head}` |
-| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
+| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 
 A send to an identity whose host governs its input answers its host's refusal
@@ -1421,6 +1421,8 @@ not establish that no identities are registered.
 | `meta/member_status` | `{member_id}` | `MobMemberSnapshot` (deep inspection) |
 | `meta/ensure_member` | see below | worker plane: `MobMemberListEntry` or `null`; identity plane: identity receipt |
 | `meta/retire_member` | `{member_id}` | acceptance acknowledgement; an identity member is released, as by `meta/retire`, and keeps its incarnation |
+| `meta/send_message` | `{member_id, message \| content, handling_mode?, member_mob_id?}` | `{accepted, member_id, session_id}`: the host's dispatch to a member. On the stdio gateway `member_mob_id` names the mob of a member that sits in a mob a member of the served mob made; the answer then carries `member_mob_id` too, and a mob no such member made is refused (`foreign_mob_target`). See [`meta/release_member`](#meta/release_member) |
+| `meta/release_member` | `{member_id, member_mob_id?, expected_session_id?}` | `{mob_id, agent_identity, release, session_id?, reporting_members, mob_kept, keep_not_recorded?}`: the host releases a plain mob member's live session; the member stays seated on its session at its generation and its next delivery wakes it. A long-term agent is refused (`release_member_long_term_agent`); see [`meta/release_member`](#meta/release_member) |
 | `meta/respawn_member` | `{member_id}` | acceptance acknowledgement; identity-first: resets the identity like `meta/reset` (a fresh session at a new generation); a side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` below) |
 | `meta/reload_member` | `{member_id}` | `{reloaded, disposition, session_id?, generation?, identity, identity_first}`; non-destructive cold reload, same bound session and generation (identity-first only). A session bridge without Core's registration reload falls back to retiring the member and waking it onto the same session at a new generation; Core's retirement ends the member's wiring, so Meta then wires the identity's managed edges again, bounded, and a re-wire that fails is logged and the next reconcile retries it |
 | `meta/member_health` | `{member_id}` | `MemberHealthReport`: lifecycle state, materialization in flight, last delivery error class, actor-loop verdict and open `stall_id`; in-process reads only, so it answers during an actor stall |
@@ -1801,6 +1803,140 @@ keyed on its comms name. To keep a member from messaging peers, use
 identity plane the same refusal does not error the RPC: the receipt's `outcome`
 is `broken` and the reason lives in the identity's bootstrap status `error`.
 
+### `meta/release_member`
+
+The host releases a plain mob member: the member's live session in the host
+process is closed while the member is idle. The member stays seated on the
+same session, at the same generation, every surface keeps showing it, and its
+next delivery wakes it on that session with its history. It is Meerkat's
+member release (`mob/release_member`), on the stdio gateway and on the
+Console's `/console/rpc`, and it answers Meerkat's result.
+
+It is a host act. No agent tool carries it, nothing releases a member of its
+own accord, and it grants nothing.
+
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `member_id` | string | yes | The member's name in its mob |
+| `mob_id` | string | no | The mob, where the gateway serves more than one (see [Addressing a mob](#addressing-a-mob)) |
+| `member_mob_id` | string | no | Stdio gateway only. The mob the member sits in, when that is a mob a member of the served mob made with its own tools (`mob_create`), or a mob a member of such a mob made. The members such tools seat sit there, and no request reaches them by `mob_id`: every method refuses a `mob_id` that names such a mob (`foreign_mob_target`). The Console names such a member by one string (below) |
+| `expected_session_id` | string | no | The session the caller expects the member to be on. With it the member is released only while it is on exactly that session; when it is not (another member holds the name now, or nobody does) the call releases nobody and does nothing else, and answers `release: "stale"`. A match is a release in its own right, not evidence of an earlier one. What such a call meets is Meerkat's own decision, the same for a member of the served mob and for a member of a mob a member made: a member that holds the name without a session of its own (while its retire is under way, for one) is refused, not answered `stale`. A refusal of a release that names a session is never a reason to ask again without it: that would release whoever holds the name. The door trims the value and refuses an empty one, or one that is no string, as invalid parameters (`-32602`) before anything is released; a value that is no session id is the session of no member and answers `stale` |
+
+Result: `{mob_id, agent_identity, release, session_id?, reporting_members,
+mob_kept, keep_not_recorded?}`. `mob_id` and `agent_identity` name the member
+the release was asked for. `release` says what the call did to the member, in
+Meerkat's word, passed on as sent: `released` (its live session in the host
+process was closed), `nothing_to_release` (nothing was closed: it held no
+live session, or the host keeps no durable sessions and the member stays as
+it is) or `stale` (a call
+with `expected_session_id` whose member is not on that session). `session_id`
+is the session of the member the call addressed. It is absent from a stale
+answer; for a member with no session; from an ordinary release when the seat
+changed hands while the call was made (the session is named only when the
+seat held the same one before and after the release); for a member of a mob
+a member made, when the caller may not list that mob's members; and on the
+Console under enforced access for a caller who may not view the member (the
+release is under the retire right, which does not include the view).
+`mob_kept` is
+`true` when this release recorded that the member's mob stands although the
+member that created it was retired: a mob a member made otherwise ends at
+its next load, at the latest the gateway's next start, once that member is
+retired, and from this release
+on it is kept, with its members on their sessions. It is `false` in every
+other case: a member of the served mob, a mob whose creator still stands,
+a keep an earlier release already recorded, a call that did not go on to the
+keep (a stale one, or one with `expected_session_id` that found nothing to
+release), and a keep this call did not record.
+`keep_not_recorded` is present only in that last case: the keep was owed (the
+member that created the mob is retired) and this call did not record it.
+It is `{reason}`, Meerkat's word passed on as sent: `record_failed` (the
+write failed and the mob's journal, read back, does not hold it; the mob
+serves on, and the ordinary release made again records it),
+`record_outcome_unknown` (the write failed and the journal could not be read
+back: this call does not know whether the record is there),
+`lifecycle_quiesce_open` (a lifecycle change of the mob is in progress) or
+`mob_not_running`. The release itself is answered, never refused for it. The
+field says what this call did not record, and nothing of what a later start
+of the gateway does with the mob. A client keeps a word it does not know as
+it is.
+`reporting_members` is a list of `{mob_id, agent_identity}`: the members
+whose dispatched work reported to the released member's session when the
+call was made, which are the members it seated with its own tools. On a
+gateway those sit in a mob the member made, so each entry names its mob; the
+list is read across the mobs of the gateway, as Meerkat's own release
+answers it. It is always present and is empty when nobody reports to the
+member, and on a runtime that keeps no durable sessions, where a release
+closes nothing. On the Console under enforced access it names only the
+members the caller may view. Work sent to each
+listed member is refused from then on, until the host releases that member
+too: the release releases and re-owns none of them. A stale answer lists
+nobody. The call answers what it did, also when the member held nothing live
+to release. A refusal
+is an error; its `data` is typed:
+
+| Code | `data` | When |
+|------|--------|------|
+| `-32002` | `{kind: "mob_lifecycle_operation_pending", intent, retryable: true, authority_retained: true}` | The member has work in flight, is being woken, or was spawned a moment ago and its runtime binding has not landed. Nothing is closed or interrupted; call again when the member is idle. Meerkat's refusal, unchanged |
+| `-32602` | `{kind: "release_member_long_term_agent", identity, method: "meta/retire", retryable: false}` | The member is a long-term agent. Releasing one is what `meta/retire` does (see [Identity lifecycle methods](#identity-lifecycle-methods)); this method adds no second way. A member its host adopted with `mob/adopt_member_identity_declaration` is not a long-term agent here: this method releases it as a plain member, and `meta/retire` refuses it (`identity_host_adopted`) |
+| `-32047` | `{kind: "candidate_launch"}` | The gateway is a candidate launch, which acts nowhere. Refused before anything is read for the release |
+| `-32602` | `{kind: "foreign_mob_target", requested_mob_id, gateway_mob_id}` | Stdio gateway: `member_mob_id` names a mob no member of the served mob made: a mob the gateway hosts beside it, the launch mob named on another mob's door, a mob another mob's member made, a mob whose creation was not recorded, was a session's or names more than one roster, or a mob the gateway does not have. The Console's release refuses such a mob too, also for a member the Console lists there, in the Console's form of this refusal: `{kind: "foreign_mob_target", requested_mob_id}`, with no `gateway_mob_id`. Refused before Meerkat is asked, so a long-term agent of another mob is not released past its own door. The field reaches the mobs the served mob's members made, and the mobs their members made, and no other; it lists nothing |
+| `-32602` | `{kind: "member_mob_id_not_accepted", method}` | Console: its release does not take `member_mob_id` (see below) |
+| `-32030` | `{kind: "access_denied", action: "agent.retire", resource}` | Console only, under enforced access: the caller does not hold `agent.retire` on this member. The right is judged for the member the request names, in the mob it names; holding it for another member or another mob does not serve |
+
+Any other refusal of Meerkat's release (a member the mob does not hold, a
+member placed on another host) is answered with Meerkat's own code, message
+and data.
+
+**A member whose seating member was retired or released.** A member that
+another member seated with its own tools reports its work to the session that
+seated it. When that member is retired, or released by the host, work sent to
+the seated member is refused with `data.kind =
+"member_operation_owner_ended"` (`retryable: false`) until the seated member
+is released too. After a release of the seating member this refusal is held
+by the running gateway: once the gateway has been started again, work sent
+to the seated member is admitted without its release. To recover it:
+`meta/release_member` for it while it is
+idle, then send its work again. The send is admitted on the same session at
+the same generation, with the member's earlier work in its history, and from
+then on the member reports its work to its own session. Nothing is replayed:
+a send that was refused was never taken. A member that itself seated members
+is released first, then each member it seated: its release answer lists them
+in `reporting_members`. On the stdio gateway `meta/send_message` answers that
+refusal with `-32000` and the same `data`; earlier releases carried the
+message alone.
+
+On the stdio gateway `member_mob_id` names the mob of a member that sits in
+a mob a member of the served mob made, or in a mob a member of such a mob
+made: the release is Meerkat's own, under its retire scope.
+`meta/send_message` takes the same field, for the same mobs: it is the
+host's dispatch to such a member, admitted by the member's session (the
+answer names it in `session_id`) or refused with Meerkat's typed `data`.
+Every other stdio method refuses a request that carries `member_mob_id`
+(`-32602`, invalid params that name the field and the method, with no
+`data`): read without the field, such a request would act on the served
+mob's member of that name.
+
+The Console's release names such a member by the one string the Console
+knows it by, `<mob id>/<name>` in `member_id`, as `meta/retire_member`
+does, and the retire right is judged for that member: a rule names it the
+same way, `agents = ["<mob id>/<name>"]`, and a bare name in a rule is a
+member of the served mob. Where a member of the served mob has that whole
+string as its name and the caller is answered for both, the request is read
+for the served mob's member, as for `meta/retire_member`; a string that
+reaches no member the caller is answered for is answered as a name no
+member holds. The same mobs are reached as on the stdio gateway. A Console
+send (`meta/console/send` with `identity` and `member_mob_id`) is a
+person's turn, which a member takes also while its dispatches are refused,
+so it shows neither the refusal nor the release.
+`meta/console/recover_send` does not take the field. The gateway's methods
+name no generation for a member of a member-made mob
+(`meta/status_identity` answers `generation: null`): its session id is the
+fact to compare before and after a release.
+
+The request and answer shapes above are the ones the SDKs and the gateway
+rows assert, from one file:
+`crates/meerkat-meta/tests/fixtures/release_member_contract_v1.json`.
+
 ### `meta/reload_member`
 
 Non-destructive cold reload of an identity's live member. The live runtime
@@ -2080,6 +2216,7 @@ lifecycle verbs refuse it (`identity_store_owned`):
 |------|----------------------------|
 | `meta/retire`, `meta/retire_member`, a scoped retire | The member's live materialization is released. It stays seated on the same session at the same generation, and its next delivery materializes it again |
 | `meta/reload_member` | The member's registration is reloaded on the same session, same incarnation |
+| `meta/release_member` | Refused (`release_member_long_term_agent`): it releases a plain mob member, and an identity's member is released by `meta/retire` |
 | `meta/identity/warm` | The member is materialized and its tools are recorded |
 | `meta/respawn` | The member is replaced by its successor on the same session at the next generation. A configured identity's successor is seated with the roster's current spec, and one whose record is its row with its row's current profile, runtime mode and labels |
 | `meta/reset`, `meta/respawn_member` | A fresh session at the next generation, seated with the current spec; the name, the record and the peer edges the record declares stay |
@@ -2249,9 +2386,9 @@ recorded and grants or limits nothing.
 | `meta/identity/operation` | The state of one change, by the caller's `request_id` or by an outcome's `operation_id` |
 | `meta/identity/create` | Create 1 to 256 agents, all or nothing |
 | `meta/identity/update` | Update one agent |
-| `meta/identity/archive` | Stop an agent and keep it; refused `owns_mobs` while the agent still owns mobs it created (see the method's entry below) |
+| `meta/identity/archive` | Stop an agent and keep it; refused `owns_mobs` while the agent still owns mobs it created, a kept mob aside (see the method's entry below) |
 | `meta/identity/unarchive` | Bring an archived agent back |
-| `meta/identity/remove` | Remove an agent for good; refused `owns_mobs` while the agent still owns mobs it created (see the method's entry below) |
+| `meta/identity/remove` | Remove an agent for good; refused `owns_mobs` while the agent still owns mobs it created, a kept mob aside (see the method's entry below) |
 | `meta/identity/withdraw` | Withdraw a change that still waits for a decision |
 | `meta/identity/changes_hold` | Hold, or release, every change of the mob's agents |
 | `meta/identity/directory` | What the caller may name in a create or an update: profiles and peers |
@@ -2266,8 +2403,9 @@ agent can ever be created under that name again. To stop an agent and have
 it back later, archive it. An archive or a removal of an agent that still
 owns mobs it created is refused `owns_mobs`: have the agent destroy its
 mobs first, or keep the agent (the methods' entry below says what the
-refusal carries, its limits, and what happens on a host that calls Core's
-archive or removal itself).
+refusal carries, which mobs it counts and that a kept mob is not one, its
+limits, and what happens on a host that calls Core's archive or removal
+itself).
 
 ### Requests, operations and retries
 
@@ -2401,7 +2539,7 @@ The kinds a caller of these methods meets:
 | `validation_refused` | The host's own check refused the request | `reason` |
 | `not_adoptable` | An adoption does not take this agent | `reason`: `nothing_to_adopt`, `not_an_agent`, `placed`, `no_session`, `hosted_on_first_use`, `awaiting_held_creation`, `awaiting_host_preparation` or `profile_override` |
 | `not_archived` | An unarchive of an agent that is not archived | |
-| `owns_mobs` | An archive or a removal of an agent that still owns mobs it created: have the agent destroy its mobs first, or keep the agent | `count`: how many, loaded or not; `mobs?`: their ids, for the stdio host and a Console administrator |
+| `owns_mobs` | An archive or a removal of an agent that still owns mobs it created (a mob a member release recorded as kept does not count): have the agent destroy its mobs first, or keep the agent | `count`: how many, loaded or not; `mobs?`: their ids, for the stdio host and a Console administrator |
 | `self_change_refused`, `private_requester` | An agent asked to change itself; a member private to one person asked for a change | |
 | `approval_unavailable`, `decision_not_found`, `decision_open`, `decision_closed`, `subject_widened` | The change needs a decision nobody can be asked for; no decision is held for the operation; one is already open for the agent; it has ended; the request is no longer what was approved | `decision_id`, `state` |
 | `unsupported` | The request needs something this release does not carry out | `feature` |
@@ -2583,7 +2721,8 @@ the limits are in
 - **archive** stops the agent and keeps it: its name, record, conversation
   and memory stay, and a message to it is refused until its unarchive.
   An archive of an agent that still owns mobs it created is refused
-  `owns_mobs` (see below the list). An
+  `owns_mobs` (see below the list, also for a kept mob, which does not
+  count). An
   archive owes the agent what leaving the roster owes a configured agent:
   the compactions its last session holds are harvested, that session is
   distilled, an exit interview is queued and the host's retirement hook
@@ -2623,8 +2762,9 @@ configuration, or adopt it first. Taking it out of the configuration is not
 refused for the mobs it owns (the last of the limits below).
 
 An archive and a removal both retire the agent's member, and the mobs the
-agent created end with that. So each is refused while the agent still owns
-one, and nothing is changed: error `-32058` whose `data` is `{"kind":
+agent created end with that, except a mob a member release recorded as
+kept. So each is refused while the agent still owns one that would end,
+and nothing is changed: error `-32058` whose `data` is `{"kind":
 "owns_mobs", "field": "name", "count", "mobs", "retryable": false,
 "detail"}`, with `"may_be_incomplete": true` in the place of `mobs` for a
 caller that is not given the list. `count` is how many mobs the agent
@@ -2710,10 +2850,26 @@ with that session's archive, whether or not the agent can still manage it;
 a mob the gateway holds before activation is one of them. The one
 exception is the kind answered apart above: a mob of the agent's own whose
 store is quarantined as `store_unreadable` or `resume_refused` stands in
-the way and is not in `count`. The mob the
-agent's `delegate` helpers run in does not count, unless the gateway
-holds it before activation; see the ways out for a held mob in the
-first limit. Four limits:
+the way and is not in `count`. A mob a member
+release recorded as kept (`mob_kept` in the answer of
+`meta/release_member`) stands past that archive and does not count. A
+release records that only while the session that created the mob reads
+archived, whoever archived it, and this refusal reads the session the
+agent is seated on now. On a gateway nothing but a member release records
+a keep, so there a kept mob meets this refusal with an agent that was
+seated again on that session after the mob was kept. One way there is the
+last limit below: a configured agent the roster dropped and lists again,
+once it is adopted (confirmed by tests). Another is an agent that was
+unarchived: its archive can have been made with the mob standing under
+the second or the third limit below (a mob that appeared after the last
+read, or a Rust host's own call of Core's archive); this way is concluded
+from those limits and the source, and no test runs it. A Rust host can
+also record the keep itself, through the mob's own handle, while the
+mob's owner is seated (confirmed by tests). In each case the archive and
+the removal of the agent are not refused for that mob, and the mob stays.
+The mob the agent's `delegate` helpers run in does not count,
+unless the gateway holds it before activation; see the ways out for a held
+mob in the first limit. Four limits:
 
 - The remedy is the agent's own tool, and an agent can be unable to use
   it on a mob its session owns: when a profile move left it on a profile
@@ -2732,7 +2888,8 @@ first limit. Four limits:
   `meta/delete_identity` seat it the same way): the agent's conversation
   ends, the agent is seated on a fresh session that owns no mob, and its
   archive or its removal is no longer refused for those mobs, which still
-  stand and end no later than the gateway's next start.
+  stand and end no later than the gateway's next start; a mob a member
+  release recorded as kept (`mob_kept`) does not end then.
   A Rust host destroys the mob through the agent mob tools' state
   (`MobMcpState::mob_destroy`, and `destroy_held_child_mob` for a held
   one).
@@ -2751,7 +2908,8 @@ first limit. Four limits:
   the mobs the agent created are lost. Once the agent is archived or
   removed, each of those mobs is removed with its store at its next load,
   at the latest the host's next start, and unarchiving the agent does not
-  bring them back. When an archived agent is unarchived and runs before
+  bring them back; a mob a member release recorded as kept before that
+  load is not removed. When an archived agent is unarchived and runs before
   those loads, the mobs stay hosted and the agent no longer manages them:
   it lists none of them, and its calls on them are refused.
 - The refusal answers an archive and a removal asked of this family, and a
@@ -2759,8 +2917,8 @@ first limit. Four limits:
   configuration that no longer lists the agent, at its start or at a
   roster refresh, the agent's member is retired without this refusal, and
   the mobs the agent created end no later than the gateway's next start
-  after that. Have the agent destroy its mobs before you take it out of
-  the configuration.
+  after that, unless a member release records one as kept before it. Have
+  the agent destroy its mobs before you take it out of the configuration.
 
 The schedules that target the agent follow these three changes, so that no
 schedule keeps firing at an agent that takes no delivery. A schedule targets
@@ -6259,7 +6417,11 @@ For a creator on these affected releases, do not issue a second
 `meta/compact_member`: it rebuilds the identity twice.
 Do not use `meta/reset`: it ends the session, and the mobs that session owns
 end no later than the next gateway start. This order is read from the
-source, not tested on a creator with this failure.
+source, not tested on a creator with this failure. A mob a member release
+recorded as kept does not end then (read from the source: a start resumes
+a kept mob whatever its creator's session reads; confirmed by tests for a
+mob whose creator was retired or dropped from the roster, not run after a
+reset).
 See the first and fourth known issues in the release notes for Meta 0.9.14.
 
 The effect on management is separate from the threshold:
@@ -6276,7 +6438,8 @@ The effect on management is separate from the threshold:
   same step (read from the source; not run);
 - a reset: it ends the identity's session, and the mobs that session owns end
   with it, no later than the gateway's next start (read from the source, not
-  run).
+  run). A mob a member release recorded as kept does not end then (read from
+  the source; not run after a reset).
 
 ### `meta/bound_member_transcript`
 

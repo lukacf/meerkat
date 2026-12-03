@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const PRIMARY: &str = "gpt-6-astra";
-const TARGET: &str = "claude-sonnet-4-5";
+const TARGET: &str = "claude-haiku-4-5";
 const CHILD: &str = "fallback_process_child";
 const LARGE_WORDS: usize = 650_000;
 

@@ -18,7 +18,7 @@ use meerkat_core::types::SessionId;
 use serde_json::{Value, json};
 
 use super::console_private_member_schedule_end_tests::{
-    closed_on_the_console, leaves_the_roster, retire_to_its_end,
+    RetireUnsettled, closed_on_the_console, leaves_the_roster, retire_to_its_end,
 };
 use super::console_private_side_chat_tests::{
     ALICE, PRIVATE_TO, ROOT, TestResult, alice_claims, bearer, bob_claims,
@@ -410,16 +410,17 @@ impl Gateway {
         let identity = AgentIdentity::from(member);
         for _ in 0..50 {
             // A retirement Core answers as in progress goes on without its
-            // caller: its end is waited for.
-            let retired = retire_to_its_end(&mob, &identity).await;
-            let settling = retired.as_ref().err().is_some_and(|message| {
-                message.contains("still in progress") || message.contains("work in flight")
-            });
-            if !settling {
-                retired?;
-                break;
+            // caller: its end is waited for. An ask Core refuses while a
+            // lifecycle operation on the member is pending is made again.
+            match retire_to_its_end(&mob, &identity).await {
+                Err(RetireUnsettled::Pending(_)) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                retired => {
+                    retired?;
+                    break;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.left_the_roster(member).await
     }

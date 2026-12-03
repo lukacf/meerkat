@@ -3438,7 +3438,9 @@ default_binding = "local"
                 if session_id == member {
                     Ok(answered)
                 } else {
-                    Err("the session has no store".to_string())
+                    Err(SessionBlobStoreRefusal::Other(
+                        "the session has no store".to_string(),
+                    ))
                 }
             })
         }));
@@ -4150,10 +4152,11 @@ default_binding = "local"
     /// monitor manager of its own, built from the shell configuration alone:
     /// it holds no secret slot and cannot know what a session is granted. A
     /// recorded monitor whose stored specification names a secret slot is
-    /// therefore not the gateway's to run or to end: the start's recovery
-    /// claims no attempt for it, its script does not run, and its record is
-    /// left exactly as stored (no end, no attention state, nothing in the
-    /// runtime inbox), for the session's own tools.
+    /// therefore not the gateway's to run, nor, while its session stands, to
+    /// end: the start's recovery claims no attempt for it, its script does
+    /// not run, and its record is left exactly as stored (no end, no
+    /// attention state, nothing in the runtime inbox), for the session's own
+    /// tools.
     #[tokio::test]
     async fn a_gateway_start_leaves_a_monitor_recorded_under_a_secret_slot_as_it_is()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -14368,11 +14371,32 @@ impl GatewayRuntimeDelivery {
 type SessionBlobStoreResolver = Arc<
     dyn Fn(
             meerkat_core::SessionId,
-        )
-            -> futures::future::BoxFuture<'static, Result<Arc<dyn meerkat_core::BlobStore>, String>>
-        + Send
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Arc<dyn meerkat_core::BlobStore>, SessionBlobStoreRefusal>,
+        > + Send
         + Sync,
 >;
+
+/// Why the store of a session was not answered. Each holds the answering
+/// side's own words, which a caller hands on unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionBlobStoreRefusal {
+    /// The session service holds no such session, live or committed: the
+    /// session has no store.
+    SessionNotHeld(String),
+    /// Every other refusal: a read that failed, the store's refusal of the
+    /// session's mob, a session service that has ended.
+    Other(String),
+}
+
+impl std::fmt::Display for SessionBlobStoreRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionNotHeld(said) | Self::Other(said) => formatter.write_str(said),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct DetachedCallbackJobRuntime {
@@ -14495,10 +14519,77 @@ impl DetachedCallbackJobRuntime {
         &self,
         session_id: &meerkat_core::SessionId,
     ) -> Result<Arc<dyn meerkat_core::BlobStore>, String> {
+        self.session_blob_store(session_id)
+            .await
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// [`Self::blob_store_of`], with the refusal as the resolver gave it:
+    /// for the caller that must tell a session the session service does not
+    /// hold from a store that could not be answered.
+    async fn session_blob_store(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<Arc<dyn meerkat_core::BlobStore>, SessionBlobStoreRefusal> {
         match self.session_blob_stores.get() {
             Some(resolve) => resolve(session_id.clone()).await,
             None => Ok(Arc::clone(&self.blob_store)),
         }
+    }
+
+    /// The session service's own words when it holds no session
+    /// `session_id`, live or committed. `None` for a session it holds, for a
+    /// launch that keeps one store for every session, and for a store that
+    /// was refused for another reason: that says nothing of the session.
+    async fn session_not_held(&self, session_id: &meerkat_core::SessionId) -> Option<String> {
+        match self.session_blob_store(session_id).await {
+            Err(SessionBlobStoreRefusal::SessionNotHeld(said)) => Some(said),
+            Ok(_) | Err(SessionBlobStoreRefusal::Other(_)) => None,
+        }
+    }
+
+    /// End the stored shell jobs and monitors of a session the session
+    /// service no longer holds. The session is over: nothing reads a result
+    /// of its jobs, no store is its own, and none of its jobs is run again.
+    /// Each of them that has not ended gets the end the jobs of an archived
+    /// session get (`end_session_shell_jobs`): it is cancelled as a job
+    /// whose origin session is over, a lapsed lease observed first. A job
+    /// whose attempt still holds its lease keeps the durable request until
+    /// that attempt reads it or its lease runs out.
+    ///
+    /// Returns whether every such job has ended.
+    ///
+    /// # Errors
+    /// The jobs could not be listed, or the store refused a job's end: the
+    /// caller asks again.
+    async fn end_shell_jobs_of_session_not_held(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, String> {
+        let end = meerkat_tools::builtin::shell::end_session_shell_jobs(
+            Arc::clone(&self.store),
+            &self.realm_id,
+            session_id,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !(end.cancelled.is_empty() && end.cancel_requested.is_empty()) {
+            tracing::warn!(
+                %session_id,
+                cancelled = end.cancelled.len(),
+                cancel_requested = end.cancel_requested.len(),
+                "the session service holds no such session: its stored shell jobs and \
+                 monitors are ended as cancelled and are not run again"
+            );
+        }
+        if let Some((job_id, refused)) = end.unanswered.first() {
+            return Err(format!(
+                "the end of job {job_id} of session {session_id}, which the session service \
+                 does not hold, was refused: {refused}"
+            ));
+        }
+        Ok(end.cancel_requested.is_empty())
     }
 
     async fn monitor_manager(
@@ -14598,12 +14689,41 @@ impl DetachedCallbackJobRuntime {
                 (session_id.to_string(), session_id)
             })
             .collect::<BTreeMap<_, _>>();
+        // A session the session service no longer holds has no store, so it
+        // gets no manager and none of its jobs is run again: each of its
+        // stored jobs that has not ended is ended here, and the sessions
+        // listed after it are still recovered on this pass. Recovery is
+        // complete once every session the service holds is recovered and no
+        // job of another is left to end. Every other failure ends the pass,
+        // which the delivery driver runs again.
+        let mut ends_owed = false;
+        let mut end_refused = None;
         for session_id in sessions.into_values() {
-            self.monitor_manager(&session_id)
-                .await?
+            let manager = match self.monitor_manager(&session_id).await {
+                Ok(manager) => manager,
+                Err(error) => {
+                    if self.session_not_held(&session_id).await.is_none() {
+                        return Err(error);
+                    }
+                    match self.end_shell_jobs_of_session_not_held(&session_id).await {
+                        Ok(all_ended) => ends_owed |= !all_ended,
+                        Err(refused) => {
+                            end_refused.get_or_insert(refused);
+                        }
+                    }
+                    continue;
+                }
+            };
+            manager
                 .list_jobs()
                 .await
                 .map_err(|error| error.to_string())?;
+        }
+        if let Some(refused) = end_refused {
+            return Err(refused);
+        }
+        if ends_owed {
+            return Ok(());
         }
         self.monitor_recovery_completed
             .store(true, Ordering::Release);
@@ -15269,17 +15389,29 @@ impl CallbackToolDispatcher {
                         .map_err(|e| e.to_string())?,
                     fence: meerkat::FenceToken::new(attempt.authority.fence),
                 };
-                match runtime
+                let lost = match runtime
                     .service
                     .observe_lease_expired(&job_id, write, now_ms)
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(lost) => lost,
                     Err(
                         meerkat::DetachedJobError::StaleRevision { .. }
                         | meerkat::DetachedJobError::InvalidTransition { .. },
                     ) => continue,
                     Err(error) => return Err(error.to_string()),
+                };
+                // A cancel requested before the worker was lost is still
+                // the job's intent: it ends cancelled, before the loss is
+                // classified or a retry is considered, and the pass goes on
+                // to the attempts after it.
+                if lost.cancel_requested {
+                    runtime
+                        .service
+                        .request_cancel(&job_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    continue;
                 }
                 match attempt.restart_class {
                     meerkat_contracts::JobRestartClass::NonResumable => {
@@ -15501,17 +15633,28 @@ async fn reconcile_missing_callback_after_lease(
                 .map_err(|error| error.to_string())?,
             fence: meerkat::FenceToken::new(authority.fence),
         };
-        match runtime
+        let lost = match runtime
             .service
             .observe_lease_expired(&job_id, write, now_ms)
             .await
         {
-            Ok(_) => {}
+            Ok(lost) => lost,
             Err(
                 meerkat::DetachedJobError::StaleRevision { .. }
                 | meerkat::DetachedJobError::InvalidTransition { .. },
             ) => return Ok(()),
             Err(error) => return Err(error.to_string()),
+        };
+        // A cancel requested before the worker was lost is still the job's
+        // intent: it ends cancelled, before the loss is classified or a
+        // retry is considered, and no attempt of it is started again.
+        if lost.cancel_requested {
+            runtime
+                .service
+                .request_cancel(&job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(());
         }
         let retry = match current.spec.restart_class {
             meerkat::RestartClass::NonResumable => {
@@ -15772,9 +15915,16 @@ async fn read_callback_arguments(
     session_id: &meerkat_core::SessionId,
     reference: &meerkat::RunnerSpecificationRef,
 ) -> Result<Value, String> {
-    let payload = runtime
-        .blob_store_of(session_id)
-        .await?
+    read_callback_arguments_in(&*runtime.blob_store_of(session_id).await?, reference).await
+}
+
+/// Read the retained arguments of a detached callback job from `store`, its
+/// session's own.
+async fn read_callback_arguments_in(
+    store: &dyn meerkat_core::BlobStore,
+    reference: &meerkat::RunnerSpecificationRef,
+) -> Result<Value, String> {
+    let payload = store
         .get(&meerkat_core::BlobId::new(reference.as_str()))
         .await
         .map_err(|error| error.to_string())?;
@@ -15900,6 +16050,33 @@ async fn start_detached_callback_attempt(
     if !runnable {
         return Ok(());
     }
+    // The job's arguments are kept in its session's own store, so that store
+    // is found before anything is claimed. A session the session service no
+    // longer holds has none and its job is not run: the job ends as one
+    // whose origin session is over, with nothing claimed. A store refused
+    // for any other reason claims nothing either, and the job stays as it
+    // is for the next start.
+    let arguments_store = match runtime
+        .session_blob_store(&stored.spec.origin_session_id)
+        .await
+    {
+        Ok(store) => store,
+        Err(SessionBlobStoreRefusal::SessionNotHeld(_)) => {
+            runtime
+                .service
+                .request_cancel_for_archived_origin(&job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            tracing::warn!(
+                %job_id,
+                session_id = %stored.spec.origin_session_id,
+                "the session service holds no such session: its stored callback job is ended \
+                 as cancelled and is not run"
+            );
+            return Ok(());
+        }
+        Err(refusal @ SessionBlobStoreRefusal::Other(_)) => return Err(refusal.to_string()),
+    };
     let lease_expires_at_ms = claimed_at_ms
         .checked_add(120_000)
         .ok_or_else(|| "detached callback lease timestamp overflowed".to_string())?;
@@ -15934,9 +16111,7 @@ async fn start_detached_callback_attempt(
         .runner_specification_ref
         .as_ref()
         .ok_or_else(|| format!("detached callback job {job_id} has no runner specification"))?;
-    let arguments =
-        read_callback_arguments(&runtime, &stored.spec.origin_session_id, specification_ref)
-            .await?;
+    let arguments = read_callback_arguments_in(&*arguments_store, specification_ref).await?;
     let credential_scopes = stored
         .spec
         .credential_context_refs
@@ -16128,15 +16303,35 @@ async fn handle_callback_job_rpc(
                     stored.spec.runner.name(),
                     "meerkat.shell" | "meerkat.monitor_script"
                 ) {
-                    let manager = runtime
+                    match runtime
                         .monitor_manager(&stored.spec.origin_session_id)
-                        .await?;
-                    manager
-                        .cancel_job(&meerkat_tools::builtin::shell::JobId::from_string(
-                            job_id.to_string(),
-                        ))
                         .await
-                        .map_err(|error| error.to_string())?;
+                    {
+                        Ok(manager) => {
+                            manager
+                                .cancel_job(&meerkat_tools::builtin::shell::JobId::from_string(
+                                    job_id.to_string(),
+                                ))
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                        // A session the session service no longer holds has
+                        // no manager. Its jobs are ended where they are met,
+                        // as the recovery of stored jobs ends them, and the
+                        // answer is the job's record.
+                        Err(error) => {
+                            if runtime
+                                .session_not_held(&stored.spec.origin_session_id)
+                                .await
+                                .is_none()
+                            {
+                                return Err(error);
+                            }
+                            runtime
+                                .end_shell_jobs_of_session_not_held(&stored.spec.origin_session_id)
+                                .await?;
+                        }
+                    }
                 } else {
                     let snapshot = runtime
                         .service
@@ -16256,6 +16451,26 @@ async fn handle_callback_job_rpc(
                     stored.spec.runner.name(),
                     "meerkat.shell" | "meerkat.monitor_script"
                 );
+                // Whatever would run the job again is found before the retry
+                // is recorded: a job of a session the session service no
+                // longer holds is not run again, so its retry is refused
+                // with nothing recorded.
+                let manager = if shell_owned {
+                    Some(
+                        runtime
+                            .monitor_manager(&stored.spec.origin_session_id)
+                            .await?,
+                    )
+                } else {
+                    if runtime.owns_callback_job(&stored.spec)
+                        && let Some(not_held) = runtime
+                            .session_not_held(&stored.spec.origin_session_id)
+                            .await
+                    {
+                        return Err(not_held);
+                    }
+                    None
+                };
                 runtime
                     .service
                     .schedule_retry(&job_id, params.retry_due_at_ms)
@@ -16263,10 +16478,7 @@ async fn handle_callback_job_rpc(
                     .map_err(|error| error.to_string())?;
                 let now = callback_unix_time_ms()?;
                 let delay_ms = params.retry_due_at_ms.saturating_sub(now);
-                if shell_owned {
-                    let manager = runtime
-                        .monitor_manager(&stored.spec.origin_session_id)
-                        .await?;
+                if let Some(manager) = manager {
                     let public_job_id =
                         meerkat_tools::builtin::shell::JobId::from_string(job_id.to_string());
                     tokio::spawn(async move {
@@ -20560,15 +20772,20 @@ external_addressable = true
                 let sessions = sessions.clone();
                 Box::pin(async move {
                     let Some(sessions) = sessions.upgrade() else {
-                        return Err(
+                        return Err(SessionBlobStoreRefusal::Other(
                             "the session service that answers a session's blob store has ended"
                                 .to_string(),
-                        );
+                        ));
                     };
                     sessions
                         .blob_store_of_session_id(&session_id)
                         .await
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| match error {
+                            SessionError::NotFound { .. } => {
+                                SessionBlobStoreRefusal::SessionNotHeld(error.to_string())
+                            }
+                            other => SessionBlobStoreRefusal::Other(other.to_string()),
+                        })
                 })
             }));
         }
@@ -26253,6 +26470,1029 @@ mod host_app_routes_tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gateway_lost_job_cancel_request_tests {
+    //! A lost callback job whose cancel was requested, at the SDK gateway.
+    //!
+    //! A cancel request stands until the job ends. When the gateway observes
+    //! that the worker of a callback job is lost (its lease ran out and the SDK
+    //! host does not report the attempt live), a job whose cancel was requested
+    //! ends cancelled, by that request, before the loss is classified or a
+    //! retry is considered: it is not scheduled again and no attempt of it is
+    //! started. The gateway observes a loss in two places, and both end such a
+    //! job:
+    //! - the reconcile pass over the stored callback jobs
+    //!   ([`super::CallbackToolDispatcher::reconcile_detached_jobs`]), which
+    //!   goes on to the attempts after it;
+    //! - the lease tracker of one attempt
+    //!   ([`super::reconcile_missing_callback_after_lease`]).
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        Base64BlobStoreAdapter, BinaryBlobStore, CallbackToolDispatcher, CallbackToolSpec,
+        DetachedCallbackJobRuntime, GatewayRuntimeDelivery, ObjectStoreBlobStore,
+        StdioCallbackBridge, reconcile_missing_callback_after_lease,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// The callback tool of these rows and its runner.
+    const TOOL: &str = "host_tool";
+    const RUNNER: &str = "host.callback";
+
+    /// The gateway's job runtime of a launch that speaks for its composition,
+    /// over stores in memory.
+    fn gateway_job_runtime() -> DetachedCallbackJobRuntime {
+        let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        let blobs: Arc<dyn meerkat_core::BlobStore> = Arc::new(Base64BlobStoreAdapter::new(binary));
+        let jobs: Arc<dyn meerkat::DetachedJobStore> =
+            Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let delivery = GatewayRuntimeDelivery::new(
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::clone(&jobs),
+        );
+        DetachedCallbackJobRuntime::new(
+            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+            jobs,
+            blobs,
+        )
+        .with_runtime_delivery(&delivery)
+        .with_launch_authority(crate::mob_composition_manifest::CompositionAuthority::Authoritative)
+    }
+
+    /// A replayable callback job of the rows' runner whose worker claimed it
+    /// with a lease that lapsed 100 ms after the epoch and is gone: the next
+    /// observation finds it lost, and a replayable job that is lost is run
+    /// again.
+    async fn job_of_a_lost_worker(
+        runtime: &DetachedCallbackJobRuntime,
+    ) -> TestResult<(meerkat::JobId, meerkat::AttemptClaimReceipt)> {
+        let key = uuid::Uuid::new_v4();
+        let receipt = runtime
+            .service
+            .submit(meerkat::JobSpec::new(
+                runtime.realm_id.clone(),
+                meerkat_core::SessionId::new(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new(TOOL, "1")?,
+                meerkat::RunnerIdentity::new(RUNNER, "1")?,
+                meerkat::RestartClass::Replayable,
+                meerkat::CanonicalArgumentsHash::new(format!("hash-{key}"))?,
+                meerkat::JobSubmissionKey::new(format!("key-{key}"))?,
+            ))
+            .await?;
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    100,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        Ok((receipt.job_id, claim))
+    }
+
+    /// `job_id` ended cancelled on the one attempt it had: nothing claimed it
+    /// again.
+    async fn assert_ended_by_its_cancel_request(
+        runtime: &DetachedCallbackJobRuntime,
+        job_id: &meerkat::JobId,
+    ) -> TestResult {
+        let stored = runtime.service.get(job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "a lost job whose cancel was requested ends cancelled: {stored:?}"
+        );
+        assert_eq!(
+            stored.attempt_count, 1,
+            "no attempt of the job is started again: {stored:?}"
+        );
+        Ok(())
+    }
+
+    /// The reconcile pass ends a lost job whose cancel was requested by that
+    /// request and goes on: the lost job listed with it, whose cancel nobody
+    /// requested, is taken on from the loss as before.
+    #[tokio::test]
+    async fn a_reconcile_pass_ends_a_lost_job_by_its_cancel_request_and_goes_on() -> TestResult {
+        let runtime = gateway_job_runtime();
+        let (cancel_requested, _) = job_of_a_lost_worker(&runtime).await?;
+        runtime.service.request_cancel(&cancel_requested).await?;
+        let (other, _) = job_of_a_lost_worker(&runtime).await?;
+
+        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(8);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let dispatcher = CallbackToolDispatcher::new(
+            bridge.clone(),
+            "build-1".to_string(),
+            vec![
+                CallbackToolSpec::parse(&json!({
+                    "name": TOOL,
+                    "execution": {
+                        "mode": "detached",
+                        "runner": {"name": RUNNER, "version": "1"},
+                        "restart_class": "replayable",
+                        "idempotency_scope": "interaction_and_arguments",
+                        "submission_timeout_ms": 30000
+                    }
+                }))
+                .expect("tool spec"),
+            ],
+            Some(runtime.clone()),
+        );
+        let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+        // The SDK host reports neither attempt live.
+        let request_line = tokio::time::timeout(Duration::from_secs(20), stdout_rx.recv())
+            .await?
+            .expect("the pass offers the two attempts to the host");
+        let request: Value = serde_json::from_str(&request_line)?;
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": { "live_attempts": [] }
+            }))
+            .await;
+        let reconciled = tokio::time::timeout(Duration::from_secs(20), reconcile).await??;
+
+        assert_eq!(reconciled, Ok(()), "the pass fails for neither job");
+        assert_ended_by_its_cancel_request(&runtime, &cancel_requested).await?;
+        let other = runtime.service.get(&other).await?.expect("stored job");
+        assert!(
+            other.terminal_result.is_none() && other.phase != meerkat::JobPhase::LossObserved,
+            "the pass went on to the job after it, which is run again: {other:?}"
+        );
+        Ok(())
+    }
+
+    /// The lease tracker of one attempt ends a lost job whose cancel was
+    /// requested by that request: it schedules no retry and starts no attempt.
+    #[tokio::test]
+    async fn the_lease_tracker_ends_a_lost_job_by_its_cancel_request() -> TestResult {
+        let runtime = gateway_job_runtime();
+        let (job_id, claim) = job_of_a_lost_worker(&runtime).await?;
+        runtime.service.request_cancel(&job_id).await?;
+        let authority = meerkat_contracts::JobAttemptAuthority {
+            job_id: job_id.to_string(),
+            attempt_id: claim.attempt_id.to_string(),
+            fence: claim.fence.get(),
+        };
+        // No SDK host answers: once the lease is over that is a missing worker.
+        let no_host = StdioCallbackBridge::new(tokio::sync::mpsc::channel(1).0);
+
+        let tracked = tokio::time::timeout(
+            Duration::from_secs(20),
+            reconcile_missing_callback_after_lease(runtime.clone(), no_host, authority),
+        )
+        .await?;
+
+        assert_eq!(tracked, Ok(()), "the tracker fails for no such job");
+        assert_ended_by_its_cancel_request(&runtime, &job_id).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gateway_session_not_held_jobs_tests {
+    //! Stored jobs of a session the gateway's session service no longer holds.
+    //!
+    //! A job's own things (a detached call's arguments, a monitor's results) are
+    //! kept in its session's own blob store, which the session service answers
+    //! by the session's id. A session the service does not hold, live or
+    //! committed, has no store, and no other store is handed out for it. Such a
+    //! session is over: nothing reads a result of its jobs, and none of them is
+    //! run again. A stored job of it that has not ended is ended where the
+    //! gateway meets it, as the jobs of an archived session are: cancelled, as
+    //! a job whose origin session is over.
+    //!
+    //! The gateway meets such a job in four places:
+    //! - the recovery of stored shell jobs and monitors at its start
+    //!   ([`super::DetachedCallbackJobRuntime::recover_monitor_jobs`]), which
+    //!   goes on to the sessions listed after it and is complete once every
+    //!   session the service holds is recovered and no job of another is left
+    //!   to end;
+    //! - the start of a stored callback job
+    //!   ([`super::start_detached_callback_attempt`]), which finds the store
+    //!   before it claims anything;
+    //! - `jobs/cancel`, which answers the ended record;
+    //! - `jobs/retry`, which is refused with nothing recorded.
+    //!
+    //! A session's store that is refused for any other reason decides nothing
+    //! of the session: the recovery pass fails and is run again, and a callback
+    //! job is left as it is with nothing claimed.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        Base64BlobStoreAdapter, BinaryBlobStore, DetachedCallbackJobRuntime,
+        GatewayRuntimeDelivery, ObjectStoreBlobStore, SessionBlobStoreRefusal, StdioCallbackBridge,
+        callback_unix_time_ms, handle_callback_job_rpc, start_detached_callback_attempt,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// A lease that lapsed long ago: 100 ms after the epoch.
+    const LAPSED: u64 = 100;
+
+    /// The gateway's job runtime of a launch that speaks for its composition
+    /// and serves the monitor route, over stores on disk under `project_root`.
+    fn gateway_job_runtime(project_root: &Path) -> DetachedCallbackJobRuntime {
+        // The stores a session's own shell tools take: a job store and a blob
+        // store on disk.
+        let stores = project_root.join("stores");
+        std::fs::create_dir_all(&stores).expect("the stores' directory");
+        let binary: Arc<dyn BinaryBlobStore> =
+            Arc::new(ObjectStoreBlobStore::local(stores.join("blobs")).expect("blob store"));
+        let blobs: Arc<dyn meerkat_core::BlobStore> = Arc::new(Base64BlobStoreAdapter::new(binary));
+        let jobs: Arc<dyn meerkat::DetachedJobStore> = Arc::new(
+            meerkat::SqliteDetachedJobStore::open(stores.join("jobs.sqlite3")).expect("job store"),
+        );
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+            meerkat_runtime::store::SqliteRuntimeStore::new(stores.join("runtime.sqlite3"))
+                .expect("runtime store"),
+        );
+        let delivery = GatewayRuntimeDelivery::new(runtime_store, Arc::clone(&jobs));
+        DetachedCallbackJobRuntime::new(
+            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+            jobs,
+            blobs,
+        )
+        .with_runtime_delivery(&delivery)
+        .with_launch_authority(crate::mob_composition_manifest::CompositionAuthority::Authoritative)
+        .with_monitor_shell(project_root.to_path_buf(), true)
+    }
+
+    /// A bridge to an SDK host nobody reads: no row here reaches the host.
+    fn bridge_to_no_host() -> StdioCallbackBridge {
+        StdioCallbackBridge::new(tokio::sync::mpsc::channel(1).0)
+    }
+
+    /// Two session ids in the order the recovery pass lists them (by the id's
+    /// text).
+    fn two_sessions_in_listing_order() -> (meerkat_core::SessionId, meerkat_core::SessionId) {
+        let one = meerkat_core::SessionId::new();
+        let other = meerkat_core::SessionId::new();
+        if one.to_string() < other.to_string() {
+            (one, other)
+        } else {
+            (other, one)
+        }
+    }
+
+    /// The launch's word on a session's blob store, for a gateway whose session
+    /// service holds every session but `not_held`.
+    fn the_service_holds_all_but(
+        runtime: &DetachedCallbackJobRuntime,
+        not_held: &meerkat_core::SessionId,
+    ) {
+        let not_held = not_held.clone();
+        let store = Arc::clone(&runtime.blob_store);
+        runtime.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+            let answer = if session_id == not_held {
+                Err(SessionBlobStoreRefusal::SessionNotHeld(format!(
+                    "session not found: {session_id}"
+                )))
+            } else {
+                Ok(Arc::clone(&store))
+            };
+            Box::pin(async move { answer })
+        }));
+    }
+
+    /// The launch's word for a gateway whose session service cannot answer any
+    /// session's store now.
+    fn the_service_cannot_read_a_store(runtime: &DetachedCallbackJobRuntime) {
+        runtime.resolve_session_blob_stores_with(Arc::new(|_| {
+            Box::pin(async {
+                Err(SessionBlobStoreRefusal::Other(
+                    "the store could not be read".to_string(),
+                ))
+            })
+        }));
+    }
+
+    /// A job submitted for `session` under `runner`, not claimed.
+    async fn submitted_job(
+        runtime: &DetachedCallbackJobRuntime,
+        session: &meerkat_core::SessionId,
+        tool: &str,
+        runner: &str,
+        restart_class: meerkat::RestartClass,
+    ) -> TestResult<meerkat::JobId> {
+        let key = uuid::Uuid::new_v4();
+        let receipt = runtime
+            .service
+            .submit(meerkat::JobSpec::new(
+                runtime.realm_id.clone(),
+                session.clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new(tool, "1")?,
+                meerkat::RunnerIdentity::new(runner, "1")?,
+                restart_class,
+                meerkat::CanonicalArgumentsHash::new(format!("hash-{key}"))?,
+                meerkat::JobSubmissionKey::new(format!("key-{key}"))?,
+            ))
+            .await?;
+        Ok(receipt.job_id)
+    }
+
+    /// A stored shell job of `session` whose worker claimed it with a lease
+    /// that ends at `lease_expires_at_ms` and is gone. With a lapsed lease
+    /// nothing writes the record, and a recovery pass that reaches the session
+    /// acts on it.
+    async fn claimed_shell_job(
+        runtime: &DetachedCallbackJobRuntime,
+        session: &meerkat_core::SessionId,
+        restart_class: meerkat::RestartClass,
+        lease_expires_at_ms: u64,
+    ) -> TestResult<(meerkat::JobId, meerkat::AttemptWriteAuthority)> {
+        let job_id =
+            submitted_job(runtime, session, "shell", "meerkat.shell", restart_class).await?;
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    lease_expires_at_ms,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        Ok((job_id, meerkat::AttemptWriteAuthority::from(&claim)))
+    }
+
+    /// One background shell job of `session`, started by the session's own
+    /// tools over the gateway's stores and ended before this returns: a stored
+    /// job a recovery pass reads without a failure.
+    async fn ended_shell_job(
+        runtime: &DetachedCallbackJobRuntime,
+        project_root: &Path,
+        session: &meerkat_core::SessionId,
+    ) -> TestResult<meerkat::JobId> {
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            runtime.realm_id.clone(),
+            session.clone(),
+            Arc::clone(&runtime.store),
+            Arc::clone(&runtime.blob_store),
+            runtime.shell_delivery_projector()?,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tools = meerkat_tools::builtin::BuiltinToolConfig::default();
+        tools.policy.enable.insert("shell".to_string());
+        let dispatcher =
+            meerkat_tools::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+                Arc::new(meerkat_tools::builtin::MemoryTaskStore::new()),
+                &tools,
+                None,
+                Some(meerkat_tools::builtin::shell::ShellConfig {
+                    enabled: true,
+                    default_timeout_secs: 30,
+                    shell: "sh".to_string(),
+                    shell_path: Some(PathBuf::from("/bin/sh")),
+                    project_root: project_root.to_path_buf(),
+                    security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+                    ..meerkat_tools::builtin::shell::ShellConfig::default()
+                }),
+                None,
+                Some(session.to_string()),
+                Some(Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new())),
+                Some(durable),
+            )
+            .map_err(|error| error.to_string())?;
+        let args = json!({ "command": "echo done", "background": true });
+        let raw = serde_json::value::RawValue::from_string(args.to_string())?;
+        let outcome = meerkat_core::AgentToolDispatcher::dispatch(
+            &dispatcher,
+            meerkat_core::ToolCallView {
+                id: "call-1",
+                name: "shell",
+                args: &raw,
+            },
+        )
+        .await
+        .map_err(|error| format!("shell was refused: {error}"))?;
+        let receipt: Value = serde_json::from_str(&outcome.result.text_content())?;
+        let job_id = receipt["job_id"]
+            .as_str()
+            .ok_or_else(|| format!("the receipt names no job: {receipt}"))?;
+        let job_id = meerkat::JobId::new(job_id)?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let stored = runtime.service.get(&job_id).await?.expect("stored job");
+                if stored.terminal_result.is_some() {
+                    break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        Ok(job_id)
+    }
+
+    /// `job_id` ended as the job of a session that is over: cancelled, with
+    /// that cause on its record.
+    async fn assert_ended_as_its_session_is_over(
+        runtime: &DetachedCallbackJobRuntime,
+        job_id: &meerkat::JobId,
+    ) -> TestResult {
+        let stored = runtime.service.get(job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the job of a session the service does not hold is ended as cancelled: {stored:?}"
+        );
+        let cause = runtime.service.cancel_cause(job_id).await?;
+        assert_eq!(
+            format!("{cause:?}"),
+            "Some(OriginSessionArchived)",
+            "the end records that the job's origin session is over"
+        );
+        Ok(())
+    }
+
+    /// The gateway's answer to one request of its job routes.
+    async fn job_route(
+        runtime: &DetachedCallbackJobRuntime,
+        method: &str,
+        params: Value,
+    ) -> TestResult<Value> {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let answer = handle_callback_job_rpc(
+            &request.to_string(),
+            Some(runtime),
+            &bridge_to_no_host(),
+            true,
+        )
+        .await
+        .ok_or_else(|| format!("{method} is not a job route of the gateway"))?;
+        Ok(serde_json::from_str(&answer)?)
+    }
+
+    /// What the pass logged at WARN and above, as text.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl Logged {
+        fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        /// Collect this thread's log lines at WARN and above until the guard is
+        /// dropped.
+        fn collect(&self) -> tracing::subscriber::DefaultGuard {
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(self.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish(),
+            )
+        }
+    }
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+        type Writer = Logged;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Which of the two listed sessions the session service does not hold.
+    #[derive(Clone, Copy)]
+    enum NotHeld {
+        ListedFirst,
+        ListedSecond,
+    }
+
+    /// One recovery pass over two sessions with a stored job each, one of them
+    /// not held by the session service. The held session is recovered through a
+    /// manager of the gateway's own. The other gets no manager: its stored job,
+    /// claimed by a worker that is gone, is ended as the job of a session that
+    /// is over, the pass names the session in one line, and recovery is
+    /// complete.
+    async fn a_pass_recovers_the_held_session_and_ends_the_others_job(
+        which: NotHeld,
+    ) -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let (first, second) = two_sessions_in_listing_order();
+        let (not_held, held) = match which {
+            NotHeld::ListedFirst => (first, second),
+            NotHeld::ListedSecond => (second, first),
+        };
+        let (orphan, _) = claimed_shell_job(
+            &runtime,
+            &not_held,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        ended_shell_job(&runtime, &root, &held).await?;
+        the_service_holds_all_but(&runtime, &not_held);
+
+        let logged = Logged::default();
+        let recovery = {
+            let _collecting = logged.collect();
+            runtime.recover_monitor_jobs().await
+        };
+
+        let managers: Vec<String> = runtime
+            .monitor_managers
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            managers,
+            [held.to_string()],
+            "the pass recovers the session the service holds, and makes no manager for the other \
+             (the pass answered {recovery:?})"
+        );
+        assert_eq!(
+            recovery,
+            Ok(()),
+            "a session the service does not hold fails no pass"
+        );
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "recovery is complete once every held session is recovered and no other job is left to end"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &orphan).await?;
+        let logged = logged.text();
+        let named: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(&not_held.to_string()))
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "the pass names the session whose jobs it ended in one line: {logged}"
+        );
+        assert!(named[0].contains("WARN"), "{logged}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_the_service_does_not_hold_stops_no_recovery_of_the_sessions_after_it()
+    -> TestResult {
+        a_pass_recovers_the_held_session_and_ends_the_others_job(NotHeld::ListedFirst).await
+    }
+
+    #[tokio::test]
+    async fn a_session_the_service_does_not_hold_leaves_recovery_complete_after_the_sessions_before_it()
+    -> TestResult {
+        a_pass_recovers_the_held_session_and_ends_the_others_job(NotHeld::ListedSecond).await
+    }
+
+    /// A job of a session the service does not hold whose attempt still holds
+    /// its lease is not ended by the pass: it keeps the durable request its
+    /// attempt reads. The pass fails nothing and recovery is not complete, so
+    /// the next pass asks again.
+    #[tokio::test]
+    async fn a_job_whose_attempt_still_holds_its_lease_keeps_the_request_and_recovery_open()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let lease_holds_until = callback_unix_time_ms()? + 600_000;
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            lease_holds_until,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Ok(()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        let stored = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(stored.terminal_result, None, "{stored:?}");
+        assert_eq!(
+            format!("{:?}", runtime.service.cancel_cause(&job_id).await?),
+            "Some(OriginSessionArchived)",
+            "the job holds the request its attempt reads"
+        );
+        assert!(
+            !runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "a job left to end keeps recovery open"
+        );
+        Ok(())
+    }
+
+    /// A monitor of `session` as the session's own monitor tool records it
+    /// when the session's shell commands receive the slot `ROW_SLOT`: stored,
+    /// claimed by nothing. Returns the job and the file its script would
+    /// write if it ran.
+    async fn monitor_recorded_under_a_secret_slot(
+        runtime: &DetachedCallbackJobRuntime,
+        root: &Path,
+        session: &meerkat_core::SessionId,
+    ) -> TestResult<(meerkat::JobId, PathBuf)> {
+        use base64::Engine as _;
+
+        let ran = root.join("monitor-ran");
+        let specification = json!({
+            "command": format!(
+                "printf ran > '{}'; printf '%s\\n' '{{\"type\":\"complete\"}}'",
+                ran.display()
+            ),
+            "working_dir": ".",
+            "placement": meerkat_core::ExecutionPlacement::new(
+                None::<String>,
+                None::<PathBuf>,
+                std::iter::empty::<PathBuf>(),
+                None::<String>,
+            )?,
+            "timeout_secs": 5,
+            "monitor": {
+                "protocol": meerkat_tools::builtin::shell::MonitorOutputProtocol::FramedJsonl,
+                "limits": meerkat_tools::builtin::shell::MonitorProtocolLimits::default(),
+                "delivery": meerkat::JobDeliveryKind::Record,
+            },
+            "secret_slots": ["ROW_SLOT"],
+        });
+        let blob = runtime
+            .blob_store
+            .put_artifact(
+                "application/vnd.meerkat.shell-runner+json",
+                &base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&specification)?),
+            )
+            .await?;
+        let job_id = runtime
+            .service
+            .submit(
+                meerkat::JobSpec::new(
+                    runtime.realm_id.clone(),
+                    session.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("monitor_start", "v2")?,
+                    meerkat::RunnerIdentity::new("meerkat.monitor_script", "v1")?,
+                    meerkat::RestartClass::Replayable,
+                    meerkat::CanonicalArgumentsHash::new(blob.blob_id.to_string())?,
+                    meerkat::JobSubmissionKey::new("recorded-under-a-slot")?,
+                )
+                .with_runner_specification_ref(
+                    meerkat::RunnerSpecificationRef::new(blob.blob_id.to_string())?,
+                ),
+            )
+            .await?
+            .job_id;
+        Ok((job_id, ran))
+    }
+
+    /// A monitor recorded under a secret slot is not the gateway's to run,
+    /// and while its session stands it is not the gateway's to end either:
+    /// the session's own tools end it. A session the service does not hold
+    /// has no tools left. Its monitor is ended at the gateway's start as
+    /// every other job of it is: cancelled, as a job whose origin session is
+    /// over. That end is a write to the job's record alone. No manager is
+    /// made for the session, so nothing exists that holds a slot or could
+    /// ask a custody for one; no attempt is claimed for the monitor and its
+    /// script does not run.
+    #[tokio::test]
+    async fn a_monitor_recorded_under_a_secret_slot_is_ended_once_its_session_is_over() -> TestResult
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, ran) = monitor_recorded_under_a_secret_slot(&runtime, &root, &session).await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(
+            recovery,
+            Ok(()),
+            "a session the service does not hold fails no pass"
+        );
+        assert!(
+            runtime.monitor_managers.lock().await.is_empty(),
+            "no manager is made for a session the service does not hold"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await?;
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert!(
+            after.attempt_count == before.attempt_count && !ran.exists(),
+            "the end claimed an attempt or ran the monitor: attempts {}, {:?}",
+            after.attempt_count,
+            std::fs::read_to_string(&ran)
+        );
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "recovery is complete once the monitor of the session that is over is ended"
+        );
+        Ok(())
+    }
+
+    /// Control: only the session service's own word that it holds no such
+    /// session ends a monitor recorded under a secret slot. A store that
+    /// could not be answered says nothing of the session: the pass fails
+    /// with that reason and is run again, and the monitor's record stays
+    /// exactly as stored, with no manager made, no attempt claimed and its
+    /// script not run.
+    #[tokio::test]
+    async fn a_monitor_recorded_under_a_secret_slot_stays_as_stored_while_its_store_is_unanswered()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, ran) = monitor_recorded_under_a_secret_slot(&runtime, &root, &session).await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Err("the store could not be read".to_string()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "a store that was not answered ends nothing");
+        assert_eq!(
+            format!("{:?}", runtime.service.cancel_cause(&job_id).await?),
+            "None",
+            "no end is requested of it"
+        );
+        assert!(!ran.exists(), "the monitor's script ran");
+        Ok(())
+    }
+
+    /// Control: a session whose store is refused for another reason is not
+    /// passed over and nothing of it is ended. The pass fails with that reason,
+    /// makes no manager and is not complete, so the delivery driver runs it
+    /// again.
+    #[tokio::test]
+    async fn a_session_whose_store_is_refused_for_another_reason_still_fails_the_pass() -> TestResult
+    {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Err("the store could not be read".to_string()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    /// The start of a stored callback job finds its session's store before it
+    /// claims anything. For a session the service does not hold the job is not
+    /// claimed and not run: it is ended as the job of a session that is over.
+    #[tokio::test]
+    async fn a_callback_job_of_a_session_the_service_does_not_hold_is_ended_and_never_claimed()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let start =
+            start_detached_callback_attempt(runtime.clone(), bridge_to_no_host(), job_id.clone())
+                .await;
+
+        assert_eq!(start, Ok(()), "the start of such a job is no failure");
+        let stored = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.current_attempt_id, None,
+            "nothing was claimed for the job: {stored:?}"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await
+    }
+
+    /// Control: where the session's store is refused for another reason the
+    /// start fails with that reason before any claim, and the job is as it was
+    /// for the next start.
+    #[tokio::test]
+    async fn a_callback_job_whose_store_is_refused_for_another_reason_is_left_unclaimed()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let start =
+            start_detached_callback_attempt(runtime.clone(), bridge_to_no_host(), job_id.clone())
+                .await;
+
+        assert_eq!(start, Err("the store could not be read".to_string()));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "nothing was claimed and nothing ended");
+        Ok(())
+    }
+
+    /// `jobs/cancel` for a stored shell job of a session the service does not
+    /// hold ends the job as the recovery pass does and answers its record.
+    #[tokio::test]
+    async fn a_cancel_of_a_job_of_a_session_the_service_does_not_hold_answers_the_ended_record()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/cancel",
+            json!({ "job_id": job_id.as_str() }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["result"]["job"]["phase"],
+            json!("cancelled"),
+            "the cancel answers the job's ended record: {answer}"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await
+    }
+
+    /// `jobs/retry` for a stored shell job of a session the service does not
+    /// hold is refused as session not found before the retry is recorded.
+    #[tokio::test]
+    async fn a_retry_of_a_shell_job_of_a_session_the_service_does_not_hold_records_nothing()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, write) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::Replayable,
+            LAPSED,
+        )
+        .await?;
+        // The lapsed lease is observed, as a recovery observes it: from here the
+        // job's machine takes a retry.
+        let now = callback_unix_time_ms()?;
+        runtime
+            .service
+            .observe_lease_expired(&job_id, write, now)
+            .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/retry",
+            json!({ "job_id": job_id.as_str(), "retry_due_at_ms": now + 60_000 }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["error"]["message"],
+            json!(format!("session not found: {session}")),
+            "the retry is refused as session not found: {answer}"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "no retry was recorded");
+        Ok(())
+    }
+
+    /// The same for a callback job this gateway would start: refused before the
+    /// retry is recorded.
+    #[tokio::test]
+    async fn a_retry_of_a_callback_job_of_a_session_the_service_does_not_hold_records_nothing()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        runtime
+            .callback_runners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((
+                "host_tool".to_string(),
+                "host.callback".to_string(),
+                "1".to_string(),
+            ));
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    LAPSED,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        let now = callback_unix_time_ms()?;
+        runtime
+            .service
+            .observe_lease_expired(&job_id, meerkat::AttemptWriteAuthority::from(&claim), now)
+            .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/retry",
+            json!({ "job_id": job_id.as_str(), "retry_due_at_ms": now + 60_000 }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["error"]["message"],
+            json!(format!("session not found: {session}")),
+            "the retry is refused as session not found: {answer}"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "no retry was recorded");
+        Ok(())
+    }
+}
 
 /// The gateway's close order for a held identity bootstrap whose pass ends in
 /// a terminal `Abort`: the host's admission is closed before the gateway

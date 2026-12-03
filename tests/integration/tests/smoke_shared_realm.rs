@@ -2790,7 +2790,7 @@ async fn e2e_scenario_54_shared_realm_mob_sessions_visible_to_cli()
     // with a mob-shaped comms name routes through the ordinary session surface.
     // Use the Anthropic smoke model already exercised by the mob image lanes
     // rather than coupling this routing assertion to the moving default.
-    let ordinary_model = "claude-sonnet-4-5";
+    let ordinary_model = smoke_model();
     eprintln!("[scenario 54] ordinary session/create start");
     let ordinary_started_at = Instant::now();
     rpc_send_line(

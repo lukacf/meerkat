@@ -660,6 +660,24 @@ class ScheduleRecord(TypedDict):
     description: NotRequired[str | None]
     planning_cursor_utc: NotRequired[str | None]
     deleted_at_utc: NotRequired[str | None]
+    # Beside the released keys; each is None where it does not apply.
+    # ``ended`` ({"reason", "at_utc"}) is answered by a read (get, list).
+    expires_at_utc: NotRequired[str | None]
+    ended: NotRequired[dict[str, Any] | None]
+    # ``overdue`` is open on a read ("each", "latest_only", or a choice a
+    # later release added, kept as it came) and closed on a write.
+    overdue: NotRequired[str | None]
+    # What each wake of the schedule reads for the turn it wakes: a list of
+    # {"kind": "work_item", "id": ...} (read when the wake is delivered) and
+    # {"kind": "file", "path": ...} (named, not carried). Open on a read: a
+    # reference of a kind a later release added is kept as it came. Closed
+    # on a write.
+    read_at_wake: NotRequired[list[dict[str, Any]] | None]
+    # The name of the condition the host checks before each occurrence
+    # fires, and the id of the schedule that takes this one's place once it
+    # has expired (an ended schedule's ``ended`` names it too).
+    condition: NotRequired[str | None]
+    successor: NotRequired[str | None]
 
 
 class ScheduleOccurrenceRecord(TypedDict):
@@ -699,6 +717,11 @@ class ScheduleOccurrenceRecord(TypedDict):
     dispatched_at_utc: NotRequired[str | None]
     completed_at_utc: NotRequired[str | None]
     superseded_by_revision: NotRequired[int | None]
+    superseded_by_occurrence: NotRequired[str | None]
+    missed_due_times: NotRequired[int | None]
+    # True for an occurrence that ended skipped because its schedule's
+    # condition was not met when it was due to fire; None otherwise.
+    condition_not_met: NotRequired[bool | None]
 
 
 class ScheduleListResult(TypedDict):

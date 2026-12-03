@@ -6074,6 +6074,9 @@ fn create_session_error_to_api(err: SessionError) -> ApiError {
     if let Some(refused) = reasoning_effort_refused_api_error(&err) {
         return refused;
     }
+    if let Some(refused) = account_model_refused_api_error(&err) {
+        return refused;
+    }
     let message = err.to_string();
     // A build that provider authentication prevented keeps the answer it
     // had (HTTP 500 `AGENT_ERROR` and the error's text) and carries the
@@ -6659,18 +6662,21 @@ fn refuse_reserved_host_runnable(
 
 async fn create_schedule(
     State(state): State<AppState>,
-    ScheduleRequestJson(request): ScheduleRequestJson<meerkat::CreateScheduleRequest>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+    // The released create request, with the definition members it does not
+    // hold beside it: a caller that sends the request alone is read as before.
+    ScheduleRequestJson(params): ScheduleRequestJson<meerkat_contracts::wire::ScheduleCreateParams>,
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     state
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
-    refuse_reserved_host_runnable(&state, &request.target)?;
+    refuse_reserved_host_runnable(&state, &params.request.target)?;
+    let options = params.definition_options();
     state
         .schedule_service
-        .create(request)
+        .create_with_options(params.request, &options)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6788,7 +6794,7 @@ async fn workgraph_attention_list(
 
 async fn list_schedules(
     State(state): State<AppState>,
-) -> Result<Json<ScheduleListResponse>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleListAnswer>, ApiError> {
     state
         .schedule_service
         .list()
@@ -6796,9 +6802,8 @@ async fn list_schedules(
         .map(|mut schedules| {
             // The host's own schedules are never a caller's to list.
             schedules.retain(|schedule| !state.schedule_service.is_host_owned(schedule));
-            schedules
+            meerkat_contracts::wire::ScheduleListAnswer::from_domain(&schedules)
         })
-        .map(meerkat_contracts::wire::ScheduleListResult::from_domain)
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6806,7 +6811,7 @@ async fn list_schedules(
 async fn get_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     // A caller's door: the host's own schedule reads as an id that names
     // nothing.
@@ -6814,7 +6819,7 @@ async fn get_schedule(
         .schedule_service
         .get_at_callers_door(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::read(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6822,21 +6827,22 @@ async fn get_schedule(
 async fn update_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    ScheduleRequestJson(request): ScheduleRequestJson<meerkat::UpdateScheduleRequest>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+    ScheduleRequestJson(body): ScheduleRequestJson<meerkat_contracts::wire::ScheduleUpdateBody>,
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
-    if let Some(target) = &request.target {
+    if let Some(target) = &body.request.target {
         refuse_reserved_host_runnable(&state, target)?;
     }
+    let options = body.definition_options();
     state
         .schedule_service
-        .update_at_callers_door(&schedule_id, request)
+        .update_with_options_at_callers_door(&schedule_id, body.request, &options)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6844,7 +6850,7 @@ async fn update_schedule(
 async fn pause_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
@@ -6861,7 +6867,7 @@ async fn pause_schedule(
         .schedule_service
         .pause(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6869,7 +6875,7 @@ async fn pause_schedule(
 async fn resume_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
@@ -6886,7 +6892,7 @@ async fn resume_schedule(
         .schedule_service
         .resume(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6894,7 +6900,7 @@ async fn resume_schedule(
 async fn delete_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     // A caller's door: the host's own schedule is refused as an id that
     // names nothing, before anything is written.
@@ -6907,7 +6913,7 @@ async fn delete_schedule(
         .schedule_service
         .delete(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6915,7 +6921,7 @@ async fn delete_schedule(
 async fn list_schedule_occurrences(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ScheduleOccurrencesResponse>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleOccurrencesAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     // Of the host's own schedule a caller reads what it reads of an id that
     // names nothing: no occurrence.
@@ -6923,13 +6929,17 @@ async fn list_schedule_occurrences(
         && let Ok(schedule) = state.schedule_service.get(&schedule_id).await
         && state.schedule_service.is_host_owned(&schedule)
     {
-        return Ok(Json(ScheduleOccurrencesResponse::from_domain(Vec::new())));
+        return Ok(Json(
+            meerkat_contracts::wire::ScheduleOccurrencesAnswer::from_domain(&[]),
+        ));
     }
     state
         .schedule_service
         .list_occurrences(&schedule_id)
         .await
-        .map(|occurrences| Json(ScheduleOccurrencesResponse::from_domain(occurrences)))
+        .map(|occurrences| {
+            Json(meerkat_contracts::wire::ScheduleOccurrencesAnswer::from_domain(&occurrences))
+        })
         .map_err(schedule_error_to_api)
 }
 
@@ -7894,15 +7904,18 @@ async fn continue_session_inner(
             Ok(v) => v,
             Err(e) => {
                 // A level the rebuilt session's route refuses is the
-                // caller's request, answered as the create answers it. A
+                // caller's request, answered as the create answers it; so
+                // is a model the account behind the route does not serve. A
                 // rebuild that provider authentication prevented keeps the
                 // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
                 // typed failure as details.
-                let rebuild_error = reasoning_effort_refused_api_error(&e).unwrap_or_else(|| {
-                    let message = format!("Failed to rebuild session: {e}");
-                    provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
-                        .unwrap_or(ApiError::Internal(message))
-                });
+                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                    .or_else(|| account_model_refused_api_error(&e))
+                    .unwrap_or_else(|| {
+                        let message = format!("Failed to rebuild session: {e}");
+                        provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
+                            .unwrap_or(ApiError::Internal(message))
+                    });
                 let error = unregister_rest_runtime_after_api_error_locked(
                     state,
                     &session_id,
@@ -9574,6 +9587,26 @@ fn reasoning_effort_refused_api_error(error: &SessionError) -> Option<ApiError> 
         message: error.to_string(),
         code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
         details: error.structured_data()?,
+    })
+}
+
+/// `ApiError::BadRequestWithData` for a session build refused because the
+/// account behind its route does not serve the model the caller named
+/// (`SessionError::account_model_refused`): HTTP 400 with the session
+/// transport's code (`INVALID_PARAMS`) and the error's typed data as
+/// details, `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`, as `rkat run` prints it. A client reads the
+/// refusal from the details and never from the text. `None` for any other
+/// error.
+fn account_model_refused_api_error(error: &SessionError) -> Option<ApiError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ApiError::BadRequestWithData {
+        message: error.to_string(),
+        code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
     })
 }
 
@@ -15521,6 +15554,130 @@ auth_profile = "openai_key"
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    /// `POST /schedules` and `PATCH /schedules/{id}` take a schedule's expiry
+    /// and its overdue choice beside the released request, the schedule
+    /// holds them, and the answers show them. An expiry that has passed ends
+    /// the schedule and a read answers the end. An overdue value that names
+    /// no choice is a body that does not read.
+    #[tokio::test]
+    async fn rest_schedule_create_and_update_carry_the_expiry_and_the_overdue_choice() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let send = |method: &'static str, uri: String, body: Option<Value>| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder().method(method).uri(uri);
+                let request = match body {
+                    Some(body) => request
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string())),
+                    None => request.body(Body::empty()),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let read_json = |body: &str| -> Value {
+            serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body}"))
+        };
+
+        let mut request = missing_target_schedule_tool_args();
+        request["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        request["misfire_policy"] = json!({ "type": "catch_up_within", "window_seconds": 600 });
+        request["expires_at_utc"] = json!((Utc::now() + Duration::days(2)).to_rfc3339());
+        request["overdue"] = json!("latest_only");
+        let (status, body) = send("POST", "/schedules".to_string(), Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created = read_json(&body);
+        assert_eq!(created["overdue"], json!("latest_only"));
+        assert_eq!(
+            created["misfire_policy"],
+            json!({ "type": "catch_up_within", "window_seconds": 600 }),
+            "the policy is the released object: the choice is beside it"
+        );
+        let stored = state.schedule_service.list().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        let schedule_id = stored[0].schedule_id.clone();
+        assert!(
+            stored[0].expires_at_utc().is_some(),
+            "the schedule holds the expiry that was sent"
+        );
+        assert_eq!(created["expires_at_utc"], json!(stored[0].expires_at_utc()));
+        let schedule_uri = format!("/schedules/{schedule_id}");
+
+        let (status, body) = send("GET", schedule_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            read_json(&body)["expires_at_utc"],
+            created["expires_at_utc"],
+            "a read shows the expiry"
+        );
+        assert!(read_json(&body).get("ended").is_none(), "{body}");
+
+        // An update that leaves the members out keeps them.
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "name": "renamed" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let kept = read_json(&body);
+        assert_eq!(kept["expires_at_utc"], created["expires_at_utc"]);
+        assert_eq!(kept["overdue"], json!("latest_only"));
+
+        // An overdue value that names no choice is not read.
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "overdue": "newest_two" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // An expiry that has passed: held, shown, and it ends the schedule.
+        let passed_utc = (Utc::now() - Duration::seconds(1)).to_rfc3339();
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "expires_at_utc": passed_utc })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expired = read_json(&body);
+        let held = state.schedule_service.get(&schedule_id).await.unwrap();
+        assert!(
+            held.expires_at_utc()
+                .is_some_and(|expiry| expiry < Utc::now()),
+            "the schedule holds the expiry that was sent"
+        );
+        assert_eq!(expired["expires_at_utc"], json!(held.expires_at_utc()));
+        let _planned = state
+            .schedule_service
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("the schedule is looked at again");
+        let (status, body) = send("GET", schedule_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ended = read_json(&body);
+        assert_eq!(ended["ended"]["reason"], json!("expired"), "{ended}");
+        assert!(ended["ended"]["at_utc"].is_string(), "{ended}");
+        assert_eq!(ended["expires_at_utc"], expired["expires_at_utc"]);
     }
 
     #[tokio::test]

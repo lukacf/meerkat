@@ -1089,6 +1089,24 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "AcknowledgeInputUntrackedDestroyed",
     "AcknowledgeInputClosedInitializing",
     "AcknowledgeInputClosedDestroyed",
+    // An end that started no run: the classification of an untold end and
+    // the unregister's verdict that keeps the operations snapshot, emitted
+    // here after every variant already published.
+    "ClassifyCompletionNoticeOwedOwedIdle",
+    "ClassifyCompletionNoticeOwedOwedAttached",
+    "ClassifyCompletionNoticeOwedOwedRunning",
+    "ClassifyCompletionNoticeOwedOwedRetired",
+    "ClassifyCompletionNoticeOwedOwedStopped",
+    "ClassifyCompletionNoticeOwedToldIdle",
+    "ClassifyCompletionNoticeOwedToldAttached",
+    "ClassifyCompletionNoticeOwedToldRunning",
+    "ClassifyCompletionNoticeOwedToldRetired",
+    "ClassifyCompletionNoticeOwedToldStopped",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -1198,6 +1216,15 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // variant 0.9.14 published.
             "ReleaseClaimBeforeDispatchFromClaimed",
             "ReleaseClaimBeforeDispatchAfterSupersession",
+            // Latest wins among overdue occurrences: after every variant
+            // 0.9.19 published.
+            "SupersedeByLaterDueFromPending",
+            "PlanStandsForFromPending",
+            "RecordReplacedDueTimesFromClaimed",
+            // The host-checked condition of a schedule: after the latest
+            // wins variants.
+            "ConditionMetFromClaimed",
+            "ConditionNotMetSkipsFromClaimed",
         ],
     ),
     // The member residency twins (archive-only retirements, a Dormant

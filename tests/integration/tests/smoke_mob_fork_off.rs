@@ -61,7 +61,7 @@ fn anthropic_api_key() -> Option<String> {
 }
 
 fn smoke_model() -> String {
-    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".to_string())
+    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
 }
 
 struct SmokePaths {
@@ -625,17 +625,17 @@ async fn e2e_smoke_s96_mob_fork_off_vertical() {
         "fork child must answer from the inherited ledger: {child_text:?}"
     );
     let first_len = history_messages(&session_history(&router, &fork_session).await).len();
-    // Ordinarily exactly the ledger exchange plus the child's own exchange. A
-    // compaction checkpoint inside the parent's fork turn may advance the
-    // committed snapshot, so the branch is bounded below, never above, by the
-    // committed prefix.
+    // Ordinarily exactly the ledger exchange plus the child's own rows: its
+    // fork notice, its user row and its answer. A compaction checkpoint
+    // inside the parent's fork turn may advance the committed snapshot, so
+    // the branch is bounded below, never above, by the committed prefix.
     assert!(
-        first_len >= prefix_after_ledger + 2,
+        first_len >= prefix_after_ledger + 3,
         "a fork from the running turn must carry at least the parent's committed transcript \
-         (the ledger exchange) plus its own exchange, got {first_len} rows"
+         (the ledger exchange) plus its fork notice and its own exchange, got {first_len} rows"
     );
     assert!(
-        first_len <= prefix_after_ledger + 2 + 2,
+        first_len <= prefix_after_ledger + 3 + 2,
         "a fork from the running turn must not carry the parent's in-flight fork turn beyond a \
          compaction checkpoint boundary, got {first_len} rows"
     );
@@ -770,10 +770,24 @@ async fn e2e_smoke_s96_mob_fork_off_vertical() {
         second_text.to_ascii_uppercase().contains("NO") && !second_text.contains(CODE_WORD),
         "prefix fork must not see the later code-word exchange: {second_text:?}"
     );
+    // After the requested prefix the child holds three rows of its own: the
+    // fork notice it is given once before its first input, its user row and
+    // its answer.
     assert_eq!(
         second_len,
-        prefix_after_ledger + 2,
-        "prefix fork transcript must be the requested prefix plus its own exchange"
+        prefix_after_ledger + 3,
+        "prefix fork transcript must be the requested prefix, the child's fork notice and its \
+         own exchange"
+    );
+    let fork_notice = &history_messages(&second_history)[prefix_after_ledger];
+    assert!(
+        fork_notice["role"].as_str() == Some("system_notice")
+            && fork_notice["blocks"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block["type"].as_str() == Some("fork_boundary"))
+            }),
+        "the first row after the requested prefix must be the child's fork notice: {fork_notice}"
     );
     assert!(
         cached_tokens(&second_usage).1 > 0,

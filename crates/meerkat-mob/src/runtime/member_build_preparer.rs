@@ -202,6 +202,21 @@ pub struct MemberBuildReport {
 }
 
 /// Host preparation of member builds. See the module documentation.
+///
+/// A wake, a start's restore of a member and an explicit resume's rebuild of
+/// one await each call of [`Self::prepare_member_build`] and
+/// [`Self::prepare_store_owned_seat`] for the mob's wake bound
+/// ([`crate::MobBuilder::with_member_wake_timeout`]) and then drop it: the
+/// build ends for a retry with nothing built, and the member's next wake
+/// asks again, so a preparer must be safe to drop at any await and to be
+/// asked again. [`Self::member_built`] is awaited for the same bound, in a
+/// task of the mob's work, and then dropped too: the member stands built,
+/// and the report is not made again for that build, so a host that learns a
+/// fact only from this report needs another way to learn it (the member's
+/// next build reports again). Core does not bound the spawn of a store-owned
+/// identity's member: it waits for its host's answer, and whoever makes the
+/// spawn waits with it: its caller, or the mob's start for a seat that start
+/// owes.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait MemberBuildPreparer: Send + Sync {
@@ -333,6 +348,8 @@ pub trait MemberBuildPreparer: Send + Sync {
     /// activated, a respawn), which Core does not prepare, except the spawn
     /// of a store-owned identity's member, which it does. A build that
     /// failed, or a wake that was refused or abandoned, is never reported.
+    /// A report the host has not answered within the mob's wake bound is
+    /// dropped and not made again for that build.
     /// The default ignores it.
     async fn member_built(&self, report: MemberBuildReport) {
         let _ = report;
@@ -471,6 +488,21 @@ pub(crate) async fn compose_store_owned_seat(
     Ok(())
 }
 
+/// The reason a member's build ends for a retry with when its host did not
+/// answer `call` (the preparation of its build, or the composition of its
+/// seat) within `bound`, the mob's wake bound.
+pub(crate) fn host_unanswered_reason(
+    agent_identity: &AgentIdentity,
+    call: &str,
+    bound: std::time::Duration,
+) -> String {
+    format!(
+        "the host did not answer {call} for '{agent_identity}' within the mob's wake bound \
+         ({bound:?}): the call was dropped with nothing built, and the member's next wake asks \
+         the host again"
+    )
+}
+
 /// The error the spawn of `agent_identity`'s member fails with when its
 /// host refused, for now or for good, to compose its seat or to prepare its
 /// build: the host's reason, named for which of the two refusals it is.
@@ -526,11 +558,18 @@ pub(crate) async fn prepare_spawn_member_build(
 /// the built session's visible tool names and hand them over. A failed read
 /// skips the report (traced); it never fails the build that already
 /// succeeded. Run it off the actor.
+///
+/// The host's answer is awaited for `bound`, the mob's wake bound, and no
+/// longer: a report it has not answered by then is dropped (warned), so the
+/// task that made it ends and no longer counts as work of the mob. The
+/// member stands built either way, and the report is not made again for
+/// that build.
 pub(crate) async fn report_member_built(
     preparer: Option<Arc<dyn MemberBuildPreparer>>,
     session_service: Arc<dyn MobSessionService>,
     agent_identity: AgentIdentity,
     session_id: SessionId,
+    bound: std::time::Duration,
 ) {
     let Some(preparer) = preparer else {
         return;
@@ -569,11 +608,20 @@ pub(crate) async fn report_member_built(
             return;
         }
     };
-    preparer
-        .member_built(MemberBuildReport {
-            agent_identity,
-            session_id,
-            visible_tools: visible_tools.into_iter().collect(),
-        })
-        .await;
+    let report = MemberBuildReport {
+        agent_identity: agent_identity.clone(),
+        session_id: session_id.clone(),
+        visible_tools: visible_tools.into_iter().collect(),
+    };
+    if crate::tokio::time::timeout(bound, preparer.member_built(report))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            agent_identity = %agent_identity,
+            session_id = %session_id,
+            ?bound,
+            "the host did not answer the report of a built member within the mob's wake bound; the report was dropped"
+        );
+    }
 }

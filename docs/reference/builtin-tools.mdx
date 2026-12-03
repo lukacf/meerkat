@@ -61,6 +61,8 @@ may apply explicit presets of their own.
 | `mob_retire_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Retire a member and archive its session |
 | `mob_check_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read member execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle |
 | `mob_member_inbox` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. See [What a member was sent](#what-a-member-was-sent) |
+| `mob_member_input_cause` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read, for one input of a member, the delivery its message says it answers, the inputs it replaced and the input that took its place, by ids; no content is read. See [What an input answers and what it replaced](#what-an-input-answers-and-what-it-replaced) |
+| `mob_member_load` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read how loaded a member is: its work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries. See [How loaded a member is](#how-loaded-a-member-is) |
 | `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`). For a mob whose members own or created mobs it is the answer `mob/standing` composes over those mobs, with `composed` holding the mob's own answer, as far as the caller's own view goes: a mob below that the caller does not manage, whose host keeps a member from the caller's member tools, or that is not loaded, is left out as if it were absent. Every `standing` carries `covers`, which says so in the same words whatever was read |
 | `mob_list` | Mob | Yes | `mob` + generated authority | List the managed mobs the caller may manage |
 | `mob_wire` | Mob | Yes | `mob` + mob scope | Wire a member to a local or external peer |
@@ -190,7 +192,7 @@ Beyond static factory flags and per-build overrides, tool visibility can be chan
 
 **Staging:** External callers stage filter updates via `ToolScopeHandle::stage_external_filter(filter)`. The staged filter is NOT applied immediately — the current turn is unaffected.
 
-**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. A `ToolConfigChanged` event is emitted and a typed `tool_config` system notice is recorded in the conversation.
+**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. When the base list or the visible set changed, a `ToolConfigChanged` event is emitted; a typed `tool_config` system notice is recorded in the conversation when the visible set changed.
 
 **Filter types:**
 - `ToolFilter::All` — no restriction (default)
@@ -904,6 +906,8 @@ tool arguments. Without manage scope over the mob, the forker can still:
   was not read;
 - read what any of its descendants was sent with `mob_member_inbox` (see
   [What a member was sent](#what-a-member-was-sent));
+- read how loaded any of its descendants is with `mob_member_load` (see
+  [How loaded a member is](#how-loaded-a-member-is));
 - retire any of its descendants with `mob_retire_member`;
 - list its descendants, and only those, with `mob_list_members`.
 
@@ -916,7 +920,8 @@ its audience hides from the calling member exactly as a member the mob does
 not hold, with manage scope too, and do nothing to it.
 
 From 0.9.15 these tools keep to the audience as well: `mob_check_member`
-and `mob_retire_member` (and the later tool `mob_member_inbox`) answer a
+and `mob_retire_member` (and the later tools `mob_member_inbox`,
+`mob_member_input_cause` and `mob_member_load`) answer a
 member the audience hides in the same way;
 `wire_members`, `unwire_members`, `mob_wire` and
 `mob_unwire` answer so for either member they name, and `council` for a
@@ -937,8 +942,9 @@ roster rows, so its rule can rest on a member's durable labels.
 From 0.9.15: the
 other mob tools of an agent (`mob_spawn_member`, `fork_off`,
 `council`, `conclude_objective`, `mob_check_member`, `mob_retire_member`,
-`mob_list_members`, `mob_wire` and `mob_unwire`, and the later tool
-`mob_member_inbox`) follow the same rule for a
+`mob_list_members`, `mob_wire` and `mob_unwire`, and the later tools
+`mob_member_inbox`, `mob_member_input_cause` and `mob_member_load`) follow
+the same rule for a
 mob that has an audience: a refusal the mob answers is passed on whole only
 when its type shows that it names nothing but the mob and the members the
 call itself names, and any other is answered as `the mob refused the call.
@@ -1059,6 +1065,119 @@ release. Where a host names the native tools a construction keeps (a host
 that records the tool surface of what it builds), a member whose recorded
 set does not name `mob_member_inbox` is built without it.
 
+### What an input answers and what it replaced
+
+`mob_member_input_cause` takes a `mob_id`, a `member_id` and an `input_id`,
+the `input_id` of a row that `mob_member_inbox` returned for that member, and
+reads what that input answers and what it replaced. Its admission is that of
+`mob_member_inbox`. No content of a message is read or returned: the answer
+holds ids only.
+
+A sender can mark a message as its latest word on a topic (`brief` of
+`send_message`). While the member has not read that sender's earlier message
+on the topic, the later one takes its place and the earlier one ends
+superseded. This tool says so for one input.
+
+| Field | What it holds |
+|-------|---------------|
+| `member_id`, `input_id` | The member and the input asked about |
+| `cause` | `{"state": "observed", "value": ...}` for an input the caller is shown; `{"state": "not_shown"}` when no input the caller is shown has that id; `{"state": "not_observed", "cause": ...}` when the member's inputs could not be read (`member_not_built`, `no_runtime_adapter`, `runtime_read_failed`, `not_read`) |
+| `completeness` | `complete` or `may_be_incomplete` |
+| `note` | The sentence for that word |
+
+The `value` of an observed `cause`:
+
+| Field | What it holds |
+|-------|---------------|
+| `answers` | The id of the delivery the input's message says it answers (the `in_reply_to` its sender signed). Left out for an input that names none, and once the member's ledger no longer holds the input itself |
+| `replaced_by` | The input that took this one's place, when this one ended superseded. Left out otherwise |
+| `replaces` | `{"state": "observed", "value": {"inputs": [...], "complete": true}}`: the inputs that ended superseded by this one, oldest end first. `complete` is `false` when the member holds ended inputs beyond the ones that were read (the read takes the most recently ended ones): an empty `inputs` then means "not known", not "none". `{"state": "hidden"}` for a caller that is not told |
+
+The read is made for the member the host bound to the calling session, never
+for a name the call carries, with the sight `mob_member_inbox` reads with,
+and it is computed over the rows that tool shows the same caller:
+
+- a member the audience hides from the caller is answered exactly as a
+  member the mob does not hold;
+- an input of a sender the caller is not shown, an input the caller's inbox
+  answer leaves out and an id the member does not hold all answer
+  `not_shown`. Nothing tells them apart, and no count is given;
+- what an input replaced is named only among the inputs the caller is shown;
+- a caller the audience does not entitle to see every member is answered
+  `may_be_incomplete` on every read. It can ask about an input that waits or
+  runs of a sender it is shown; `replaces` is `hidden` on every such answer,
+  and an input that has ended answers `not_shown`, because the ended inputs
+  are read as one list over all senders. What it is told of an input it is
+  shown does not change with what a sender it is not shown, or anybody who
+  is no member, sends, or with what has ended.
+
+Two limits: the tool reads the inputs of a mob member only, so a session that
+is no member of a mob has no tool for this read; and no RPC method or SDK
+method exposes it.
+
+`mob_member_input_cause` is mounted with the other agent mob tools wherever a
+profile has `tools.mob` on. A profile's `tools.deny` that lists the earlier
+mob tool names does not deny it: add `mob_member_input_cause` to the list to
+keep a member from this read. An earlier release does not know the name and
+can refuse to build a member whose deny list holds it, so add it once every
+host that builds the profile's members runs this release. Where a host names
+the native tools a construction keeps, a member whose recorded set does not
+name `mob_member_input_cause` is built without it.
+
+### How loaded a member is
+
+`mob_member_load` takes a `mob_id` and a `member_id` and answers how loaded
+that member is: the work it has in flight, the deliveries parked behind its
+admission and its health class, beside the limit that bounds the parked
+deliveries. Its admission is that of `mob_check_member`: manage scope over
+the mob, or ownership of the member. Reading the facts enters no actor
+queue, reads no session and wakes no member.
+
+```json
+{
+  "member_id": "worker-1",
+  "queue": {
+    "in_flight": { "state": "observed", "value": 2 },
+    "parked": { "state": "observed", "value": 0 }
+  },
+  "health": { "state": "observed", "value": "healthy" },
+  "limits": { "admission_lane_capacity": 256 }
+}
+```
+
+| Field | What it holds |
+|-------|---------------|
+| `queue.in_flight` | The member's open run, its pending tool calls and its pending operations: the count `mob_check_member` reports as `progress.in_flight_work` |
+| `queue.parked` | The deliveries waiting behind the member's admission, read as the call is answered |
+| `health` | `healthy`, `degraded`, `wedged` or `unknown` |
+| `limits.admission_lane_capacity` | The most deliveries one member's lane parks; a delivery past it is refused with `mob_member_admission_backlog_full`. It is a constant of the build, the same for every mob and every caller |
+
+Each fact is `{"state": "observed", "value": ...}` or `{"state":
+"not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
+fact that was not read is never written as one. The mob records a running
+member's work in flight and health class when the member's status is read
+(`mob_check_member`), so both are as fresh as that last read, and read
+`not_observed` for a member whose status was never read. A member that is
+seated and not running needs no such read.
+
+The answer holds this one member's facts and the build's limit, and no
+figure of any other member. The call is refused as `mob_member_inbox`
+refuses its own: a member of the mob the caller neither owns nor manages is
+access denied, a name whose retirement is recorded is `member_retired`, and
+a name no member holds is `member_not_found`. On a mob whose host hides
+members from other members' tools (`MobBuilder::with_member_tool_audience`),
+a member the audience hides from the caller is answered exactly as a member
+the mob does not hold, before anything of it is read.
+
+`mob_member_load` is mounted with the other agent mob tools wherever a
+profile has `tools.mob` on. A profile's `tools.deny` that lists the earlier
+mob tool names does not deny it: add `mob_member_load` to the list to keep a
+member from reading the load of the members it owns. An earlier release does
+not know the name and can refuse to build a member whose deny list holds it,
+so add it once every host that builds the profile's members runs this
+release. Where a host names the native tools a construction keeps, a member
+whose recorded set does not name `mob_member_load` is built without it.
+
 Host/operator surfaces for placement, binding, grants, observation, live
 member sessions, and hard cancellation are control-plane APIs, not agent
 builtins, so they are intentionally excluded from this inventory.
@@ -1086,6 +1205,8 @@ These tools are provided by `ScheduleToolDispatcher` in `meerkat-schedule` and a
 An update, a pause, a resume or a delete that another writer of the same store overtakes is applied again by the schedule service, up to four times in all, so one lost race is not an error (an update that names an `expected_revision` the other writer moved answers the revision mismatch instead). A call overtaken at every one of the four attempts answers the tools' internal error (code `-32000`) with the store's text (`concurrency error: ...`): the tools have no conflict code. Nothing was written, and the call can be made again. A write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling).
 
 A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`; a create, and an update that sets the target, also answer `target`, the kind and ids of the stored target as the schedule's row in `meerkat_schedule_list` carries them, without its action), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
+
+`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one on main. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
 </Accordion>
 
 ## WorkGraph tools
@@ -1854,9 +1975,17 @@ and status, and in what a monitor keeps, before the output is shortened to
 its bound. Exact text only. A monitor's standard output is read line by
 line: a value that holds line ends is replaced on each line where the split
 of the stream at its line ends left a line of it, and the text of a frame is
-replaced again after the frame is decoded. A
-background command, or its standard-input text, that contains a slot's value
-is refused before anything is stored.
+replaced again after the frame is decoded. A value that ends with line ends
+is also replaced without them, the form a command substitution leaves. Where
+the launch itself ended a stream (a call that timed out, a monitor that its
+`complete` frame ended, a process the command left running that the launch
+then ended), text at that end that is the first characters of a value is
+replaced too, and a character that end left incomplete is left out. Configured environment values are replaced in a background
+job's stored output and status and in what a monitor keeps; a foreground
+call's result replaces slot values only. A
+background command, or its standard-input text, that contains a slot's value,
+or such a value without the line ends it ends with, is refused before
+anything is stored.
 
 **Refusals.** A launch that cannot have its slots does not run. The tool
 error carries typed data, `{"kind": "shell_secret_slot_refused", "refusal":
@@ -1883,7 +2012,11 @@ names the slots its session held, by name only. Three rules follow:
   with (their grant lacks a recorded slot, or the slot has no value): it ends
   as needing attention with the code `shell_secret_slot_refused`. A host's own
   monitor route holds no slot and leaves such a record exactly as stored, for
-  the session's own tools. A custody that cannot answer decides nothing.
+  the session's own tools. Once the session is over (archived, or the session
+  service that serves the route answers that it holds no such session), its
+  monitors end with its other jobs, cancelled as jobs of a session that is
+  over; that end reads no slot and runs nothing. A custody that cannot answer
+  decides nothing.
 - A background job that waited under a limit on running processes reads its
   slot values when it starts, not when it was submitted. If the session's
   tools were built again meanwhile and no longer hold a slot the job was
@@ -2504,15 +2637,19 @@ What a caller reads afterwards:
 - The session keeps one record of a run that ended this way: the run's id
   and the declared `reason`. Ask for it: `session/no_action_record` over
   JSON-RPC, `GET /sessions/{id}/no_action_record` over REST,
+  `rkat session no-action-record <SESSION_ID>` on the command line, the
+  `meerkat_no_action_record` tool of the MCP server,
   `Session::no_action_record()` and `SessionService::read_no_action_record`
-  in Rust. The answer is the record, or nothing (`record: null`) when
+  in Rust. The answer is the record, or nothing (`record: null`, the word
+  `none` on the command line) when
   nothing is on record. The record is the record of ONE run, always carries
   that run's id, and is answered while that run is the last thing the
   session holds. Anything stored after it ends the answer, a later prompt
   alone and a later run's first committed round included, and so does a
   later run that the answering service itself hosts, from its start.
-  A caller that asks about a run gives its id (`run_id` in the request,
-  `?run_id=` over REST, `no_action_record_for_run` in Rust) and is answered
+  A caller that asks about a run gives its id (`run_id` in the request and
+  in the MCP tool's arguments, `?run_id=` over REST, `--run-id` on the
+  command line, `no_action_record_for_run` in Rust) and is answered
   the record only if it is that run's, or compares the record's `run_id`
   itself.
 - Limit: a session service that keeps sessions in a store reads the stored

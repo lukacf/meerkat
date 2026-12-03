@@ -3666,6 +3666,209 @@ describe("Parity wrappers", () => {
     assert.deepEqual(calls[7].params, { schedule_id: "sch-1", include_terminal: false });
   });
 
+  it("reads and sends a schedule's wake reads, condition and successor", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    const released = {
+      schedule_id: "sch-1",
+      phase: "active",
+      revision: 1,
+      trigger: { type: "once", due_at_utc: "2026-07-11T09:00:00Z" },
+      target: { target_kind: "host_runnable", runnable: "test" },
+      misfire_policy: { type: "skip" },
+      overlap_policy: "skip_if_running",
+      missing_target_policy: "mark_misfired",
+      next_occurrence_ordinal: 1,
+      planning_horizon_days: 30,
+      planning_horizon_occurrences: 64,
+      created_at_utc: "2026-07-10T09:00:00Z",
+      updated_at_utc: "2026-07-10T09:00:00Z",
+    };
+    const references = [
+      { kind: "work_item", id: "item-1" },
+      { kind: "file", path: "notes/plan.md" },
+    ];
+    const fromLater = [{ kind: "memory", key: "notes" }];
+    const occurrence = {
+      occurrence_id: "occ-1",
+      schedule_id: "sch-1",
+      schedule_revision: 1,
+      occurrence_ordinal: 0,
+      phase: "skipped",
+      due_at_utc: "2026-07-11T09:00:00Z",
+      trigger_snapshot: released.trigger,
+      target_snapshot: released.target,
+      misfire_policy: { type: "skip" },
+      overlap_policy: "skip_if_running",
+      missing_target_policy: "mark_misfired",
+      attempt_count: 1,
+      created_at_utc: "2026-07-10T09:00:00Z",
+    };
+    const answers = {
+      "schedule/get": {
+        ...released,
+        read_at_wake: references,
+        condition: "business-hours",
+        successor: "sch-2",
+        ended: { reason: "expired", at_utc: "2026-07-12T09:00:01Z", successor: "sch-2" },
+      },
+      "schedule/resume": {
+        ...released,
+        read_at_wake: fromLater,
+        // An end whose reason a later release added.
+        ended: { reason: "retired", at_utc: "2026-07-12T09:00:01Z" },
+      },
+      "schedule/occurrences": {
+        occurrences: [
+          { ...occurrence, condition_not_met: true },
+          { ...occurrence, occurrence_id: "occ-2", phase: "completed" },
+        ],
+      },
+    };
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      return answers[method] ?? released;
+    };
+
+    const fetched = await client.getSchedule("sch-1");
+    assert.deepEqual(fetched.readAtWake, references);
+    assert.equal(fetched.condition, "business-hours");
+    assert.equal(fetched.successor, "sch-2");
+    assert.equal(fetched.ended.successor, "sch-2");
+
+    // An answer without the members reads as it always did.
+    const plain = await client.pauseSchedule("sch-1");
+    assert.equal(plain.readAtWake, undefined);
+    assert.equal(plain.condition, undefined);
+    assert.equal(plain.successor, undefined);
+
+    // Open on a read: a reference of a kind this SDK does not know is kept as it came.
+    const later = await client.resumeSchedule("sch-1");
+    assert.deepEqual(later.readAtWake, fromLater);
+    assert.equal(later.scheduleId, "sch-1");
+    // So is the reason of an end: one this SDK does not know is kept as sent.
+    assert.equal(later.ended.reason, "retired");
+    assert.equal(later.ended.atUtc, "2026-07-12T09:00:01Z");
+
+    // An occurrence its condition skipped says so; another does not.
+    const { occurrences } = await client.listScheduleOccurrences("sch-1");
+    assert.equal(occurrences[0].conditionNotMet, true);
+    assert.equal(occurrences[1].conditionNotMet, undefined);
+
+    // Create and update send the members beside the released request; null removes on an update.
+    await client.createSchedule({
+      trigger: {},
+      target: {},
+      readAtWake: references,
+      condition: "business-hours",
+      successor: "sch-2",
+    });
+    assert.equal(calls.at(-1).method, "schedule/create");
+    assert.deepEqual(calls.at(-1).params.read_at_wake, references);
+    assert.equal(calls.at(-1).params.condition, "business-hours");
+    assert.equal(calls.at(-1).params.successor, "sch-2");
+    await client.updateSchedule({
+      scheduleId: "sch-1",
+      update: { readAtWake: null, condition: null, successor: null },
+    });
+    assert.equal(calls.at(-1).method, "schedule/update");
+    assert.equal(calls.at(-1).params.read_at_wake, null);
+    assert.equal(calls.at(-1).params.condition, null);
+    assert.equal(calls.at(-1).params.successor, null);
+
+    // Closed on a write: what no schedule can hold is never sent.
+    const sentBefore = calls.length;
+    const refused = (error) => error instanceof MeerkatError && error.code === "INVALID_ARGS";
+    for (const member of [
+      { readAtWake: fromLater },
+      { readAtWake: [{ kind: "work_item" }] },
+      { readAtWake: [{ kind: "file", path: 7 }] },
+      { readAtWake: "item-1" },
+      { condition: 7 },
+      { successor: 7 },
+    ]) {
+      await assert.rejects(
+        async () => client.createSchedule({ trigger: {}, target: {}, ...member }),
+        refused,
+      );
+      await assert.rejects(
+        async () => client.updateSchedule({ scheduleId: "sch-1", update: member }),
+        refused,
+      );
+    }
+    assert.equal(calls.length, sentBefore);
+
+    // An answer whose members are not what they should be is refused.
+    const invalid = (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE";
+    for (const malformed of [
+      { ...released, read_at_wake: "item-1" },
+      { ...released, read_at_wake: [{ id: "item-1" }] },
+      { ...released, condition: 7 },
+      { ...released, successor: 7 },
+    ]) {
+      answers["schedule/get"] = malformed;
+      await assert.rejects(async () => client.getSchedule("sch-1"), invalid);
+    }
+  });
+
+  it("reads an overdue choice it does not know and refuses to send one", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    const schedule = {
+      schedule_id: "sch-1",
+      phase: "active",
+      revision: 1,
+      trigger: { type: "once", due_at_utc: "2026-07-11T09:00:00Z" },
+      target: { target_kind: "host_runnable", runnable: "test" },
+      misfire_policy: { type: "catch_up_within", window_seconds: 60 },
+      overlap_policy: "skip_if_running",
+      missing_target_policy: "mark_misfired",
+      next_occurrence_ordinal: 1,
+      planning_horizon_days: 30,
+      planning_horizon_occurrences: 64,
+      created_at_utc: "2026-07-10T09:00:00Z",
+      updated_at_utc: "2026-07-10T09:00:00Z",
+      expires_at_utc: "2026-07-12T09:00:00Z",
+      overdue: "newest_two",
+    };
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      return method === "schedule/list" ? { schedules: [schedule] } : schedule;
+    };
+
+    // Every schedule answer keeps the value as it came, the rest intact.
+    const fetched = await client.getSchedule("sch-1");
+    assert.equal(fetched.overdue, "newest_two");
+    assert.equal(fetched.scheduleId, "sch-1");
+    assert.equal(fetched.phase, "active");
+    assert.equal(fetched.expiresAtUtc, "2026-07-12T09:00:00Z");
+    assert.deepEqual(fetched.misfirePolicy, { type: "catch_up_within", window_seconds: 60 });
+    const listed = await client.listSchedules();
+    assert.equal(listed[0].overdue, "newest_two");
+    assert.equal(listed[0].scheduleId, "sch-1");
+    const paused = await client.pauseSchedule("sch-1");
+    assert.equal(paused.overdue, "newest_two");
+
+    // A write never sends it.
+    const sentBefore = calls.length;
+    const refused = (error) => error instanceof MeerkatError && error.code === "INVALID_ARGS";
+    await assert.rejects(
+      async () => client.createSchedule({ trigger: {}, target: {}, overdue: "newest_two" }),
+      refused,
+    );
+    await assert.rejects(
+      async () =>
+        client.updateSchedule({ scheduleId: "sch-1", update: { overdue: "newest_two" } }),
+      refused,
+    );
+    assert.equal(calls.length, sentBefore);
+
+    // A choice it knows is sent beside the released request.
+    await client.createSchedule({ trigger: {}, target: {}, overdue: "latest_only" });
+    assert.equal(calls.at(-1).method, "schedule/create");
+    assert.equal(calls.at(-1).params.overdue, "latest_only");
+  });
+
   it("rejects missing or malformed schedule result arrays and required facts", async () => {
     const validSchedule = {
       schedule_id: "sch-1",

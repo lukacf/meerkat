@@ -78,7 +78,7 @@ fn first_env(vars: &[&str]) -> Option<String> {
 }
 
 fn smoke_model() -> String {
-    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".to_string())
+    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
 }
 
 async fn read_jsonl_files_under(

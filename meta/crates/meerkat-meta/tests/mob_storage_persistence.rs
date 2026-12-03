@@ -2709,11 +2709,17 @@ async fn classic_activation_refuses_installed_identity_authority_without_consumi
 }
 
 fn activation_identity_roster() -> Vec<DurableAgentSpec> {
-    [("lead-1", "lead"), ("worker-1", "worker")]
-        .into_iter()
+    activation_identity_roster_of(&[("lead-1", "lead"), ("worker-1", "worker")])
+}
+
+/// A roster of the activation fixture's profiles: each `(identity, profile)`
+/// of `members`.
+fn activation_identity_roster_of(members: &[(&str, &str)]) -> Vec<DurableAgentSpec> {
+    members
+        .iter()
         .map(|(identity, profile)| DurableAgentSpec {
             identity: MetaAgentIdentity::parse(identity).expect("valid fixture identity"),
-            profile: ProfileName::from(profile),
+            profile: ProfileName::from(*profile),
             addressability: AgentAddressability::Addressable,
             display_name: None,
             labels: BTreeMap::new(),
@@ -3107,8 +3113,11 @@ async fn lazy_identity_restore_seats_both_members_and_wires_their_edge() {
 /// what a graceful shutdown of the launch that runs the mob leaves. The
 /// candidate resumes nothing: the mob reads Stopped while the candidate
 /// serves it, and the mob's journal holds after the candidate's launch and
-/// after its shutdown exactly what it held before. The launch that speaks
-/// for the composition lifts the same store as before.
+/// after its shutdown exactly what it held before. It weighs nothing of its
+/// roster against the stopped mob either: every identity it lists is
+/// deferred to the authoritative launch, none reads broken, and it asks the
+/// mob to seat or end nothing. The launch that speaks for the composition
+/// lifts the same store as before and applies the roster.
 mod a_candidate_launch_over_a_stopped_launch_mob {
     use super::*;
 
@@ -3228,18 +3237,21 @@ mod a_candidate_launch_over_a_stopped_launch_mob {
         );
     }
 
-    /// With an identity context over a stored roster: the candidate's
-    /// identity bootstrap, the launch step that would lift the mob, is
-    /// answered and lifts nothing.
-    #[tokio::test]
-    async fn the_identity_launch_step_resumes_nothing() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        const MOB_ID: &str = "candidate-over-stopped-identity";
-        let roster = activation_identity_roster();
-        let mut first = boot_raw_activation_fixture(temp.path(), MOB_ID).await;
+    /// The stored roster of the identity rows: the fixture's two members.
+    const STORED: [(&str, &str); 2] = [("lead-1", "lead"), ("worker-1", "worker")];
+
+    /// The wire name of the reason a candidate defers an identity with when
+    /// its mob reads stopped.
+    const MOB_STOPPED: &str = "mob_stopped";
+
+    /// Launch the stored roster under `root` as the launch that speaks for
+    /// the composition, stop it, and answer the journal's kinds.
+    async fn seed_stopped_store(root: &Path, mob_id: &str) -> Vec<String> {
+        let roster = activation_identity_roster_of(&STORED);
+        let mut first = boot_raw_activation_fixture(root, mob_id).await;
         let (context, bridge) = activation_identity_context(
             &first,
-            temp.path(),
+            root,
             &roster,
             IdentityBootstrapMode::EagerMaterialize,
         );
@@ -3252,7 +3264,7 @@ mod a_candidate_launch_over_a_stopped_launch_mob {
         drop(context);
         drop(bridge);
         drop(first);
-        let before = journal(temp.path());
+        let before = journal(root);
         assert!(
             before.iter().any(|kind| kind == "mob_stopped"),
             "this row must run over a store that holds a completed Stop: {before:?}"
@@ -3261,13 +3273,55 @@ mod a_candidate_launch_over_a_stopped_launch_mob {
             !before.iter().any(|kind| kind == RESUMED),
             "and over one that was never resumed: {before:?}"
         );
+        before
+    }
+
+    /// The members the mob holds, each with its standing.
+    async fn members(runtime: &UnifiedRuntime) -> Vec<(String, String)> {
+        runtime
+            .mob_handle()
+            .list_members_including_retiring()
+            .await
+            .into_iter()
+            .map(|member| {
+                (
+                    member.agent_identity.to_string(),
+                    format!("{:?}", member.status),
+                )
+            })
+            .collect()
+    }
+
+    /// A candidate's identity bootstrap of `roster` over the stored roster
+    /// whose mob reads stopped, then the launch that speaks for the
+    /// composition with the same roster.
+    ///
+    /// The candidate is answered and weighs nothing: every listed identity
+    /// is deferred to the authoritative launch, none reads broken, the mob
+    /// reads stopped, no member's standing moves, and the journal holds
+    /// what it held. The authoritative launch then lifts the mob and applies
+    /// the roster: a stored member is resumed, an added one created, and one
+    /// the roster no longer lists is unlisted.
+    async fn a_candidate_defers_the_roster_and_the_authoritative_launch_applies_it(
+        mob_id: &str,
+        listed: &[(&str, &str)],
+    ) {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let before = seed_stopped_store(temp.path(), mob_id).await;
+        let roster = activation_identity_roster_of(listed);
+        let mut names = listed
+            .iter()
+            .map(|(identity, _)| (*identity).to_string())
+            .collect::<Vec<_>>();
+        names.sort();
 
         let mut candidate = boot_raw_activation_fixture_as(
             temp.path(),
-            MOB_ID,
+            mob_id,
             CompositionAuthority::NonAuthoritative,
         )
         .await;
+        let members_found = members(&candidate).await;
         let (context, bridge) = activation_identity_context(
             &candidate,
             temp.path(),
@@ -3277,22 +3331,254 @@ mod a_candidate_launch_over_a_stopped_launch_mob {
         let bootstrapped = candidate
             .install_and_bootstrap_identity_first_context(context.clone(), &roster)
             .await;
+        let status = context.runtime().identity_bootstrap_status();
         let served = candidate.mob_handle().status().await;
+        let members_served = members(&candidate).await;
         let after_launch = journal(temp.path());
+        // Clean up before the decisive assertions so a red run does not
+        // keep a runtime or its process-global comms registration.
         let shutdown = candidate.shutdown().await;
         drop(context);
         drop(bridge);
         drop(candidate);
         let after_shutdown = journal(temp.path());
+        let answered = match bootstrapped {
+            Ok(answered) => answered,
+            Err(error) => panic!(
+                "a candidate's identity bootstrap over a stopped launch mob is answered: {error}"
+            ),
+        };
+        let mut deferred = status
+            .deferred
+            .iter()
+            .map(|deferred| (deferred.identity.to_string(), deferred.reason.as_str()))
+            .collect::<Vec<_>>();
+        deferred.sort();
+        assert_eq!(
+            deferred,
+            names
+                .iter()
+                .map(|name| (name.clone(), MOB_STOPPED))
+                .collect::<Vec<_>>(),
+            "every listed identity is deferred to the authoritative launch, unweighed: {status:?}"
+        );
+        assert_eq!(
+            status.counts.broken, 0,
+            "a candidate reads no identity broken from an apply it never made: {status:?}"
+        );
+        assert_eq!(status.counts.deferred, names.len(), "{status:?}");
+        assert_eq!(
+            answered
+                .outcomes
+                .keys()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            names,
+            "the pass answers each listed identity: {:?}",
+            answered.outcomes
+        );
         assert!(
-            bootstrapped.is_ok(),
-            "a candidate's identity bootstrap over a stopped launch mob is answered: {:?}",
-            bootstrapped.err()
+            answered
+                .outcomes
+                .values()
+                .all(|outcome| matches!(outcome, RestoreOutcome::Refused(_))),
+            "and seats, keeps or creates none of them: {:?}",
+            answered.outcomes
+        );
+        assert!(
+            answered.unlisted.is_empty(),
+            "it unlists none either: {:?}",
+            answered.unlisted
         );
         assert_eq!(
             served.expect("served state"),
             meerkat_mob::MobState::Stopped,
             "a candidate serves a stopped launch mob as stopped"
+        );
+        assert_eq!(
+            members_found.len(),
+            STORED.len(),
+            "this row must run over the stored members: {members_found:?}"
+        );
+        assert_eq!(
+            members_served, members_found,
+            "no stored member's standing moves under a candidate"
+        );
+        assert_eq!(
+            after_launch, before,
+            "a candidate's launch journals nothing in the mob store"
+        );
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        assert_eq!(
+            after_shutdown, before,
+            "a candidate's shutdown hands the mob store back as it found it"
+        );
+
+        let mut control = boot_raw_activation_fixture(temp.path(), mob_id).await;
+        let (context, bridge) = activation_identity_context(
+            &control,
+            temp.path(),
+            &roster,
+            IdentityBootstrapMode::EagerMaterialize,
+        );
+        let applied = control
+            .install_and_bootstrap_identity_first_context(context.clone(), &roster)
+            .await;
+        let status = context.runtime().identity_bootstrap_status();
+        let lifted = control.mob_handle().status().await;
+        let after_lift = journal(temp.path());
+        let shutdown = control.shutdown().await;
+        drop(context);
+        drop(bridge);
+        drop(control);
+        assert!(shutdown.cleanup_completed(), "{shutdown:?}");
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                panic!("the authoritative launch after the candidate applies the roster: {error}")
+            }
+        };
+        assert_eq!(
+            lifted.expect("lifted state"),
+            meerkat_mob::MobState::Running,
+            "an authoritative launch lifts a stopped launch mob"
+        );
+        assert_eq!(
+            after_lift[..before.len()],
+            before[..],
+            "the lift appends to the journal the candidate left"
+        );
+        assert_eq!(
+            after_lift[before.len()..]
+                .iter()
+                .filter(|kind| *kind == RESUMED)
+                .count(),
+            1,
+            "an authoritative lift journals one resume: {:?}",
+            &after_lift[before.len()..]
+        );
+        assert!(
+            status.deferred.is_empty(),
+            "the authoritative launch defers nothing: {status:?}"
+        );
+        assert_eq!(status.counts.broken, 0, "{status:?}");
+        for (identity, outcome) in &applied.outcomes {
+            let stored = STORED
+                .iter()
+                .any(|(stored, _)| *stored == identity.to_string());
+            assert!(
+                match outcome {
+                    RestoreOutcome::Resumed { .. } => stored,
+                    RestoreOutcome::Created { .. } => !stored,
+                    _ => false,
+                },
+                "a stored member is resumed and an added one created: {identity}: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            applied
+                .outcomes
+                .keys()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            names,
+            "the authoritative launch answers each listed identity: {:?}",
+            applied.outcomes
+        );
+        let mut unlisted = applied
+            .unlisted
+            .keys()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        unlisted.sort();
+        let mut dropped = STORED
+            .iter()
+            .map(|(stored, _)| (*stored).to_string())
+            .filter(|stored| !names.contains(stored))
+            .collect::<Vec<_>>();
+        dropped.sort();
+        assert_eq!(
+            unlisted, dropped,
+            "and unlists exactly what the roster no longer lists: {:?}",
+            applied.unlisted
+        );
+    }
+
+    /// The candidate lists the stored roster as it is.
+    #[tokio::test]
+    async fn the_identity_launch_step_defers_an_unchanged_roster_and_resumes_nothing() {
+        a_candidate_defers_the_roster_and_the_authoritative_launch_applies_it(
+            "candidate-over-stopped-identity",
+            &STORED,
+        )
+        .await;
+    }
+
+    /// The candidate lists one identity more than the store holds, which is
+    /// what a candidate exists to try.
+    #[tokio::test]
+    async fn the_identity_launch_step_defers_a_roster_with_a_member_added() {
+        a_candidate_defers_the_roster_and_the_authoritative_launch_applies_it(
+            "candidate-over-stopped-added",
+            &[
+                ("lead-1", "lead"),
+                ("worker-1", "worker"),
+                ("worker-2", "worker"),
+            ],
+        )
+        .await;
+    }
+
+    /// The candidate lists one identity fewer than the store holds.
+    #[tokio::test]
+    async fn the_identity_launch_step_defers_a_roster_with_a_member_removed() {
+        a_candidate_defers_the_roster_and_the_authoritative_launch_applies_it(
+            "candidate-over-stopped-removed",
+            &[("lead-1", "lead")],
+        )
+        .await;
+    }
+
+    /// Without an identity context, over the stored members: the candidate's
+    /// activation asks the mob to seat or end nothing. The stored members
+    /// keep their standing, none is retired, and the journal holds what it
+    /// held. What that request could write over a stopped mob (the
+    /// retirement of an identity whose ending is owed) is pinned in the
+    /// mob's own rows; this row pins that a candidate does not make it.
+    #[tokio::test]
+    async fn the_classic_launch_step_leaves_the_stored_members_as_they_are() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        const MOB_ID: &str = "candidate-over-stopped-members";
+        let before = seed_stopped_store(temp.path(), MOB_ID).await;
+
+        let mut candidate = boot_raw_activation_fixture_as(
+            temp.path(),
+            MOB_ID,
+            CompositionAuthority::NonAuthoritative,
+        )
+        .await;
+        let members_found = members(&candidate).await;
+        let activated = candidate.activate_without_identity_context().await;
+        let served = candidate.mob_handle().status().await;
+        let members_served = members(&candidate).await;
+        let after_launch = journal(temp.path());
+        let shutdown = candidate.shutdown().await;
+        drop(candidate);
+        let after_shutdown = journal(temp.path());
+        assert!(activated.is_ok(), "{activated:?}");
+        assert_eq!(
+            served.expect("served state"),
+            meerkat_mob::MobState::Stopped,
+            "a candidate serves a stopped launch mob as stopped"
+        );
+        assert_eq!(
+            members_found.len(),
+            STORED.len(),
+            "this row must run over the stored members: {members_found:?}"
+        );
+        assert_eq!(
+            members_served, members_found,
+            "no stored member's standing moves under a candidate"
         );
         assert_eq!(
             after_launch, before,

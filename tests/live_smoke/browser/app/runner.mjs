@@ -4,6 +4,9 @@ const LIVE_LLM_TIMEOUT_MS = Number.parseInt(
   globalThis.MEERKAT_BROWSER_LIVE_SMOKE_TIMEOUT_MS ?? '180000',
   10,
 );
+// The Anthropic model every browser scenario asks for. One place, so that a
+// model the provider retires is changed here and nowhere else.
+const SMOKE_MODEL = globalThis.MEERKAT_BROWSER_LIVE_SMOKE_MODEL ?? 'claude-sonnet-4-6';
 
 function write(message) {
   const line = typeof message === 'string' ? message : JSON.stringify(message);
@@ -63,7 +66,7 @@ const FIXTURE_TRUSTED_SIGNERS = {
 function makeRuntimeConfig() {
   return {
     anthropic_api_key: 'sk-browser-smoke',
-    model: 'claude-sonnet-4-5',
+    model: SMOKE_MODEL,
     anthropic_base_url: `${window.location.origin}/anthropic`,
     mobpack_trust: {
       policy: 'strict',
@@ -119,7 +122,7 @@ async function scenarioRawSession001({ wasm }) {
 
   const handle = await wasm.create_session_simple(
     JSON.stringify({
-      model: 'claude-sonnet-4-5',
+      model: SMOKE_MODEL,
     }),
   );
   assert(Number.isInteger(handle) && handle > 0, `unexpected session handle: ${handle}`);
@@ -144,7 +147,7 @@ async function scenarioRawSession001({ wasm }) {
   assert(eventTypes.some((type) => type === 'text_complete'), `expected text_complete event, got ${eventTypes.join(', ')}`);
 
   const state = JSON.parse(await wasm.get_session_state(handle));
-  assert(state.model === 'claude-sonnet-4-5', `unexpected session model: ${JSON.stringify(state)}`);
+  assert(state.model === SMOKE_MODEL, `unexpected session model: ${JSON.stringify(state)}`);
   assert(!Object.hasOwn(state, 'handle') && !Object.hasOwn(state, 'mob_id'), 'session state must use the canonical session/read contract');
   assert(state.message_count >= 1, `expected canonical message_count >= 1, got ${JSON.stringify(state)}`);
 
@@ -176,7 +179,7 @@ async function scenarioRawRecall002({ wasm }) {
 
   const handle = await wasm.create_session_simple(
     JSON.stringify({
-      model: 'claude-sonnet-4-5',
+      model: SMOKE_MODEL,
     }),
   );
   const staged = JSON.parse(
@@ -225,7 +228,7 @@ async function scenarioMobpackSession003({ wasm }) {
   const handle = await wasm.create_session(
     mobpackBytes,
     JSON.stringify({
-      model: 'claude-sonnet-4-5',
+      model: SMOKE_MODEL,
       system_prompt: 'Append a browser-safe verification line.',
     }),
   );
@@ -247,7 +250,7 @@ async function scenarioRawMob004({ wasm }) {
       id: 'browser-live-smoke-mob',
       profiles: {
         worker: {
-          model: 'claude-sonnet-4-5',
+          model: SMOKE_MODEL,
           peer_description: 'Browser smoke worker',
           external_addressable: true,
           tools: {

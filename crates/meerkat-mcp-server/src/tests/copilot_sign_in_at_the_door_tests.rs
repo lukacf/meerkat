@@ -919,6 +919,93 @@ fn a_failed_live_turns_typed_reason_decides_its_answer() {
 }
 
 // ---------------------------------------------------------------------------
+// A model the account does not serve
+// ---------------------------------------------------------------------------
+
+/// The one model the account of the next row lists. The door's model
+/// ([`COPILOT_MODEL`]) is a catalog model its list does not hold.
+const COPILOT_OTHER_MODEL: &str = "gpt-5.5";
+
+/// The script of an account whose list holds another model only: one
+/// token and its listing.
+fn an_account_that_lists_another_model() -> Vec<(u16, Value)> {
+    vec![
+        (
+            200,
+            json!({
+                "token": MINTED_TOKENS[0],
+                "expires_at": chrono::Utc::now().timestamp() + 3600,
+                "refresh_in": 1800,
+                "endpoints": {"api": "https://127.0.0.1:9"}
+            }),
+        ),
+        (
+            200,
+            json!({
+                "data": [{
+                    "id": COPILOT_OTHER_MODEL,
+                    "policy": {"state": "enabled"},
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                }]
+            }),
+        ),
+    ]
+}
+
+/// A `meerkat_run` that names a catalog model the account's list does not
+/// hold is the caller's choice of model: the tool error has the invalid
+/// params code (-32602), and its `data` is the typed refusal whole
+/// (`kind: "account_model_refused"`, not retryable, the reason
+/// `not_offered`, the model, the route's provider and binding, and the ids
+/// the account offers as the list states them). A host reads it from typed
+/// members, never from the text.
+///
+/// The session is not built: the account was asked for one token and one
+/// listing and nothing else. The answer names no credential material.
+#[tokio::test]
+async fn copilot_door_a_run_for_a_model_the_account_does_not_serve_is_the_callers_input() {
+    let door = CopilotDoor::open_scripted(an_account_that_lists_another_model()).await;
+    let document = refused_call(
+        &door.state,
+        "meerkat_run",
+        json!({
+            "prompt": "Reply briefly.",
+            "model": COPILOT_MODEL,
+            "provider": "openai",
+            "auth_binding": {"realm": COPILOT_REALM, "binding": COPILOT_BINDING},
+            "enable_builtins": false
+        }),
+    )
+    .await;
+    println!("MCP DOOR [run, a model the account does not serve] {document}");
+    assert_eq!(document["code"], -32602, "{document}");
+    assert_eq!(
+        document["data"],
+        json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": COPILOT_MODEL,
+                "available": [COPILOT_OTHER_MODEL],
+                "realm_id": COPILOT_REALM,
+                "binding_id": COPILOT_BINDING
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable"
+        }),
+        "{document}"
+    );
+    assert_eq!(
+        (door.requests)(),
+        2,
+        "one mint and its listing: nothing was built and nothing else was asked"
+    );
+    assert_names_no_credential("run, a model the account does not serve", &document);
+}
+
+// ---------------------------------------------------------------------------
 // A client that is handed in
 // ---------------------------------------------------------------------------
 

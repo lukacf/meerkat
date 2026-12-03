@@ -4679,6 +4679,9 @@ async def test_client_models_catalog_and_schedule_wrappers_use_expected_rpc_meth
         "missing_target_policy": "mark_misfired",
         "attempt_count": 0,
         "created_at_utc": "2026-07-10T09:00:00Z",
+        "superseded_by_revision": 1,
+        "superseded_by_occurrence": "occ_2",
+        "missed_due_times": 3,
     }
 
     async def fake_request(method, params):
@@ -4759,6 +4762,9 @@ async def test_client_models_catalog_and_schedule_wrappers_use_expected_rpc_meth
     await client.delete_schedule("sch_1")
     occurrences = await client.list_schedule_occurrences("sch_1")
     assert occurrences["occurrences"][0]["occurrence_id"] == "occ_1"
+    assert occurrences["occurrences"][0]["superseded_by_revision"] == 1
+    assert occurrences["occurrences"][0]["superseded_by_occurrence"] == "occ_2"
+    assert occurrences["occurrences"][0]["missed_due_times"] == 3
     tools = await client.list_schedule_tools()
     assert tools["tools"][0]["name"] == "meerkat_schedule_list"
     await client.call_schedule_tool({"name": "meerkat_schedule_list"})
@@ -4786,6 +4792,239 @@ async def test_client_models_catalog_and_schedule_wrappers_use_expected_rpc_meth
         "max_tokens": 512,
     }
     assert calls[4][1] == {"labels": {"env": "test"}, "limit": 5, "offset": 2}
+
+
+@pytest.mark.asyncio
+async def test_schedule_record_reads_the_wake_reads_the_condition_and_the_successor():
+    client = MeerkatClient()
+    released = {
+        "schedule_id": "sch_1",
+        "phase": "active",
+        "revision": 1,
+        "trigger": {"type": "once", "due_at_utc": "2026-07-11T09:00:00Z"},
+        "target": {"target_kind": "host_runnable", "runnable": "test"},
+        "misfire_policy": {"type": "skip"},
+        "overlap_policy": "skip_if_running",
+        "missing_target_policy": "mark_misfired",
+        "next_occurrence_ordinal": 1,
+        "planning_horizon_days": 30,
+        "planning_horizon_occurrences": 64,
+        "created_at_utc": "2026-07-10T09:00:00Z",
+        "updated_at_utc": "2026-07-10T09:00:00Z",
+    }
+    references = [
+        {"kind": "work_item", "id": "item-1"},
+        {"kind": "file", "path": "notes/plan.md"},
+    ]
+    from_later = [{"kind": "memory", "key": "notes"}]
+    occurrence = {
+        "occurrence_id": "occ_1",
+        "schedule_id": "sch_1",
+        "schedule_revision": 1,
+        "occurrence_ordinal": 0,
+        "phase": "skipped",
+        "due_at_utc": "2026-07-11T09:00:00Z",
+        "trigger_snapshot": released["trigger"],
+        "target_snapshot": released["target"],
+        "misfire_policy": {"type": "skip"},
+        "overlap_policy": "skip_if_running",
+        "missing_target_policy": "mark_misfired",
+        "attempt_count": 1,
+        "created_at_utc": "2026-07-10T09:00:00Z",
+    }
+    answers = {
+        "schedule/get": dict(
+            released,
+            read_at_wake=references,
+            condition="business-hours",
+            successor="sch_2",
+            ended={
+                "reason": "expired",
+                "at_utc": "2026-07-12T09:00:01Z",
+                "successor": "sch_2",
+            },
+        ),
+        "schedule/resume": dict(released, read_at_wake=from_later),
+        "schedule/occurrences": {
+            "occurrences": [
+                dict(occurrence, condition_not_met=True),
+                dict(occurrence, occurrence_id="occ_2", phase="completed"),
+            ]
+        },
+    }
+    sent = []
+
+    async def fake_request(method, params):
+        sent.append((method, params))
+        return answers.get(method, released)
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    read = await client.get_schedule("sch_1")
+    assert read["read_at_wake"] == references
+    assert read["condition"] == "business-hours"
+    assert read["successor"] == "sch_2"
+    assert read["ended"]["successor"] == "sch_2"
+
+    # An answer without the members reads as it always did.
+    plain = await client.pause_schedule("sch_1")
+    assert plain["read_at_wake"] is None
+    assert plain["condition"] is None
+    assert plain["successor"] is None
+
+    # Open on a read: a reference of a kind this SDK does not know is kept
+    # as it came, and the rest of the schedule is intact.
+    later = await client.resume_schedule("sch_1")
+    assert later["read_at_wake"] == from_later
+    assert later["schedule_id"] == "sch_1"
+
+    # An occurrence its condition skipped says so; another does not.
+    occurrences = await client.list_schedule_occurrences("sch_1")
+    assert occurrences["occurrences"][0]["condition_not_met"] is True
+    assert occurrences["occurrences"][1]["condition_not_met"] is None
+
+    # Create and update send the members beside the released request; on
+    # an update None removes each.
+    naming_all = {
+        "name": "t",
+        "read_at_wake": references,
+        "condition": "business-hours",
+        "successor": "sch_2",
+    }
+    await client.create_schedule(naming_all)
+    assert sent[-1] == ("schedule/create", naming_all)
+    clearing = {
+        "schedule_id": "sch_1",
+        "read_at_wake": None,
+        "condition": None,
+        "successor": None,
+    }
+    await client.update_schedule(clearing)
+    assert sent[-1] == ("schedule/update", clearing)
+
+    # Closed on a write: what no schedule can hold is never sent.
+    sent_before = len(sent)
+    for refused in (
+        {"name": "t", "read_at_wake": from_later},
+        {"name": "t", "read_at_wake": [{"kind": "work_item"}]},
+        {"name": "t", "read_at_wake": [{"kind": "file", "path": 7}]},
+        {"name": "t", "read_at_wake": "item-1"},
+        {"name": "t", "condition": 7},
+        {"name": "t", "successor": 7},
+    ):
+        with pytest.raises(MeerkatError) as error:
+            await client.create_schedule(refused)
+        assert error.value.code == "INVALID_ARGS", refused
+        with pytest.raises(MeerkatError) as error:
+            await client.update_schedule(dict(refused, schedule_id="sch_1"))
+        assert error.value.code == "INVALID_ARGS", refused
+    assert len(sent) == sent_before
+
+    # An answer whose members are not what they should be is refused.
+    for malformed in (
+        dict(released, read_at_wake="item-1"),
+        dict(released, read_at_wake=[{"id": "item-1"}]),
+        dict(released, condition=7),
+        dict(released, successor=7),
+    ):
+        answers["schedule/get"] = malformed
+        with pytest.raises(MeerkatError) as error:
+            await client.get_schedule("sch_1")
+        assert error.value.code == "INVALID_RESPONSE", malformed
+
+
+@pytest.mark.asyncio
+async def test_schedule_record_reads_the_facts_beside_the_released_keys():
+    client = MeerkatClient()
+    released = {
+        "schedule_id": "sch_1",
+        "phase": "active",
+        "revision": 1,
+        "trigger": {"type": "once", "due_at_utc": "2026-07-11T09:00:00Z"},
+        "target": {"target_kind": "host_runnable", "runnable": "test"},
+        "misfire_policy": {"type": "catch_up_within", "window_seconds": 60},
+        "overlap_policy": "skip_if_running",
+        "missing_target_policy": "mark_misfired",
+        "next_occurrence_ordinal": 1,
+        "planning_horizon_days": 30,
+        "planning_horizon_occurrences": 64,
+        "created_at_utc": "2026-07-10T09:00:00Z",
+        "updated_at_utc": "2026-07-10T09:00:00Z",
+    }
+    ended = {"reason": "expired", "at_utc": "2026-07-12T09:00:01Z"}
+    # An end whose reason a later release added.
+    ended_later = {"reason": "retired", "at_utc": "2026-07-12T09:00:01Z"}
+    answers = {
+        "schedule/get": dict(
+            released,
+            expires_at_utc="2026-07-12T09:00:00Z",
+            ended=ended,
+            overdue="latest_only",
+        ),
+        "schedule/resume": dict(released, overdue="newest_two", ended=ended_later),
+        "schedule/list": {
+            "schedules": [dict(released, overdue="newest_two", ended=ended_later)]
+        },
+    }
+    sent = []
+
+    async def fake_request(method, params):
+        sent.append((method, params))
+        return answers.get(method, released)
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    read = await client.get_schedule("sch_1")
+    assert read["expires_at_utc"] == "2026-07-12T09:00:00Z"
+    assert read["ended"] == ended
+    assert read["overdue"] == "latest_only"
+    # The policy is the released object: the choice is beside it.
+    assert read["misfire_policy"] == {"type": "catch_up_within", "window_seconds": 60}
+
+    # An answer without the members reads as it always did.
+    plain = await client.pause_schedule("sch_1")
+    assert plain["expires_at_utc"] is None
+    assert plain["ended"] is None
+    assert plain["overdue"] is None
+
+    # Create and update send the members beside the released request.
+    await client.create_schedule(
+        {"name": "t", "expires_at_utc": "2026-07-12T09:00:00Z", "overdue": "latest_only"}
+    )
+    assert sent[-1] == (
+        "schedule/create",
+        {"name": "t", "expires_at_utc": "2026-07-12T09:00:00Z", "overdue": "latest_only"},
+    )
+    await client.update_schedule({"schedule_id": "sch_1", "expires_at_utc": None})
+    assert sent[-1] == (
+        "schedule/update",
+        {"schedule_id": "sch_1", "expires_at_utc": None},
+    )
+
+    # A choice this SDK does not know reads as it came, on every schedule
+    # answer, and the rest of the schedule is intact.
+    later = await client.resume_schedule("sch_1")
+    assert later["overdue"] == "newest_two"
+    assert later["schedule_id"] == "sch_1"
+    assert later["phase"] == "active"
+    assert later["misfire_policy"] == {"type": "catch_up_within", "window_seconds": 60}
+    listed = await client.list_schedules()
+    assert listed["schedules"][0]["overdue"] == "newest_two"
+    assert listed["schedules"][0]["schedule_id"] == "sch_1"
+    # So does the reason of an end: one this SDK does not know is kept as
+    # it was sent, and the schedule that carries it reads whole.
+    assert later["ended"] == ended_later
+    assert listed["schedules"][0]["ended"] == ended_later
+
+    # It is never sent: a write refuses it before anything leaves.
+    sent_before = len(sent)
+    with pytest.raises(MeerkatError) as refused_create:
+        await client.create_schedule({"name": "t", "overdue": "newest_two"})
+    assert refused_create.value.code == "INVALID_ARGS"
+    with pytest.raises(MeerkatError) as refused_update:
+        await client.update_schedule({"schedule_id": "sch_1", "overdue": "newest_two"})
+    assert refused_update.value.code == "INVALID_ARGS"
+    assert len(sent) == sent_before
 
 
 @pytest.mark.asyncio

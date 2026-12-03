@@ -1016,6 +1016,7 @@ rkat mob spawn-helper <MOB_ID> <PROMPT> --agent-identity <ID> --result-label <LA
 rkat mob fork-helper <MOB_ID> <SOURCE_MEMBER_ID> <PROMPT> --agent-identity <ID> --result-label <LABEL> --max-text-bytes <BYTES> [--profile <PROFILE>] [--model <MODEL>] [--auth-binding <REALM:BINDING[:PROFILE]>] [--fork-context <full-history|last-messages>] [--last-messages <N>] [--json]
 rkat mob member-status <MOB_ID> <AGENT_IDENTITY> [--json]
 rkat mob force-cancel <MOB_ID> <AGENT_IDENTITY>
+rkat mob release <MOB_ID> <AGENT_IDENTITY> [--expected-session <SESSION_ID>]
 rkat mob grant <MOB_ID> <PRINCIPAL> --scope <SCOPE>... [--expires-at-ms <MS>|--expires-in <DURATION>]
 rkat mob revoke-grant <MOB_ID> <PRINCIPAL> [--scope <SCOPE>...]
 rkat mob grants <MOB_ID> [--json]

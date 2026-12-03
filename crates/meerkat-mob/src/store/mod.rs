@@ -24,7 +24,8 @@ pub use realm_profile::{RealmProfileStore, StoredRealmProfile};
 #[doc(hidden)]
 pub use sqlite::{
     HeldStoreOpenForTest, IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB,
-    ParkedStoreReadForTest, StoreReadReleaseForTest, hold_next_store_open_for_test,
+    KeepAppendFaultForTest, ParkedStoreReadForTest, StoreReadReleaseForTest,
+    fail_next_owner_archive_cleanup_cleared_append_for_test, hold_next_store_open_for_test,
     park_next_store_read_for_test, seed_identity_census_rows_for_test,
     seed_store_that_predates_creation_records_for_test,
 };
@@ -34,7 +35,7 @@ pub(crate) use sqlite::{IDENTITY_RUNTIME_WRITE_FENCE_WAIT, identity_fence_test_h
 pub(crate) use sqlite::{
     MemberBindingStoreRead, StoredCreationRecord, read_definition_journal_at,
     read_identity_record_rows_at, read_member_binding_store_at, read_stored_creation_at,
-    read_stored_events_at,
+    read_stored_events_at, read_stored_journal_at,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::{
@@ -58,7 +59,10 @@ pub use spi::{
 };
 
 use crate::definition::MobDefinition;
-use crate::event::{MemberRef, MobEvent, MobEventKind, NewMobEvent};
+use crate::event::{
+    MemberRef, MobEvent, MobEventKind, MobJournal, MobJournalRecord, NewMobEvent,
+    NewMobJournalRecord,
+};
 #[cfg(feature = "runtime-adapter")]
 use crate::identity::DesiredSessionTarget;
 use crate::identity::{
@@ -4515,12 +4519,32 @@ pub trait MobEventStore: private::MobEventStoreSealed + Send + Sync {
     async fn append_batch(&self, events: Vec<NewMobEvent>) -> Result<Vec<MobEvent>, MobStoreError>;
 
     /// Poll for events after a given cursor, up to a limit.
+    ///
+    /// The limit counts events. A host's record in the range
+    /// ([`MobJournalRecord`]) is not answered and does not count against
+    /// it, so a page shorter than the limit means the journal holds no
+    /// further event; the cursors of a page need not be consecutive.
     async fn poll(&self, after_cursor: u64, limit: usize) -> Result<Vec<MobEvent>, MobStoreError>;
 
-    /// Replay all events from the beginning.
+    /// Replay all events from the beginning. The journal's records
+    /// ([`MobJournalRecord`]) are not events and are not answered here;
+    /// [`Self::replay_journal`] answers both.
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError>;
 
-    /// Return the latest persisted event cursor, or 0 when no events exist.
+    /// Append one host record to the journal. It takes the journal's next
+    /// cursor, as an event does, and is not sent to event subscribers.
+    async fn append_record(
+        &self,
+        record: NewMobJournalRecord,
+    ) -> Result<MobJournalRecord, MobStoreError>;
+
+    /// Read the whole journal in one pass: its events, as
+    /// [`Self::replay_all`] answers them, and its records, each in cursor
+    /// order.
+    async fn replay_journal(&self) -> Result<MobJournal, MobStoreError>;
+
+    /// Return the latest persisted journal cursor, of an event or of a
+    /// record, or 0 when the journal is empty.
     async fn latest_cursor(&self) -> Result<u64, MobStoreError>;
 
     /// Subscribe to structural events appended through this store after this call.

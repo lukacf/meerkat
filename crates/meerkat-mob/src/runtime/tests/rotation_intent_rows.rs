@@ -579,6 +579,14 @@ async fn scoped_release_of_a_stale_scope_is_refused_by_core() {
         ReleaseOutcome::Stale
     );
     assert_eq!(
+        mob.handle
+            .release_member_at_scope_detailed(&stale)
+            .await
+            .expect("the stale release answers in its detailed form"),
+        crate::runtime::MemberReleaseDetail::Stale,
+        "the detailed form answers the word of the same actor step"
+    );
+    assert_eq!(
         mob.handle.member_materialization_for_test(&id("scoped")),
         Some(dsl::MemberMaterializationPhase::Live),
         "a stale scope releases nothing"

@@ -19,6 +19,7 @@ use crate::runtime::{
 };
 
 mod socket_listener_rows;
+mod survivor_kept_without_restart;
 mod waking_endpoint_rows;
 
 const WAIT: Duration = Duration::from_secs(30);

@@ -135,6 +135,7 @@ export interface WasmModule {
   mob_events: (mobId: string, afterCursor: string, limit: number) => Promise<string>;
   mob_spawn: (mobId: string, specsJson: string) => Promise<string>;
   mob_retire: (mobId: string, agentIdentity: string) => Promise<void>;
+  mob_release_member: (mobId: string, agentIdentity: string) => Promise<void>;
   mob_wire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_unwire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_wire_peer: (mobId: string, member: string, peerJson: string) => Promise<void>;
@@ -371,6 +372,7 @@ export class MeerkatRuntime {
     return new Mob(mobId, {
       mob_spawn: this.wasm.mob_spawn,
       mob_retire: this.wasm.mob_retire,
+      mob_release_member: this.wasm.mob_release_member,
       mob_wire: this.wasm.mob_wire,
       mob_unwire: this.wasm.mob_unwire,
       mob_wire_peer: this.wasm.mob_wire_peer,

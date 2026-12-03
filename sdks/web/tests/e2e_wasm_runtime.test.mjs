@@ -526,6 +526,9 @@ test("MeerkatRuntime forwards canonical mob status/helper methods through the wa
     async mob_retire(mobId, agentIdentity) {
       calls.push(["retire", mobId, agentIdentity]);
     },
+    async mob_release_member(mobId, agentIdentity) {
+      calls.push(["release_member", mobId, agentIdentity]);
+    },
     async mob_wire(mobId, member, peer) {
       calls.push(["wire", mobId, member, peer]);
     },

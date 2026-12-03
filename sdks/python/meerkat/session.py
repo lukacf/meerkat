@@ -639,7 +639,7 @@ class DeferredSession:
 
         deferred = await client.create_deferred_session(
             "Summarise this repo",
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
         )
         result = await deferred.start_turn("Begin analysis")
     """

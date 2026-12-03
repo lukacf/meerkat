@@ -2,7 +2,8 @@
 //!
 //! `AgentMobToolSurface` provides the agent-internal mob tools (delegate,
 //! mob_create, mob_destroy, mob_spawn_member, mob_retire_member,
-//! mob_check_member, mob_member_inbox, mob_list_members, mob_list) composed
+//! mob_check_member, mob_member_inbox, mob_member_input_cause,
+//! mob_list_members, mob_list) composed
 //! into the tool gateway by `build_agent()`.
 //!
 //! `archive_session_with_mob_cleanup()` is a helper that archives a session
@@ -62,6 +63,8 @@ pub(crate) const TOOL_COUNCIL: &str = "council";
 const TOOL_MOB_RETIRE_MEMBER: &str = "mob_retire_member";
 const TOOL_MOB_CHECK_MEMBER: &str = "mob_check_member";
 const TOOL_MOB_MEMBER_INBOX: &str = "mob_member_inbox";
+const TOOL_MOB_MEMBER_INPUT_CAUSE: &str = "mob_member_input_cause";
+const TOOL_MOB_MEMBER_LOAD: &str = "mob_member_load";
 const TOOL_MOB_LIST_MEMBERS: &str = "mob_list_members";
 const TOOL_MOB_LIST: &str = "mob_list";
 const TOOL_MOB_WIRE: &str = "mob_wire";
@@ -744,6 +747,8 @@ impl AgentMobToolSurface {
          - mob_retire_member: Archive a member and its session\n\
          - mob_check_member: Check a member's execution status and output\n\
          - mob_member_inbox: See what a member was sent that is queued, waiting or running, and from whom\n\
+         - mob_member_input_cause: See what one of those inputs answers and what it replaced\n\
+         - mob_member_load: See how loaded a member is: work in flight, deliveries parked, health, and the limit\n\
          - mob_list_members: List all members of a mob\n\
          - mob_list: List all mobs you manage\n\n\
          Use `delegate` for simple one-off helpers. Use explicit mob tools for complex multi-agent workflows."
@@ -3586,6 +3591,97 @@ impl AgentMobToolSurface {
         Self::encode_result(call, json!(result))
     }
 
+    async fn dispatch_mob_member_input_cause(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        // `input_id` is taken as it was sent and judged below, once the
+        // member is settled: this parse judges the two member arguments only.
+        let args: MemberInputArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The same admission as the inbox read: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read,
+        // whatever stands in the place of `input_id`.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+
+        // The id as a row of `mob_member_inbox` prints it. An argument that
+        // is missing or is no id is refused before anything is read.
+        let input_id = match &args.input_id {
+            None => Err("input_id is missing"),
+            Some(sent) => sent
+                .as_str()
+                .and_then(|text| text.parse::<uuid::Uuid>().ok())
+                .map(meerkat_core::lifecycle::InputId)
+                .ok_or("input_id is not an input id"),
+        }
+        .map_err(|what| {
+            ToolError::invalid_arguments(
+                call.name,
+                format!("{what}: pass the `input_id` of a row that mob_member_inbox returned"),
+            )
+        })?;
+        self.state.pause_agent_call().await;
+
+        // The read is made for the member the host bound to this session,
+        // never for a name the call carries: that member's sight decides
+        // whether the input is one it is shown and what it is told of it.
+        let caller = self.caller_identity_in(&handle).await;
+        let read = handle
+            .member_input_cause(caller.as_ref(), &identity, &input_id)
+            .await
+            .map_err(|e| Self::map_mob_refusal(call, &handle, &[&identity], e))?;
+        // A read in a state this build does not name is refused whole:
+        // nothing of it is written in another state's place.
+        let result = MemberInputCauseResult::of(&read)
+            .map_err(|text| ToolError::execution_failed(format!("{}: {text}", call.name)))?;
+        Self::encode_result(call, json!(result))
+    }
+
+    async fn dispatch_mob_member_load(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        let args: MemberArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The admission of `mob_member_inbox`: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+        self.state.pause_agent_call().await;
+
+        // Three reads of what the mob already holds: none enters the actor's
+        // queue, reads a session or wakes the member.
+        let progress = handle.member_recorded_progress(&identity).await;
+        // A member with no parked delivery has no entry in the reading,
+        // which is an observed zero.
+        let parked = handle
+            .member_admission_backlog()
+            .parked
+            .get(&identity)
+            .copied()
+            .unwrap_or(0);
+        let result = MemberLoadResult::of(
+            &identity,
+            progress.as_ref(),
+            parked,
+            handle.member_admission_limits(),
+        );
+        Self::encode_result(call, json!(result))
+    }
+
     async fn dispatch_mob_list_members(
         &self,
         call: ToolCallView<'_>,
@@ -4053,6 +4149,11 @@ impl AgentMobToolSurface {
     boxed_agent_dispatch!(dispatch_mob_retire_member_boxed, dispatch_mob_retire_member);
     boxed_agent_dispatch!(dispatch_mob_check_member_boxed, dispatch_mob_check_member);
     boxed_agent_dispatch!(dispatch_mob_member_inbox_boxed, dispatch_mob_member_inbox);
+    boxed_agent_dispatch!(
+        dispatch_mob_member_input_cause_boxed,
+        dispatch_mob_member_input_cause
+    );
+    boxed_agent_dispatch!(dispatch_mob_member_load_boxed, dispatch_mob_member_load);
     boxed_agent_dispatch!(dispatch_mob_list_members_boxed, dispatch_mob_list_members);
     boxed_agent_dispatch!(dispatch_mob_list_boxed, dispatch_mob_list);
     boxed_agent_dispatch!(dispatch_mob_wire_boxed, dispatch_mob_wire);
@@ -4120,6 +4221,8 @@ impl AgentMobToolSurface {
             TOOL_MOB_RETIRE_MEMBER => self.dispatch_mob_retire_member_boxed(call).await,
             TOOL_MOB_CHECK_MEMBER => self.dispatch_mob_check_member_boxed(call).await,
             TOOL_MOB_MEMBER_INBOX => self.dispatch_mob_member_inbox_boxed(call).await,
+            TOOL_MOB_MEMBER_INPUT_CAUSE => self.dispatch_mob_member_input_cause_boxed(call).await,
+            TOOL_MOB_MEMBER_LOAD => self.dispatch_mob_member_load_boxed(call).await,
             TOOL_MOB_LIST_MEMBERS => self.dispatch_mob_list_members_boxed(call).await,
             TOOL_MOB_LIST => self.dispatch_mob_list_boxed(call).await,
             TOOL_MOB_WIRE => self.dispatch_mob_wire_boxed(call).await,
@@ -4671,6 +4774,54 @@ fn build_tool_defs_with_profile_support(
              To see whether a member has work queued or running before you send it more, or \
              why it has not answered yet. It reads local state, sends nothing to the member \
              and does not wake it.",
+            typed_schema::<MemberArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_INPUT_CAUSE,
+            "See what one input of a member answers and what it replaced.\n\n\
+             Takes the `input_id` of a row that mob_member_inbox returned for a member you \
+             own or manage. Returns `cause`:\n\
+             - {\"state\": \"observed\", \"value\": {...}} with `answers` (the id of the \
+             delivery the input's message says it answers; left out when it names none), \
+             `replaced_by` (the input that took this one's place, when this one ended \
+             superseded; left out otherwise) and `replaces`.\n\
+             - {\"state\": \"not_shown\"} when no input you are shown has that id. An input \
+             of a sender you are not shown, an input your inbox answer would leave out and \
+             an id the member does not hold all read so; nothing tells them apart.\n\
+             - {\"state\": \"not_observed\", \"cause\": ...} when the member's inputs could \
+             not be read.\n\n\
+             WHAT IT REPLACED:\n\
+             A sender can mark a message as its latest word on a topic (`brief` of \
+             send_message). While the member has not read that sender's earlier message on \
+             the topic, the later one takes its place and the earlier one ends superseded. \
+             `replaces` is {\"state\": \"observed\", \"value\": {\"inputs\": [...], \
+             \"complete\": true|false}}: the inputs that ended superseded by this one, oldest \
+             end first. `complete` false means older ended inputs lie beyond what was read, \
+             so an empty list then means not known, not none. For a caller who is not \
+             entitled to see every member `replaces` reads {\"state\": \"hidden\"} on every \
+             answer, and an input that has ended reads `not_shown`.\n\n\
+             No content of a message is read or returned: ids only. The call reads local \
+             state, sends nothing to the member and does not wake it.",
+            typed_schema::<MemberInputArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_LOAD,
+            "See how loaded a member is: its work in flight, the deliveries parked behind \
+             its admission, its health, and the limit that bounds the parked deliveries.\n\n\
+             Returns, for one member you own or manage: `queue` (`in_flight`: the member's \
+             open run, pending tool calls and pending operations; `parked`: deliveries \
+             waiting behind its admission), `health` (healthy, degraded, wedged or unknown) \
+             and `limits.admission_lane_capacity`, the most deliveries one member's lane \
+             parks; one more is refused. The limit is the same for every mob.\n\n\
+             HOW TO READ A FACT:\n\
+             Each fact is {\"state\": \"observed\", \"value\": ...} or {\"state\": \
+             \"not_observed\", \"cause\": \"never_observed\"}. An observed 0 is a zero; a \
+             fact that was not read is never a zero. `in_flight` and `health` are as of the \
+             member's last status read: call mob_check_member on the member to read them \
+             again. `parked` is read as this call is answered.\n\n\
+             WHEN TO USE:\n\
+             Before you send a member more work, or to see whether a member is backed up or \
+             wedged. It reads local state, sends nothing to the member and does not wake it.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
@@ -5276,9 +5427,195 @@ struct ForkOffResult {
     blocked_because: Option<crate::detached_delivery::DetachedDeliveryUnavailable>,
 }
 
+/// `mob_member_load` result: how loaded one member is. It holds this
+/// member's facts and the build's limit, and nothing of any other member.
+#[derive(Serialize)]
+struct MemberLoadResult {
+    member_id: String,
+    queue: MemberLoadQueue,
+    health: meerkat_core::Observed<meerkat_mob::MemberHealthClass, &'static str>,
+    limits: MemberLoadLimits,
+}
+
+#[derive(Serialize)]
+struct MemberLoadQueue {
+    /// The member's open run, its pending tool calls and its pending
+    /// operations, as the mob last recorded them.
+    in_flight: meerkat_core::Observed<u64, &'static str>,
+    /// Deliveries waiting behind the member's admission, read as the call
+    /// is answered.
+    parked: meerkat_core::Observed<usize, &'static str>,
+}
+
+/// The limits in force on the mob's member lanes. The capacity is a
+/// constant of the build (`meerkat_mob::MEMBER_ADMISSION_LANE_CAPACITY`),
+/// the same for every mob and every caller, so it tells a caller nothing
+/// of the mob it asked about.
+#[derive(Serialize)]
+struct MemberLoadLimits {
+    /// The most deliveries one member's lane parks; a delivery past it is
+    /// refused.
+    admission_lane_capacity: usize,
+}
+
+/// Why a fact of a `mob_member_load` answer was not read: the mob holds no
+/// observation of the member's run yet (its status was never read).
+const MEMBER_LOAD_NEVER_OBSERVED: &str = "never_observed";
+
+impl MemberLoadResult {
+    /// The answer for `member`. `progress` is the mob's last record of the
+    /// member's run; without one, the two facts it holds read
+    /// `not_observed` and never a zero or a health class. `parked` is the
+    /// lane's depth as it was read.
+    fn of(
+        member: &AgentIdentity,
+        progress: Option<&meerkat_mob::MemberProgressSnapshot>,
+        parked: usize,
+        limits: meerkat_mob::MemberAdmissionLimits,
+    ) -> Self {
+        use meerkat_core::Observed;
+        let (in_flight, health) = match progress {
+            Some(progress) => (
+                Observed::Observed {
+                    value: progress.in_flight_work,
+                },
+                Observed::Observed {
+                    value: progress.health,
+                },
+            ),
+            None => (
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+            ),
+        };
+        Self {
+            member_id: member.to_string(),
+            queue: MemberLoadQueue {
+                in_flight,
+                parked: Observed::Observed { value: parked },
+            },
+            health,
+            limits: MemberLoadLimits {
+                admission_lane_capacity: limits.lane_capacity,
+            },
+        }
+    }
+}
+
 /// How many of the most recently ended inputs `mob_member_inbox` reads for a
 /// caller entitled to see every member.
 const MEMBER_INBOX_ENDED_TAIL: usize = 16;
+
+/// `mob_member_input_cause` result: what one input of a member answers and
+/// what it replaced, as the calling member is shown it. Ids only.
+#[derive(Serialize)]
+struct MemberInputCauseResult {
+    member_id: String,
+    input_id: String,
+    /// `complete`, or `may_be_incomplete`: said from who asked alone.
+    completeness: &'static str,
+    cause: InputCauseAnswer,
+    note: &'static str,
+}
+
+/// The cause of the asked input, or why there is none to say.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum InputCauseAnswer {
+    /// The caller is shown the input.
+    Observed { value: InputCauseValue },
+    /// No input the caller is shown has that id: one of a sender it is not
+    /// shown, one its inbox answer leaves out, or an id the member does not
+    /// hold. Nothing tells them apart.
+    NotShown,
+    /// The member's inputs could not be read.
+    NotObserved { cause: &'static str },
+}
+
+#[derive(Serialize)]
+struct InputCauseValue {
+    /// The delivery the input's message says it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answers: Option<String>,
+    /// The input that took this one's place, when this one ended superseded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<String>,
+    /// The inputs that ended superseded by this one. Hidden from a caller
+    /// who is not entitled to see every member, on every answer.
+    replaces: meerkat_core::Observed<InputReplacedValue, &'static str>,
+}
+
+#[derive(Serialize)]
+struct InputReplacedValue {
+    /// Oldest end first.
+    inputs: Vec<String>,
+    /// `false`: older ended inputs lie beyond what was read, so an empty
+    /// list means "not known", not "none".
+    complete: bool,
+}
+
+impl MemberInputCauseResult {
+    /// The written form of a read, or the refusal text when a part of it is
+    /// in a state this build does not name.
+    fn of(read: &meerkat_mob::MemberInputCause) -> Result<Self, &'static str> {
+        use meerkat_core::Observed;
+        let complete = matches!(
+            read.completeness,
+            meerkat_mob::MemberInboxCompleteness::Complete
+        );
+        let cause = match &read.cause {
+            Observed::Observed { value: None } => InputCauseAnswer::NotShown,
+            Observed::Observed { value: Some(shown) } => InputCauseAnswer::Observed {
+                value: InputCauseValue {
+                    answers: shown.answers.map(|id| id.0.to_string()),
+                    replaced_by: shown.replaced_by.as_ref().map(ToString::to_string),
+                    replaces: match &shown.replaces {
+                        Observed::Observed { value } => Observed::Observed {
+                            value: InputReplacedValue {
+                                inputs: value.inputs.iter().map(ToString::to_string).collect(),
+                                complete: value.complete,
+                            },
+                        },
+                        Observed::NotObserved { cause } => Observed::NotObserved {
+                            cause: inbox_unread_word(*cause),
+                        },
+                        Observed::Hidden => Observed::Hidden,
+                        // A state this build does not name: the read is
+                        // refused whole.
+                        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+                    },
+                },
+            },
+            Observed::NotObserved { cause } => InputCauseAnswer::NotObserved {
+                cause: inbox_unread_word(*cause),
+            },
+            // The cause itself is never hidden from a caller, and a state
+            // this build does not name is refused whole: neither is written
+            // as another state.
+            _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+        };
+        Ok(Self {
+            member_id: read.member.as_str().to_string(),
+            input_id: read.input_id.to_string(),
+            completeness: if complete {
+                "complete"
+            } else {
+                "may_be_incomplete"
+            },
+            cause,
+            note: if complete {
+                "Nothing is left out of this answer because of who asked."
+            } else {
+                "This answer may be incomplete: it is given for an input that waits or runs \
+                 of a sender you are shown, and what that input replaced is not said to you."
+            },
+        })
+    }
+}
 
 /// `mob_member_inbox` result: one member's inbox as the calling member is
 /// shown it. Every part says whether it was read (`observed`), could not be
@@ -6224,6 +6561,21 @@ struct MemberArgs {
     member_id: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct MemberInputArgs {
+    /// Mob identifier.
+    mob_id: String,
+    /// Member identifier within the mob.
+    member_id: String,
+    /// The input to ask about: the `input_id` of a row that mob_member_inbox
+    /// returned for this member.
+    // Held as it was sent: the tool settles the member before it judges
+    // this argument, so a value that is no id does not fail the parse. The
+    // schema stays a required string.
+    #[schemars(with = "String")]
+    input_id: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WireArgs {
     /// Mob identifier.
@@ -7058,6 +7410,8 @@ mod tests {
                 "mob_retire_member",
                 "mob_check_member",
                 "mob_member_inbox",
+                "mob_member_input_cause",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -7086,6 +7440,8 @@ mod tests {
                 "mob_retire_member",
                 "mob_check_member",
                 "mob_member_inbox",
+                "mob_member_input_cause",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -7690,6 +8046,21 @@ mod tests {
             // part in a state this build does not name: its own fixed text,
             // no refusal of a mob, so it asks no mapper.
             ("dispatch_mob_member_inbox", ".map_err(", 3),
+            (
+                "dispatch_mob_member_input_cause",
+                "Self::map_mob_refusal(",
+                1,
+            ),
+            ("dispatch_mob_member_input_cause", "Self::map_mob_error(", 0),
+            // Beside the mob's refusal: the arguments, the `input_id` that
+            // is missing or is no input id, and the tool's own refusal to
+            // write a read in a state this build does not name. None is a
+            // refusal of a mob.
+            ("dispatch_mob_member_input_cause", ".map_err(", 4),
+            // Its admission answers every refusal; the three reads after it
+            // cannot be refused.
+            ("dispatch_mob_member_load", "Self::map_mob_error(", 0),
+            ("dispatch_mob_member_load", ".map_err(", 1),
             ("dispatch_mob_list_members", "Self::map_mob_refusal(", 2),
             ("dispatch_mob_list_members", "Self::map_mob_error(", 0),
             ("dispatch_mob_list_members", ".map_err(", 4),
@@ -9328,9 +9699,11 @@ mod tests {
     #[test]
     fn test_all_tool_definitions_present() {
         let defs = build_tool_defs();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 16);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"mob_member_inbox"));
+        assert!(names.contains(&"mob_member_input_cause"));
+        assert!(names.contains(&"mob_member_load"));
         assert!(names.contains(&"delegate"));
         assert!(names.contains(&"fork_off"));
         assert!(names.contains(&"council"));
@@ -13194,6 +13567,10 @@ mod tests {
         .replace(name, "<member>")
     }
 
+    /// Rows for `mob_member_load`: who is answered a member's load, and how
+    /// a fact that was not read is written.
+    mod member_load_rows;
+
     /// `council` asks the host's member tool audience about each participant
     /// it names: a member the audience hides from the convener answers
     /// exactly as a name the mob does not hold, with create authority and
@@ -14404,6 +14781,356 @@ mod tests {
         assert!(
             written.get("senders").is_none(),
             "no list of senders is written when no part was read: {written}"
+        );
+    }
+
+    /// `mob_member_input_cause` reads what one input of a member answers and
+    /// what it replaced, for the member the host bound to the call. A member
+    /// the host's member tool audience hides from the caller answers exactly
+    /// as a name the mob does not hold, with manage scope and without it,
+    /// and nothing of it is read. A caller the member is not hidden from is
+    /// answered in the state the mob's read gives it: for an id the member
+    /// holds no input of that is never `observed` and holds no value, the
+    /// answer names the id asked, and it says that it may be incomplete,
+    /// because this audience entitles nobody to every member.
+    #[tokio::test]
+    async fn mob_member_input_cause_answers_a_hidden_member_as_absent_and_an_unheld_input_unobserved()
+     {
+        use meerkat_core::Observed;
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-audience",
+            &[
+                ("cause-kept", Some("ann")),
+                ("cause-sibling", Some("ann")),
+                ("cause-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("cause-audience", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "cause-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "cause-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "cause-caller",
+            spawn_profile_authority("cause-audience", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let input_id = uuid::Uuid::new_v4();
+        let asked = |member: &str, input_id: &str| json!({ "mob_id": "cause-audience", "member_id": member, "input_id": input_id });
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("cause-gone", &input_id.to_string()),
+                "cause-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            let hidden = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("cause-kept", &input_id.to_string()),
+                "cause-kept",
+            )
+            .await;
+            assert_eq!(
+                hidden, absent,
+                "{scope}: a member hidden from the caller answers as a name the mob does not hold"
+            );
+        }
+
+        let own = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_input_cause",
+            asked("cause-kept", &input_id.to_string()),
+            "cause-kept",
+        )
+        .await;
+        let Some(body) = own.strip_prefix("ok: ") else {
+            panic!("a caller the member is not hidden from is answered: {own}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        assert_eq!(answer["member_id"], "<member>");
+        assert_eq!(answer["input_id"], input_id.to_string());
+        assert_eq!(answer["completeness"], "may_be_incomplete");
+        let read = handle
+            .member_input_cause(
+                Some(&AgentIdentity::from("cause-sibling")),
+                &AgentIdentity::from("cause-kept"),
+                &meerkat_core::lifecycle::InputId(input_id),
+            )
+            .await
+            .expect("the sibling reads the kept member");
+        let state_of_the_read = match &read.cause {
+            Observed::Observed { value: None } => "not_shown",
+            Observed::NotObserved { .. } => "not_observed",
+            // The member holds no input of this id: no other state is one
+            // the read can be in, so nothing the tool writes equals this.
+            _ => "not_possible",
+        };
+        assert_eq!(
+            answer["cause"]["state"], state_of_the_read,
+            "the cause is written in the state the read gives it: {answer}"
+        );
+        assert!(
+            answer["cause"].get("value").is_none(),
+            "an input the member does not hold has no value: {answer}"
+        );
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("may be incomplete")),
+            "the note says so in words: {answer}"
+        );
+    }
+
+    /// `mob_member_input_cause` settles the member before it judges
+    /// `input_id`. Whatever stands in that argument's place (an id, a text
+    /// that is no id, a value that is no text, nothing), a name the mob does
+    /// not hold is typed not found and a member hidden from the caller
+    /// answers exactly as that name, with manage scope and without it. Only
+    /// a caller the member is not hidden from is told that the argument is
+    /// missing or is no input id. The tool's definition still requires
+    /// `input_id` as a string.
+    #[tokio::test]
+    async fn mob_member_input_cause_settles_the_member_before_it_judges_the_input_id() {
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-order",
+            &[
+                ("order-kept", Some("ann")),
+                ("order-sibling", Some("ann")),
+                ("order-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("cause-order", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "order-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "order-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "order-caller",
+            spawn_profile_authority("cause-order", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let asked = |member: &str, input_id: Option<serde_json::Value>| {
+            let mut args = json!({ "mob_id": "cause-order", "member_id": member });
+            if let Some(input_id) = input_id {
+                args["input_id"] = input_id;
+            }
+            args
+        };
+        let an_id = json!(uuid::Uuid::new_v4().to_string());
+        let in_its_place = [
+            ("a text that is no id", Some(json!("the one before"))),
+            ("a value that is no text", Some(json!(7))),
+            ("a null", Some(serde_json::Value::Null)),
+            ("nothing", None),
+        ];
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("order-gone", Some(an_id.clone())),
+                "order-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            for (what, input_id) in &in_its_place {
+                let of_nobody = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-gone", input_id.clone()),
+                    "order-gone",
+                )
+                .await;
+                assert_eq!(
+                    of_nobody, absent,
+                    "{scope}, {what} as input_id: a name the mob does not hold is not found"
+                );
+                let of_a_hidden_member = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-kept", input_id.clone()),
+                    "order-kept",
+                )
+                .await;
+                assert_eq!(
+                    of_a_hidden_member, absent,
+                    "{scope}, {what} as input_id: a hidden member answers as a name the mob \
+                     does not hold"
+                );
+            }
+        }
+
+        // The member's own sibling is told what is wrong with the argument,
+        // and of a name the mob does not hold it is still told only that.
+        let absent = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_input_cause",
+            asked("order-gone", Some(an_id.clone())),
+            "order-gone",
+        )
+        .await;
+        assert!(
+            absent.contains("member_not_found"),
+            "a name the mob does not hold is typed not found: {absent}"
+        );
+        for (what, input_id) in &in_its_place {
+            let of_a_member = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-kept", input_id.clone()),
+                "order-kept",
+            )
+            .await;
+            assert!(
+                of_a_member.starts_with("error:")
+                    && of_a_member.contains("input_id")
+                    && !of_a_member.contains("member_not_found"),
+                "{what} as input_id of a member the caller is shown is refused as an \
+                 argument: {of_a_member}"
+            );
+            let of_nobody = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-gone", input_id.clone()),
+                "order-gone",
+            )
+            .await;
+            assert_eq!(
+                of_nobody, absent,
+                "{what} as input_id: a name the mob does not hold is not found"
+            );
+        }
+
+        let defs = build_tool_defs();
+        let definition = defs
+            .iter()
+            .find(|def| def.name == "mob_member_input_cause")
+            .expect("the tool is defined");
+        assert!(
+            definition.input_schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|name| name == "input_id")),
+            "input_id is required: {}",
+            definition.input_schema
+        );
+        assert_eq!(
+            definition.input_schema["properties"]["input_id"]["type"], "string",
+            "input_id is a string: {}",
+            definition.input_schema
+        );
+    }
+
+    /// What `mob_member_input_cause` writes out of a read, state by state:
+    /// an input the caller is shown with what it answers, what it replaced
+    /// (and whether that is the whole answer) and what took its place; the
+    /// same with what it replaced hidden and the two ids left out; an input
+    /// the caller is not shown, with no value; and a read that was not
+    /// made, with its cause. A cause in a state the tool does not name is
+    /// refused whole and never written as another state.
+    #[tokio::test]
+    async fn mob_member_input_cause_writes_each_state_of_a_read_and_never_another() {
+        use meerkat_core::Observed;
+        use meerkat_core::interaction::InteractionId;
+        use meerkat_core::lifecycle::InputId;
+        use meerkat_mob::{MemberInboxUnread, MemberInputCauseShown};
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-parts",
+            &[("cause-shown", None), ("cause-reader", None)],
+        )
+        .await;
+        let asked = InputId(uuid::Uuid::new_v4());
+        let read = handle
+            .member_input_cause(
+                Some(&AgentIdentity::from("cause-reader")),
+                &AgentIdentity::from("cause-shown"),
+                &asked,
+            )
+            .await
+            .expect("the reader asks about an input of the shown member");
+        let [answered, earlier, later] = [(); 3].map(|()| uuid::Uuid::new_v4());
+        let written_with = |cause| {
+            let mut read = read.clone();
+            read.cause = cause;
+            MemberInputCauseResult::of(&read).map(|result| json!(result))
+        };
+
+        let whole = written_with(Observed::Observed {
+            value: Some(MemberInputCauseShown::for_test(
+                Some(InteractionId(answered)),
+                Some((vec![InputId(earlier)], false)),
+                Some(InputId(later)),
+            )),
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(whole["member_id"], "cause-shown");
+        assert_eq!(whole["input_id"], asked.to_string());
+        assert_eq!(
+            whole["cause"],
+            json!({
+                "state": "observed",
+                "value": {
+                    "answers": answered.to_string(),
+                    "replaced_by": later.to_string(),
+                    "replaces": {
+                        "state": "observed",
+                        "value": { "inputs": [earlier.to_string()], "complete": false },
+                    },
+                },
+            }),
+            "{whole}"
+        );
+
+        let restricted = written_with(Observed::Observed {
+            value: Some(MemberInputCauseShown::for_test(None, None, None)),
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(
+            restricted["cause"],
+            json!({ "state": "observed", "value": { "replaces": { "state": "hidden" } } }),
+            "what was not said is left out, and what is hidden says so: {restricted}"
+        );
+
+        let not_shown = written_with(Observed::Observed { value: None })
+            .expect("every part is in a state this build names");
+        assert_eq!(
+            not_shown["cause"],
+            json!({ "state": "not_shown" }),
+            "{not_shown}"
+        );
+
+        let unread = written_with(Observed::NotObserved {
+            cause: MemberInboxUnread::RuntimeReadFailed,
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(
+            unread["cause"],
+            json!({ "state": "not_observed", "cause": "runtime_read_failed" }),
+            "{unread}"
+        );
+
+        assert!(
+            written_with(Observed::Hidden).is_err(),
+            "a cause that reads hidden is no state this tool names: it is refused whole"
         );
     }
 

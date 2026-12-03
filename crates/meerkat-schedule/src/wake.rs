@@ -23,6 +23,15 @@ pub struct ScheduleWake {
     pub occurrence_id: OccurrenceId,
     pub occurrence_ordinal: OccurrenceOrdinal,
     pub due_at_utc: DateTime<Utc>,
+    /// How many due times of the schedule this wake replaces: under latest
+    /// only one wake follows an outage, for the newest due time that has
+    /// passed, and this is the number of due times before it that were never
+    /// planned plus the occurrences that ended for it and what each of those
+    /// stood for. The occurrence authority admits it with the occurrence's
+    /// first claim, so a redelivery tells the same number. Absent when the
+    /// wake replaces none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_due_times: Option<u64>,
 }
 
 impl ScheduleWake {
@@ -35,6 +44,7 @@ impl ScheduleWake {
             occurrence_id: occurrence.occurrence_id.clone(),
             occurrence_ordinal: occurrence.occurrence_ordinal,
             due_at_utc: occurrence.due_at_utc,
+            missed_due_times: occurrence.missed_due_times(),
         }
     }
 

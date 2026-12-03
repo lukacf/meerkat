@@ -565,6 +565,44 @@ async fn a_member_admitted_without_the_member_inbox_tool_wakes_without_it_on_a_r
     );
 }
 
+/// The member input cause tool by its own name: a member whose record does
+/// not name `mob_member_input_cause` is built without it on a runtime that
+/// mounts it. As for the member inbox tool, the row also checks that the
+/// tool left out was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_input_cause_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_input_cause",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_input_cause",
+        "this runtime mounts the member input cause tool for a member whose profile mounts the mob tools"
+    );
+}
+
+/// The member load tool by its own name: a member whose record does not
+/// name `mob_member_load` is built without it on a runtime that mounts it.
+/// As for the member inbox tool, the row also checks that the tool left out
+/// was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_load_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_load",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_load",
+        "this runtime mounts the member load tool for a member whose profile mounts the mob tools"
+    );
+}
+
 /// A comms tool this runtime gained after the 0.9.19 release, by its own
 /// name: `send_status`. A member admitted by a host whose runtime mounted the
 /// five comms tools of that release recorded those five. A host of this

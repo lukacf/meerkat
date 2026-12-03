@@ -185,6 +185,9 @@ pub(in crate::runtime) enum ExplicitResumeBootMemberUnprepared {
     HostRetry(String),
     /// The host refused to prepare the member's build.
     HostRefused(String),
+    /// The host did not answer the member's build preparation within the
+    /// mob's wake bound: the call was dropped, with nothing built.
+    HostUnanswered(String),
 }
 
 /// Whether the lift realizes `identity`'s planned attempt through the
@@ -960,6 +963,9 @@ impl MobActor {
         #[cfg(not(feature = "runtime-adapter"))]
         let preparer: Option<Arc<dyn super::super::MemberBuildPreparer>> = None;
         let read_handle = self.member_wakes.host_read_handle.clone();
+        // How long the host's answer is awaited: the mob's wake bound, which
+        // ends the member's plan attempt too.
+        let host_build_preparation_bound = self.member_residency.wake_timeout;
         let provisioner = Arc::clone(&self.provisioner);
         let admission = admission.clone();
         let progress = progress.clone();
@@ -1065,6 +1071,7 @@ impl MobActor {
                                     provisioner.as_ref(),
                                     read_handle,
                                     wired_peers,
+                                    host_build_preparation_bound,
                                     rebuild,
                                 )
                                 .await
@@ -1175,6 +1182,15 @@ impl MobActor {
                     self.end_explicit_resume_boot_member_for_host_retry(
                         &identity, attempt, &reason,
                     );
+                }
+                // The wake bound, which is as long and started first, has
+                // normally closed the attempt before this arrives (it is
+                // then dropped above). An attempt still open ends for a
+                // retry, as one whose store could not serve the member now:
+                // the host asked for no retry of its own, so none is
+                // recorded.
+                Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(reason)) => {
+                    self.end_explicit_resume_boot_member_retryable(&identity, attempt, &reason);
                 }
                 Err(ExplicitResumeBootMemberUnprepared::HostRefused(reason)) => {
                     let reason =
@@ -1430,6 +1446,40 @@ impl MobActor {
         }
     }
 
+    /// End a planned member's open attempt retryable for `cause`, a cause
+    /// that clears on its own (work in flight on its session, a store that
+    /// cannot serve it now, a host that did not answer its build preparation
+    /// in time): the member is Dormant with its boot obligation owed and its
+    /// retry armed. That is the member's own outcome.
+    fn end_explicit_resume_boot_member_retryable(
+        &mut self,
+        identity: &AgentIdentity,
+        attempt: u64,
+        cause: &dyn std::fmt::Display,
+    ) {
+        match self.apply_dsl_signal_collect_transition(
+            mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
+                agent_identity: mob_dsl::AgentIdentity::from_domain(identity),
+                attempt,
+                kind: mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
+            },
+            "resolve_retryable_explicit_resume_boot_member",
+        ) {
+            Ok(_) => {
+                tracing::info!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    error = %cause,
+                    "a planned member's rebuild waits on work in flight, an unavailable store or its host; its owed retry is armed"
+                );
+                self.schedule_owed_member_wake_retry(identity);
+            }
+            Err(refused) => {
+                self.abandon_explicit_resume_boot_member(identity, attempt, refused.to_string());
+            }
+        }
+    }
+
     /// End a planned member's open attempt that the lift could not rebuild
     /// (its restore failed before its provision), as a wake ends one:
     /// retryable for a cause that clears on its own
@@ -1445,31 +1495,7 @@ impl MobActor {
         error: MobError,
     ) {
         if crate::runtime::builder::restore_error_is_retryable(&error) {
-            match self.apply_dsl_signal_collect_transition(
-                mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
-                    agent_identity: mob_dsl::AgentIdentity::from_domain(identity),
-                    attempt,
-                    kind: mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
-                },
-                "resolve_retryable_explicit_resume_boot_member",
-            ) {
-                Ok(_) => {
-                    tracing::info!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %identity,
-                        %error,
-                        "a planned member's rebuild waits on work in flight or an unavailable store; its owed retry is armed"
-                    );
-                    self.schedule_owed_member_wake_retry(identity);
-                }
-                Err(refused) => {
-                    self.abandon_explicit_resume_boot_member(
-                        identity,
-                        attempt,
-                        refused.to_string(),
-                    );
-                }
-            }
+            self.end_explicit_resume_boot_member_retryable(identity, attempt, &error);
             return;
         }
         let registration_refusal = match &error {
@@ -1581,12 +1607,16 @@ impl MobActor {
 /// Ask the host's build preparer about a planned member's rebuild before its
 /// provision: proceed (a requested hold is staged on the member's next
 /// registration first, and the rebuild records it), or the host's retry or
-/// refusal.
+/// refusal. The host's answer is awaited for `bound`, the mob's wake bound,
+/// and no longer: a call it has not answered by then is dropped with nothing
+/// built, so the task that prepares the rebuild ends and no longer counts as
+/// work of the mob.
 async fn prepare_explicit_resume_member_build(
     preparer: &dyn super::super::MemberBuildPreparer,
     provisioner: &dyn MobProvisioner,
     handle: crate::runtime::MobReadHandle,
     wired_peers: BTreeSet<AgentIdentity>,
+    bound: std::time::Duration,
     mut rebuild: ExplicitResumeMemberRebuild,
 ) -> Result<ExplicitResumeMemberRebuild, ExplicitResumeBootMemberUnprepared> {
     let request = super::super::member_build_preparer::MemberBuildPreparation {
@@ -1595,7 +1625,18 @@ async fn prepare_explicit_resume_member_build(
         handle,
         wired_peers,
     };
-    match preparer.prepare_member_build(request).await {
+    let Ok(answer) =
+        crate::tokio::time::timeout(bound, preparer.prepare_member_build(request)).await
+    else {
+        return Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(
+            super::super::member_build_preparer::host_unanswered_reason(
+                &rebuild.entry.agent_identity,
+                "the preparation of its build",
+                bound,
+            ),
+        ));
+    };
+    match answer {
         Ok(super::super::MemberBuildPrepared::Prepared) => Ok(rebuild),
         Ok(super::super::MemberBuildPrepared::HoldUntilReleased) => {
             provisioner

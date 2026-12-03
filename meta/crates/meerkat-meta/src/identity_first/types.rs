@@ -1582,7 +1582,9 @@ fn is_zero(count: &usize) -> bool {
 
 /// Why a candidate launch (`mob_composition.authority = "candidate"`) left
 /// an identity to the authoritative launch: waking it would change the
-/// stored roster, which a candidate does not do.
+/// stored roster, which a candidate does not do, or
+/// ([`Self::MobStopped`]) the stored mob reads stopped, which a candidate
+/// does not lift, so nothing of the roster was weighed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1607,11 +1609,18 @@ pub enum DeferredIdentityReason {
     /// precedence: an identity another reason also covers reports that
     /// one.
     ResumeMember,
+    /// The stored mob reads stopped; a candidate lifts no stopped mob, so
+    /// the roster was not weighed against it; the authoritative launch
+    /// lifts it and applies the roster. It names no change a wake of the
+    /// identity would make, and it is the reason of every identity of
+    /// such a launch: none of the other reasons is reported beside it.
+    MobStopped,
 }
 
 impl DeferredIdentityReason {
     /// The reason's wire name: `create_member`, `move_role`,
-    /// `fresh_session`, `first_boot_fresh` or `resume_member`.
+    /// `fresh_session`, `first_boot_fresh`, `resume_member` or
+    /// `mob_stopped`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CreateMember => "create_member",
@@ -1619,6 +1628,7 @@ impl DeferredIdentityReason {
             Self::FreshSession => "fresh_session",
             Self::FirstBootFresh => "first_boot_fresh",
             Self::ResumeMember => "resume_member",
+            Self::MobStopped => "mob_stopped",
         }
     }
 }
@@ -1746,7 +1756,9 @@ pub struct IdentityBootstrapStatus {
     /// authoritative launch, in identity order, each with its reason:
     /// waking one would create a member, move it to another role, start a
     /// fresh session or spawn a member onto its stored session, which only
-    /// the authoritative launch does. They are
+    /// the authoritative launch does; over a stored mob that reads stopped,
+    /// which a candidate does not lift, every identity is deferred
+    /// unweighed ([`DeferredIdentityReason::MobStopped`]). They are
     /// not tracked in `identities`, so they count neither as broken nor
     /// against `ready` or the bootstrap's completion; `counts.deferred`
     /// counts them. Absent when none is deferred, as on every launch that

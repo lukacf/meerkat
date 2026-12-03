@@ -10053,9 +10053,12 @@ pub(crate) fn gating_origin_agent_viewable(
 /// the row as the access records decide a live agent whose spawn facts are
 /// not known
 /// ([`crate::access::HeldAccessView::decide_agent_spawn_facts_not_known`]):
-/// by what its own row holds, with every rule keyed on a label the row does
-/// not carry or on another agent decided closed. Missing evidence never
-/// shows a caller a member that the evidence could have kept from it.
+/// a rule the row's own role and labels match is decided by them, and
+/// every other rule (keyed on another role, on a label the row does not
+/// carry or carries with another value, or on another agent) is decided
+/// closed, since the member's spawner may be what it selects. Missing
+/// evidence never shows a caller a member that the evidence could have
+/// kept from it.
 ///
 /// No list shows a caller what the caller's view refuses: a row whose
 /// identity the access attribute cache knows is listed only if `agent.view`
@@ -26911,8 +26914,23 @@ async fn prime_access_cache_from_runtime_in_namespace(
     // The registry was taken before the rosters were read. It is settled
     // once more now that they are: a name seated anew by no rotation in
     // between has no entry any more, and what was read of it may be
-    // either member's.
-    let not_told = runtime.spawn_entries_not_told(&registered).await;
+    // either member's. Every row of a mob whose journal was not read is
+    // among them, a row the registry holds no entry of included: a member
+    // list decides each as not told, and the records hold each so.
+    let rows: Vec<(String, String)> = members
+        .iter()
+        .map(|member| {
+            (
+                member
+                    .labels
+                    .get("source_mob_id")
+                    .cloned()
+                    .unwrap_or_else(|| own_mob_id.clone()),
+                member.identity.clone(),
+            )
+        })
+        .collect();
+    let not_told = runtime.spawn_facts_not_told(&registered, &rows).await;
     let mut recorded = record_live_and_registered_attributes_of(
         access,
         members,

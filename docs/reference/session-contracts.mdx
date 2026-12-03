@@ -1333,7 +1333,9 @@ Config runtime uses generation CAS.
 ## Data governance
 
 <Warning>
-No automatic sensitive-data redaction is applied to session content or tool payloads.
+No automatic sensitive-data redaction is applied to session content or tool payloads,
+except the values a shell launch keeps out of its output (see Named secret slots for
+shell commands).
 Encrypt storage at rest externally if required by your environment.
 </Warning>
 

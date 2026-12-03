@@ -571,12 +571,13 @@ pub use handle::{
     MobMemberEndpointStatus, MobMemberListEntry, MobMemberPeerEndpoint, MobMemberSnapshot,
     MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError, MobSpawnManyFailure,
     MobUnreachablePeer, MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt,
-    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, SpawnContinuityIntent,
-    SpawnCustomizationContext, SpawnMemberAdmission, SpawnMemberAdmissionObservations,
-    SpawnMemberCustomizer, SpawnMemberCustomizerChain, SpawnMemberSpec, SpawnResult, SpawnSource,
-    SpawnSystemPromptOverride, SpawnToolAdmission, SupervisorRotationReport, WithheldToolBundle,
-    WorkAdmissionStage, WorkBoundedTurnResult, WorkDeliveryReceipt, WorkTurnHandle,
-    mob_error_wire_code, profile_to_wire, stored_realm_profile_to_wire,
+    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, ScheduledWakeContext,
+    SpawnContinuityIntent, SpawnCustomizationContext, SpawnMemberAdmission,
+    SpawnMemberAdmissionObservations, SpawnMemberCustomizer, SpawnMemberCustomizerChain,
+    SpawnMemberSpec, SpawnResult, SpawnSource, SpawnSystemPromptOverride, SpawnToolAdmission,
+    SupervisorRotationReport, WithheldToolBundle, WorkAdmissionStage, WorkBoundedTurnResult,
+    WorkDeliveryReceipt, WorkTurnHandle, mob_error_wire_code, profile_to_wire,
+    stored_realm_profile_to_wire, turn_context_refused_on_autonomous_lane,
 };
 pub(crate) use handle::{
     CanonicalOpsOwnerContext, ExactTurnCompletionSender, FlowOperationCustody, MemberSpawnReceipt,
@@ -617,7 +618,7 @@ pub use member_history_proxy::MemberHistoryPageDomain;
 pub use member_inbox::{
     MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
     MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
-    MemberInboxUnread,
+    MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
 };
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;

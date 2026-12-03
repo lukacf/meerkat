@@ -155,11 +155,12 @@ pub use runtime_schedule_host::spawn_runtime_backed_schedule_host_with_mobs_and_
 #[cfg(feature = "session-store")]
 pub use runtime_schedule_host::{
     spawn_runtime_backed_schedule_host, spawn_runtime_backed_schedule_host_with_mobs,
+    workgraph_schedule_wake_reader,
 };
 pub use schedule_host::{
     AcceptedScheduledInput, MobIdentityHolding, MobMemberCurrentSessionScheduleResolver,
     NoopScheduleMobHost, ScheduleAdmissionFence, ScheduleAdmissionOutcome, ScheduleHostHandle,
-    ScheduledEventDispatch, ScheduledPromptDispatch, ScheduledSessionAgentBinding,
+    ScheduledEventDispatch, ScheduledPromptDispatch, ScheduledSessionAgentBinding, ScheduledWake,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
     WakePromptDelivery, WakeSessionStanding,
     accept_fenced_schedule_runtime_input_with_reconciliation,

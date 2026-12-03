@@ -122,6 +122,17 @@ impl ScheduledSessionUnready {
         }
     }
 
+    /// What the reader of a wake's work items is told where the session
+    /// cannot be readied for it: this host's refusal to make the session
+    /// live now, in words. It fails no wake.
+    fn into_make_live_refusal(self) -> ScheduleDomainError {
+        match self {
+            Self::NotMadeLive { detail } => ScheduleDomainError::Internal(detail),
+            Self::NotNow { detail } => ScheduleDomainError::DeliveryRepairDeferred { detail },
+            Self::Failed(error) => error,
+        }
+    }
+
     /// A session error of the admission reserve or of the preparation, by
     /// its typed class alone. An error with no typed class (a session cap
     /// that is reached is one) stays an internal failure of the delivery.
@@ -701,6 +712,24 @@ impl SurfaceScheduleSessionHost for RestScheduleTargetAdapter {
         .await
         .map(WakePromptDelivery::admitted)
     }
+
+    /// The session a wake's work item is read for is readied by the step
+    /// this host's own delivery runs
+    /// ([`RestScheduleContext::ready_session_for_delivery`]): a session the
+    /// host only stores is made live, with nothing authored for it. The
+    /// registration lock that step returns is let go here; the delivery
+    /// that follows finds the session live. A session that cannot be
+    /// readied is this host's refusal: the item answers as unavailable,
+    /// and the delivery answers for itself.
+    async fn make_wake_target_live(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduleDomainError> {
+        match self.context.ready_session_for_delivery(session_id).await {
+            Ok(_registration) => Ok(()),
+            Err(unready) => Err(unready.into_make_live_refusal()),
+        }
+    }
 }
 
 impl AppState {
@@ -718,11 +747,10 @@ impl AppState {
         let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
             RestScheduleTargetAdapter::new(RestScheduleContext::from_state(self)),
         );
-        let mob_host = rest_schedule_mob_host(self);
         // The host serves the waits of the store its agents' WorkGraph
         // tools write to: while it runs, it lends that store its timer.
         let shared_adapter = Arc::new(
-            SharedScheduleTargetAdapter::new(self.schedule_service.clone(), session_host, mob_host)
+            self.schedule_target_adapter(session_host)
                 .with_workgraph_waits(Arc::clone(self.workgraph_service.store())),
         );
         *slot = Some(spawn_schedule_host(
@@ -735,6 +763,25 @@ impl AppState {
             stale_handle.shutdown().await;
         }
         Ok(())
+    }
+
+    /// The delivery adapter of this server's schedule host over
+    /// `session_host`, with the server's mob host and the stock reader of
+    /// what a wake refers to: a work item is read through the WorkGraph
+    /// service the server's sessions' own tools read, as the wake's target.
+    fn schedule_target_adapter(
+        &self,
+        session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    ) -> SharedScheduleTargetAdapter {
+        SharedScheduleTargetAdapter::new(
+            self.schedule_service.clone(),
+            session_host,
+            rest_schedule_mob_host(self),
+        )
+        .with_wake_reader(meerkat::surface::workgraph_schedule_wake_reader(
+            self.workgraph_service.clone(),
+            Arc::clone(&self.session_service),
+        ))
     }
 
     pub async fn shutdown_schedule_host(&self) {
@@ -1147,6 +1194,232 @@ mod tests {
         assert_eq!(materialized_preload_skills(&preload_skills), None);
     }
 
+    /// A session host that keeps the request-only context of each
+    /// scheduled prompt it is handed and lets the host it wraps do
+    /// everything else, the delivery included.
+    struct KeepingWakeContexts<H> {
+        host: H,
+        contexts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl<H: SurfaceScheduleSessionHost> SurfaceScheduleSessionHost for KeepingWakeContexts<H> {
+        async fn probe_session_target(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_session_target(binding).await
+        }
+
+        async fn probe_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_identity_target(binding).await
+        }
+
+        async fn resolve_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<Option<SessionId>, ScheduleDomainError> {
+            self.host.resolve_identity_target(binding).await
+        }
+
+        async fn recover_session_target_identity(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+            self.host.recover_session_target_identity(binding).await
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            self.host.materialize_session(occurrence, create).await
+        }
+
+        fn decides_existing_admission(&self) -> bool {
+            self.host.decides_existing_admission()
+        }
+
+        async fn deliver_prompt(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.contexts.lock().expect("contexts lock").push(
+                dispatch
+                    .transient_turn_context
+                    .as_ref()
+                    .map(|context| context.as_str().to_string()),
+            );
+            self.host
+                .deliver_prompt(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_event(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.host
+                .deliver_event(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<meerkat::surface::WakePromptDelivery, ScheduleDomainError> {
+            self.host
+                .deliver_wake_prompt(session_id, identity, dispatch)
+                .await
+        }
+
+        async fn make_wake_target_live(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<(), ScheduleDomainError> {
+            self.host.make_wake_target_live(session_id).await
+        }
+    }
+
+    /// The REST server's schedule host reads the work item a wake refers to
+    /// as the wake's target: a session that is live in the server is
+    /// handed the item as its own `workgraph_get` answers it, through the
+    /// adapter the server composes and the server's own session host.
+    #[tokio::test]
+    async fn the_rest_host_hands_a_live_session_the_work_item_its_wake_refers_to() {
+        use meerkat::ScheduleTargetDelivery as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .expect("load the REST state");
+        state.llm_client_override = Some(Arc::new(meerkat_client::TestClient::default()));
+        let pre_session = meerkat_core::Session::new();
+        let session_id = pre_session.id().clone();
+        let bindings = state
+            .runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should prepare");
+        state
+            .session_service
+            .create_session(SvcCreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.4".to_string(),
+                prompt: ContentInput::Text(String::new()),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: Some(state.max_tokens),
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(meerkat_core::service::SessionBuildOptions {
+                    resume_session: Some(pre_session),
+                    llm_client_override: state
+                        .llm_client_override
+                        .clone()
+                        .map(meerkat::encode_llm_client_override_for_service),
+                    runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    override_workgraph: meerkat_core::ToolCategoryOverride::Enable,
+                    ..Default::default()
+                }),
+                labels: None,
+            })
+            .await
+            .expect("a live session with the WorkGraph tools is created");
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &state.workgraph_service,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &state.workgraph_service,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule = state
+            .schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("rest-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: session_id.clone(),
+                        action: meerkat::ScheduledSessionAction::Prompt {
+                            prompt: ContentInput::Text("look at the item".to_string()),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = state
+            .schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = state.schedule_target_adapter(Arc::new(KeepingWakeContexts {
+            host: RestScheduleTargetAdapter::new(RestScheduleContext::from_state(&state)),
+            contexts: Arc::clone(&contexts),
+        }));
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("the wake is delivered to the live session");
+        dispatch.completion.await.expect("delivery completion");
+        let context = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            context.contains(r#""outcome":"current""#),
+            "the item was read for the live session: {context}"
+        );
+        assert!(
+            context.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {context}"
+        );
+    }
+
     /// A runtime of the session that is still being torn down leaves the
     /// occurrence owed, and the deferral's detail says what is true now: it
     /// names the session and promises no later delivery. Whether the fire is
@@ -1270,6 +1543,15 @@ mod tests {
     /// `POST /sessions` with one completed turn, after which that host is
     /// stopped and dropped.
     async fn session_stored_by_an_earlier_host(root: &std::path::Path) -> SessionId {
+        session_an_earlier_host_stored_from(root, serde_json::json!({ "prompt": "first" })).await
+    }
+
+    /// [`session_stored_by_an_earlier_host`] for a create request of the
+    /// row's own.
+    async fn session_an_earlier_host_stored_from(
+        root: &std::path::Path,
+        create: serde_json::Value,
+    ) -> SessionId {
         use axum::body::Body;
         use http_body_util::BodyExt;
         use tower::ServiceExt;
@@ -1282,9 +1564,7 @@ mod tests {
                     .method("POST")
                     .uri("/sessions")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({ "prompt": "first" }).to_string(),
-                    ))
+                    .body(Body::from(create.to_string()))
                     .expect("a create request"),
             ),
         )
@@ -1482,6 +1762,118 @@ mod tests {
             committed_messages_carrying(&second, &session_id, "scheduled answer").await,
             1,
             "the stored transcript holds the model's answer to the scheduled prompt once"
+        );
+        stop_host(&second).await;
+    }
+
+    /// A wake that refers to a work item reads it for a session this host
+    /// only stores: the host makes the session live by the step its own
+    /// delivery runs, and the turn is handed the item as that session's own
+    /// `workgraph_get` answers it. The session is created with the
+    /// WorkGraph tools through `POST /sessions`; the host is stopped and
+    /// loaded again, so the second host holds a stored record only.
+    #[tokio::test]
+    async fn a_wake_reads_its_work_item_for_a_session_the_host_only_stores() {
+        use meerkat::ScheduleTargetDelivery as _;
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let session_id = session_an_earlier_host_stored_from(
+            temp.path(),
+            serde_json::json!({ "prompt": "first", "enable_workgraph": true }),
+        )
+        .await;
+        let second = stored_session_host(temp.path(), [Step::Text("scheduled answer")]).await;
+        assert_stored_only(&second, &session_id).await;
+
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &second.workgraph_service,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a stored session's wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &second.workgraph_service,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule = second
+            .schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("rest-stored-session-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: session_id.clone(),
+                        action: meerkat::ScheduledSessionAction::Prompt {
+                            prompt: ContentInput::Text(STORED_SESSION_PROMPT.to_string()),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = second
+            .schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = second.schedule_target_adapter(Arc::new(KeepingWakeContexts {
+            host: RestScheduleTargetAdapter::new(RestScheduleContext::from_state(&second)),
+            contexts: Arc::clone(&contexts),
+        }));
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch =
+            tokio::time::timeout(DEADLINE, adapter.deliver_occurrence(&occurrence, &identity))
+                .await
+                .expect("the delivery answers")
+                .expect("the wake is delivered to the stored session");
+        tokio::time::timeout(DEADLINE, dispatch.completion)
+            .await
+            .expect("the delivery completes")
+            .expect("delivery completion");
+        let context = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            context.contains(r#""outcome":"current""#),
+            "the item was read for the session the host made live: {context}"
+        );
+        assert!(
+            context.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {context}"
+        );
+        assert_eq!(
+            committed_messages_carrying(&second, &session_id, STORED_SESSION_PROMPT).await,
+            1,
+            "the stored transcript holds the scheduled prompt once"
         );
         stop_host(&second).await;
     }

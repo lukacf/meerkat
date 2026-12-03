@@ -1973,9 +1973,17 @@ and status, and in what a monitor keeps, before the output is shortened to
 its bound. Exact text only. A monitor's standard output is read line by
 line: a value that holds line ends is replaced on each line where the split
 of the stream at its line ends left a line of it, and the text of a frame is
-replaced again after the frame is decoded. A
-background command, or its standard-input text, that contains a slot's value
-is refused before anything is stored.
+replaced again after the frame is decoded. A value that ends with line ends
+is also replaced without them, the form a command substitution leaves. Where
+the launch itself ended a stream (a call that timed out, a monitor that its
+`complete` frame ended, a process the command left running that the launch
+then ended), text at that end that is the first characters of a value is
+replaced too, and a character that end left incomplete is left out. Configured environment values are replaced in a background
+job's stored output and status and in what a monitor keeps; a foreground
+call's result replaces slot values only. A
+background command, or its standard-input text, that contains a slot's value,
+or such a value without the line ends it ends with, is refused before
+anything is stored.
 
 **Refusals.** A launch that cannot have its slots does not run. The tool
 error carries typed data, `{"kind": "shell_secret_slot_refused", "refusal":

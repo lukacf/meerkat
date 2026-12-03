@@ -393,6 +393,12 @@ impl ShellTool {
         };
 
         let containment_error = containment_result.err();
+        // Who ended the streams. A call that timed out was stopped by the
+        // launch. A command whose shell exited can have left a process that
+        // still held them: the termination then signalled a group with a
+        // member left, and that member did not end its writing itself. Read
+        // here, before the guard can move into the retry owner.
+        let ended_by_launch = timed_out || process_group.signalled_live_group();
         // A dispatched kill fences execution but does not observe every
         // descendant's exit. The existing watcher retains durable custody
         // until the whole group is observed exited, including on errors.
@@ -427,11 +433,20 @@ impl ShellTool {
         }
 
         // A secret slot's value never reaches the result: the launch's own
-        // list holds exactly the values it injected.
+        // list holds the values it injected. Streams the launch ended did
+        // not end where the command would have ended them.
         Ok(ShellOutput {
             exit_code,
-            stdout: stdout_bytes.bounded_text_redacted(caps.stdout_chars, &environment.slot_values),
-            stderr: stderr_bytes.bounded_text_redacted(caps.stderr_chars, &environment.slot_values),
+            stdout: stdout_bytes.bounded_text_redacted(
+                caps.stdout_chars,
+                &environment.slot_values,
+                ended_by_launch,
+            ),
+            stderr: stderr_bytes.bounded_text_redacted(
+                caps.stderr_chars,
+                &environment.slot_values,
+                ended_by_launch,
+            ),
             timed_out,
             duration_secs,
             stdout_lossy: stdout_bytes.lossy(),

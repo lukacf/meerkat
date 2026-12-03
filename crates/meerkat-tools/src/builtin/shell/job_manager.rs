@@ -48,7 +48,7 @@ use super::monitor_protocol::{
 };
 use super::output::{
     CapturedStream, OutputCaps, capture_bytes_for_chars, read_stream_head_tail, redact_line,
-    redact_values, redacted_tail,
+    redact_values, redacted_tail, without_trailing_line_ends,
 };
 use super::process_lifecycle::{OwnedProcessGroup, join_output_bounded, join_reader_bounded};
 use super::types::{
@@ -4582,6 +4582,10 @@ fn spawn_monitor_attempt_task(
                 }
             }
         }
+        // A script that exited can have left a process that still held the
+        // error stream: containment then signalled a group with a member
+        // left, and that member did not end its writing itself.
+        let containment_ended_a_member = process_group.signalled_live_group();
         let mut cancellation_was_requested = matches!(&wait_outcome, MonitorWaitOutcome::Cancelled);
         // Containment is the cancellation acknowledgement boundary. Commit it
         // before bounded reader drains, diagnostic processing, or any other
@@ -4694,18 +4698,6 @@ fn spawn_monitor_attempt_task(
             )
             .await;
         }
-        // Replaced on everything the reader kept, then cut to the limit.
-        // The reader keeps the whole stream while it is shorter than the
-        // limit and drops down to exactly the limit when it overflows
-        // (`read_stream_with_limit`), so kept bytes shorter than the limit
-        // are the stream from its start, and anything else may have lost it.
-        let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
-        let stderr = redacted_tail(
-            &stderr,
-            stderr.len() >= stderr_limit,
-            stderr_limit,
-            &redactions,
-        );
         let duration_secs = started.elapsed().as_secs_f64();
         let completed_at_ms = unix_time_ms();
         let wait_outcome = if cancellation_was_requested {
@@ -4713,6 +4705,23 @@ fn spawn_monitor_attempt_task(
         } else {
             wait_outcome
         };
+        // Replaced on everything the reader kept, then cut to the limit.
+        // The reader keeps the whole stream while it is shorter than the
+        // limit and drops down to exactly the limit when it overflows
+        // (`read_stream_with_limit`), so kept bytes shorter than the limit
+        // are the stream from its start, and anything else may have lost it.
+        // Only a process that exited by itself ended the stream itself: any
+        // other outcome (the frame that completes the monitor among them)
+        // had the launch stop it, and so did containment that ended a
+        // process the script left.
+        let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
+        let stderr = redacted_tail(
+            &stderr,
+            stderr.len() >= stderr_limit,
+            containment_ended_a_member || !matches!(wait_outcome, MonitorWaitOutcome::Exited(_)),
+            stderr_limit,
+            &redactions,
+        );
         let (view_status, terminal) = match wait_outcome {
             MonitorWaitOutcome::Exited(Some(0)) | MonitorWaitOutcome::ExplicitComplete => {
                 let result = ShellResultRecord {
@@ -4869,13 +4878,16 @@ fn monitor_notification_id(job_id: &meerkat_jobs::JobId, key: &str) -> String {
     )
 }
 
+/// The configured values a launch keeps out of its output, longest first,
+/// and each that ends with line ends once more without them.
 fn configured_redactions(config: &ShellConfig) -> Vec<String> {
-    let mut values = config
-        .env_vars
-        .values()
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    for value in config.env_vars.values().filter(|value| !value.is_empty()) {
+        values.push(value.clone());
+        if let Some(kept) = without_trailing_line_ends(value) {
+            values.push(kept.to_owned());
+        }
+    }
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
     values
@@ -5291,8 +5303,16 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             join_output_bounded(stdout_task, "durable shell stdout"),
             join_output_bounded(stderr_task, "durable shell stderr")
         );
-        let stdout = stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions);
-        let stderr = stderr.bounded_text_redacted(output_caps.stderr_chars, &redactions);
+        // Only a command that ran to its exit, with every process it started,
+        // ended its streams itself: a command that did not complete was
+        // stopped by the launch, and containment that signalled a group with
+        // a member left ended a process the command's shell left behind.
+        let ended_by_launch = process_group.signalled_live_group()
+            || !matches!(wait_outcome, WaitOutcome::Completed(_));
+        let stdout =
+            stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions, ended_by_launch);
+        let stderr =
+            stderr.bounded_text_redacted(output_caps.stderr_chars, &redactions, ended_by_launch);
         let duration_secs = started.elapsed().as_secs_f64();
         let (view_status, terminal) = match wait_outcome {
             WaitOutcome::Completed(exit_code) => {
@@ -10120,6 +10140,23 @@ mod durable_tests {
             &completed.outbox[2].payload,
             meerkat_jobs::JobOutboxPayload::Terminal(JobTerminalResult::Succeeded { .. })
         ));
+    }
+
+    #[test]
+    fn a_configured_value_that_ends_with_line_ends_is_kept_out_without_them_too() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = ShellConfig::with_project_root(temp.path().to_path_buf());
+        config
+            .env_vars
+            .insert("ROW_TOKEN".into(), "row-canary-51ac\r\n".into());
+        config
+            .env_vars
+            .insert("ROW_PLAIN".into(), "row-plain-88d".into());
+        assert_eq!(
+            configured_redactions(&config),
+            ["row-canary-51ac\r\n", "row-canary-51ac", "row-plain-88d"],
+            "longest first: the value, the value without its line ends, the value that has none"
+        );
     }
 
     #[tokio::test]

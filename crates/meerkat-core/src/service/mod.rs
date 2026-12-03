@@ -4953,16 +4953,16 @@ mod tests {
     use super::*;
 
     fn refused_account_model() -> SessionAccountModelRefusal {
-        SessionAccountModelRefusal::new(
-            SessionAccountModelRefusalReason::NotOffered,
-            "gpt-5.4-mini",
-        )
-        .with_provider(Provider::OpenAI)
-        .with_available(vec!["gpt-5.5".to_string(), "gpt-5.6-luna".to_string()])
-        .with_binding(
-            crate::RealmId::parse("global").unwrap(),
-            crate::BindingId::parse("copilot_openai").unwrap(),
-        )
+        SessionAccountModelRefusal::new(SessionAccountModelRefusalReason::NotOffered, "asked-model")
+            .with_provider(Provider::OpenAI)
+            .with_available(vec![
+                "offered-model-one".to_string(),
+                "offered-model-two".to_string(),
+            ])
+            .with_binding(
+                crate::RealmId::parse("global").unwrap(),
+                crate::BindingId::parse("copilot_openai").unwrap(),
+            )
     }
 
     /// The session error of a model the account does not serve carries the
@@ -4973,7 +4973,7 @@ mod tests {
         let refusal = refused_account_model();
         let error = SessionError::account_model_refused(
             refusal.clone(),
-            "account model refused: it offers: gpt-5.5, gpt-5.6-luna",
+            "account model refused: it offers: offered-model-one, offered-model-two",
         );
         assert_eq!(
             error.structured_data(),
@@ -4983,8 +4983,8 @@ mod tests {
                 "account_model_refusal": {
                     "reason": "not_offered",
                     "provider": "openai",
-                    "model": "gpt-5.4-mini",
-                    "available": ["gpt-5.5", "gpt-5.6-luna"],
+                    "model": "asked-model",
+                    "available": ["offered-model-one", "offered-model-two"],
                     "realm_id": "global",
                     "binding_id": "copilot_openai",
                 },
@@ -4996,7 +4996,7 @@ mod tests {
         assert_eq!(error.account_model_refusal_data(), Some(refusal));
         assert_eq!(
             error.to_string(),
-            "account model refused: it offers: gpt-5.5, gpt-5.6-luna"
+            "account model refused: it offers: offered-model-one, offered-model-two"
         );
         assert_eq!(error.provider_auth_failure_data(), None);
     }

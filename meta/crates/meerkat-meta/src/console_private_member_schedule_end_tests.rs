@@ -620,26 +620,62 @@ where
     }
 }
 
+/// How a retire asked through [`retire_to_its_end`] failed to end its
+/// member. Each holds the sentence a row prints for it.
+#[derive(Debug)]
+pub(super) enum RetireUnsettled {
+    /// Core refused the ask while a lifecycle operation on the member is
+    /// still pending (its session has work in flight, or its registration
+    /// is closing): this ask started no retirement, and the same ask may be
+    /// made again.
+    Pending(String),
+    /// Any other refusal, or a retirement Core admitted that did not end as
+    /// retired.
+    Failed(String),
+}
+
+impl std::fmt::Display for RetireUnsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for RetireUnsettled {}
+
+/// Whether Core refused a retire while a lifecycle operation on the member
+/// is still pending, read through the wrapper a caller that joined another
+/// caller's retirement is answered with.
+fn refused_while_pending(error: &meerkat_mob::MobError) -> bool {
+    match error {
+        meerkat_mob::MobError::SharedRetirementFailure(shared) => refused_while_pending(shared),
+        meerkat_mob::MobError::LifecycleOperationPending { .. } => true,
+        _ => false,
+    }
+}
+
 /// The host retires `identity`'s member of `mob`, and the retirement ends: a
 /// retirement Core answers as still in progress is waited for
 /// ([`retirement_end`]). That answer is taken whenever it comes, and how
 /// long after the ask it came is printed; when Core may give it is the pin
-/// of the row that holds a member's cleanup.
+/// of the row that holds a member's cleanup. An ask Core refuses while a
+/// lifecycle operation on the member is pending is told apart
+/// ([`RetireUnsettled::Pending`]), so a caller may ask again.
 pub(super) async fn retire_to_its_end(
     mob: &meerkat_mob::MobHandle,
     identity: &AgentIdentity,
-) -> Result<(), String> {
+) -> Result<(), RetireUnsettled> {
     let generation = generation_of(mob, identity).await;
     let asked_at = std::time::Instant::now();
     let Err(error) = mob.retire(identity.clone()).await else {
         return Ok(());
     };
-    if !matches!(
-        error,
-        meerkat_mob::MobError::MemberRetirementInProgress { .. }
-            | meerkat_mob::MobError::RetirementInProgress { .. }
-    ) {
-        return Err(error.to_string());
+    if refused_while_pending(&error) {
+        return Err(RetireUnsettled::Pending(error.to_string()));
+    }
+    if !error.is_retirement_in_progress() {
+        return Err(RetireUnsettled::Failed(error.to_string()));
     }
     let answered_after = asked_at.elapsed();
     let end = retirement_end(mob, identity, generation).await;
@@ -651,8 +687,10 @@ pub(super) async fn retire_to_its_end(
     );
     match end {
         Ok(meerkat_mob::RetirementSettlement::Retired) => Ok(()),
-        Ok(end) => Err(format!("{error}; the retirement then ended as {end:?}")),
-        Err(why) => Err(format!("{error}; {why}")),
+        Ok(end) => Err(RetireUnsettled::Failed(format!(
+            "{error}; the retirement then ended as {end:?}"
+        ))),
+        Err(why) => Err(RetireUnsettled::Failed(format!("{error}; {why}"))),
     }
 }
 
@@ -985,7 +1023,7 @@ impl Launch {
 
     /// The host retires `name`, and the retirement ends
     /// ([`retire_to_its_end`]).
-    async fn retire(&self, name: &str) -> Result<(), String> {
+    async fn retire(&self, name: &str) -> Result<(), RetireUnsettled> {
         retire_to_its_end(&self.mob().handle(), &AgentIdentity::from(name)).await
     }
 

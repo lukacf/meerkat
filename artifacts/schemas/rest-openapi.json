@@ -20766,7 +20766,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the schedule has ended and when, for an ended schedule. A read\nanswers it (`schedule/get`, `schedule/list`); the answer of a write\ndoes not. It is a member of its own: an ended schedule keeps its\nphase, and an end never becomes a `phase` value."
+            "description": "Why the schedule has ended and when, for an ended schedule. A read\nanswers it (`schedule/get`, `schedule/list`); the answer of a write\ndoes not. It is a member of its own: an ended schedule keeps its\nphase, and an end never becomes a `phase` value. Its reason is open\non a read: one a later release wrote is kept as it came."
           },
           "expires_at_utc": {
             "description": "The expiry the schedule carries, for a schedule that has one.",
@@ -20914,15 +20914,26 @@
           }
         ]
       },
+      "ScheduleEndReasonAnswer": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ScheduleEndReason"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "Why a schedule has ended, as an answer tells it: a reason this release\nknows, or the value a later release wrote, kept as it came. Open on a\nread, as [`OverdueAnswer`] is: a reason a reader does not know never\nfails the decode of the schedule that carries it. An answer this\nrelease writes names a known reason only."
+      },
       "ScheduleEnded": {
-        "description": "The end of a schedule: why it ended and when that was recorded\n([`Schedule::ended`]). A schedule ends without leaving its phase, so an\nended schedule is still `Active` or `Paused`; this is the fact beside the\nphase that nothing more is coming under the definition it has.",
+        "description": "The end of a schedule as an answer tells it: why it ended and when that\nwas recorded. A schedule ends without leaving its phase, so an ended\nschedule is still `active` or `paused`; this is the fact beside the\nphase that nothing more is coming under the definition it has. The\nmembers are those of [`meerkat_schedule::ScheduleEnded`], with the\nreason open on a read ([`ScheduleEndReasonAnswer`]).",
         "properties": {
           "at_utc": {
             "format": "date-time",
             "type": "string"
           },
           "reason": {
-            "$ref": "#/components/schemas/ScheduleEndReason"
+            "$ref": "#/components/schemas/ScheduleEndReasonAnswer"
           },
           "successor": {
             "anyOf": [
@@ -20933,7 +20944,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule that takes this one's place, where the ended\nschedule's definition names one ([`Schedule::successor`]). Absent\nwhen it names none."
+            "description": "The schedule that takes this one's place, where the ended\nschedule's definition names one. Absent when it names none."
           }
         },
         "required": [

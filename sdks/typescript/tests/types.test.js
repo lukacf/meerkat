@@ -3712,7 +3712,12 @@ describe("Parity wrappers", () => {
         successor: "sch-2",
         ended: { reason: "expired", at_utc: "2026-07-12T09:00:01Z", successor: "sch-2" },
       },
-      "schedule/resume": { ...released, read_at_wake: fromLater },
+      "schedule/resume": {
+        ...released,
+        read_at_wake: fromLater,
+        // An end whose reason a later release added.
+        ended: { reason: "retired", at_utc: "2026-07-12T09:00:01Z" },
+      },
       "schedule/occurrences": {
         occurrences: [
           { ...occurrence, condition_not_met: true },
@@ -3741,6 +3746,9 @@ describe("Parity wrappers", () => {
     const later = await client.resumeSchedule("sch-1");
     assert.deepEqual(later.readAtWake, fromLater);
     assert.equal(later.scheduleId, "sch-1");
+    // So is the reason of an end: one this SDK does not know is kept as sent.
+    assert.equal(later.ended.reason, "retired");
+    assert.equal(later.ended.atUtc, "2026-07-12T09:00:01Z");
 
     // An occurrence its condition skipped says so; another does not.
     const { occurrences } = await client.listScheduleOccurrences("sch-1");

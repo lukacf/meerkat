@@ -2740,6 +2740,15 @@ Limits:
   the doors above starts a caller's turn; there is no request member by
   which such a host says the prompt is a wake.
 
+Upgrading and stepping back: a member prompt that an earlier release
+admitted and that is unfinished at the upgrade carries no mark of host work,
+so its turn is a caller's turn: a declaration in it is refused once and the
+turn goes on. In the other direction, do not serve a store with the earlier
+release again while member prompts this release admitted are unfinished. The
+earlier release reads the mark as the prompt's own tool overlay: such a
+prompt does not join a running turn and takes a turn of its own, and its
+tools are handed one dispatch-context key they do not know.
+
 **Flow steps.** A step whose output is kept as text may end with a
 declaration: the step completes, with the declaring reply's text as its
 output (empty when it said nothing). A step whose output is JSON (its own

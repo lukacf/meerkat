@@ -286,9 +286,12 @@ struct WorkWaitWakeFacts<'a> {
 
 /// The request-only context of the turn a WorkGraph wait's wake wakes: one
 /// line, the label and one JSON object of the wake's typed facts, written
-/// from the store's own record of the wait. It is the same text for every
-/// delivery of the same wake. The facts are for the model to read; nothing
-/// reads them back.
+/// from the store's own record of the wait and the judgment of the wake's
+/// recipient at the read that owes it. Two deliveries of the same wake carry
+/// the same text while that judgment is the same; a wake read again after
+/// the item's audience or the recipient's membership changed carries the
+/// facts as they are judged then. The facts are for the model to read;
+/// nothing reads them back.
 #[cfg(not(target_arch = "wasm32"))]
 fn work_wait_wake_turn_context(
     owed: &meerkat_workgraph::WorkWaitOwedWake,

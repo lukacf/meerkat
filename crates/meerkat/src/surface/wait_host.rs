@@ -2709,8 +2709,11 @@ fn wake_action(owed: &WorkWaitOwedWake) -> ScheduledSessionAction {
 /// prompt of content only (the identity lanes take no system prompt, no
 /// skill and no additional instruction). The wake's typed facts therefore
 /// ride in the prompt, as its last line: the wake's words, then the same
-/// line a session's wake carries as its request-only context. It is the
-/// same binding for every delivery of the same wake.
+/// line a session's wake carries as its request-only context. Two deliveries
+/// of the same wake get the same binding while the judgment of its
+/// recipient is the same; where the item's audience or the recipient's
+/// membership changed between them, the later one is bound from the wake as
+/// it is judged then. The delivery's identity is the wake key either way.
 fn member_wake_binding(
     mob_id: &str,
     agent_identity: &str,

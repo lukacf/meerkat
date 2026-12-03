@@ -1129,6 +1129,12 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "PeerSendStateObservedInBRunning",
     "PeerSendStateObservedInBRetired",
     "PeerSendStateObservedInBStopped",
+    // An input of the stored run cursor that a registration's input recovery
+    // discarded while the cursor's run was marked resumable. The input is
+    // declared after every published one.
+    "RecordRecoveryDiscardedCursorInputInitializing",
+    "RecordRecoveryDiscardedCursorInputIdle",
+    "RecordRecoveryDiscardedCursorInputAttached",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

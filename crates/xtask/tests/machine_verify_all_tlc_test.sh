@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -47,6 +47,7 @@ set -euo pipefail
 #   audits-as       hand-written audit shard AS
 #   audits-at       hand-written audit shard AT
 #   audits-av       hand-written audit shard AV
+#   audits-ax       hand-written audit shard AX
 #   audits-ay       hand-written audit shard AY
 #   audits-az       hand-written audit shard AZ
 #   audits-ba       hand-written audit shard BA
@@ -56,7 +57,7 @@ set -euo pipefail
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the forty-nine parts as separate targets
+# Bazel runs the fifty parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -78,17 +79,17 @@ set -euo pipefail
 # machine_verify_audits_ak_tlc_test, machine_verify_audits_al_tlc_test,
 # machine_verify_audits_am_tlc_test, machine_verify_audits_an_tlc_test,
 # machine_verify_audits_as_tlc_test, machine_verify_audits_at_tlc_test,
-# machine_verify_audits_av_tlc_test, machine_verify_audits_ay_tlc_test,
-# machine_verify_audits_az_tlc_test,
+# machine_verify_audits_av_tlc_test, machine_verify_audits_ax_tlc_test,
+# machine_verify_audits_ay_tlc_test, machine_verify_audits_az_tlc_test,
 # machine_verify_audits_ba_tlc_test, machine_verify_audits_bb_tlc_test,
 # machine_verify_audits_bc_tlc_test, machine_verify_audits_bd_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the forty-eight audit shards, one
+# exactly `all`. CI's tlc-audits job runs the forty-nine audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -97,13 +98,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ay..audits-az or audits-ba..audits-bd may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az or audits-ba..audits-bd may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ay..audits-az, audits-ba..audits-bd) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az, audits-ba..audits-bd) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ay..audits-az, audits-ba..audits-bd, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az, audits-ba..audits-bd, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -762,6 +763,32 @@ fi
 if run_part audits-ay; then
   echo "running bounded peer send record TLC audit"
   TLC_WORKERS="${tlc_workers}" "${peer_send_record_audit}" "${PEER_SEND_RECORD_AUDIT_MAX_STEPS:-9}" --mutants
+fi
+
+# The record a registration keeps of the inputs its input recovery discarded
+# while the stored cursor of the run it marked resumable still names them
+# (recovery_discarded_cursor_inputs) is empty in the ci sweep, whose
+# RunIdValues and StringValues are {}, so the three arms of
+# RecordRecoveryDiscardedCursorInput never fire there. A hand-written audit
+# over the same generated model gives one session two runs and two inputs
+# and fires the Initializing, Idle and Attached arms among every order of
+# the mark, its release and its settlement, the recovery of an input into
+# the machine, the attachment and the start and resume of a marked run,
+# under every generated invariant plus: a record is taken only for the
+# marked run and only for an input the machine does not track, it keeps its
+# phase, the mark, the current run and the tracked inputs, it puts its input
+# on record, and no step takes an input off the record. It counts the arms
+# that write the record (exactly the three), requires eleven witnesses
+# reached and refuses eight seeded defects (--mutants).
+# 6 steps reach every witness; the lane runs 7. It runs in shard audits-ax.
+recovery_discarded_cursor_audit="${workspace_root}/specs/machines/meerkat_machine/recovery_discarded_cursor_audit.sh"
+if [[ ! -x "${recovery_discarded_cursor_audit}" ]]; then
+  echo "error: recovery discarded cursor audit runner is missing from workspace runfiles: ${recovery_discarded_cursor_audit}" >&2
+  exit 1
+fi
+if run_part audits-ax; then
+  echo "running bounded recovery discarded cursor TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${recovery_discarded_cursor_audit}" "${RECOVERY_DISCARDED_CURSOR_AUDIT_MAX_STEPS:-7}" --mutants
 fi
 
 mob_operator_grant_audit="${workspace_root}/specs/machines/meerkat_machine/mob_operator_grant_audit.sh"
@@ -2356,6 +2383,11 @@ run_machine_verify() {
 # forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
 # It has not run on a hosted runner. An estimate, not a measurement: about
 # 350-580 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
+# audits-ax = the recovery discarded cursor audit with --mutants, alone:
+# twenty TLC runs, 179 s locally at bound 7 with 8 TLC workers on a loaded
+# host. It has not run on a hosted runner. An estimate from one local run,
+# not a measurement: about 200-330 s at 1.1-1.85x; the shard's first hosted
+# run replaces the estimate;
 # audits-ay = the peer send record audit with --mutants, alone:
 # twenty-nine TLC runs, 267 s locally at bound 9 with 8 TLC workers on a
 # loaded host. It has not run on a hosted runner. An estimate from one

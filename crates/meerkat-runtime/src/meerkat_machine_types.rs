@@ -1803,6 +1803,12 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerSendRecorded,
         PeerSendStateObserved,
     ],
+    // A registration's input recovery records, on its live authority, an
+    // input of the stored run cursor that it discarded while the cursor's
+    // run was marked resumable (`recover_inputs_after_runtime_authority`).
+    RunExecutionLifecycle => [
+        RecordRecoveryDiscardedCursorInput,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

@@ -5283,6 +5283,38 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_send_last_states_a: Map<PeerCorrelationId, Enum<PeerSendState>>,
             peer_send_last_states_b: Map<PeerCorrelationId, Enum<PeerSendState>>,
             peer_sends_recording_b: bool,
+            // The inputs of the stored run cursor that this registration's
+            // input recovery discarded while the cursor's run was marked
+            // resumable (RecordRecoveryDiscardedCursorInput). A restart
+            // discards an ephemeral input and deletes its stored row, so
+            // afterwards the store cannot say why the cursor names an input
+            // it holds no row of. This registration can: the recovery drive
+            // and the same-process resume read these and continue the run on
+            // the inputs the recovery kept, with a cursor that names none of
+            // them. The record arm refuses an input the machine tracks
+            // (its guard input_not_tracked). Nothing in the machine stops a
+            // recorded input from being tracked afterwards. No recovery
+            // path does that: a registration's recovery applies no recover
+            // input to a row it discards and deletes that row with the same
+            // recovery, the load of settlement rows takes terminal stored
+            // rows only, and the adoption of terminal carriers acts only on
+            // an input the driver already holds. An admission tracks an
+            // input under the id it carries, and the record does not
+            // refuse it. What follows from that: the recovery drive reads
+            // the record only for the marked run's cursor, as before, and
+            // an input admitted under a recorded id runs by its own
+            // admission. Live only: never stored, never sent, and gone with
+            // the registration. Never cleared: the stored cursor names such an
+            // input until the continued run commits a round of its own,
+            // which the machine does not see, and an entry the cursor no
+            // longer names is read by nobody. A later registration starts
+            // with none, so until that round commit it finds the cursor
+            // naming an input that is not bound and the run is committed as
+            // interrupted. The registration that follows the runtime loop's
+            // keep of the continued run for the next start (a resumed run
+            // whose executor answers that the session is unavailable) is
+            // such a later registration: this one is torn down with the keep.
+            recovery_discarded_cursor_inputs: Set<String>,
         }
 
         init(Initializing) {
@@ -5814,6 +5846,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_send_last_states_a = EmptyMap,
             peer_send_last_states_b = EmptyMap,
             peer_sends_recording_b = false,
+            recovery_discarded_cursor_inputs = EmptySet,
         }
 
         terminal [Destroyed]
@@ -8288,6 +8321,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 responder: PeerId,
                 state: Enum<PeerSendState>,
             },
+            // A registration's input recovery discarded `input_id`, an
+            // input the stored cursor of the run it marked resumable
+            // (`run_id`) names. The machine records it
+            // (`recovery_discarded_cursor_inputs`) for the recovery drive.
+            RecordRecoveryDiscardedCursorInput { run_id: RunId, input_id: String },
         }
 
         surface_only [
@@ -44227,9 +44265,15 @@ macro_rules! meerkat_catalog_machine_dsl {
         // stopped. Retain needs an unregister that began with the Requeue
         // disposition and an eligible input: still queued, in the Queue lane,
         // a prompt, not directed, not bound to an objective, and durable. A
-        // staged or applied input belongs to the cancelled run and is never
-        // kept, so it cannot run twice. An objective-bound input is never
-        // kept either: its objective's owner records its outcome in the
+        // staged or applied input is not kept by this arm: it belongs to
+        // its run. The arm below keeps the staged and applied inputs of a
+        // run marked resumable, with their run
+        // (ClassifyStopInputDispositionRetainResumable): that run goes on
+        // from its committed rounds at the next registration, and one with
+        // no committed round starts again from its inputs, so its model
+        // request is sent again. The inputs of any other run end with it.
+        // A queued input that is bound to an objective is not kept
+        // either: its objective's owner records its outcome in the
         // stopping process (a mob records a member's kickoff, which is
         // objective-bound, as failed when it does not run there), so a kept
         // one would run after a restart that record already settled. Every
@@ -45908,6 +45952,30 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.peer_send_last_states_b.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        // Declared after every transition 0.9.19 published. A registration's
+        // input recovery discards an
+        // unfinished ephemeral input: it ends with its host, and its stored
+        // row is deleted. When the stored cursor of the run the registration
+        // marked resumable names that input, the run goes on without it (its
+        // content already stands in the run's committed rounds), and the
+        // registration records it here, after MarkRunResumable and in its
+        // phases: the recovery drive reads the record and continues the run
+        // on the inputs the recovery kept. Only for the marked run, and
+        // never for an input the machine tracks (a discarded input is not
+        // recovered into it). Recording an input already recorded changes
+        // nothing. The record is live only and never cleared (see
+        // `recovery_discarded_cursor_inputs`).
+        transition RecordRecoveryDiscardedCursorInput {
+            per_phase [Initializing, Idle, Attached]
+            on input RecordRecoveryDiscardedCursorInput { run_id, input_id }
+            guard "run_is_resumable" { self.resumable_run_id == Some(run_id) }
+            guard "input_not_tracked" { !self.input_phases.contains_key(input_id) }
+            update {
+                self.recovery_discarded_cursor_inputs.insert(input_id);
             }
             to Idle
         }

@@ -189,7 +189,7 @@ export class MeerkatRuntime {
    *
    * const runtime = await MeerkatRuntime.init(wasm, {
    *   anthropicApiKey: 'sk-...',
-   *   model: 'claude-sonnet-4-5',
+   *   model: 'claude-sonnet-5-5',
    * });
    * ```
    */

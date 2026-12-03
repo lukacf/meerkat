@@ -1733,7 +1733,7 @@ class MeerkatClient:
 
             session = await client.create_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             print(session.text)
         """
@@ -1930,7 +1930,7 @@ class MeerkatClient:
 
             deferred = await client.create_deferred_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             result = await deferred.start_turn("Begin")
         """

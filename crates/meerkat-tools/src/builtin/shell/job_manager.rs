@@ -8890,8 +8890,12 @@ mod durable_tests {
         let own_end = ended(&registry, &own).await;
         assert_eq!(own_end.status, OperationStatus::Completed);
         assert_eq!(
-            own_end.operation_source, None,
-            "the operation's source is untouched"
+            own_end.operation_source,
+            Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
+                "test-realm",
+                own.to_string(),
+            )),
+            "the operation's source names the job of the durable store and nothing of its starter"
         );
         assert_eq!(
             starter(&registry, &own),

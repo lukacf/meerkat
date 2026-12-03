@@ -21,6 +21,11 @@
 //! is not marked again: its input is admitted under the same key, which
 //! re-attaches to the input the runtime still holds (in flight, or terminal
 //! with its receipt) and admits it only when there is none.
+//!
+//! A turn-driven spawn's kickoff is its first message, and it goes in as a
+//! member turn: through MobMachine's `SubmitWork` and the member turn
+//! dispatch, the path a spawn's initial turn takes, under the same
+//! incarnation key (`start_owed_turn_driven_kickoff`).
 
 use super::*;
 
@@ -138,9 +143,18 @@ impl MobActor {
         {
             return Ok(());
         }
-        let prompt = prompt.unwrap_or_else(|| {
-            ContentInput::from(self.fallback_spawn_prompt(&entry.role, identity))
-        });
+        let prompt = match prompt {
+            Some(crate::event::RecordedKickoffPrompt::InitialTurn(prompt)) => {
+                if entry.runtime_mode != crate::MobRuntimeMode::TurnDriven {
+                    return Err(MobError::Internal(format!(
+                        "the recorded initial turn of '{identity}' is not turn-driven"
+                    )));
+                }
+                return Box::pin(self.start_owed_turn_driven_kickoff(entry, prompt, pending)).await;
+            }
+            Some(crate::event::RecordedKickoffPrompt::Direct(prompt)) => prompt,
+            None => ContentInput::from(self.fallback_spawn_prompt(&entry.role, identity)),
+        };
         if pending {
             // Record before send: the kickoff is starting before its input
             // is admitted, so a restart never admits it a second time.
@@ -170,8 +184,11 @@ impl MobActor {
         };
         // The waiter resolves the kickoff from its outcome, a refused
         // admission included, exactly as a spawn's kickoff waiter does.
-        let waiter =
-            spawn_kickoff_outcome_waiter(self.command_tx.clone(), identity.clone(), completion);
+        let waiter = spawn_kickoff_outcome_waiter(
+            self.command_tx.clone(),
+            entry.agent_runtime_id.clone(),
+            completion,
+        );
         self.autonomous_initial_turns
             .lock()
             .await
@@ -181,6 +198,88 @@ impl MobActor {
             agent_identity = %identity,
             resumed = !pending,
             "started the member's owed kickoff"
+        );
+        Ok(())
+    }
+
+    /// Start a turn-driven member's owed kickoff: its first message goes in
+    /// as a member turn, by the path a spawn's initial turn takes
+    /// ([`Self::admit_turn_driven_spawn_initial_turn`]: the starting mark,
+    /// MobMachine's `SubmitWork`, the member turn dispatch under the
+    /// incarnation's kickoff key), and the worker that realizes the
+    /// admission attaches the kickoff's waiter.
+    ///
+    /// A starting kickoff whose input the runtime holds (admitted before the
+    /// process ended, as a turn or, by a release that admitted a seated
+    /// member's kickoff directly, as an input under the same key) is
+    /// re-attached and never admitted again. One with no input (the process
+    /// ended between its starting row and its admission) goes through the
+    /// step without a second mark.
+    ///
+    /// The member's readiness and the runtime admission run off the actor.
+    /// Until they answer, the member's waiter slot is held, so no later turn
+    /// of the loop starts the kickoff a second time. A step MobMachine
+    /// refuses after the starting row, and an admission that is refused,
+    /// resolve the kickoff failed: nothing will run it.
+    #[cfg(feature = "runtime-adapter")]
+    async fn start_owed_turn_driven_kickoff(
+        &mut self,
+        entry: RosterEntry,
+        prompt: ContentInput,
+        pending: bool,
+    ) -> Result<(), MobError> {
+        let identity = entry.agent_identity.clone();
+        if !pending && self.rearm_kept_kickoff(&entry).await != KeptKickoffLookup::Absent {
+            return Ok(());
+        }
+        let completion = match Box::pin(self.admit_turn_driven_spawn_initial_turn(
+            &identity,
+            &entry.agent_runtime_id,
+            entry.fence_token,
+            None,
+            prompt,
+            None,
+            true,
+        ))
+        .await
+        {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.apply_kickoff_input(
+                    &identity,
+                    mob_dsl::MobMachineInput::KickoffResolveFailed {
+                        member_id: mob_dsl::AgentIdentity::from_domain(&identity),
+                        error: format!("the kickoff turn was refused: {error}"),
+                    },
+                    "owed_turn_driven_kickoff_refused",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        // Retirement aborts and joins this handle. It must own the real
+        // admission as well as the wait, so no worker can outlive it and
+        // attach a waiter to the identity after the member is gone.
+        let worker = self.spawn_activation_worker_context();
+        let command_tx = self.command_tx.clone();
+        let runtime_id = entry.agent_runtime_id.clone();
+        let member = identity.clone();
+        let handle = tokio::spawn(async move {
+            let completion = worker
+                .realize_kickoff_turn(&member, completion, &runtime_id)
+                .await
+                .unwrap_or_else(|error| KickoffCompletion::Refused(error.to_string()));
+            super::record_kickoff_completion(command_tx, runtime_id, Some(completion)).await;
+        });
+        self.autonomous_initial_turns
+            .lock()
+            .await
+            .insert(identity, InitialTurnHandle { handle });
+        tracing::debug!(
+            mob_id = %self.definition.id,
+            agent_identity = %entry.agent_identity,
+            resumed = !pending,
+            "started the member's owed kickoff as a member turn"
         );
         Ok(())
     }

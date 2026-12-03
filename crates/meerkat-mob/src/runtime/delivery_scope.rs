@@ -3183,8 +3183,8 @@ mod tests {
                     spawned.continuity_intent = SpawnContinuityIntent::DurableIdentity {
                         continuity_key: "another-key".to_string(),
                     };
-                    spawned.kickoff_prompt = Some(meerkat_core::types::ContentInput::Text(
-                        "kickoff".to_string(),
+                    spawned.kickoff_prompt = Some(crate::event::RecordedKickoffPrompt::Direct(
+                        "kickoff".into(),
                     ));
                     spawned.seat_session_unborn = true;
                     spawned.identity_entry = Some(crate::runtime::IdentityEntryOrigin::Declared);

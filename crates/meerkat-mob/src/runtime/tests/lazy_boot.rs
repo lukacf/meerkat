@@ -3464,8 +3464,10 @@ async fn a_spawn_cut_before_its_activation_owes_its_kickoff_at_the_next_start() 
     let mut mob = DormantMemberMob::new("spawn-cut-before-activation").await;
     let identity = worker(1);
     let prompt = "a kickoff the cut spawn owes";
-    let hold =
-        crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(&identity);
+    let hold = crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
     let mut entered = hold.entered.clone();
     let spawning = {
         let handle = mob.handle.clone();
@@ -3532,17 +3534,28 @@ async fn a_spawn_cut_before_its_activation_owes_its_kickoff_at_the_next_start() 
 /// reads idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spawn_whose_membership_step_fails_owes_no_kickoff_at_the_next_start() {
-    let mut mob = DormantMemberMob::new("spawn-membership-step-fails").await;
+    check_refused_spawn_membership("spawn-membership-step-fails", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_whose_membership_step_fails_cancels_its_message() {
+    check_refused_spawn_membership("turn-driven-membership-step-fails", false).await;
+}
+
+async fn check_refused_spawn_membership(label: &str, autonomous_host: bool) {
+    let mut mob = DormantMemberMob::new(label).await;
     let identity = worker(1);
     let prompt = "a kickoff of a spawn that left no member";
     crate::runtime::actor::spawn_activation::fail_spawn_membership_step_for_test(
         mob.handle.mob_id(),
         &identity,
     );
-    let refused = mob
-        .handle
-        .spawn_spec(autonomous(&identity, Some(prompt)))
-        .await;
+    let spec = if autonomous_host {
+        autonomous(&identity, Some(prompt))
+    } else {
+        turn_driven(&identity).with_initial_message(prompt)
+    };
+    let refused = mob.handle.spawn_spec(spec).await;
     assert!(
         refused.is_err(),
         "the spawn whose membership step failed is refused"
@@ -3716,6 +3729,280 @@ async fn refused_spawn_owes_no_kickoff(
         ],
         "the refused spawn's recorded kickoff is cancelled in the journal"
     );
+}
+
+/// A process that ends between a turn-driven spawn's membership append and
+/// its initial turn (here the activation is held at its first stage, off
+/// the actor): the member's row is in the journal, so the next start holds
+/// the member. The message the spawn's caller gave it is the member's first
+/// turn. It must not be lost with the ended process: the next start runs it
+/// exactly once, with the caller's words, and the ended process ran none of
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_cut_before_its_initial_turn_runs_its_message_at_the_next_start() {
+    let mut mob = DormantMemberMob::new("turn-driven-spawn-cut-before-initial-turn").await;
+    let identity = worker(1);
+    let prompt = "the first message of a cut turn-driven spawn";
+    let hold = crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
+    let mut entered = hold.entered.clone();
+    let spawning = {
+        let handle = mob.handle.clone();
+        let spec = turn_driven(&identity).with_initial_message(prompt);
+        tokio::spawn(async move { handle.spawn_spec(spec).await })
+    };
+    tokio::time::timeout(LAZY_STEP, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the spawn's activation reaches its first stage")
+        .expect("the hold reports its entry");
+    let appends = crate::runtime::actor::spawn_activation::spawn_admission_appends_for_test(
+        mob.handle.mob_id(),
+    );
+    let crashed = mob.service.clone();
+
+    mob.restart().await;
+    spawning.abort();
+    let _ = hold.release.send(true);
+    let session = mob
+        .handle
+        .resolve_bridge_session_id(&identity)
+        .await
+        .expect("the restarted mob holds the spawned member");
+    println!(
+        "ROW the admission's appends {appends:?}; after the restart: the member's phase {:?}, its kickoff {:?}, turns with its message {}",
+        phase_of(&mob.handle, &identity),
+        kickoff_phase_of(&mob.handle, &identity).await,
+        turns_with(&mob.service, &session, prompt).await
+    );
+    wait_for(
+        "the cut spawn's first message to run after the restart",
+        || async { turns_with(&mob.service, &session, prompt).await > 0 },
+    )
+    .await;
+    assert_eq!(
+        turns_with(&mob.service, &session, prompt).await,
+        1,
+        "the first message runs once after the restart"
+    );
+    assert_eq!(
+        turns_with(&crashed, &session, prompt).await,
+        0,
+        "the ended process ran none of it"
+    );
+    assert_eq!(
+        appends.last().map(Vec::as_slice),
+        Some(&["MemberSpawned", "MemberKickoffUpdated"][..])
+    );
+    let refused = mob
+        .handle
+        .spawn_spec(turn_driven(&identity).with_initial_message(prompt))
+        .await;
+    assert!(
+        matches!(refused, Err(MobError::MemberAlreadyExists(ref member)) if member == &identity),
+        "a repeated spawn must not admit another turn: {refused:?}"
+    );
+    wait_for("the restarted kickoff to settle", || async {
+        kickoff_phase_of(&mob.handle, &identity).await
+            == Some(crate::roster::MobMemberKickoffPhase::Started)
+    })
+    .await;
+    assert_eq!(turns_with(&mob.service, &session, prompt).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_answers_at_admission_while_its_first_turn_is_held() {
+    use crate::roster::MobMemberKickoffPhase::{Started, Starting};
+
+    let mob = DormantMemberMob::new("turn-driven-spawn-answer").await;
+    let identity = worker(1);
+    let prompt = "hold the first turn beyond the spawn answer";
+    mob.service.hold_start_turns();
+    let mut held = mob.service.held_start_turn_entries();
+    tokio::time::timeout(
+        LAZY_STEP,
+        mob.handle
+            .spawn_spec(turn_driven(&identity).with_initial_message(prompt)),
+    )
+    .await
+    .expect("spawn answers without waiting for turn completion")
+    .expect("first turn admitted");
+    let session = mob
+        .handle
+        .resolve_bridge_session_id(&identity)
+        .await
+        .expect("member session");
+    tokio::time::timeout(LAZY_STEP, held.wait_for(|count| *count > 0))
+        .await
+        .expect("the admitted turn enters the hold")
+        .expect("hold remains live");
+    assert_eq!(
+        kickoff_phase_of(&mob.handle, &identity).await,
+        Some(Starting)
+    );
+    mob.service.release_held_start_turns();
+    wait_for(
+        "the admitted turn's completion to resolve its kickoff",
+        || async { kickoff_phase_of(&mob.handle, &identity).await == Some(Started) },
+    )
+    .await;
+    assert_eq!(turns_with(&mob.service, &session, prompt).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_without_a_message_journals_no_kickoff() {
+    let mob = DormantMemberMob::new("turn-driven-spawn-no-message").await;
+    let identity = worker(1);
+    mob.handle
+        .spawn_spec(turn_driven(&identity))
+        .await
+        .expect("spawn the member");
+    let rows = mob
+        .events
+        .replay_all()
+        .await
+        .expect("read membership and kickoff rows");
+    let spawned = rows
+        .iter()
+        .filter_map(|row| row.kind.member_spawned())
+        .find(|spawned| spawned.agent_identity == identity)
+        .expect("member row");
+    assert!(spawned.kickoff_prompt().is_none());
+    assert!(!rows.iter().any(|row| matches!(&row.kind,
+        MobEventKind::MemberKickoffUpdated { member, .. } if member == &identity)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_refused_without_a_runtime_records_no_kickoff() {
+    let mut definition = with_unique_mob_id(sample_definition(), "turn-driven-spawn-no-adapter");
+    for profile in definition
+        .profiles
+        .values_mut()
+        .filter_map(|binding| binding.as_inline_mut())
+    {
+        profile.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+    }
+    let service = Arc::new(MockSessionService::new());
+    let storage = MobStorage::in_memory();
+    let events = storage.events.clone();
+    let handle = MobBuilder::new(definition, storage)
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the turn-driven mob");
+    let identity = worker(1);
+    let refused = tokio::time::timeout(
+        LAZY_STEP,
+        handle.spawn_spec(
+            turn_driven(&identity).with_initial_message("first message without runtime support"),
+        ),
+    )
+    .await
+    .expect("the spawn answers");
+    assert!(
+        matches!(&refused, Err(MobError::MissingMemberCapability {
+        member_id, capability: crate::error::MobMemberCapability::OutboundCommsRuntime, ..
+    }) if member_id == &identity),
+        "the ordinary session admission refuses: {refused:?}"
+    );
+    assert_eq!(service.start_turn_call_count(), 0);
+    let rows = events.replay_all().await.expect("read the member's rows");
+    assert!(!rows.iter().any(|row| matches!(&row.kind,
+        MobEventKind::MemberKickoffUpdated { member, .. } if member == &identity)));
+}
+
+/// Refuse the worker just before it admits the initial turn. The activation
+/// has published its membership facts and journaled Starting; unwinding
+/// must cancel before retirement removes the binding used by cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_refused_at_initial_turn_cancels_before_retirement() {
+    let mut mob = DormantMemberMob::new("turn-driven-refused-at-initial-turn").await;
+    let identity = worker(1);
+    let prompt = "this first turn was refused";
+    crate::runtime::actor::spawn_activation::fail_initial_turn_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
+    let result = mob
+        .handle
+        .spawn_spec(turn_driven(&identity).with_initial_message(prompt))
+        .await;
+    assert!(
+        result.is_err(),
+        "the failed admission reaches the spawn caller"
+    );
+    let phases = mob
+        .events
+        .replay_all()
+        .await
+        .expect("read the journal")
+        .into_iter()
+        .filter_map(|row| match row.kind {
+            MobEventKind::MemberKickoffUpdated { member, kickoff } if member == identity => {
+                Some(format!("{:?}", kickoff.phase))
+            }
+            MobEventKind::MemberRetired {
+                ref agent_identity, ..
+            } if agent_identity == &identity => Some("Retired".into()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(phases, ["Pending", "Starting", "Cancelled", "Retired"]);
+    let old = mob.service.clone();
+    mob.restart().await;
+    wait_for("the restarted mob to read idle", || async {
+        mob.handle
+            .observe_idle()
+            .await
+            .is_ok_and(|r| r.busy.is_idle())
+    })
+    .await;
+    for service in [old, mob.service] {
+        assert!(
+            !service
+                .recorded_start_turn_prompts()
+                .await
+                .iter()
+                .any(|(_, text)| text == prompt)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_incarnations_queued_kickoff_outcome_leaves_the_successor_starting() {
+    use crate::roster::MobMemberKickoffPhase::{Started, Starting};
+    let mob = DormantMemberMob::new("kickoff-replaced-before-outcome").await;
+    let id = worker(1);
+    let first = mob
+        .handle
+        .spawn_spec(turn_driven(&id))
+        .await
+        .expect("first incarnation");
+    retire_to_terminal(&mob.handle, &id)
+        .await
+        .expect("retire the first incarnation");
+    mob.service.hold_start_turns();
+    let successor = mob
+        .handle
+        .spawn_spec(turn_driven(&id).with_initial_message("the successor's own turn"))
+        .await
+        .expect("replacement admission");
+    assert_ne!(first.agent_runtime_id, successor.agent_runtime_id);
+    assert_eq!(kickoff_phase_of(&mob.handle, &id).await, Some(Starting));
+    mob.handle
+        .debug_inject_kickoff_outcome(
+            first.agent_runtime_id,
+            Ok(meerkat_runtime::CompletionOutcome::CompletedWithoutResult),
+        )
+        .await
+        .expect("obsolete outcome acknowledged");
+    assert_eq!(kickoff_phase_of(&mob.handle, &id).await, Some(Starting));
+    mob.service.release_held_start_turns();
+    wait_for("successor resolves from its own first turn", || async {
+        kickoff_phase_of(&mob.handle, &id).await == Some(Started)
+    })
+    .await;
 }
 
 /// The rotation of an identity that is not seated: an identity whose

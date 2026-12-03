@@ -427,7 +427,7 @@ async fn stale_activation_stage_completion_never_touches_the_current_incarnation
                 outcome: Box::new(SpawnActivationStageOutcome {
                     stage: SpawnActivationStage::AutonomousReadiness,
                     custody,
-                    result: Ok(()),
+                    result: Ok(Default::default()),
                 }),
             }
         })

@@ -284,6 +284,19 @@ fn deferred_terminal_kind_matches_outcome(
     }
 }
 
+/// The text of a member incarnation's kickoff key.
+pub(super) fn kickoff_key_text(agent_runtime_id: &AgentRuntimeId) -> String {
+    format!("mob-kickoff:{agent_runtime_id}")
+}
+
+/// A second observer of the result from the same authoritative turn admission.
+type KickoffTurnObserver = tokio::sync::oneshot::Sender<
+    Result<
+        meerkat_runtime::completion::CompletionOutcome,
+        meerkat_runtime::completion::CompletionWaitError,
+    >,
+>;
+
 /// Collapse the observer set for one batched runtime primitive into the single
 /// event sender accepted by `StartTurnRequest` without losing request-local
 /// streams. Every destination here is already the output of
@@ -2168,6 +2181,23 @@ pub trait MobProvisioner: Send + Sync {
                 .to_string(),
         })
     }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        let _ = (member_ref, operation, req, incarnation, observer);
+        Err(MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::TurnDriven,
+            reason: "this provisioner cannot admit a keyed kickoff turn".to_string(),
+        })
+    }
+
     async fn admit_turn_for_operation(
         &self,
         member_ref: &MemberRef,
@@ -7329,8 +7359,11 @@ impl SessionBackend {
     /// may. Host human input is built without the mark
     /// (`admit_host_human_turn`) unless its host states that it is a
     /// scheduled send.
-    fn host_work_runtime_input(req: &StartTurnRequest) -> Result<Input, MobError> {
-        let mut input = Self::runtime_input_from_turn_request(req)?;
+    fn host_work_runtime_input(
+        req: &StartTurnRequest,
+        kickoff: Option<&AgentRuntimeId>,
+    ) -> Result<Input, MobError> {
+        let mut input = Self::lower_runtime_turn_input(req, kickoff)?;
         if let Input::Prompt(prompt) = &mut input
             && let Some(metadata) = prompt.turn_metadata.as_mut()
         {
@@ -7379,13 +7412,31 @@ impl SessionBackend {
     }
 
     fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
+        Self::lower_runtime_turn_input(req, None)
+    }
+
+    fn lower_runtime_turn_input(
+        req: &StartTurnRequest,
+        kickoff: Option<&AgentRuntimeId>,
+    ) -> Result<Input, MobError> {
         let mut turn_metadata = Self::turn_metadata_from_turn_request(req);
         turn_metadata
             .system_prompts
             .extend(req.system_prompt.iter().cloned());
         let prompt = req.prompt.clone();
-        let (idempotency_key, correlation_id) = match &req.runtime.input_identity {
-            Some(identity) => {
+        let (idempotency_key, correlation_id) = match (kickoff, &req.runtime.input_identity) {
+            (Some(_), Some(_)) => {
+                return Err(MobError::Internal(
+                    "a kickoff cannot also name an external input".into(),
+                ));
+            }
+            (Some(id), None) => (
+                Some(meerkat_runtime::identifiers::IdempotencyKey::new(
+                    kickoff_key_text(id),
+                )),
+                None,
+            ),
+            (None, Some(identity)) => {
                 let correlation_id =
                     uuid::Uuid::parse_str(&identity.correlation_id).map_err(|_| {
                         MobError::Internal(
@@ -7408,7 +7459,7 @@ impl SessionBackend {
                     )),
                 )
             }
-            None => (None, None),
+            (None, None) => (None, None),
         };
         Ok(Input::Prompt(PromptInput {
             header: InputHeader {
@@ -7456,6 +7507,7 @@ impl SessionBackend {
             meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
             None,
             None,
+            None,
         )
         .await
     }
@@ -7471,6 +7523,7 @@ impl SessionBackend {
         replay_policy: meerkat_runtime::accept::InputReplayPolicy,
         custody: Option<super::handle::GovernedInputCustody>,
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        kickoff_tx: Option<KickoffTurnObserver>,
     ) -> Result<Option<super::handle::MemberInputAdmission>, MobError> {
         let adapter = self.runtime_adapter.as_ref().ok_or_else(|| {
             MobError::Internal(format!(
@@ -7730,6 +7783,9 @@ impl SessionBackend {
                         &completion,
                     )
                     .await;
+                if let Some(observer) = kickoff_tx {
+                    let _ = observer.send(completion.clone());
+                }
                 let result = runtime_completion_to_exact_turn(
                     &completion_session_id,
                     &completion_input_id,
@@ -12639,6 +12695,43 @@ mod tests {
 
     #[cfg(feature = "runtime-adapter")]
     #[test]
+    fn ordinary_turn_keeps_its_correlation_even_for_a_kickoff_shaped_key() {
+        let key = "mob-kickoff:ordinary:0";
+        let correlation = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes());
+        let request = meerkat_core::service::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: "ordinary work".into(),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::default()
+                .with_input_identity(meerkat_core::service::StartTurnInputIdentity {
+                    idempotency_key: key.to_string(),
+                    correlation_id: correlation.to_string(),
+                }),
+        };
+        let input =
+            SessionBackend::runtime_input_from_turn_request(&request).expect("ordinary admission");
+        assert_eq!(
+            input
+                .header()
+                .idempotency_key
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(key)
+        );
+        assert_eq!(
+            input
+                .header()
+                .correlation_id
+                .as_ref()
+                .map(ToString::to_string),
+            Some(correlation.to_string())
+        );
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
     fn runtime_turn_input_preserves_per_turn_system_prompt() {
         let request = meerkat_core::service::StartTurnRequest {
             injected_context: Vec::new(),
@@ -17157,7 +17250,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::host_work_runtime_input(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             return self
                 .execute_runtime_input(&session_id, input, req.event_tx)
                 .await;
@@ -17217,7 +17310,7 @@ impl MobProvisioner for SessionBackend {
                 session_id = %session_id,
                 "SessionBackend::admit_turn building runtime input"
             );
-            let input = Self::host_work_runtime_input(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),
@@ -17259,7 +17352,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::host_work_runtime_input(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             return self
                 .admit_runtime_input(
                     &session_id,
@@ -17323,6 +17416,7 @@ impl MobProvisioner for SessionBackend {
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
             None,
             operator_notice,
+            None,
         )
         .await
         .map(drop)
@@ -17353,6 +17447,7 @@ impl MobProvisioner for SessionBackend {
             None,
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
             custody,
+            None,
             None,
         )
         .await?
@@ -17405,12 +17500,56 @@ impl MobProvisioner for SessionBackend {
             meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
             None,
             None,
+            None,
         )
         .await?
         .ok_or_else(|| {
             MobError::Internal(format!(
                 "attention continuation admission returned no canonical input: {session_id}"
             ))
+        })
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        let session_id = Self::require_session(member_ref, "admit kickoff turn")?;
+        if let Some(operation) = operation {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.ops_adapter.report_member_progress_for_operation(
+                member_ref,
+                operation,
+                "turn dispatched",
+            )?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = operation;
+        } else {
+            self.ops_adapter
+                .report_member_progress(member_ref, "turn dispatched")
+                .await?;
+        }
+        let input = Self::host_work_runtime_input(&req, Some(incarnation))?;
+        self.admit_runtime_input_with_replay_policy(
+            &session_id,
+            input,
+            req.event_tx,
+            None,
+            None,
+            meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
+            None,
+            None,
+            Some(observer),
+        )
+        .await?
+        .map(|admission| admission.input_id)
+        .ok_or_else(|| {
+            MobError::Internal("kickoff turn received no runtime input admission".into())
         })
     }
 
@@ -17449,7 +17588,7 @@ impl MobProvisioner for SessionBackend {
                 operation_id = %operation_id,
                 "SessionBackend::admit_turn_for_operation reported member progress"
             );
-            let input = Self::host_work_runtime_input(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),
@@ -21989,6 +22128,26 @@ impl MobProvisioner for MultiBackendProvisioner {
                 reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
             }),
         }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        if member_ref.bridge_session_id().is_none() {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "a kickoff turn requires a local runtime session".into(),
+            });
+        }
+        self.session
+            .admit_kickoff_turn(member_ref, operation, req, incarnation, observer)
+            .await
     }
 
     async fn admit_turn_for_operation(

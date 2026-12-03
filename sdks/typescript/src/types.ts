@@ -1556,6 +1556,8 @@ export type {
   WorkOwnerKey,
   WorkOwnerKind,
   WorkWaitCondition,
+  WorkWaitEndedBy,
+  WorkWaitOn,
   WorkWaitState,
   WorkWaitStatusPage,
   WorkWaitStatusRequest,

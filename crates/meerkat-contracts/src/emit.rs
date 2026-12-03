@@ -440,8 +440,12 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkItem": schema_for!(meerkat_workgraph::WorkItem),
         "WorkItemRef": schema_for!(meerkat_workgraph::WorkItemRef),
         // The typed read of waits (`workgraph/waits`): its request, its
-        // answer, one row of it, and the three closed words a row holds.
+        // answer, one row of it, and the five words a row holds (what a
+        // wait waits for and over what, how it stands, what ended it, and
+        // how a wake stands).
         "WorkWaitCondition": schema_for!(meerkat_workgraph::WorkWaitCondition),
+        "WorkWaitEndedBy": schema_for!(meerkat_workgraph::WorkWaitEndedBy),
+        "WorkWaitOn": schema_for!(meerkat_workgraph::WorkWaitOn),
         "WorkWaitState": schema_for!(meerkat_workgraph::WorkWaitState),
         "WorkWaitStatusPage": schema_for!(meerkat_workgraph::WorkWaitStatusPage),
         "WorkWaitStatusRequest": schema_for!(meerkat_workgraph::WorkWaitStatusRequest),

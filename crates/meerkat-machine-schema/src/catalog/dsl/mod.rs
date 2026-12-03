@@ -6580,7 +6580,7 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![
             NamedTypeBinding::string_enum(
                 "WorkWaitLifecycleState",
-                &["Waiting", "Satisfied", "TimedOut"],
+                &["Waiting", "Satisfied", "TimedOut", "ItemClosed"],
             ),
             NamedTypeBinding::string_enum(
                 "WorkWaitDeadlineVerdict",
@@ -6590,13 +6590,17 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "TimedOutNoOwner",
                     "AlreadySatisfied",
                     "AlreadyTimedOut",
+                    "AlreadyItemClosed",
                 ],
             ),
             NamedTypeBinding::string_enum(
                 "WorkWaitConditionVerdict",
                 &["Satisfied", "AlreadySatisfied", "AlreadyTimedOut"],
             ),
-            NamedTypeBinding::string_enum("WorkWaitWakeCause", &["DeadlinePassed", "ConditionMet"]),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeCause",
+                &["DeadlinePassed", "ConditionMet", "ItemClosedFirst"],
+            ),
             NamedTypeBinding::string_enum("WorkWaitWakeRecipient", &["Waiter", "Owner"]),
             NamedTypeBinding::string_enum(
                 "WorkWaitWakeDeliveryVerdict",
@@ -6610,6 +6614,17 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "AlreadyOwnerNotFound",
                     "OwnerNotFoundTooEarly",
                     "NeverDeliveredHereTooEarly",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitEvidenceVerdict",
+                &[
+                    "NoNewEvidence",
+                    "Satisfied",
+                    "ItemClosedFirst",
+                    "AlreadySatisfied",
+                    "AlreadyTimedOut",
+                    "AlreadyItemClosed",
                 ],
             ),
         ],

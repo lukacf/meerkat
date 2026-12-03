@@ -12115,7 +12115,9 @@ fn print_workgraph_attention(
 /// `--json` prints the page as the service returns it: the rows and
 /// `truncated`. The text is one line per wait, with the wait's own facts
 /// and nothing else: its id, how it stands, its deadline, how its waiter's
-/// wake and its owner's wake stand, and its item.
+/// wake and its owner's wake stand, and its item. After the item the line
+/// says what the wait is for when that is not the close of the item itself
+/// ([`workgraph_wait_subject_note`]).
 fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(page)?);
@@ -12132,13 +12134,14 @@ fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyh
     println!("{}", "-".repeat(130));
     for row in &page.waits {
         println!(
-            "{:<44} {:<10} {:<17} {:<16} {:<16} {}",
+            "{:<44} {:<10} {:<17} {:<16} {:<16} {}{}",
             row.wait_id,
             wire_word(&row.state)?,
             row.deadline_at.format("%Y-%m-%d %H:%M"),
             wire_word(&row.waiter_wake)?,
             wire_word(&row.owner_wake)?,
-            row.item_id
+            row.item_id,
+            workgraph_wait_subject_note(row)?
         );
     }
     if page.truncated {
@@ -12148,6 +12151,36 @@ fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyh
         );
     }
     Ok(())
+}
+
+/// What a wait is for, written after its item in the text of
+/// `rkat workgraph waits`, from the row's typed members. A wait for the
+/// close of the item itself adds nothing, so its line is what it was. Any
+/// other wait names its subject and condition by their wire words, a wait
+/// for evidence the evidence count it was opened at, and an ended one what
+/// ended it: ` (on checklist)`, ` (until evidence, above 2)`,
+/// ` (on checklist, until evidence, above 1, ended by condition_met)`.
+fn workgraph_wait_subject_note(row: &meerkat::WorkWaitStatusRow) -> anyhow::Result<String> {
+    let on = wire_word(&row.on)?;
+    let until = wire_word(&row.until)?;
+    let mut parts = Vec::new();
+    if on != "item" {
+        parts.push(format!("on {on}"));
+    }
+    if until != "closed" {
+        parts.push(format!("until {until}"));
+    }
+    if let Some(count) = row.evidence_count_at_open {
+        parts.push(format!("above {count}"));
+    }
+    if let Some(ended_by) = &row.ended_by {
+        parts.push(format!("ended by {}", wire_word(ended_by)?));
+    }
+    if parts.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!(" ({})", parts.join(", ")))
+    }
 }
 
 /// The word a closed wire value serializes as.

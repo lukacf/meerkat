@@ -736,6 +736,8 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkOwnerKind",
     "WorkStatus",
     "WorkWaitCondition",
+    "WorkWaitEndedBy",
+    "WorkWaitOn",
     "WorkWaitState",
     "WorkWaitWakeState",
 ]
@@ -743,10 +745,12 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
 # Status words of a read whose vocabularies may grow (their Rust enums are
 # non-exhaustive): the SDK parsers keep a word they do not know, so one new
 # word never fails a whole list call, and the generated type holds the known
-# words beside any other string. Only these three; every other WorkGraph
-# alias stays closed.
+# words beside any other string. Only these five, the words of a wait row;
+# every other WorkGraph alias stays closed.
 WORKGRAPH_TOLERANT_STATUS_WORD_TYPES = [
     "WorkWaitCondition",
+    "WorkWaitEndedBy",
+    "WorkWaitOn",
     "WorkWaitState",
     "WorkWaitWakeState",
 ]

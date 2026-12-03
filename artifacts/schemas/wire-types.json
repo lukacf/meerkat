@@ -239994,9 +239994,53 @@
         "const": "closed",
         "description": "The item reaches a terminal status.",
         "type": "string"
+      },
+      {
+        "const": "evidence",
+        "description": "An evidence record is appended after the commit that recorded the\nwait. The close of the item ends such a wait too, as\n[`WorkWaitStatus::ItemClosed`], with a wake that says the item closed\nfirst.",
+        "type": "string"
       }
     ],
     "title": "WorkWaitCondition"
+  },
+  "WorkWaitEndedBy": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What ended a wait, as the status read says it: the cause of the wake the\nending owes the waiter.",
+    "oneOf": [
+      {
+        "const": "condition_met",
+        "description": "The condition the wait waited for was met.",
+        "type": "string"
+      },
+      {
+        "const": "item_closed_first",
+        "description": "The waited item itself closed before the wait's condition was met.",
+        "type": "string"
+      },
+      {
+        "const": "deadline_passed",
+        "description": "The deadline passed before the condition was met.",
+        "type": "string"
+      }
+    ],
+    "title": "WorkWaitEndedBy"
+  },
+  "WorkWaitOn": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What a wait's condition is judged over.",
+    "oneOf": [
+      {
+        "const": "item",
+        "description": "The item itself.",
+        "type": "string"
+      },
+      {
+        "const": "checklist",
+        "description": "The item's direct entries: the items with a `parent` edge to it.",
+        "type": "string"
+      }
+    ],
+    "title": "WorkWaitOn"
   },
   "WorkWaitState": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -240009,12 +240053,17 @@
       },
       {
         "const": "satisfied",
-        "description": "The condition came before the deadline.",
+        "description": "The wait's condition was met. (A wait for a close on a checklist\nthat the close of the item itself ended reads so too; its\n`ended_by` says which.)",
         "type": "string"
       },
       {
         "const": "timed_out",
         "description": "The deadline passed with the condition still open.",
+        "type": "string"
+      },
+      {
+        "const": "item_closed",
+        "description": "Ended, the item closed first: the item of a wait for evidence closed\nwith the wait's condition not met.",
         "type": "string"
       }
     ],
@@ -240029,12 +240078,52 @@
             "const": "closed",
             "description": "The item reaches a terminal status.",
             "type": "string"
+          },
+          {
+            "const": "evidence",
+            "description": "An evidence record is appended after the commit that recorded the\nwait. The close of the item ends such a wait too, as\n[`WorkWaitStatus::ItemClosed`], with a wake that says the item closed\nfirst.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitEndedBy": {
+        "description": "What ended a wait, as the status read says it: the cause of the wake the\nending owes the waiter.",
+        "oneOf": [
+          {
+            "const": "condition_met",
+            "description": "The condition the wait waited for was met.",
+            "type": "string"
+          },
+          {
+            "const": "item_closed_first",
+            "description": "The waited item itself closed before the wait's condition was met.",
+            "type": "string"
+          },
+          {
+            "const": "deadline_passed",
+            "description": "The deadline passed before the condition was met.",
+            "type": "string"
           }
         ]
       },
       "WorkWaitId": {
         "description": "Identity of one wait. Stable for the wait's whole life; the host's timer\nand its wake deliveries name the wait by it.",
         "type": "string"
+      },
+      "WorkWaitOn": {
+        "description": "What a wait's condition is judged over.",
+        "oneOf": [
+          {
+            "const": "item",
+            "description": "The item itself.",
+            "type": "string"
+          },
+          {
+            "const": "checklist",
+            "description": "The item's direct entries: the items with a `parent` edge to it.",
+            "type": "string"
+          }
+        ]
       },
       "WorkWaitState": {
         "description": "How a wait stands, as one word.",
@@ -240046,12 +240135,17 @@
           },
           {
             "const": "satisfied",
-            "description": "The condition came before the deadline.",
+            "description": "The wait's condition was met. (A wait for a close on a checklist\nthat the close of the item itself ended reads so too; its\n`ended_by` says which.)",
             "type": "string"
           },
           {
             "const": "timed_out",
             "description": "The deadline passed with the condition still open.",
+            "type": "string"
+          },
+          {
+            "const": "item_closed",
+            "description": "Ended, the item closed first: the item of a wait for evidence closed\nwith the wait's condition not met.",
             "type": "string"
           }
         ]
@@ -240075,8 +240169,32 @@
               "null"
             ]
           },
+          "ended_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkWaitEndedBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What ended the wait, on a wait for evidence and on a wait on a\nchecklist that has ended: the cause of the wake its ending owes the\nwaiter, the same fact the wake's reason carries. Absent while the\nwait is waiting, and absent on a wait for the close of the item\nitself, whose `state` says it."
+          },
+          "evidence_count_at_open": {
+            "description": "The evidence count a wait for evidence was opened at: the wait is\nmet by the first count above it. Absent for a wait for a close.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "item_id": {
             "type": "string"
+          },
+          "on": {
+            "$ref": "#/$defs/WorkWaitOn",
+            "description": "What `until` is judged over. Absent for a wait on the item itself."
           },
           "owner_wake": {
             "$ref": "#/$defs/WorkWaitWakeState",
@@ -240303,12 +240421,52 @@
             "const": "closed",
             "description": "The item reaches a terminal status.",
             "type": "string"
+          },
+          {
+            "const": "evidence",
+            "description": "An evidence record is appended after the commit that recorded the\nwait. The close of the item ends such a wait too, as\n[`WorkWaitStatus::ItemClosed`], with a wake that says the item closed\nfirst.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitEndedBy": {
+        "description": "What ended a wait, as the status read says it: the cause of the wake the\nending owes the waiter.",
+        "oneOf": [
+          {
+            "const": "condition_met",
+            "description": "The condition the wait waited for was met.",
+            "type": "string"
+          },
+          {
+            "const": "item_closed_first",
+            "description": "The waited item itself closed before the wait's condition was met.",
+            "type": "string"
+          },
+          {
+            "const": "deadline_passed",
+            "description": "The deadline passed before the condition was met.",
+            "type": "string"
           }
         ]
       },
       "WorkWaitId": {
         "description": "Identity of one wait. Stable for the wait's whole life; the host's timer\nand its wake deliveries name the wait by it.",
         "type": "string"
+      },
+      "WorkWaitOn": {
+        "description": "What a wait's condition is judged over.",
+        "oneOf": [
+          {
+            "const": "item",
+            "description": "The item itself.",
+            "type": "string"
+          },
+          {
+            "const": "checklist",
+            "description": "The item's direct entries: the items with a `parent` edge to it.",
+            "type": "string"
+          }
+        ]
       },
       "WorkWaitState": {
         "description": "How a wait stands, as one word.",
@@ -240320,12 +240478,17 @@
           },
           {
             "const": "satisfied",
-            "description": "The condition came before the deadline.",
+            "description": "The wait's condition was met. (A wait for a close on a checklist\nthat the close of the item itself ended reads so too; its\n`ended_by` says which.)",
             "type": "string"
           },
           {
             "const": "timed_out",
             "description": "The deadline passed with the condition still open.",
+            "type": "string"
+          },
+          {
+            "const": "item_closed",
+            "description": "Ended, the item closed first: the item of a wait for evidence closed\nwith the wait's condition not met.",
             "type": "string"
           }
         ]
@@ -240380,8 +240543,32 @@
           "null"
         ]
       },
+      "ended_by": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitEndedBy"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "What ended the wait, on a wait for evidence and on a wait on a\nchecklist that has ended: the cause of the wake its ending owes the\nwaiter, the same fact the wake's reason carries. Absent while the\nwait is waiting, and absent on a wait for the close of the item\nitself, whose `state` says it."
+      },
+      "evidence_count_at_open": {
+        "description": "The evidence count a wait for evidence was opened at: the wait is\nmet by the first count above it. Absent for a wait for a close.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
       "item_id": {
         "type": "string"
+      },
+      "on": {
+        "$ref": "#/$defs/WorkWaitOn",
+        "description": "What `until` is judged over. Absent for a wait on the item itself."
       },
       "owner_wake": {
         "$ref": "#/$defs/WorkWaitWakeState",

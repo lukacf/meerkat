@@ -93,6 +93,8 @@ pub enum WorkWaitDeadlineVerdict {
     AlreadySatisfied,
     #[serde(rename = "AlreadyTimedOut")]
     AlreadyTimedOut,
+    #[serde(rename = "AlreadyItemClosed")]
+    AlreadyItemClosed,
 }
 impl WorkWaitDeadlineVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -102,6 +104,7 @@ impl WorkWaitDeadlineVerdict {
             Self::TimedOutNoOwner => "TimedOutNoOwner",
             Self::AlreadySatisfied => "AlreadySatisfied",
             Self::AlreadyTimedOut => "AlreadyTimedOut",
+            Self::AlreadyItemClosed => "AlreadyItemClosed",
         }
     }
 }
@@ -114,6 +117,7 @@ impl std::convert::TryFrom<&str> for WorkWaitDeadlineVerdict {
             "TimedOutNoOwner" => Ok(Self::TimedOutNoOwner),
             "AlreadySatisfied" => Ok(Self::AlreadySatisfied),
             "AlreadyTimedOut" => Ok(Self::AlreadyTimedOut),
+            "AlreadyItemClosed" => Ok(Self::AlreadyItemClosed),
             other => Err(format!("invalid WorkWaitDeadlineVerdict value `{other}`")),
         }
     }
@@ -143,18 +147,87 @@ impl std::fmt::Display for WorkWaitDeadlineVerdict {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum WorkWaitEvidenceVerdict {
+    #[default]
+    #[serde(rename = "NoNewEvidence")]
+    NoNewEvidence,
+    #[serde(rename = "Satisfied")]
+    Satisfied,
+    #[serde(rename = "ItemClosedFirst")]
+    ItemClosedFirst,
+    #[serde(rename = "AlreadySatisfied")]
+    AlreadySatisfied,
+    #[serde(rename = "AlreadyTimedOut")]
+    AlreadyTimedOut,
+    #[serde(rename = "AlreadyItemClosed")]
+    AlreadyItemClosed,
+}
+impl WorkWaitEvidenceVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoNewEvidence => "NoNewEvidence",
+            Self::Satisfied => "Satisfied",
+            Self::ItemClosedFirst => "ItemClosedFirst",
+            Self::AlreadySatisfied => "AlreadySatisfied",
+            Self::AlreadyTimedOut => "AlreadyTimedOut",
+            Self::AlreadyItemClosed => "AlreadyItemClosed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitEvidenceVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NoNewEvidence" => Ok(Self::NoNewEvidence),
+            "Satisfied" => Ok(Self::Satisfied),
+            "ItemClosedFirst" => Ok(Self::ItemClosedFirst),
+            "AlreadySatisfied" => Ok(Self::AlreadySatisfied),
+            "AlreadyTimedOut" => Ok(Self::AlreadyTimedOut),
+            "AlreadyItemClosed" => Ok(Self::AlreadyItemClosed),
+            other => Err(format!("invalid WorkWaitEvidenceVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitEvidenceVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitEvidenceVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum WorkWaitWakeCause {
     #[default]
     #[serde(rename = "DeadlinePassed")]
     DeadlinePassed,
     #[serde(rename = "ConditionMet")]
     ConditionMet,
+    #[serde(rename = "ItemClosedFirst")]
+    ItemClosedFirst,
 }
 impl WorkWaitWakeCause {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::DeadlinePassed => "DeadlinePassed",
             Self::ConditionMet => "ConditionMet",
+            Self::ItemClosedFirst => "ItemClosedFirst",
         }
     }
 }
@@ -164,6 +237,7 @@ impl std::convert::TryFrom<&str> for WorkWaitWakeCause {
         match value {
             "DeadlinePassed" => Ok(Self::DeadlinePassed),
             "ConditionMet" => Ok(Self::ConditionMet),
+            "ItemClosedFirst" => Ok(Self::ItemClosedFirst),
             other => Err(format!("invalid WorkWaitWakeCause value `{other}`")),
         }
     }
@@ -320,6 +394,7 @@ pub enum Phase {
     Waiting,
     Satisfied,
     TimedOut,
+    ItemClosed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -336,6 +411,8 @@ pub struct State {
     pub owner_wake_undeliverable: bool,
     pub waiter_wake_owner_not_found: bool,
     pub owner_wake_owner_not_found: bool,
+    pub evidence_baseline: Option<u64>,
+    pub judged_over_entries: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -349,6 +426,8 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Open {
         pub deadline_utc_ms: u64,
+        pub evidence_baseline: Option<u64>,
+        pub over_entries: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ObserveDeadline {
@@ -377,6 +456,15 @@ pub mod inputs {
         pub recipient: WorkWaitWakeRecipient,
         pub observed_at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveEvidenceCount {
+        pub evidence_count: u64,
+        pub at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveItemClosed {
+        pub at_utc_ms: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -388,6 +476,8 @@ pub enum Input {
     RecordWakeUndeliverable(inputs::RecordWakeUndeliverable),
     RecordWakeOwnerNotFound(inputs::RecordWakeOwnerNotFound),
     RecordWakeNeverDeliveredHere(inputs::RecordWakeNeverDeliveredHere),
+    ObserveEvidenceCount(inputs::ObserveEvidenceCount),
+    ObserveItemClosed(inputs::ObserveItemClosed),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -399,6 +489,8 @@ impl Input {
             Self::RecordWakeUndeliverable(_) => InputKind::RecordWakeUndeliverable,
             Self::RecordWakeOwnerNotFound(_) => InputKind::RecordWakeOwnerNotFound,
             Self::RecordWakeNeverDeliveredHere(_) => InputKind::RecordWakeNeverDeliveredHere,
+            Self::ObserveEvidenceCount(_) => InputKind::ObserveEvidenceCount,
+            Self::ObserveItemClosed(_) => InputKind::ObserveItemClosed,
         }
     }
 }
@@ -411,6 +503,8 @@ pub enum InputKind {
     RecordWakeUndeliverable,
     RecordWakeOwnerNotFound,
     RecordWakeNeverDeliveredHere,
+    ObserveEvidenceCount,
+    ObserveItemClosed,
 }
 
 pub mod effects {
@@ -440,6 +534,10 @@ pub mod effects {
     pub struct WakeDeliveryObserved {
         pub verdict: WorkWaitWakeDeliveryVerdict,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WaitEvidenceObserved {
+        pub verdict: WorkWaitEvidenceVerdict,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -450,6 +548,7 @@ pub enum Effect {
     WaiterWakeOwed(effects::WaiterWakeOwed),
     OwnerWakeOwed(effects::OwnerWakeOwed),
     WakeDeliveryObserved(effects::WakeDeliveryObserved),
+    WaitEvidenceObserved(effects::WaitEvidenceObserved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -459,6 +558,7 @@ pub enum EffectKind {
     WaiterWakeOwed,
     OwnerWakeOwed,
     WakeDeliveryObserved,
+    WaitEvidenceObserved,
 }
 
 #[allow(non_camel_case_types)]
@@ -539,6 +639,39 @@ pub enum TransitionId {
     EndWaiterWakeAlreadyOwnerNotFoundTimedOut,
     RecordOwnerWakeDeliveredAlreadyOwnerNotFoundTimedOut,
     EndOwnerWakeAlreadyOwnerNotFoundTimedOut,
+    ObserveEvidenceCountAboveBaseline,
+    ObserveEvidenceCountNotAboveBaseline,
+    ObserveEvidenceCountSatisfied,
+    ObserveEvidenceCountTimedOut,
+    ObserveItemClosedWaiting,
+    ObserveItemClosedSatisfied,
+    ObserveItemClosedTimedOut,
+    ObserveItemClosedWaitingForACloseOverEntries,
+    ObserveDeadlineItemClosed,
+    ObserveEvidenceCountItemClosed,
+    ObserveItemClosedItemClosed,
+    RecordWaiterWakeDeliveredItemClosed,
+    RecordWaiterWakeAlreadyDeliveredItemClosed,
+    RecordOwnerWakeNotOwedItemClosed,
+    RecordWaiterWakeDeliveredAlreadyUndeliverableItemClosed,
+    EndWaiterWakeUndeliverableItemClosed,
+    EndWaiterWakeAlreadyUndeliverableItemClosed,
+    EndWaiterWakeAlreadyDeliveredItemClosed,
+    EndOwnerWakeNotOwedItemClosed,
+    OwnerNotFoundOwnerWakeNotOwedItemClosed,
+    OwnerNotFoundWaiterWakeEndedItemClosed,
+    OwnerNotFoundWaiterWakeTooEarlyItemClosed,
+    OwnerNotFoundWaiterWakeAlreadyOwnerNotFoundItemClosed,
+    OwnerNotFoundWaiterWakeAlreadyUndeliverableItemClosed,
+    OwnerNotFoundWaiterWakeAlreadyDeliveredItemClosed,
+    NeverDeliveredHereOwnerWakeNotOwedItemClosed,
+    NeverDeliveredHereWaiterWakeEndedItemClosed,
+    NeverDeliveredHereWaiterWakeTooEarlyItemClosed,
+    NeverDeliveredHereWaiterWakeAlreadyOwnerNotFoundItemClosed,
+    NeverDeliveredHereWaiterWakeAlreadyUndeliverableItemClosed,
+    NeverDeliveredHereWaiterWakeAlreadyDeliveredItemClosed,
+    RecordWaiterWakeDeliveredAlreadyOwnerNotFoundItemClosed,
+    EndWaiterWakeAlreadyOwnerNotFoundItemClosed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -622,5 +755,7 @@ pub fn initial_state() -> State {
         owner_wake_undeliverable: false,
         waiter_wake_owner_not_found: false,
         owner_wake_owner_not_found: false,
+        evidence_baseline: None,
+        judged_over_entries: false,
     }
 }

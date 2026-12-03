@@ -22,6 +22,12 @@
 //! - **The item.** Whether the condition is met, and whether an owner holds
 //!   the item, are the work item machine's facts. The owner service reads
 //!   them in the commit that applies the input and reports them here.
+//! - **Counting evidence.** A wait for evidence holds one number, the
+//!   evidence count its opening commit read (`evidence_baseline`). The owner
+//!   service counts the evidence records in the commit that applies
+//!   `ObserveEvidenceCount` and reports the count; the guards compare it with
+//!   the baseline. What is counted, and over which items, is the service's
+//!   to read.
 //! - **Delivery.** A host delivers each owed wake and reports it with
 //!   `RecordWakeDelivered`, or finds that its recipient can never be woken
 //!   and reports that with `RecordWakeUndeliverable`. The machine only
@@ -40,9 +46,49 @@
 //!   nothing of another host, so the wake ages to the same bound; at or
 //!   after it the wake ends as undeliverable, which is its true cause.
 //!
+//! # Two kinds of wait
+//!
+//! A wait opened without an evidence baseline waits for a close: it ends as
+//! `Satisfied` by `ObserveConditionMet`, with the cause `ConditionMet`. A
+//! wait opened with a baseline waits for evidence: it ends as `Satisfied` by
+//! an `ObserveEvidenceCount` above the baseline, with the cause
+//! `ConditionMet`. Each kind refuses the other's condition input: a wait
+//! for a close refuses `ObserveEvidenceCount`, and a wait for evidence
+//! refuses `ObserveConditionMet`. The deadline, the wakes and their ends
+//! are the same for both.
+//!
+//! # A wait judged over entries
+//!
+//! A wait of either kind can be judged over the direct entries of its item
+//! instead of the item (`judged_over_entries`, set by `Open`). Its condition
+//! is then a fact of the entries.
+//!
+//! # The item closed first
+//!
+//! `Satisfied` means that the wait's condition was met, with one exception
+//! named below. A wait for evidence, and a wait judged over entries, can
+//! also end because the item the wait is on closed while its condition was
+//! not met: `ObserveItemClosed`, with the cause `ItemClosedFirst`.
+//!
+//! - A wait for evidence (it holds a baseline, on the item or over entries)
+//!   then ends in a terminal phase of its own, `ItemClosed`: it was not
+//!   satisfied.
+//! - A wait for a close judged over entries then ends as `Satisfied`: the
+//!   close it waited for is the entries', and the close of the item itself
+//!   ends it too. Its cause `ItemClosedFirst` tells it from the entries
+//!   meeting the condition (`ConditionMet`).
+//! - A wait for the close of the item itself refuses `ObserveItemClosed`:
+//!   its item's close is its condition.
+//!
+//! When one observation finds both that the condition is met and that the
+//! item is closed, the owner service reports the condition: the close-first
+//! cause says the condition was not met, and is never given when it was.
+//! `ItemClosed` owes its waiter one wake and no owner a wake, and every
+//! report about that wake has the arms phase `Satisfied` has.
+//!
 //! # Latching
 //!
-//! `Satisfied` and `TimedOut` are terminal. Whichever is committed first
+//! `Satisfied`, `TimedOut` and `ItemClosed` are terminal. Whichever is committed first
 //! stands: a deadline observed after the condition was met, a condition met
 //! after the timeout, and any repeat of either change nothing and owe no
 //! wake. A wake has one end. One that was recorded as delivered stays
@@ -54,13 +100,19 @@
 //!
 //! # Totality discipline
 //!
-//! `ObserveDeadline`, `ObserveConditionMet`, `RecordWakeDelivered`,
+//! `ObserveDeadline`, `RecordWakeDelivered`,
 //! `RecordWakeUndeliverable`, `RecordWakeOwnerNotFound` and
 //! `RecordWakeNeverDeliveredHere` have an explicit
-//! transition in every phase of an opened wait, each with a typed verdict. Against a wait that was never
+//! transition in every phase of an opened wait, each with a typed verdict.
+//! `ObserveConditionMet` has one in every phase of an opened wait for a
+//! close (such a wait is never in phase `ItemClosed`), `ObserveEvidenceCount`
+//! has one in every phase of a wait for evidence, and `ObserveItemClosed`
+//! has one in every phase of a wait for evidence or judged over entries.
+//! Against a wait that was never
 //! opened the observation guards fail and the generated kernel answers
 //! `GuardRejected`; the owner service creates a row only through `Open`, so
-//! it never sends them there. A second `Open` is refused the same way.
+//! it never sends them there. A second `Open` is refused the same way, and
+//! so is an input of the other kind of wait.
 
 use super::OptionValueExt;
 use meerkat_machine_dsl::machine;
@@ -81,6 +133,9 @@ pub enum WorkWaitDeadlineVerdict {
     AlreadySatisfied,
     /// An earlier observation already timed the wait out.
     AlreadyTimedOut,
+    /// The item of a wait for evidence closed before this observation, with
+    /// the wait's condition not met.
+    AlreadyItemClosed,
 }
 
 /// What one report that the condition is met found.
@@ -95,6 +150,29 @@ pub enum WorkWaitConditionVerdict {
     AlreadyTimedOut,
 }
 
+/// What one observation found that a wait for a close on its item does not
+/// take: an observed evidence count (a wait for evidence), or the close of
+/// the waited item itself (a wait for evidence, or a wait judged over
+/// entries of either condition).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitEvidenceVerdict {
+    /// The observed count is not above the baseline: the wait goes on.
+    #[default]
+    NoNewEvidence,
+    /// The observed count is above the baseline: the wait is satisfied and
+    /// owes its waiter one wake.
+    Satisfied,
+    /// The waited item itself closed before the wait's condition was met:
+    /// the wait ended and owes its waiter one wake that says so.
+    ItemClosedFirst,
+    /// The wait had already ended as satisfied.
+    AlreadySatisfied,
+    /// The wait timed out before this observation.
+    AlreadyTimedOut,
+    /// The wait had already ended because its item closed first.
+    AlreadyItemClosed,
+}
+
 /// Why a wake is owed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WorkWaitWakeCause {
@@ -103,6 +181,10 @@ pub enum WorkWaitWakeCause {
     DeadlinePassed,
     /// The condition the wait waited for was met.
     ConditionMet,
+    /// The waited item itself closed before the wait's condition was met (a
+    /// wait for evidence, or a wait judged over entries of either
+    /// condition).
+    ItemClosedFirst,
 }
 
 /// Whom a wake is owed to.
@@ -184,6 +266,14 @@ machine! {
             waiter_wake_owner_not_found: bool,
             // The same for the owner's wake.
             owner_wake_owner_not_found: bool,
+            // The evidence count the commit that opened a wait for evidence
+            // read. Set once by Open, never moved. Absent on a wait for a
+            // close.
+            evidence_baseline: Option<u64>,
+            // The wait's condition is judged over the direct entries of its
+            // item, not over the item. Set once by Open, never moved. False
+            // on a wait on the item itself.
+            judged_over_entries: bool,
         }
 
         init(Waiting) {
@@ -198,28 +288,45 @@ machine! {
             owner_wake_undeliverable = false,
             waiter_wake_owner_not_found = false,
             owner_wake_owner_not_found = false,
+            evidence_baseline = None,
+            judged_over_entries = false,
         }
 
-        terminal [Satisfied, TimedOut]
+        terminal [Satisfied, TimedOut, ItemClosed]
 
         phase WorkWaitLifecycleState {
             // Neither the condition nor the deadline has been observed.
             Waiting,
-            // The condition was met first. Terminal.
+            // The wait ended, not by its deadline: its condition was met,
+            // or, for a wait for a close judged over entries, the item
+            // itself closed first (the waiter's wake cause says which).
+            // Terminal.
             Satisfied,
             // The deadline passed first. Terminal.
             TimedOut,
+            // The item of a wait for evidence closed first, with the wait's
+            // condition not met: the wait ended, not by its deadline and not
+            // satisfied. Terminal.
+            ItemClosed,
         }
 
         input WorkWaitLifecycleInput {
-            // Open the wait with its deadline.
-            Open { deadline_utc_ms: u64 },
+            // Open the wait with its deadline. `evidence_baseline` is the
+            // evidence count the opening commit read, for a wait for
+            // evidence; absent, the wait waits for a close. `over_entries`
+            // is whether the condition is judged over the item's direct
+            // entries.
+            Open {
+                deadline_utc_ms: u64,
+                evidence_baseline: Option<u64>,
+                over_entries: bool,
+            },
             // A trusted host observed the clock at `observed_at_utc_ms`;
             // `owner_holds_item` is whether an owner holds the item in the
             // commit that applies this input.
             ObserveDeadline { observed_at_utc_ms: u64, owner_holds_item: bool },
-            // The condition the wait waits for is met, in the commit that
-            // made it so.
+            // The condition a wait for a close waits for is met, in the
+            // commit that made it so.
             ObserveConditionMet { at_utc_ms: u64 },
             // A host delivered the wake owed to `recipient`.
             RecordWakeDelivered { recipient: Enum<WorkWaitWakeRecipient> },
@@ -239,6 +346,12 @@ machine! {
                 recipient: Enum<WorkWaitWakeRecipient>,
                 observed_at_utc_ms: u64,
             },
+            // The evidence count a wait for evidence is judged by, as the
+            // commit that applies this input counts it.
+            ObserveEvidenceCount { evidence_count: u64, at_utc_ms: u64 },
+            // The item of a wait for evidence, or of a wait judged over
+            // entries, closed, in the commit that applies this input.
+            ObserveItemClosed { at_utc_ms: u64 },
         }
 
         effect WorkWaitLifecycleEffect {
@@ -248,6 +361,7 @@ machine! {
             WaiterWakeOwed { reason: Enum<WorkWaitWakeCause> },
             OwnerWakeOwed { reason: Enum<WorkWaitWakeCause> },
             WakeDeliveryObserved { verdict: Enum<WorkWaitWakeDeliveryVerdict> },
+            WaitEvidenceObserved { verdict: Enum<WorkWaitEvidenceVerdict> },
         }
 
         // A wait that goes on has not ended and owes nobody a wake.
@@ -330,6 +444,40 @@ machine! {
                 )
         }
 
+        // Only an opened wait holds an evidence baseline.
+        invariant evidence_baseline_only_on_an_opened_wait {
+            self.evidence_baseline == None || self.deadline_utc_ms != None
+        }
+
+        // Only a wait that was opened is judged over entries.
+        invariant judged_over_entries_only_on_an_opened_wait {
+            self.judged_over_entries == false || self.deadline_utc_ms != None
+        }
+
+        // The close-first cause belongs to a wait that its item's close
+        // ended, not by its deadline: a wait in phase ItemClosed, or a
+        // satisfied wait for a close judged over entries.
+        invariant close_first_wake_only_ends_a_wait_for_evidence_or_over_entries {
+            self.waiter_wake != Some(WorkWaitWakeCause::ItemClosedFirst)
+                || self.lifecycle_phase == Phase::ItemClosed
+                || (
+                    self.lifecycle_phase == Phase::Satisfied
+                    && self.judged_over_entries == true
+                    && self.evidence_baseline == None
+                )
+        }
+
+        // Phase ItemClosed is a wait for evidence that its item's close
+        // ended: it holds a baseline and its waiter's wake says the item
+        // closed first.
+        invariant item_closed_is_a_wait_for_evidence_its_items_close_ended {
+            self.lifecycle_phase != Phase::ItemClosed
+                || (
+                    self.evidence_baseline != None
+                    && self.waiter_wake == Some(WorkWaitWakeCause::ItemClosedFirst)
+                )
+        }
+
         // Lifecycle facts and the wakes they owe: the owner service persists
         // them with the wait row in one commit.
         disposition WaitOpened => local seam OwnerRealizationOnly,
@@ -339,15 +487,18 @@ machine! {
         disposition WaitDeadlineObserved => local seam SurfaceResultAlignment,
         disposition WaitConditionObserved => local seam SurfaceResultAlignment,
         disposition WakeDeliveryObserved => local seam SurfaceResultAlignment,
+        disposition WaitEvidenceObserved => local seam SurfaceResultAlignment,
 
         // --- Open ---
 
         transition Open {
-            on input Open { deadline_utc_ms }
+            on input Open { deadline_utc_ms, evidence_baseline, over_entries }
             guard "waiting" { self.lifecycle_phase == Phase::Waiting }
             guard "not_opened" { self.deadline_utc_ms == None }
             update {
                 self.deadline_utc_ms = Some(deadline_utc_ms);
+                self.evidence_baseline = evidence_baseline;
+                self.judged_over_entries = over_entries;
             }
             to Waiting
             emit WaitOpened { deadline_utc_ms: deadline_utc_ms }
@@ -426,11 +577,17 @@ machine! {
         }
 
         // --- Condition met ---
+        //
+        // The end of a wait for a close. A wait for evidence holds a
+        // baseline and refuses this input in every phase: its condition is
+        // judged by `ObserveEvidenceCount`, and the close of its item is
+        // reported with `ObserveItemClosed`.
 
         transition ObserveConditionMetWaiting {
             on input ObserveConditionMet { at_utc_ms }
             guard "waiting" { self.lifecycle_phase == Phase::Waiting }
             guard "opened" { self.deadline_utc_ms != None }
+            guard "waits_for_a_close" { self.evidence_baseline == None }
             update {
                 self.ended_at_utc_ms = Some(at_utc_ms);
                 self.waiter_wake = Some(WorkWaitWakeCause::ConditionMet);
@@ -444,6 +601,7 @@ machine! {
         transition ObserveConditionMetSatisfied {
             on input ObserveConditionMet { at_utc_ms }
             guard "satisfied" { self.lifecycle_phase == Phase::Satisfied }
+            guard "waits_for_a_close" { self.evidence_baseline == None }
             update {}
             to Satisfied
             emit WaitConditionObserved { verdict: WorkWaitConditionVerdict::AlreadySatisfied }
@@ -452,6 +610,7 @@ machine! {
         transition ObserveConditionMetTimedOut {
             on input ObserveConditionMet { at_utc_ms }
             guard "timed_out" { self.lifecycle_phase == Phase::TimedOut }
+            guard "waits_for_a_close" { self.evidence_baseline == None }
             update {}
             to TimedOut
             emit WaitConditionObserved { verdict: WorkWaitConditionVerdict::AlreadyTimedOut }
@@ -1314,6 +1473,424 @@ machine! {
             to TimedOut
             emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound }
         }
+
+        // --- Evidence count ---
+        //
+        // The judging of a wait for evidence. The owner service counts the
+        // evidence in the commit that applies the input; the wait is
+        // satisfied by the first count above the baseline its opening commit
+        // read. A wait for a close holds no baseline and refuses the input
+        // in every phase.
+
+        transition ObserveEvidenceCountAboveBaseline {
+            on input ObserveEvidenceCount { evidence_count, at_utc_ms }
+            guard "waiting" { self.lifecycle_phase == Phase::Waiting }
+            guard "above_baseline" {
+                self.evidence_baseline != None
+                    && self.evidence_baseline.get("value") < evidence_count
+            }
+            update {
+                self.ended_at_utc_ms = Some(at_utc_ms);
+                self.waiter_wake = Some(WorkWaitWakeCause::ConditionMet);
+                self.revision += 1;
+            }
+            to Satisfied
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::Satisfied }
+            emit WaiterWakeOwed { reason: WorkWaitWakeCause::ConditionMet }
+        }
+
+        // Nothing was added since the wait was opened: the wait goes on and
+        // no wake is owed.
+        transition ObserveEvidenceCountNotAboveBaseline {
+            on input ObserveEvidenceCount { evidence_count, at_utc_ms }
+            guard "waiting" { self.lifecycle_phase == Phase::Waiting }
+            guard "not_above_baseline" {
+                self.evidence_baseline != None
+                    && evidence_count <= self.evidence_baseline.get("value")
+            }
+            update {}
+            to Waiting
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::NoNewEvidence }
+        }
+
+        transition ObserveEvidenceCountSatisfied {
+            on input ObserveEvidenceCount { evidence_count, at_utc_ms }
+            guard "satisfied" { self.lifecycle_phase == Phase::Satisfied }
+            guard "waits_for_evidence" { self.evidence_baseline != None }
+            update {}
+            to Satisfied
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadySatisfied }
+        }
+
+        transition ObserveEvidenceCountTimedOut {
+            on input ObserveEvidenceCount { evidence_count, at_utc_ms }
+            guard "timed_out" { self.lifecycle_phase == Phase::TimedOut }
+            guard "waits_for_evidence" { self.evidence_baseline != None }
+            update {}
+            to TimedOut
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadyTimedOut }
+        }
+
+        // --- Item closed ---
+        //
+        // The item of a wait for evidence, or of a wait judged over the
+        // item's entries, closed while the wait went on and its condition
+        // was not met: there is nothing left to wait for. The wait ends, not
+        // by its deadline, and owes its waiter one wake whose cause says
+        // that the item closed first. A wait for evidence ends in phase
+        // ItemClosed; a wait for a close judged over entries ends as
+        // Satisfied. A wait for the close of the item itself refuses the
+        // input in every phase: its item's close is its condition
+        // (`ObserveConditionMet`).
+
+        transition ObserveItemClosedWaiting {
+            on input ObserveItemClosed { at_utc_ms }
+            guard "waiting" { self.lifecycle_phase == Phase::Waiting }
+            guard "waits_for_evidence" { self.evidence_baseline != None }
+            update {
+                self.ended_at_utc_ms = Some(at_utc_ms);
+                self.waiter_wake = Some(WorkWaitWakeCause::ItemClosedFirst);
+                self.revision += 1;
+            }
+            to ItemClosed
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::ItemClosedFirst }
+            emit WaiterWakeOwed { reason: WorkWaitWakeCause::ItemClosedFirst }
+        }
+
+        transition ObserveItemClosedSatisfied {
+            on input ObserveItemClosed { at_utc_ms }
+            guard "satisfied" { self.lifecycle_phase == Phase::Satisfied }
+            guard "ends_with_its_item" {
+                self.evidence_baseline != None || self.judged_over_entries == true
+            }
+            update {}
+            to Satisfied
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadySatisfied }
+        }
+
+        transition ObserveItemClosedTimedOut {
+            on input ObserveItemClosed { at_utc_ms }
+            guard "timed_out" { self.lifecycle_phase == Phase::TimedOut }
+            guard "ends_with_its_item" {
+                self.evidence_baseline != None || self.judged_over_entries == true
+            }
+            update {}
+            to TimedOut
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadyTimedOut }
+        }
+
+        // A wait for a close judged over entries, whose item itself closed
+        // while an entry kept the checklist incomplete.
+        transition ObserveItemClosedWaitingForACloseOverEntries {
+            on input ObserveItemClosed { at_utc_ms }
+            guard "waiting" { self.lifecycle_phase == Phase::Waiting }
+            guard "for_a_close_over_entries" {
+                self.evidence_baseline == None && self.judged_over_entries == true
+            }
+            update {
+                self.ended_at_utc_ms = Some(at_utc_ms);
+                self.waiter_wake = Some(WorkWaitWakeCause::ItemClosedFirst);
+                self.revision += 1;
+            }
+            to Satisfied
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::ItemClosedFirst }
+            emit WaiterWakeOwed { reason: WorkWaitWakeCause::ItemClosedFirst }
+        }
+
+        // --- Phase ItemClosed ---
+        //
+        // A wait for evidence that its item's close ended. Every observation
+        // finds it ended and changes nothing, and every report about its
+        // waiter's wake has the arm phase Satisfied has: the wait owes its
+        // waiter one wake and no owner a wake.
+
+        transition ObserveDeadlineItemClosed {
+            on input ObserveDeadline { observed_at_utc_ms, owner_holds_item }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            update {}
+            to ItemClosed
+            emit WaitDeadlineObserved { verdict: WorkWaitDeadlineVerdict::AlreadyItemClosed }
+        }
+
+        transition ObserveEvidenceCountItemClosed {
+            on input ObserveEvidenceCount { evidence_count, at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            update {}
+            to ItemClosed
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadyItemClosed }
+        }
+
+        transition ObserveItemClosedItemClosed {
+            on input ObserveItemClosed { at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            update {}
+            to ItemClosed
+            emit WaitEvidenceObserved { verdict: WorkWaitEvidenceVerdict::AlreadyItemClosed }
+        }
+
+        transition RecordWaiterWakeDeliveredItemClosed {
+            on input RecordWakeDelivered { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            update {
+                self.waiter_wake_delivered = true;
+                self.revision += 1;
+            }
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::Recorded }
+        }
+
+        transition RecordWaiterWakeAlreadyDeliveredItemClosed {
+            on input RecordWakeDelivered { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "delivered" { self.waiter_wake_delivered == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyDelivered }
+        }
+
+        transition RecordOwnerWakeNotOwedItemClosed {
+            on input RecordWakeDelivered { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_owner" { recipient == WorkWaitWakeRecipient::Owner }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::NotOwed }
+        }
+
+        transition RecordWaiterWakeDeliveredAlreadyUndeliverableItemClosed {
+            on input RecordWakeDelivered { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "undeliverable" { self.waiter_wake_undeliverable == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable }
+        }
+
+        transition EndWaiterWakeUndeliverableItemClosed {
+            on input RecordWakeUndeliverable { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            update {
+                self.waiter_wake_undeliverable = true;
+                self.revision += 1;
+            }
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::EndedUndeliverable }
+        }
+
+        transition EndWaiterWakeAlreadyUndeliverableItemClosed {
+            on input RecordWakeUndeliverable { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "undeliverable" { self.waiter_wake_undeliverable == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable }
+        }
+
+        transition EndWaiterWakeAlreadyDeliveredItemClosed {
+            on input RecordWakeUndeliverable { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "delivered" { self.waiter_wake_delivered == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyDelivered }
+        }
+
+        transition EndOwnerWakeNotOwedItemClosed {
+            on input RecordWakeUndeliverable { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_owner" { recipient == WorkWaitWakeRecipient::Owner }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::NotOwed }
+        }
+
+        transition OwnerNotFoundOwnerWakeNotOwedItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_owner" { recipient == WorkWaitWakeRecipient::Owner }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::NotOwed }
+        }
+
+        transition OwnerNotFoundWaiterWakeEndedItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            guard "age_reached" {
+                self.deadline_utc_ms.get("value") + 604800000 <= observed_at_utc_ms
+            }
+            update {
+                self.waiter_wake_owner_not_found = true;
+                self.revision += 1;
+            }
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::EndedOwnerNotFound }
+        }
+
+        transition OwnerNotFoundWaiterWakeTooEarlyItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            guard "age_not_reached" {
+                observed_at_utc_ms < self.deadline_utc_ms.get("value") + 604800000
+            }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::OwnerNotFoundTooEarly }
+        }
+
+        transition OwnerNotFoundWaiterWakeAlreadyOwnerNotFoundItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "owner_not_found" { self.waiter_wake_owner_not_found == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound }
+        }
+
+        transition OwnerNotFoundWaiterWakeAlreadyUndeliverableItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "undeliverable" { self.waiter_wake_undeliverable == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable }
+        }
+
+        transition OwnerNotFoundWaiterWakeAlreadyDeliveredItemClosed {
+            on input RecordWakeOwnerNotFound { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "delivered" { self.waiter_wake_delivered == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyDelivered }
+        }
+
+        transition NeverDeliveredHereOwnerWakeNotOwedItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_owner" { recipient == WorkWaitWakeRecipient::Owner }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::NotOwed }
+        }
+
+        transition NeverDeliveredHereWaiterWakeEndedItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            guard "age_reached" {
+                self.deadline_utc_ms.get("value") + 604800000 <= observed_at_utc_ms
+            }
+            update {
+                self.waiter_wake_undeliverable = true;
+                self.revision += 1;
+            }
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::EndedUndeliverable }
+        }
+
+        transition NeverDeliveredHereWaiterWakeTooEarlyItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "not_owner_not_found" { self.waiter_wake_owner_not_found == false }
+            guard "age_not_reached" {
+                observed_at_utc_ms < self.deadline_utc_ms.get("value") + 604800000
+            }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::NeverDeliveredHereTooEarly }
+        }
+
+        transition NeverDeliveredHereWaiterWakeAlreadyOwnerNotFoundItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "owner_not_found" { self.waiter_wake_owner_not_found == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound }
+        }
+
+        transition NeverDeliveredHereWaiterWakeAlreadyUndeliverableItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "undeliverable" { self.waiter_wake_undeliverable == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable }
+        }
+
+        transition NeverDeliveredHereWaiterWakeAlreadyDeliveredItemClosed {
+            on input RecordWakeNeverDeliveredHere { recipient, observed_at_utc_ms }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "delivered" { self.waiter_wake_delivered == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyDelivered }
+        }
+
+        transition RecordWaiterWakeDeliveredAlreadyOwnerNotFoundItemClosed {
+            on input RecordWakeDelivered { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "owner_not_found" { self.waiter_wake_owner_not_found == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound }
+        }
+
+        transition EndWaiterWakeAlreadyOwnerNotFoundItemClosed {
+            on input RecordWakeUndeliverable { recipient }
+            guard "item_closed" { self.lifecycle_phase == Phase::ItemClosed }
+            guard "to_waiter" { recipient == WorkWaitWakeRecipient::Waiter }
+            guard "not_delivered" { self.waiter_wake_delivered == false }
+            guard "not_undeliverable" { self.waiter_wake_undeliverable == false }
+            guard "owner_not_found" { self.waiter_wake_owner_not_found == true }
+            update {}
+            to ItemClosed
+            emit WakeDeliveryObserved { verdict: WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound }
+        }
     }
 }
 
@@ -1326,6 +1903,7 @@ impl serde::Serialize for WorkWaitLifecycleState {
             Self::Waiting => "waiting",
             Self::Satisfied => "satisfied",
             Self::TimedOut => "timed_out",
+            Self::ItemClosed => "item_closed",
         })
     }
 }
@@ -1340,6 +1918,7 @@ impl<'de> serde::Deserialize<'de> for WorkWaitLifecycleState {
             "waiting" => Ok(Self::Waiting),
             "satisfied" => Ok(Self::Satisfied),
             "timed_out" => Ok(Self::TimedOut),
+            "item_closed" => Ok(Self::ItemClosed),
             other => Err(serde::de::Error::custom(format!(
                 "invalid WorkWaitLifecycleState `{other}`"
             ))),
@@ -1355,6 +1934,7 @@ impl serde::Serialize for WorkWaitWakeCause {
         serializer.serialize_str(match self {
             Self::DeadlinePassed => "deadline_passed",
             Self::ConditionMet => "condition_met",
+            Self::ItemClosedFirst => "item_closed_first",
         })
     }
 }
@@ -1368,6 +1948,7 @@ impl<'de> serde::Deserialize<'de> for WorkWaitWakeCause {
         match value.as_str() {
             "deadline_passed" => Ok(Self::DeadlinePassed),
             "condition_met" => Ok(Self::ConditionMet),
+            "item_closed_first" => Ok(Self::ItemClosedFirst),
             other => Err(serde::de::Error::custom(format!(
                 "invalid WorkWaitWakeCause `{other}`"
             ))),
@@ -1403,6 +1984,20 @@ struct WorkWaitLifecycleMachineStateWire {
     waiter_wake_owner_not_found: bool,
     #[serde(default)]
     owner_wake_owner_not_found: bool,
+    // Held only by a wait for evidence. A wait for a close does not write
+    // the member, so its stored state is the one a build without the member
+    // wrote, and such a state reads as a wait for a close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_baseline: Option<u64>,
+    // Held only by a wait judged over its item's entries. A wait on the
+    // item itself does not write the member.
+    #[serde(default, skip_serializing_if = "is_false")]
+    judged_over_entries: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl From<&WorkWaitLifecycleMachineState> for WorkWaitLifecycleMachineStateWire {
@@ -1420,6 +2015,8 @@ impl From<&WorkWaitLifecycleMachineState> for WorkWaitLifecycleMachineStateWire 
             owner_wake_undeliverable: state.owner_wake_undeliverable,
             waiter_wake_owner_not_found: state.waiter_wake_owner_not_found,
             owner_wake_owner_not_found: state.owner_wake_owner_not_found,
+            evidence_baseline: state.evidence_baseline,
+            judged_over_entries: state.judged_over_entries,
         }
     }
 }
@@ -1439,6 +2036,8 @@ impl From<WorkWaitLifecycleMachineStateWire> for WorkWaitLifecycleMachineState {
             owner_wake_undeliverable: wire.owner_wake_undeliverable,
             waiter_wake_owner_not_found: wire.waiter_wake_owner_not_found,
             owner_wake_owner_not_found: wire.owner_wake_owner_not_found,
+            evidence_baseline: wire.evidence_baseline,
+            judged_over_entries: wire.judged_over_entries,
         }
     }
 }
@@ -1473,16 +2072,18 @@ mod tests {
         input: WorkWaitLifecycleInput,
     ) -> WorkWaitLifecycleMachineTransition {
         WorkWaitLifecycleMachineMutator::apply(auth, input)
-            .expect("an opened wait accepts every observation and every report")
+            .expect("an opened wait accepts every observation and report of its kind")
     }
 
-    /// A wait that goes on.
+    /// A wait for a close that goes on.
     fn opened() -> WorkWaitLifecycleMachineAuthority {
         let mut auth = WorkWaitLifecycleMachineAuthority::new();
         apply(
             &mut auth,
             WorkWaitLifecycleInput::Open {
                 deadline_utc_ms: DEADLINE,
+                evidence_baseline: None,
+                over_entries: false,
             },
         );
         auth
@@ -2378,5 +2979,710 @@ mod tests {
             WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable
         );
         assert_eq!(auth.state(), &ended);
+    }
+
+    /// The evidence count the opening commit of a wait for evidence read.
+    const BASELINE: u64 = 3;
+
+    /// A wait for evidence that goes on.
+    fn opened_for_evidence() -> WorkWaitLifecycleMachineAuthority {
+        let mut auth = WorkWaitLifecycleMachineAuthority::new();
+        apply(
+            &mut auth,
+            WorkWaitLifecycleInput::Open {
+                deadline_utc_ms: DEADLINE,
+                evidence_baseline: Some(BASELINE),
+                over_entries: false,
+            },
+        );
+        assert_eq!(auth.state().evidence_baseline, Some(BASELINE));
+        auth
+    }
+
+    fn evidence_count(
+        auth: &mut WorkWaitLifecycleMachineAuthority,
+        evidence_count: u64,
+    ) -> WorkWaitLifecycleMachineTransition {
+        apply(
+            auth,
+            WorkWaitLifecycleInput::ObserveEvidenceCount {
+                evidence_count,
+                at_utc_ms: DEADLINE - 1,
+            },
+        )
+    }
+
+    fn item_closed(
+        auth: &mut WorkWaitLifecycleMachineAuthority,
+    ) -> WorkWaitLifecycleMachineTransition {
+        apply(
+            auth,
+            WorkWaitLifecycleInput::ObserveItemClosed {
+                at_utc_ms: DEADLINE - 1,
+            },
+        )
+    }
+
+    /// The one evidence verdict of a transition, and the wake causes it says
+    /// are owed, the waiter's and the owner's.
+    fn evidence_verdict(
+        transition: &WorkWaitLifecycleMachineTransition,
+    ) -> (
+        WorkWaitEvidenceVerdict,
+        Vec<WorkWaitWakeCause>,
+        Vec<WorkWaitWakeCause>,
+    ) {
+        let mut verdicts = Vec::new();
+        let mut to_waiter = Vec::new();
+        let mut to_owner = Vec::new();
+        for effect in &transition.effects {
+            match effect {
+                WorkWaitLifecycleEffect::WaitEvidenceObserved { verdict } => {
+                    verdicts.push(*verdict);
+                }
+                WorkWaitLifecycleEffect::WaiterWakeOwed { reason } => to_waiter.push(*reason),
+                WorkWaitLifecycleEffect::OwnerWakeOwed { reason } => to_owner.push(*reason),
+                other => panic!("an evidence observation emitted {other:?}"),
+            }
+        }
+        match verdicts.as_slice() {
+            [verdict] => (*verdict, to_waiter, to_owner),
+            other => panic!("one evidence verdict, got {other:?}"),
+        }
+    }
+
+    /// A wait for evidence is satisfied by the first observed count above
+    /// the count its opening commit read, once, and owes its waiter one wake
+    /// and the owner none. A count at or below the baseline changes nothing.
+    #[test]
+    fn an_evidence_count_above_the_baseline_satisfies_the_wait_once() {
+        let mut auth = opened_for_evidence();
+        let waiting = auth.state().clone();
+        for not_above in [0, BASELINE - 1, BASELINE] {
+            let observed = evidence_count(&mut auth, not_above);
+            assert_eq!(
+                evidence_verdict(&observed),
+                (WorkWaitEvidenceVerdict::NoNewEvidence, vec![], vec![]),
+                "a count of {not_above} against a baseline of {BASELINE}"
+            );
+            assert_eq!(observed.to_phase, WorkWaitLifecycleState::Waiting);
+            assert_eq!(auth.state(), &waiting);
+        }
+
+        let observed = evidence_count(&mut auth, BASELINE + 1);
+        assert_eq!(
+            evidence_verdict(&observed),
+            (
+                WorkWaitEvidenceVerdict::Satisfied,
+                vec![WorkWaitWakeCause::ConditionMet],
+                vec![]
+            )
+        );
+        assert_eq!(observed.to_phase, WorkWaitLifecycleState::Satisfied);
+        let ended = auth.state().clone();
+        assert_eq!(ended.waiter_wake, Some(WorkWaitWakeCause::ConditionMet));
+        assert_eq!(ended.owner_wake, None);
+        assert_eq!(ended.ended_at_utc_ms, Some(DEADLINE - 1));
+        assert_eq!(ended.evidence_baseline, Some(BASELINE));
+        assert_eq!(ended.revision, waiting.revision + 1);
+
+        // Once: more evidence, the close of the item and the deadline find
+        // the wait ended and owe nothing.
+        assert_eq!(
+            evidence_verdict(&evidence_count(&mut auth, BASELINE + 2)),
+            (WorkWaitEvidenceVerdict::AlreadySatisfied, vec![], vec![])
+        );
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut auth)),
+            (WorkWaitEvidenceVerdict::AlreadySatisfied, vec![], vec![])
+        );
+        let late = apply(
+            &mut auth,
+            WorkWaitLifecycleInput::ObserveDeadline {
+                observed_at_utc_ms: DEADLINE,
+                owner_holds_item: true,
+            },
+        );
+        assert!(
+            matches!(
+                late.effects.as_slice(),
+                [WorkWaitLifecycleEffect::WaitDeadlineObserved {
+                    verdict: WorkWaitDeadlineVerdict::AlreadySatisfied
+                }]
+            ),
+            "{:?}",
+            late.effects
+        );
+        assert_eq!(auth.state(), &ended);
+        assert_eq!(
+            delivered(&mut auth, WorkWaitWakeRecipient::Owner),
+            WorkWaitWakeDeliveryVerdict::NotOwed
+        );
+        assert_eq!(
+            delivered(&mut auth, WorkWaitWakeRecipient::Waiter),
+            WorkWaitWakeDeliveryVerdict::Recorded
+        );
+    }
+
+    /// The close of the item ends a wait for evidence, not by its deadline
+    /// and not as satisfied: the wait is in phase ItemClosed, the waiter is
+    /// owed one wake whose cause says the item closed first, and the owner
+    /// none. Evidence, a close and the deadline observed afterwards change
+    /// nothing.
+    #[test]
+    fn the_close_of_the_item_ends_a_wait_for_evidence_with_the_close_first_cause() {
+        let mut auth = opened_for_evidence();
+        let waiting = auth.state().clone();
+        let closed = item_closed(&mut auth);
+        assert_eq!(
+            evidence_verdict(&closed),
+            (
+                WorkWaitEvidenceVerdict::ItemClosedFirst,
+                vec![WorkWaitWakeCause::ItemClosedFirst],
+                vec![]
+            )
+        );
+        assert_eq!(closed.to_phase, WorkWaitLifecycleState::ItemClosed);
+        let ended = auth.state().clone();
+        assert_eq!(ended.lifecycle_phase, WorkWaitLifecycleState::ItemClosed);
+        assert_eq!(ended.waiter_wake, Some(WorkWaitWakeCause::ItemClosedFirst));
+        assert_eq!(ended.owner_wake, None);
+        assert_eq!(ended.ended_at_utc_ms, Some(DEADLINE - 1));
+        assert_eq!(ended.revision, waiting.revision + 1);
+
+        assert_eq!(
+            evidence_verdict(&evidence_count(&mut auth, BASELINE + 1)),
+            (WorkWaitEvidenceVerdict::AlreadyItemClosed, vec![], vec![])
+        );
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut auth)),
+            (WorkWaitEvidenceVerdict::AlreadyItemClosed, vec![], vec![])
+        );
+        let late = apply(
+            &mut auth,
+            WorkWaitLifecycleInput::ObserveDeadline {
+                observed_at_utc_ms: DEADLINE,
+                owner_holds_item: true,
+            },
+        );
+        assert!(
+            matches!(
+                late.effects.as_slice(),
+                [WorkWaitLifecycleEffect::WaitDeadlineObserved {
+                    verdict: WorkWaitDeadlineVerdict::AlreadyItemClosed
+                }]
+            ),
+            "{:?}",
+            late.effects
+        );
+        assert_eq!(auth.state(), &ended);
+        assert_eq!(
+            serde_json::to_value(&ended).expect("state as JSON")["lifecycle_phase"],
+            serde_json::json!("item_closed")
+        );
+
+        let recovered = WorkWaitLifecycleMachineAuthority::recover_from_state(ended.clone())
+            .expect("a wait for evidence that its item's close ended recovers");
+        assert_eq!(recovered.state(), &ended);
+        assert_eq!(
+            delivered(&mut auth, WorkWaitWakeRecipient::Waiter),
+            WorkWaitWakeDeliveryVerdict::Recorded
+        );
+    }
+
+    /// The deadline of a wait for evidence passes as any wait's does: the
+    /// waiter and the owner who holds the item are owed one wake each, and
+    /// evidence or a close observed afterwards find the wait timed out.
+    #[test]
+    fn a_wait_for_evidence_times_out_as_a_wait_for_a_close_does() {
+        let mut auth = opened_for_evidence();
+        let ended_by_deadline = apply(
+            &mut auth,
+            WorkWaitLifecycleInput::ObserveDeadline {
+                observed_at_utc_ms: DEADLINE,
+                owner_holds_item: true,
+            },
+        );
+        assert_eq!(ended_by_deadline.to_phase, WorkWaitLifecycleState::TimedOut);
+        let ended = auth.state().clone();
+        assert_eq!(ended.waiter_wake, Some(WorkWaitWakeCause::DeadlinePassed));
+        assert_eq!(ended.owner_wake, Some(WorkWaitWakeCause::DeadlinePassed));
+
+        assert_eq!(
+            evidence_verdict(&evidence_count(&mut auth, BASELINE + 1)),
+            (WorkWaitEvidenceVerdict::AlreadyTimedOut, vec![], vec![])
+        );
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut auth)),
+            (WorkWaitEvidenceVerdict::AlreadyTimedOut, vec![], vec![])
+        );
+        assert_eq!(auth.state(), &ended);
+    }
+
+    /// Each kind of wait refuses the inputs of the other kind in every
+    /// phase, and a refused input changes nothing: a wait for a close holds
+    /// no baseline to judge a count by and its item's close is its
+    /// condition; a wait for evidence is never ended as "condition met" by a
+    /// report of a close.
+    #[test]
+    fn each_kind_of_wait_refuses_the_inputs_of_the_other_kind() {
+        for mut for_a_close in [opened(), satisfied(), timed_out(true)] {
+            let before = for_a_close.state().clone();
+            for (name, input) in [
+                (
+                    "ObserveEvidenceCount",
+                    WorkWaitLifecycleInput::ObserveEvidenceCount {
+                        evidence_count: BASELINE + 1,
+                        at_utc_ms: DEADLINE - 1,
+                    },
+                ),
+                (
+                    "ObserveItemClosed",
+                    WorkWaitLifecycleInput::ObserveItemClosed {
+                        at_utc_ms: DEADLINE - 1,
+                    },
+                ),
+            ] {
+                assert!(
+                    WorkWaitLifecycleMachineMutator::apply(&mut for_a_close, input).is_err(),
+                    "a wait for a close in {:?} took {name}",
+                    before.lifecycle_phase
+                );
+                assert_eq!(for_a_close.state(), &before);
+            }
+        }
+
+        let mut ended_by_evidence = opened_for_evidence();
+        evidence_count(&mut ended_by_evidence, BASELINE + 1);
+        let mut timed_out_for_evidence = opened_for_evidence();
+        apply(
+            &mut timed_out_for_evidence,
+            WorkWaitLifecycleInput::ObserveDeadline {
+                observed_at_utc_ms: DEADLINE,
+                owner_holds_item: false,
+            },
+        );
+        for mut for_evidence in [
+            opened_for_evidence(),
+            ended_by_evidence,
+            timed_out_for_evidence,
+        ] {
+            let before = for_evidence.state().clone();
+            assert!(
+                WorkWaitLifecycleMachineMutator::apply(
+                    &mut for_evidence,
+                    WorkWaitLifecycleInput::ObserveConditionMet {
+                        at_utc_ms: DEADLINE - 1,
+                    },
+                )
+                .is_err(),
+                "a wait for evidence in {:?} took a report that its condition is met",
+                before.lifecycle_phase
+            );
+            assert_eq!(for_evidence.state(), &before);
+        }
+    }
+
+    /// The stored state of a wait for a close does not carry the baseline,
+    /// so it is the state a build without the member wrote, and a state
+    /// stored without the member reads as a wait for a close. The stored
+    /// state of a wait for evidence carries its baseline.
+    #[test]
+    fn the_stored_state_carries_the_baseline_only_for_a_wait_for_evidence() {
+        for for_a_close in [opened(), satisfied(), timed_out(true)] {
+            let stored = serde_json::to_value(for_a_close.state()).expect("state as JSON");
+            assert!(
+                stored.get("evidence_baseline").is_none(),
+                "a wait for a close stores no baseline: {stored}"
+            );
+            let read: WorkWaitLifecycleMachineState =
+                serde_json::from_value(stored).expect("a state stored without the member reads");
+            assert_eq!(&read, for_a_close.state());
+            assert_eq!(read.evidence_baseline, None);
+        }
+
+        let mut for_evidence = opened_for_evidence();
+        for step in 0..2 {
+            let stored = serde_json::to_value(for_evidence.state()).expect("state as JSON");
+            assert_eq!(
+                stored["evidence_baseline"],
+                serde_json::json!(BASELINE),
+                "{stored}"
+            );
+            let read: WorkWaitLifecycleMachineState =
+                serde_json::from_value(stored).expect("the stored state reads");
+            assert_eq!(&read, for_evidence.state());
+            if step == 0 {
+                item_closed(&mut for_evidence);
+            }
+        }
+    }
+
+    /// A stored state recovers only when its baseline belongs to an opened
+    /// wait, its close-first cause to a wait that its item's close ended
+    /// (phase ItemClosed, or a satisfied wait for a close over entries), and
+    /// phase ItemClosed to a wait for evidence with that cause.
+    #[test]
+    fn a_stored_state_recovers_only_with_a_baseline_and_a_close_first_cause_that_fit() {
+        let mut never_opened = WorkWaitLifecycleMachineAuthority::new().state().clone();
+        never_opened.evidence_baseline = Some(BASELINE);
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(never_opened).is_err(),
+            "a wait that was never opened holds no baseline"
+        );
+
+        let mut for_a_close = satisfied().state().clone();
+        for_a_close.waiter_wake = Some(WorkWaitWakeCause::ItemClosedFirst);
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(for_a_close).is_err(),
+            "a wait for a close never ends because its item closed first"
+        );
+
+        let mut timed_out_for_evidence = opened_for_evidence();
+        apply(
+            &mut timed_out_for_evidence,
+            WorkWaitLifecycleInput::ObserveDeadline {
+                observed_at_utc_ms: DEADLINE,
+                owner_holds_item: false,
+            },
+        );
+        let mut relabelled = timed_out_for_evidence.state().clone();
+        relabelled.waiter_wake = Some(WorkWaitWakeCause::ItemClosedFirst);
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(relabelled).is_err(),
+            "a timeout's wake never says the close came first"
+        );
+
+        // A wait for evidence that a count satisfied never carries the
+        // close-first cause: satisfied means its condition was met.
+        let mut met = opened_for_evidence();
+        evidence_count(&mut met, BASELINE + 1);
+        let mut relabelled = met.state().clone();
+        relabelled.waiter_wake = Some(WorkWaitWakeCause::ItemClosedFirst);
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(relabelled).is_err(),
+            "a satisfied wait for evidence was not ended by its item's close"
+        );
+
+        // Phase ItemClosed belongs to a wait for evidence with that cause.
+        let mut closed = opened_for_evidence();
+        item_closed(&mut closed);
+        let mut without_a_baseline = closed.state().clone();
+        without_a_baseline.evidence_baseline = None;
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(without_a_baseline).is_err(),
+            "only a wait for evidence ends in phase ItemClosed"
+        );
+        let mut another_cause = closed.state().clone();
+        another_cause.waiter_wake = Some(WorkWaitWakeCause::ConditionMet);
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(another_cause).is_err(),
+            "phase ItemClosed says the item closed first"
+        );
+
+        let waiting = opened_for_evidence().state().clone();
+        let recovered = WorkWaitLifecycleMachineAuthority::recover_from_state(waiting.clone())
+            .expect("a wait for evidence that goes on recovers");
+        assert_eq!(recovered.state(), &waiting);
+    }
+
+    /// A wait for evidence that its item's close ended (phase ItemClosed)
+    /// owes its waiter one wake and the owner none, and every report about
+    /// that wake is answered as in phase Satisfied: it is delivered once,
+    /// or ends as undeliverable once, or ends because its owner was never
+    /// found once the age has passed, and a wake that ended one way is
+    /// never relabelled.
+    #[test]
+    fn the_waiters_wake_of_a_wait_its_items_close_ended_ends_as_a_satisfied_waits_does() {
+        let waiter = WorkWaitWakeRecipient::Waiter;
+        let owner = WorkWaitWakeRecipient::Owner;
+        let closed = || {
+            let mut auth = opened_for_evidence();
+            item_closed(&mut auth);
+            assert_eq!(
+                auth.state().lifecycle_phase,
+                WorkWaitLifecycleState::ItemClosed
+            );
+            auth
+        };
+
+        // The owner is owed nothing, whatever is reported.
+        let mut auth = closed();
+        let before = auth.state().clone();
+        assert_eq!(
+            delivered(&mut auth, owner),
+            WorkWaitWakeDeliveryVerdict::NotOwed
+        );
+        assert_eq!(
+            undeliverable(&mut auth, owner),
+            WorkWaitWakeDeliveryVerdict::NotOwed
+        );
+        assert_eq!(
+            owner_not_found(&mut auth, owner, DEADLINE + AGE),
+            WorkWaitWakeDeliveryVerdict::NotOwed
+        );
+        assert_eq!(
+            never_delivered_here(&mut auth, owner, DEADLINE + AGE),
+            WorkWaitWakeDeliveryVerdict::NotOwed
+        );
+        assert_eq!(auth.state(), &before);
+
+        // Delivered, once.
+        assert_eq!(
+            delivered(&mut auth, waiter),
+            WorkWaitWakeDeliveryVerdict::Recorded
+        );
+        let after = auth.state().clone();
+        assert_eq!(after.lifecycle_phase, WorkWaitLifecycleState::ItemClosed);
+        assert!(after.waiter_wake_delivered);
+        for verdict in [
+            delivered(&mut auth, waiter),
+            undeliverable(&mut auth, waiter),
+            owner_not_found(&mut auth, waiter, DEADLINE + AGE),
+            never_delivered_here(&mut auth, waiter, DEADLINE + AGE),
+        ] {
+            assert_eq!(verdict, WorkWaitWakeDeliveryVerdict::AlreadyDelivered);
+        }
+        assert_eq!(auth.state(), &after);
+
+        // Undeliverable, once.
+        let mut auth = closed();
+        assert_eq!(
+            undeliverable(&mut auth, waiter),
+            WorkWaitWakeDeliveryVerdict::EndedUndeliverable
+        );
+        let after = auth.state().clone();
+        for verdict in [
+            delivered(&mut auth, waiter),
+            undeliverable(&mut auth, waiter),
+            owner_not_found(&mut auth, waiter, DEADLINE + AGE),
+            never_delivered_here(&mut auth, waiter, DEADLINE + AGE),
+        ] {
+            assert_eq!(verdict, WorkWaitWakeDeliveryVerdict::AlreadyUndeliverable);
+        }
+        assert_eq!(auth.state(), &after);
+
+        // Owner not found: too early before the age, ended at it, once.
+        let mut auth = closed();
+        let before = auth.state().clone();
+        assert_eq!(
+            owner_not_found(&mut auth, waiter, DEADLINE + AGE - 1),
+            WorkWaitWakeDeliveryVerdict::OwnerNotFoundTooEarly
+        );
+        assert_eq!(auth.state(), &before);
+        assert_eq!(
+            owner_not_found(&mut auth, waiter, DEADLINE + AGE),
+            WorkWaitWakeDeliveryVerdict::EndedOwnerNotFound
+        );
+        let after = auth.state().clone();
+        for verdict in [
+            delivered(&mut auth, waiter),
+            undeliverable(&mut auth, waiter),
+            owner_not_found(&mut auth, waiter, DEADLINE + 2 * AGE),
+            never_delivered_here(&mut auth, waiter, DEADLINE + 2 * AGE),
+        ] {
+            assert_eq!(verdict, WorkWaitWakeDeliveryVerdict::AlreadyOwnerNotFound);
+        }
+        assert_eq!(auth.state(), &after);
+
+        // Never delivered here: too early before the age, then it ends as
+        // undeliverable.
+        let mut auth = closed();
+        let before = auth.state().clone();
+        assert_eq!(
+            never_delivered_here(&mut auth, waiter, DEADLINE + AGE - 1),
+            WorkWaitWakeDeliveryVerdict::NeverDeliveredHereTooEarly
+        );
+        assert_eq!(auth.state(), &before);
+        assert_eq!(
+            never_delivered_here(&mut auth, waiter, DEADLINE + AGE),
+            WorkWaitWakeDeliveryVerdict::EndedUndeliverable
+        );
+        assert!(auth.state().waiter_wake_undeliverable);
+        assert_eq!(
+            auth.state().lifecycle_phase,
+            WorkWaitLifecycleState::ItemClosed
+        );
+    }
+
+    /// A wait judged over its item's entries that goes on: for a close when
+    /// `evidence_baseline` is `None`, for evidence otherwise.
+    fn opened_over_entries(evidence_baseline: Option<u64>) -> WorkWaitLifecycleMachineAuthority {
+        let mut auth = WorkWaitLifecycleMachineAuthority::new();
+        apply(
+            &mut auth,
+            WorkWaitLifecycleInput::Open {
+                deadline_utc_ms: DEADLINE,
+                evidence_baseline,
+                over_entries: true,
+            },
+        );
+        assert!(auth.state().judged_over_entries);
+        assert_eq!(auth.state().evidence_baseline, evidence_baseline);
+        auth
+    }
+
+    /// A wait for a close judged over entries has two endings before its
+    /// deadline, and the waiter's wake says which: the entries met the
+    /// condition (`ConditionMet`), or the item itself closed
+    /// (`ItemClosedFirst`). Whichever comes first stands, and it takes no
+    /// evidence count.
+    #[test]
+    fn a_wait_for_a_close_over_entries_tells_the_entries_end_from_the_items_close() {
+        // The entries met the condition.
+        let mut met = opened_over_entries(None);
+        let ended = apply(
+            &mut met,
+            WorkWaitLifecycleInput::ObserveConditionMet {
+                at_utc_ms: DEADLINE - 1,
+            },
+        );
+        assert_eq!(ended.to_phase, WorkWaitLifecycleState::Satisfied);
+        assert_eq!(
+            met.state().waiter_wake,
+            Some(WorkWaitWakeCause::ConditionMet)
+        );
+        let after = met.state().clone();
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut met)),
+            (WorkWaitEvidenceVerdict::AlreadySatisfied, vec![], vec![]),
+            "the item's close after the entries' end changes nothing"
+        );
+        assert_eq!(met.state(), &after);
+
+        // The item itself closed first: the wait stays in phase Satisfied,
+        // and its cause tells it from the entries meeting the condition.
+        let mut closed = opened_over_entries(None);
+        let waiting = closed.state().clone();
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut closed)),
+            (
+                WorkWaitEvidenceVerdict::ItemClosedFirst,
+                vec![WorkWaitWakeCause::ItemClosedFirst],
+                vec![]
+            )
+        );
+        let after = closed.state().clone();
+        assert_eq!(after.lifecycle_phase, WorkWaitLifecycleState::Satisfied);
+        assert_eq!(after.waiter_wake, Some(WorkWaitWakeCause::ItemClosedFirst));
+        assert_eq!(after.owner_wake, None);
+        assert_eq!(after.revision, waiting.revision + 1);
+        let late = apply(
+            &mut closed,
+            WorkWaitLifecycleInput::ObserveConditionMet {
+                at_utc_ms: DEADLINE - 1,
+            },
+        );
+        assert!(
+            matches!(
+                late.effects.as_slice(),
+                [WorkWaitLifecycleEffect::WaitConditionObserved {
+                    verdict: WorkWaitConditionVerdict::AlreadySatisfied
+                }]
+            ),
+            "{:?}",
+            late.effects
+        );
+        assert_eq!(closed.state(), &after);
+        let recovered = WorkWaitLifecycleMachineAuthority::recover_from_state(after.clone())
+            .expect("a wait over entries that its item's close ended recovers");
+        assert_eq!(recovered.state(), &after);
+
+        // It holds no baseline to judge a count by.
+        let mut waiting = opened_over_entries(None);
+        let before = waiting.state().clone();
+        assert!(
+            WorkWaitLifecycleMachineMutator::apply(
+                &mut waiting,
+                WorkWaitLifecycleInput::ObserveEvidenceCount {
+                    evidence_count: 1,
+                    at_utc_ms: DEADLINE - 1,
+                },
+            )
+            .is_err(),
+            "a wait for a close over entries took an evidence count"
+        );
+        assert_eq!(waiting.state(), &before);
+    }
+
+    /// A wait for evidence judged over entries ends by a count above its
+    /// baseline (Satisfied, `ConditionMet`) or by the close of the item
+    /// itself (phase ItemClosed, `ItemClosedFirst`), as a wait for evidence
+    /// on the item does.
+    #[test]
+    fn a_wait_for_evidence_over_entries_ends_by_a_count_or_by_the_items_close() {
+        let mut met = opened_over_entries(Some(BASELINE));
+        assert_eq!(
+            evidence_verdict(&evidence_count(&mut met, BASELINE)),
+            (WorkWaitEvidenceVerdict::NoNewEvidence, vec![], vec![])
+        );
+        assert_eq!(
+            evidence_verdict(&evidence_count(&mut met, BASELINE + 1)),
+            (
+                WorkWaitEvidenceVerdict::Satisfied,
+                vec![WorkWaitWakeCause::ConditionMet],
+                vec![]
+            )
+        );
+
+        let mut closed = opened_over_entries(Some(BASELINE));
+        assert_eq!(
+            evidence_verdict(&item_closed(&mut closed)),
+            (
+                WorkWaitEvidenceVerdict::ItemClosedFirst,
+                vec![WorkWaitWakeCause::ItemClosedFirst],
+                vec![]
+            )
+        );
+        assert!(closed.state().judged_over_entries);
+        assert_eq!(
+            closed.state().lifecycle_phase,
+            WorkWaitLifecycleState::ItemClosed
+        );
+        assert_eq!(
+            met.state().lifecycle_phase,
+            WorkWaitLifecycleState::Satisfied
+        );
+    }
+
+    /// The stored state carries `judged_over_entries` only for a wait judged
+    /// over entries: a wait on the item itself does not write the member,
+    /// and a state stored without it reads as a wait on the item. A stored
+    /// state that is judged over entries and was never opened does not
+    /// recover.
+    #[test]
+    fn the_stored_state_says_a_wait_is_judged_over_entries_only_when_it_is() {
+        for on_the_item in [opened(), opened_for_evidence()] {
+            let stored = serde_json::to_value(on_the_item.state()).expect("state as JSON");
+            assert!(
+                stored.get("judged_over_entries").is_none(),
+                "a wait on the item stores no such member: {stored}"
+            );
+            let read: WorkWaitLifecycleMachineState =
+                serde_json::from_value(stored).expect("a state stored without the member reads");
+            assert_eq!(&read, on_the_item.state());
+            assert!(!read.judged_over_entries);
+        }
+        for over_entries in [
+            opened_over_entries(None),
+            opened_over_entries(Some(BASELINE)),
+        ] {
+            let stored = serde_json::to_value(over_entries.state()).expect("state as JSON");
+            assert_eq!(
+                stored["judged_over_entries"],
+                serde_json::json!(true),
+                "{stored}"
+            );
+            let read: WorkWaitLifecycleMachineState =
+                serde_json::from_value(stored).expect("the stored state reads");
+            assert_eq!(&read, over_entries.state());
+        }
+
+        let mut never_opened = WorkWaitLifecycleMachineAuthority::new().state().clone();
+        never_opened.judged_over_entries = true;
+        assert!(
+            WorkWaitLifecycleMachineAuthority::recover_from_state(never_opened).is_err(),
+            "a wait that was never opened is not judged over entries"
+        );
     }
 }

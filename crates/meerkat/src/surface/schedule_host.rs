@@ -1087,6 +1087,19 @@ impl SharedScheduleTargetAdapter {
     /// stays owed in the store. A host that binds an agent judges a mob
     /// member's wake by the same timer, so it arms no carrier for a wake
     /// the gate refuses and asks no mob host for it.
+    ///
+    /// What a host that offers the wait checks itself: the WorkGraph
+    /// service opens a wait under the caller's realm and namespace. On a
+    /// store that keeps named audiences it opens a wait only on an item
+    /// the caller is given, and a wait on a checklist only for a reader of
+    /// every audience of the namespace; it checks nothing else per item.
+    /// A wait on a checklist speaks of the item's
+    /// entries: its receipt carries their evidence count
+    /// (`evidence_count_at_open`), and its two refusals at open say that
+    /// the item has no entries or that its checklist is already complete.
+    /// A host that hides some items of a namespace from some callers at a
+    /// door of its own must apply that door to the item before it serves
+    /// `workgraph_wait` for it.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn with_workgraph_waits(self, store: Arc<dyn meerkat_workgraph::WorkGraphStore>) -> Self {

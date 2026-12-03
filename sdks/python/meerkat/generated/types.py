@@ -5965,6 +5965,9 @@ how it stands, and how each of its two possible wakes stands
     wait_id: str
     waiter_wake: WorkWaitWakeState
     ended_at: Optional[str] = None
+    ended_by: Optional[WorkWaitEndedBy] = None
+    evidence_count_at_open: Optional[int] = None
+    on: Optional[WorkWaitOn] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkWaitStatusRow":
@@ -5976,7 +5979,10 @@ how it stands, and how each of its two possible wakes stands
             created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.created_at'),
             deadline_at=_expect_wire_str(_require_wire_field(data, 'deadline_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.deadline_at'),
             ended_at=(_expect_wire_str(data['ended_at'], 'WorkWaitStatusRow.ended_at') if data.get('ended_at') is not None else None),
+            ended_by=(parse_work_wait_ended_by(data['ended_by']) if data.get('ended_by') is not None else None),
+            evidence_count_at_open=(_expect_wire_int(data['evidence_count_at_open'], 'WorkWaitStatusRow.evidence_count_at_open') if data.get('evidence_count_at_open') is not None else None),
             item_id=_expect_wire_str(_require_wire_field(data, 'item_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.item_id'),
+            on=(parse_work_wait_on(data['on']) if data.get('on') is not None else None),
             owner_wake=parse_work_wait_wake_state(_require_wire_field(data, 'owner_wake', 'WorkWaitStatusRow')),
             state=parse_work_wait_state(_require_wire_field(data, 'state', 'WorkWaitStatusRow')),
             until=parse_work_wait_condition(_require_wire_field(data, 'until', 'WorkWaitStatusRow')),
@@ -9719,12 +9725,23 @@ WorkStatus = Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled',
 # What a wait is waiting for.
 # A status word: the values listed are the ones this version knows, and a
 # reader keeps any other word as it is.
-WorkWaitCondition = Literal['closed'] | str
+WorkWaitCondition = Literal['closed', 'evidence'] | str
+
+# What ended a wait, as the status read says it: the cause of the wake the
+# ending owes the waiter.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitEndedBy = Literal['condition_met', 'item_closed_first', 'deadline_passed'] | str
+
+# What a wait's condition is judged over.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitOn = Literal['item', 'checklist'] | str
 
 # How a wait stands, as one word.
 # A status word: the values listed are the ones this version knows, and a
 # reader keeps any other word as it is.
-WorkWaitState = Literal['waiting', 'satisfied', 'timed_out'] | str
+WorkWaitState = Literal['waiting', 'satisfied', 'timed_out', 'item_closed'] | str
 
 # How one of a wait's two possible wakes stands.
 # A status word: the values listed are the ones this version knows, and a
@@ -12126,6 +12143,18 @@ def parse_attention_marked_by_view(value: Any) -> "AttentionMarkedByView":
         return parsed_host_operator
     # A `writer` this SDK does not know: kept as it came.
     return dict(data)
+
+
+def parse_work_wait_ended_by(value: Any) -> "WorkWaitEndedBy":
+    """Wire parser for WorkWaitEndedBy, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitEndedBy')
+
+
+def parse_work_wait_on(value: Any) -> "WorkWaitOn":
+    """Wire parser for WorkWaitOn, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitOn')
 
 
 def parse_work_wait_wake_state(value: Any) -> "WorkWaitWakeState":

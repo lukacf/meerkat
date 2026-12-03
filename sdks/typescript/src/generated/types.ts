@@ -2979,8 +2979,38 @@ export interface MobListMembersMatchingResult {
   members?: unknown[];
 }
 
+export interface MobReportingMember {
+  agent_identity: string;
+  mob_id: string;
+}
+
 export interface MobRetireResult {
   retired: boolean;
+}
+
+export interface MobRetireMemberResult {
+  reporting_members?: MobReportingMember[];
+  retired: boolean;
+}
+
+export interface MobReleaseMemberParams {
+  agent_identity: string;
+  expected_session_id?: string | null;
+  mob_id: string;
+}
+
+export interface MobKeepNotRecorded {
+  reason: MobKeepNotRecordedReason;
+}
+
+export interface MobReleaseMemberResult {
+  agent_identity: string;
+  keep_not_recorded?: MobKeepNotRecorded | null;
+  mob_id: string;
+  mob_kept?: boolean;
+  release: MobReleaseOutcome;
+  reporting_members?: MobReportingMember[];
+  session_id?: string | null;
 }
 
 export interface MobRespawnParams {
@@ -5038,6 +5068,10 @@ export type MobSpawnManyFailureCause = "profile_not_found" | "member_not_found" 
 export type MobSpawnManyResultStatus = "spawned" | "failed";
 
 export type MobSpawnManyResultPayload = MobSpawnManySpawnedResult | MobSpawnManyFailedResult;
+
+export type MobReleaseOutcome = "released" | "nothing_to_release" | "stale";
+
+export type MobKeepNotRecordedReason = "record_failed" | "record_outcome_unknown" | "lifecycle_quiesce_open" | "mob_not_running";
 
 export interface MobCollectionPolicyInputAll {
   type: "all";

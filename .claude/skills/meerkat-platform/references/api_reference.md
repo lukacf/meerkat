@@ -730,7 +730,7 @@ Core tools:
 Mob tools (feature-gated, public MCP names — distinct from the agent-internal `mob_*` tool surface):
 
 - Lifecycle: `meerkat_mob_create`, `meerkat_mob_list`, `meerkat_mob_status`, `meerkat_mob_lifecycle`
-- Membership: `meerkat_mob_spawn`, `meerkat_mob_spawn_many`, `meerkat_mob_retire`, `meerkat_mob_respawn`, `meerkat_mob_force_cancel`, `meerkat_mob_wait_kickoff`, `meerkat_mob_wait_ready`
+- Membership: `meerkat_mob_spawn`, `meerkat_mob_spawn_many`, `meerkat_mob_retire`, `meerkat_mob_release_member`, `meerkat_mob_respawn`, `meerkat_mob_force_cancel`, `meerkat_mob_wait_kickoff`, `meerkat_mob_wait_ready`
 - Wiring: `meerkat_mob_wire`, `meerkat_mob_wire_members_batch`, `meerkat_mob_unwire`
 - Member interaction: `meerkat_mob_member_send`, `meerkat_mob_append_system_context`
 - Runs and flows: `meerkat_mob_events`, `meerkat_mob_flows`, `meerkat_mob_run`, `meerkat_mob_flow_run`, `meerkat_mob_flow_status`, `meerkat_mob_run_result`, `meerkat_mob_flow_cancel`
@@ -907,7 +907,7 @@ Session methods:
 Mob methods:
 
 - `Mob.id` (attribute) / `Mob.status()` / `Mob.lifecycle(action)`
-- `Mob.spawn(...)` / `Mob.spawn_many(specs)` / `Mob.retire(agent_identity)` / `Mob.respawn(agent_identity)` / `Mob.force_cancel(agent_identity)` / `Mob.stop_member_run(agent_identity, run_id, *, reason)`
+- `Mob.spawn(...)` / `Mob.spawn_many(specs)` / `Mob.retire(agent_identity)` / `Mob.release_member(agent_identity)` / `Mob.respawn(agent_identity)` / `Mob.force_cancel(agent_identity)` / `Mob.stop_member_run(agent_identity, run_id, *, reason)`
 - `Mob.wire(a, b)` / `Mob.wire_members_batch(edges)` / `Mob.unwire(a, b)`
 - `Mob.members()` / `Mob.member_status(agent_identity)` / `Mob.member(agent_identity).send(content, handling_mode=...)` / `Mob.append_system_context(agent_identity, text, ...)`
 - `Mob.spawn_helper(prompt, *, result_label, max_text_bytes, ...)` / `Mob.fork_helper(source_member_id, prompt, *, result_label, max_text_bytes, ...)` → `MobHelperResult`
@@ -1041,7 +1041,7 @@ Session methods:
 Mob methods:
 
 - `Mob.status()` / `Mob.lifecycle(action)`
-- `Mob.spawn(spec)` / `Mob.spawnMany(specs)` / `Mob.retire(agentIdentity)` / `Mob.respawn(agentIdentity)` / `Mob.forceCancel(agentIdentity)` / `Mob.stopMemberRun(agentIdentity, runId, reason)`
+- `Mob.spawn(spec)` / `Mob.spawnMany(specs)` / `Mob.retire(agentIdentity)` / `Mob.releaseMember(agentIdentity)` / `Mob.respawn(agentIdentity)` / `Mob.forceCancel(agentIdentity)` / `Mob.stopMemberRun(agentIdentity, runId, reason)`
 - `Mob.wire(a, b)` / `Mob.unwire(a, b)` — identity-keyed
 - `Mob.listMembers()` / `Mob.member(agentIdentity)` → `Member`
 - `Member.send(content, options?)` — call `mob.member(agentIdentity).send(content, options?)`

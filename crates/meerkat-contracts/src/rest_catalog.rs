@@ -576,6 +576,20 @@ pub fn rest_path_catalog() -> Vec<RestPathDescriptor> {
                 REST_SCHEMA_JSON_VALUE,
             )],
         ),
+        RestPathDescriptor::new(
+            "/mob/{id}/members/{agent_identity}/release",
+            vec![
+                RestOperationDescriptor::with_optional_json_request(
+                    "post",
+                    "Release an idle mob member's live session in this process",
+                    "MobReleaseMemberRequest",
+                    "MobReleaseMemberResult",
+                )
+                .with_description(
+                    "The member stays seated on its session and its next delivery wakes it. A member with work in flight is refused and nothing is interrupted. With expected_session_id in the body the member is released only while it is on that session; otherwise the call releases nobody and does nothing else (release is stale). A body is sent with Content-Type: application/json; a body without that header is refused with 415 and releases nobody, never ignored. An empty body, with or without the header, is the ordinary release. The answer's release says what the call did to the member (released, nothing_to_release, stale); reporting_members names the members that reported their work to it: each is refused until it is released too. mob_kept is true when the release recorded that the member's mob stands although the session of the member that created it is archived; keep_not_recorded says why when the call went on to the keep and did not record it.",
+                ),
+            ],
+        ),
         // NOTE (SD-2, phase 7): REST serves multi-host OBSERVATION only —
         // the three GETs below. Host bind/revoke, hard-cancel, the member
         // live family, and grant administration are deliberately NOT served
@@ -814,6 +828,7 @@ mod tests {
             "/mob/{id}/members/{agent_identity}/cancel",
             "/mob/{id}/members/{agent_identity}/runs/{run_id}/stop",
             "/mob/{id}/members/{agent_identity}/respawn",
+            "/mob/{id}/members/{agent_identity}/release",
             "/mob/{id}/members/{agent_identity}/history",
             "/mob/{id}/hosts",
             "/mob/{id}/route-installs",

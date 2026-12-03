@@ -68,7 +68,8 @@ source of truth for tool names and availability.
 | `meerkat_mob_lifecycle` | Apply a lifecycle action to a mob (mob feature) |
 | `meerkat_mob_spawn` | Spawn a member into a mob (mob feature) |
 | `meerkat_mob_spawn_many` | Spawn multiple members into a mob (mob feature) |
-| `meerkat_mob_retire` | Retire a mob member (mob feature) |
+| `meerkat_mob_retire` | Retire a mob member; the answer's `reporting_members` names the members that reported their work to it, each refused until its session is next built: [a release by the host followed by its next delivery does that](/guides/mobs#releasing-a-member) (mob feature) |
+| `meerkat_mob_release_member` | Release an idle mob member's live session in this process; [its next delivery wakes it](/guides/mobs#releasing-a-member) on the same session; optional `expected_session_id` releases the member only while it is on that session (otherwise `release` is `stale` and nothing is done); the answer's `release` says what the call did to the member (`released`, `nothing_to_release`, `stale`), `reporting_members` names the members that reported their work to it, `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it (mob feature) |
 | `meerkat_mob_respawn` | Respawn a mob member with topology restore; [a worker's successor](/guides/mobs#identity-and-respawn) starts on a new session, and the mobs its earlier session created are not carried over and end each at its next load, at the latest the next start of the host (mob feature) |
 | `meerkat_mob_wire` | Wire two mob members or an external peer (mob feature) |
 | `meerkat_mob_wire_members_batch` | Wire multiple mob member pairs in one call (mob feature) |

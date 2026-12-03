@@ -28,11 +28,18 @@
 #   wrapper exists in the source, and no path of a shipped host was found
 #   that reaches it. "rank C": no call on the wrapper was found. A note is
 #   an aid to whoever judges the line, not a judgment: the gate ignores it.
+# - also_default_in (optional, on a keeps_default line): the self type, as
+#   written, of the implementor the wrapper hands its calls to. Use it when
+#   the reason is that this implementor keeps the method at the default
+#   too, so a forward would answer the same. The gate reads that fact: the
+#   line fails once a production impl of the trait for that type defines
+#   the method, where a written reason alone would go stale unseen.
 #
 # The gate fails on an impl missing from this file, on an entry whose impl
 # is gone, on a wrapper method neither defined nor listed, on a line whose
-# method is now defined or no longer in the trait, and on an unused type
-# that production code names.
+# method is now defined or no longer in the trait, on an also_default_in
+# line whose named implementor defines the method or is not read, and on an
+# unused type that production code names.
 
 scan_roots = ["crates", "connect"]
 
@@ -65,6 +72,14 @@ min_methods = 95
 name = "CommsRuntime"
 file = "crates/meerkat-core/src/agent.rs"
 min_methods = 48
+
+# Meta's gateway host trait, declared for its production implementors under
+# connect/. Test doubles that implement it sit in test-only modules, and
+# Meta's own implementors lie outside the scan roots: neither is read.
+[[trait]]
+name = "GatewayHostComposition"
+file = "meta/crates/meerkat-meta/src/rpc_gateway.rs"
+min_methods = 24
 
 [[impl]]
 trait = "CommsRuntime"
@@ -366,3 +381,27 @@ target = "RunMobSessionService"
 file = "crates/meerkat-cli/src/main.rs"
 role = "unused"
 reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "ToolkitGatewayHost"
+file = "connect/crates/toolkit-mobkit/src/host_gateway.rs"
+role = "base"
+reason = "the Toolkit's installed host itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "Driver"
+file = "connect/crates/meerkat-connect/src/application_driver.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "identity_creation_policy", reason = "the gateway takes it once at init, before the identity bootstrap in which this host adopts the Toolkit host it comes to hold: there is no held host to ask then, and no policy of its own is this host's answer" },
+  { method = "operation_refusal_observer", reason = "asked once per gateway member factory at the factory's construction, before the identity bootstrap in which this host adopts the Toolkit host it comes to hold; no host under connect/ has a refusal observer (the Toolkit host keeps the default), so installing none loses no refusal" },
+  { method = "provider_auth_persistence", reason = "asked once per launch before any agent factory is built, so before the identity bootstrap in which this host adopts the Toolkit host it comes to hold: there is no held host to ask then, and the process default store is this host's answer" },
+]
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "InstalledWorkflowHost"
+file = "connect/crates/meerkat-connect/src/application_acquisition/workflow/installed.rs"
+role = "wrapper"

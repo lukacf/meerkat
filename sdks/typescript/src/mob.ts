@@ -25,7 +25,6 @@ import type {
 import type {
   BridgeLiveControlOutcome,
   BridgeLiveControlVerb,
-  JobsGetResult,
   LiveCloseResult,
   LiveOpenResult,
   LiveStatusResult,
@@ -33,6 +32,7 @@ import type {
   MobForkMemberResult,
   MobHostStatus,
   MobMemberHistoryResult,
+  MobMemberJobResult,
   MobRevokeHostResult,
   MobRouteInstallsResult,
   MobSpawnManyResultEntry,
@@ -481,11 +481,13 @@ export class Mob {
    *
    * `memberRef` is the opaque handle returned by spawn and member-list
    * responses; the server resolves the mob from it. The call reads a
-   * member's background shell job, also after the member is retired. Every
-   * miss rejects with the same error `jobsGet` rejects with for an unknown
-   * job id.
+   * member's background shell job, also after the member is retired. The
+   * answer holds `job` and `cancel_cause` (why the job's cancel was
+   * requested, where the request named a cause; a word this SDK does not
+   * know is kept as it came). Every miss rejects with the same error
+   * `jobsGet` rejects with for an unknown job id.
    */
-  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<MobMemberJobResult> {
     return this.client.mobMemberJob(memberRef, jobId);
   }
 

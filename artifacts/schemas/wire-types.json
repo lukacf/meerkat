@@ -146911,6 +146911,254 @@
     "title": "MobMemberInboxResult",
     "type": "object"
   },
+  "MobMemberJobResult": {
+    "$defs": {
+      "JobPhase": {
+        "enum": [
+          "unsubmitted",
+          "queued",
+          "claimed",
+          "running",
+          "waiting_external",
+          "loss_observed",
+          "retry_scheduled",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "worker_lost",
+          "needs_attention"
+        ],
+        "type": "string"
+      },
+      "JobProgress": {
+        "properties": {
+          "cursor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "JobRestartClass": {
+        "enum": [
+          "adoptable",
+          "checkpoint_resumable",
+          "replayable",
+          "non_resumable"
+        ],
+        "type": "string"
+      },
+      "JobRunner": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ],
+        "type": "object"
+      },
+      "JobSummary": {
+        "description": "Safe application-facing job projection.",
+        "properties": {
+          "attempt_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "delivery_backlog": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "phase": {
+            "$ref": "#/$defs/JobPhase"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JobProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restart_class": {
+            "$ref": "#/$defs/JobRestartClass"
+          },
+          "runner": {
+            "$ref": "#/$defs/JobRunner"
+          },
+          "subscription_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JobTerminalResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "runner",
+          "phase",
+          "restart_class",
+          "attempt_count",
+          "cancel_requested",
+          "subscription_count",
+          "delivery_backlog"
+        ],
+        "type": "object"
+      },
+      "JobTerminalResult": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "succeeded",
+                "type": "string"
+              },
+              "result_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "cancelled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "worker_lost",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "needs_attention",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireJobCancelCause": {
+        "anyOf": [
+          {
+            "const": "origin_session_archived",
+            "description": "The session the job was started from was archived.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Why a job's cancel was requested, where the request named a cause.\nThe vocabulary may grow: a reader keeps a word it does not know."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Response payload for `mob/member_job`: the job as `jobs/get` answers it,\nand why its cancel was requested where the request named a cause.\n\n`cancel_cause` is absent for a job with no cancel request and for a\nrequest that named no cause (a caller's own cancel, or a request recorded\nbefore the cause existed); the answer is then the result of `jobs/get`,\nmember for member.",
+    "properties": {
+      "cancel_cause": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireJobCancelCause"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "job": {
+        "$ref": "#/$defs/JobSummary"
+      }
+    },
+    "required": [
+      "job"
+    ],
+    "title": "MobMemberJobResult",
+    "type": "object"
+  },
   "MobMemberSendParams": {
     "$defs": {
       "WireContentBlock": {
@@ -202770,6 +203018,22 @@
       }
     ],
     "title": "WireInstructionTargetOwner"
+  },
+  "WireJobCancelCause": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "const": "origin_session_archived",
+        "description": "The session the job was started from was archived.",
+        "type": "string"
+      },
+      {
+        "description": "A word this version does not know, as it was sent.",
+        "type": "string"
+      }
+    ],
+    "description": "Why a job's cancel was requested, where the request named a cause.\nThe vocabulary may grow: a reader keeps a word it does not know.",
+    "title": "WireJobCancelCause"
   },
   "WireLiveAdapterErrorCode": {
     "$defs": {

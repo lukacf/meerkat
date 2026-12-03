@@ -35550,7 +35550,7 @@
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
-    "description": "Request payload for `mob/member_job`: one durable job of one mob member,\nread by member.\n\n`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and\nits identity) and `job_id` the job's id, as a retirement names it or a\njob read returned it. The answer is the result of `jobs/get`. A job is\nanswered only when the mob's own records hold its origin session as a\nsession of that member; every other case (an unknown job, a job of\nanother member or another mob, a member or a mob that does not exist, a\ncaller the mob does not let read the member's history) is answered\nexactly as `jobs/get` answers an unknown job id.",
+    "description": "Request payload for `mob/member_job`: one durable job of one mob member,\nread by member.\n\n`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and\nits identity) and `job_id` the job's id, as a retirement names it or a\njob read returned it. The answer is [`MobMemberJobResult`]: the job as\n`jobs/get` answers it, and why its cancel was requested. A job is\nanswered only when the mob's own records hold its origin session as a\nsession of that member; every other case (an unknown job, a job of\nanother member or another mob, a member or a mob that does not exist, a\ncaller the mob does not let read the member's history) is answered\nexactly as `jobs/get` answers an unknown job id.",
     "properties": {
       "job_id": {
         "type": "string"

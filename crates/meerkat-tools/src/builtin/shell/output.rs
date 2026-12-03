@@ -72,9 +72,11 @@ fn trim_partial_utf8_suffix(bytes: &[u8]) -> &[u8] {
 
 /// The bytes a stream ended with, read as whole characters: an end the
 /// launch made can fall inside a character, as a cut can, and that partial
-/// character is left out. A command's own end is read as it is.
-fn whole_at_end(bytes: &[u8], ended_by_launch: bool) -> &[u8] {
-    if ended_by_launch {
+/// character is left out, so a value's first characters there are found. A
+/// command's own end is read as it is, and so is every end of a launch that
+/// keeps no value out: its output is decoded as the bytes are.
+fn whole_at_end<'a>(bytes: &'a [u8], ended_by_launch: bool, values: &[String]) -> &'a [u8] {
+    if ended_by_launch && values.iter().any(|value| !value.is_empty()) {
         trim_partial_utf8_suffix(bytes)
     } else {
         bytes
@@ -256,9 +258,9 @@ fn proper_end_at_start(text: &str, value: &str) -> usize {
 ///
 /// `ended_by_launch` says that the launch ended the stream, not the
 /// command: a value the command was writing then is replaced as
-/// [`redact_values`] does at a cut end, and a character that end left
-/// incomplete is left out first, so the text ends with what was written
-/// whole.
+/// [`redact_values`] does at a cut end, and where there is a value to keep
+/// out a character that end left incomplete is left out first, so the text
+/// ends with what was written whole.
 pub(super) fn redacted_tail(
     data: &[u8],
     lost_start: bool,
@@ -271,7 +273,7 @@ pub(super) fn redacted_tail(
     } else {
         data
     };
-    let data = whole_at_end(data, ended_by_launch);
+    let data = whole_at_end(data, ended_by_launch, values);
     let redacted = redact_values(
         &String::from_utf8_lossy(data),
         values,
@@ -473,8 +475,8 @@ impl CapturedStream {
     ///
     /// `ended_by_launch` says that the launch ended the stream, not the
     /// command: the stream's own end is then a cut end too
-    /// ([`redact_values`]), and a character it left incomplete is left out
-    /// as at the capture's cut.
+    /// ([`redact_values`]), and where there is a value to keep out a
+    /// character it left incomplete is left out as at the capture's cut.
     pub(super) fn bounded_text_redacted(
         &self,
         max_chars: usize,
@@ -485,7 +487,7 @@ impl CapturedStream {
         // The head ends at the capture's gap when the stream was cut, and at
         // the stream's own end when it was not.
         let head_text = redact_values(
-            &String::from_utf8_lossy(whole_at_end(self.head_bytes(), ended_by_launch)),
+            &String::from_utf8_lossy(whole_at_end(self.head_bytes(), ended_by_launch, values)),
             values,
             false,
             cut || ended_by_launch,
@@ -498,7 +500,7 @@ impl CapturedStream {
         let tail_text;
         let (tail_source, tail_source_starts_stream) = if cut {
             tail_text = redact_values(
-                &String::from_utf8_lossy(whole_at_end(self.tail_bytes(), ended_by_launch)),
+                &String::from_utf8_lossy(whole_at_end(self.tail_bytes(), ended_by_launch, values)),
                 values,
                 true,
                 ended_by_launch,
@@ -1143,6 +1145,34 @@ mod tests {
         assert_eq!(
             whole.bounded_text_redacted(40, &values, false),
             "err:Qz7\u{fffd}"
+        );
+    }
+
+    #[test]
+    fn a_launch_that_keeps_no_value_out_reads_every_end_as_its_bytes_are() {
+        // The same bytes as the row before: an end inside a character. With
+        // nothing to keep out, an end the launch made is decoded as any end.
+        let mut bytes = b"err:Qz7".to_vec();
+        bytes.push(0xC3);
+        let whole = capture(&bytes, capture_bytes_for_chars(40));
+        for values in [kept_out(&[]), kept_out(&[""])] {
+            assert_eq!(
+                redacted_tail(&bytes, false, true, 64, &values),
+                "err:Qz7\u{fffd}"
+            );
+            assert_eq!(
+                whole.bounded_text_redacted(40, &values, true),
+                "err:Qz7\u{fffd}"
+            );
+        }
+        // Output past the capture: the kept tail ends with the partial
+        // character, and the result is `bounded_text`'s, byte for byte.
+        let mut long = format!("aaaa{}bbbbQz7", "f".repeat(100)).into_bytes();
+        long.push(0xC3);
+        let captured = capture(&long, 30);
+        assert_eq!(
+            captured.bounded_text_redacted(40, &[], true),
+            captured.bounded_text(40)
         );
     }
 

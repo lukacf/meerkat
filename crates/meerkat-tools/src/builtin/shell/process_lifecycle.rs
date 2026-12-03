@@ -84,7 +84,10 @@ impl OwnedProcessGroup {
     /// whether the group still exists, so a command that ended with every
     /// process it started answers false here, and a group with a member left
     /// answers true once it was signalled. What such a process was writing
-    /// then did not end where the process would have ended it.
+    /// then did not end where the process would have ended it. A member that
+    /// has exited and is not collected yet still takes the signal, so the
+    /// answer can also be true for a command whose processes had all ended:
+    /// it errs only towards true.
     ///
     /// Where process groups are not available the answer is false: nothing
     /// is known of a process the command left.

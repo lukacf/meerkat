@@ -115,11 +115,21 @@ struct ScriptedClient {
     seen: Arc<Seen>,
 }
 
+/// Whether `message` is context a host attached to the request beside the
+/// conversation's messages (the facts of a scheduled wake, which Core puts
+/// at the request's tail), not a message somebody authored.
+fn attached_context(message: &Message) -> bool {
+    matches!(message, Message::User(user) if user.transcript_role.is_injected_context())
+}
+
+/// The text of the request's last user message that somebody authored: a
+/// prompt, a peer's message, a schedule's prompt.
 fn last_user_text(request: &LlmRequest) -> String {
     request
         .messages
         .iter()
         .rev()
+        .filter(|message| !attached_context(message))
         .find_map(|message| match message {
             Message::User(user) => Some(user.text_content()),
             _ => None,
@@ -127,11 +137,13 @@ fn last_user_text(request: &LlmRequest) -> String {
         .unwrap_or_default()
 }
 
+/// The tool results that follow the request's last authored user message.
 fn results_this_turn(request: &LlmRequest) -> Vec<String> {
     request
         .messages
         .iter()
         .rev()
+        .filter(|message| !attached_context(message))
         .take_while(|message| !matches!(message, Message::User(_)))
         .filter_map(|message| match message {
             Message::ToolResults { results, .. } => Some(format!("{results:?}")),
@@ -1111,8 +1123,10 @@ async fn a_fired_on_demand_sessions_tool_list_is_the_hosts_not_the_writers() {
 /// binary's, read from its source: `bin/meta_gateway.rs` builds its agent
 /// factory twice (the persistent launch and the process-local one), each
 /// with the built-in tools, the shell, mob, comms and memory on and the
-/// schedule switch not set. A change of either construction fails here, so
-/// the observation above is not kept for a binary it no longer describes.
+/// schedule switch not set. Between the shell and mob switches each gives
+/// the factory the host's shell limits, which set no switch and offer no
+/// tool. A change of either construction fails here, so the observation
+/// above is not kept for a binary it no longer describes.
 #[test]
 fn the_observed_factory_switches_are_the_gateway_binarys() {
     let source: String = include_str!("bin/meta_gateway.rs")
@@ -1125,10 +1139,12 @@ fn the_observed_factory_switches_are_the_gateway_binarys() {
         2,
         "the gateway binary builds its agent factory twice"
     );
+    let constructed = ".builtins(true).shell(true).with_shell_limits(shell_limits.clone())\
+                       .mob(true).comms(true).memory(true)";
     assert_eq!(
-        source.matches(switches).count(),
+        source.matches(constructed).count(),
         2,
-        "each construction sets exactly these switches: {switches}"
+        "each construction sets exactly these switches: {constructed}"
     );
     for switch in [".builtins(", ".shell(", ".mob(", ".comms(", ".memory("] {
         assert_eq!(

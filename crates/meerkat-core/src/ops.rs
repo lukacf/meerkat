@@ -599,7 +599,10 @@ pub enum ToolVocabularySource {
     /// every build of that host: the entry is inert on a build no tool of
     /// which has the name, and on a build where another part of the surface
     /// has it (an external tool, for one) the deny hides and refuses that
-    /// tool, as it does every tool, by name.
+    /// tool, as it does every tool, by name. The names need not reach a
+    /// build through `host_tools`: a host also names here the tools another
+    /// part of its own surface puts on its member builds (a tool surface it
+    /// mounts on a session only while a condition of its own holds).
     HostTools,
 }
 

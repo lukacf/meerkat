@@ -560,7 +560,10 @@ pause.
 
 A pause for the target supersedes nothing, like a pause by name: a fire
 that was claimed and not yet dispatched is released, and a delivery already
-dispatched completes. Occurrences that came due during the pause are still
+dispatched completes. A delivery its target deferred is one of those: it is
+still asked again while its misfire window is open
+([Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)).
+Occurrences that came due during the pause are still
 pending at the resume and are resolved by the misfire policy at the first
 claim: `skip` marks them misfired, `catch_up_within` fires the ones inside
 its window. A resume by name is accepted while the target still takes no
@@ -730,6 +733,46 @@ window and then admitted has no reclaim left if that run loses its executor
 past the deadline. Only a claim with no recorded dispatch is given back. A
 reclaim of an occurrence whose earlier attempt recorded its dispatch keeps
 its claim when its dispatch cannot start, and lapses with its lease.
+
+A target can also defer a delivery after its dispatch start was recorded: it
+cannot take the delivery now and admitted nothing (a dormant mob member
+whose host is still starting, a member that takes no prompt at the moment),
+or it cannot say whether it admitted it. Through 0.9.19 such an occurrence
+kept its claim, and the target was not asked again, for the whole lease,
+which under the default 60 second lease and 30 second `skip` grace lapses
+past the misfire deadline: the occurrence ended `misfired` with nothing
+delivered. The driver now asks the target again under the same claim while
+the occurrence's misfire window is open: half a second after the deferral,
+then after twice the previous wait (1, 2, 4 seconds and so on), never after
+longer than the claim lease. Under the defaults five repeats start inside
+the window, about 0.5, 1.5, 3.5, 7.5 and 15.5 seconds after the first ask.
+Every repeat is the same attempt's: it carries the same delivery identity,
+which the target deduplicates, no claim is taken and `attempt_count` does
+not grow, so the claims an occurrence has past its misfire deadline (below)
+are all still there. No receipt is written for a deferral. The claim's lease
+is renewed while it waits, and before each repeat the driver proves, by one
+more renewal, that the claim is still its own: an occurrence whose claim has
+ended meanwhile (its schedule was deleted, for one) is asked nothing more. A
+pause does not stop the repeats: a deferred delivery is a delivery already
+dispatched, so a target that takes it inside the window gets it under the
+paused schedule too (through 0.9.19 it did not); past the window the
+occurrence waits like any other of a paused schedule, and the claim that
+follows the resume asks the late question. When the target takes the
+delivery, the admission is recorded and waited for as after a first ask. The
+tick that met the deferral succeeds, and the wait belongs to that occurrence
+alone: no other schedule's occurrence waits for it. The window is not
+widened: past the misfire deadline, which the driver reads against the
+store's time before each repeat, it asks no more, the claim lapses with its
+lease, and the rules below decide as before: the late claim asks the target
+whether it admitted the delivery. Each repeat renewed the lease, so that
+lapse comes up to one lease after the last repeat: under the defaults up to
+75.5 seconds after the claim, where through 0.9.19 it came 60 seconds after
+it. The repeats belong to the driver's process and nothing of them is
+stored. They end when the driver stops; if the process ends while a deferred
+delivery waits, the claim lapses with its lease and the late question is
+asked, as through 0.9.19. A target that defers for a long time under a long
+`catch_up_within` window is asked at lease pace once the wait has grown to
+the lease, for as long as the window is open.
 
 A reclaim after a lapsed lease follows the misfire policy unless an earlier
 attempt recorded its dispatch. With `skip`, a lapse after the grace window

@@ -1481,11 +1481,13 @@ fn ended(phase: &meerkat::OccurrencePhase) -> bool {
     )
 }
 
-/// The real schedule driver claims an occurrence while a respawn of its
-/// target member is between the retirement and the spawn. The occurrence is
-/// not ended by the missing-target policy: it stays claimable, nothing is
-/// recorded in the mob, and after the spawn the driver's next claim delivers
-/// it to the respawned member, once.
+/// The real schedule driver, with the claim lease a schedule host uses
+/// (60 s), claims an occurrence while a respawn of its target member is
+/// between the retirement and the spawn. The occurrence is not ended by the
+/// missing-target policy: it keeps its claim, nothing is recorded in the
+/// mob, and after the spawn the same claim asks again and delivers it to the
+/// respawned member, once. It does not wait out the lease, and no second
+/// claim is taken.
 #[tokio::test]
 async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_delivered_once() {
     let hosted = hosted("driver-respawn").await;
@@ -1503,7 +1505,7 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
             target: meerkat::TargetBinding::Identity(Box::new(due.binding.clone())),
             // A lateness window above every wait of the row (the respawn's
             // minute, the lease, the delivery): a loaded host cannot misfire
-            // the occurrence before the second claim.
+            // the occurrence before it is asked again.
             misfire_policy: meerkat::MisfirePolicy::CatchUpWithin {
                 window_seconds: 600,
             },
@@ -1524,10 +1526,7 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
         target.clone(),
         target.clone(),
         "driver-respawn-window-row",
-        meerkat::ScheduleDriverConfig {
-            claim_limit: 8,
-            lease_duration: chrono::Duration::milliseconds(50),
-        },
+        meerkat::ScheduleDriverConfig::default(),
     );
     let occurrence_of = || async {
         service
@@ -1546,11 +1545,10 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
         .await
         .expect("the driver's tick in the respawn window");
     let in_window = occurrence_of().await;
-    assert!(
-        !ended(&in_window.phase),
-        "an occurrence claimed in the respawn window is not ended: phase {:?}, failure {:?}, \
-         detail {:?}",
+    assert_eq!(
         in_window.phase,
+        meerkat::OccurrencePhase::Dispatching,
+        "an occurrence claimed in the respawn window keeps its claim: failure {:?}, detail {:?}",
         in_window.failure_class,
         in_window.failure_detail
     );
@@ -1568,14 +1566,15 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
         "the respawn gave the member a new session"
     );
     let before = hosted.svc.start_turn_call_count();
-    // The first claim's lease lapses, and the driver's next tick claims the
-    // occurrence again.
-    sleep(Duration::from_millis(120)).await;
+    // The claim that met the deferral asks again by itself. A tick beside it
+    // finds nothing to claim: the occurrence's lease is live.
     driver
         .tick_once()
         .await
         .expect("the driver's tick after the spawn");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The wait between two asks doubles from half a second: a respawn that
+    // took up to half a minute is followed by an ask inside this bound.
+    let deadline = Instant::now() + Duration::from_secs(40);
     let delivered = loop {
         let occurrence = occurrence_of().await;
         if ended(&occurrence.phase) {
@@ -1596,7 +1595,10 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
         delivered.failure_detail
     );
     assert_eq!(delivered.occurrence_id, in_window.occurrence_id);
-    assert_eq!(delivered.attempt_count, 2, "the second claim delivered it");
+    assert_eq!(
+        delivered.attempt_count, 1,
+        "the claim that met the deferral delivered it"
+    );
     hosted.turns_reach(before + 1).await;
     assert_eq!(
         hosted.svc.last_start_turn().await,

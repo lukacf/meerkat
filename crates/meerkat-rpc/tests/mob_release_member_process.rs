@@ -1620,11 +1620,14 @@ fn listing(reporting: &[Member]) -> Value {
     Value::Array(reporting.iter().map(|member| member.params()).collect())
 }
 
-/// What a release answers: the member it was asked for, the members whose
-/// work reported to it, which the release leaves refused until the host
-/// releases each, and whether this release recorded that the member's mob
-/// stands although the session of the member that created it is archived
-/// (`kept`: the first release in a mob whose creator was retired).
+/// What a release answers: the member it was asked for, that it released
+/// it (`release`), the session the member is on (`session_id`), the members
+/// whose work reported to it, which the release leaves refused until the
+/// host releases each, and whether this release recorded that the member's
+/// mob stands although the session of the member that created it is
+/// archived (`kept`: the first release in a mob whose creator was retired).
+/// The session is asserted to be named; which session it is, is what each
+/// row reads of the member before and after.
 fn assert_released(
     answer: &Result<Value, Value>,
     member: Member,
@@ -1632,13 +1635,26 @@ fn assert_released(
     kept: bool,
 ) {
     let mut expected = member.params();
+    expected["release"] = json!("released");
     expected["reporting_members"] = listing(reporting);
     expected["mob_kept"] = json!(kept);
+    let mut answered = answer.as_ref().ok().cloned();
+    let session = answered
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|object| object.remove("session_id"));
+    assert!(
+        session
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty()),
+        "the release did not name the session of the member it released: {answer:?}"
+    );
     assert_eq!(
-        answer.as_ref().ok(),
+        answered.as_ref(),
         Some(&expected),
-        "the release did not answer the member it was asked for, the members that report to it \
-         and whether it kept the mob"
+        "the release did not answer the member it was asked for, that it released it, the \
+         members that report to it and whether it kept the mob"
     );
 }
 

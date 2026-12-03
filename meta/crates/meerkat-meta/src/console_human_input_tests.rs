@@ -3691,33 +3691,96 @@ impl SessionBridge for ObserveDeskAdmission<'_> {
     }
 }
 
-/// A replacement before acceptance takes the work; a replacement after it
-/// does not inherit the notice. In both cases B's own stored event is checked
-/// against the receipt of the single stock submission, not a roster read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() {
-    use crate::cross_mob_source::{
-        CrossMobContent, CrossMobSource, REPORT_RECEIVED_EVENT, ReceivingReport,
-    };
-    use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
-    use crate::unified_runtime::{EventLogConfig, EventQuery, HostMemberEvent};
+async fn report_desk_with_event_log(state: &std::path::Path) -> (UnifiedRuntime, MobSessionBridge) {
+    use crate::unified_runtime::EventLogConfig;
 
-    const END: &str = "fixture_receipts_end";
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let mut desk = report_desk(state.path(), RecordingClient::new()).await;
+    let mut desk = report_desk(state, RecordingClient::new()).await;
     desk.start_event_log(EventLogConfig {
         store: crate::rpc_gateway::stock_event_log_store_in_tests(),
         batch_size: 1,
         ..EventLogConfig::default()
     });
-    let store = desk.event_log_store().unwrap();
-    let handle = desk.mob_handle();
     let stock = MobSessionBridge::with_session_service(
-        handle.clone(),
+        desk.mob_handle(),
         desk.mob_runtime().session_service().cloned().unwrap(),
     );
+    (desk, stock)
+}
+
+async fn deliver_desk_report(
+    desk: &UnifiedRuntime,
+    bridge: &dyn SessionBridge,
+    target: &AgentRuntimeId,
+    body: &serde_json::Value,
+) -> Result<SessionId, BridgeError> {
+    use crate::cross_mob_source::{CrossMobContent, CrossMobSource, ReceivingReport};
+
+    let (content, report) = CrossMobContent::decode(body)
+        .unwrap()
+        .into_delivery()
+        .unwrap();
+    let source = CrossMobSource::Mob;
+    let notice = ReceivingReport::new(
+        Some(&desk.host_member_events()),
+        &desk.mob_handle(),
+        source,
+        report,
+    );
+    let mut delivery = BridgeDelivery::new(content, HandlingMode::Queue);
+    delivery.injected_context.push(source.context_row());
+    notice.deliver(bridge, target, delivery).await
+}
+
+/// The marker is not a report or a submission. Once B stores it, the host
+/// queue has forwarded all preceding notices. Exclude only the marker itself.
+async fn stored_desk_reports(
+    desk: &UnifiedRuntime,
+    marker_target: &meerkat_mob::AgentRuntimeId,
+) -> Vec<crate::unified_runtime::PersistedEvent> {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::unified_runtime::{EventQuery, HostMemberEvent};
+
+    const END: &str = "fixture_receipts_end";
+    let handle = desk.mob_handle();
+    let store = desk.event_log_store().unwrap();
+    desk.host_member_events().publish(HostMemberEvent {
+        mob_id: handle.mob_id().clone(),
+        mob_incarnation: handle.incarnation(),
+        runtime_id: marker_target.clone(),
+        event_type: END,
+        payload: json!({}),
+    });
+    let query = EventQuery {
+        event_types: vec![REPORT_RECEIVED_EVENT.into(), END.into()],
+        ..EventQuery::default()
+    };
+    tokio::time::timeout(WAIT, async {
+        loop {
+            desk.drain_mob_agent_events().await.unwrap();
+            let mut rows = store.query(query.clone()).await.unwrap();
+            if rows.last().is_some_and(|row| {
+                matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == END)
+            }) {
+                rows.pop().expect("the end marker");
+                break rows;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("B stored the end marker")
+}
+
+/// A replacement before acceptance takes the work; a replacement after it
+/// does not inherit the notice. In both cases B's own stored event is checked
+/// against the receipt of the single stock submission, not a roster read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
+
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (desk, stock) = report_desk_with_event_log(state.path()).await;
+    let handle = desk.mob_handle();
     let member = mob_member_id("desk");
-    let host_events = desk.host_member_events();
     let fields = json!({"status": "blocked", "links": [], "evidence_refs": []});
     let mut expected = Vec::new();
     for tagged in [false, true] {
@@ -3738,14 +3801,6 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
             } else {
                 json!("desk update")
             };
-            let (content, report) = CrossMobContent::decode(&body)
-                .unwrap()
-                .into_delivery()
-                .unwrap();
-            let source = CrossMobSource::Mob;
-            let notice = ReceivingReport::new(Some(&host_events), &handle, source, report);
-            let mut delivery = BridgeDelivery::new(content, HandlingMode::Queue);
-            delivery.injected_context.push(source.context_row());
             let observed = ObserveDeskAdmission {
                 stock: &stock,
                 handle: &handle,
@@ -3754,7 +3809,7 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
                 witness: Default::default(),
             };
             // Session resolution is a separate result, not evidence of admission.
-            let _session_answer = notice.deliver(&observed, &target, delivery).await;
+            let _session_answer = deliver_desk_report(&desk, &observed, &target, &body).await;
             let (accepted, successor) = observed.witness.into_inner().expect("stock admission");
             assert_ne!(addressed, successor, "the desk was replaced");
             match when {
@@ -3764,34 +3819,8 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
             expected.push((accepted, when, tagged));
         }
     }
-    // The marker is not a report or a submission. Once B stores it, its FIFO
-    // has forwarded every preceding notice, including any wrongly duplicated one.
-    host_events.publish(HostMemberEvent {
-        mob_id: handle.mob_id().clone(),
-        mob_incarnation: handle.incarnation(),
-        runtime_id: expected.last().unwrap().0.runtime_id().clone(),
-        event_type: END,
-        payload: json!({}),
-    });
-    let query = EventQuery {
-        event_types: vec![REPORT_RECEIVED_EVENT.into(), END.into()],
-        ..EventQuery::default()
-    };
-    let rows = tokio::time::timeout(WAIT, async {
-        loop {
-            desk.drain_mob_agent_events().await.unwrap();
-            let rows = store.query(query.clone()).await.unwrap();
-            if rows.last().is_some_and(|row| matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == END)) {
-                break rows;
-            }
-            tokio::task::yield_now().await;
-        }
-    }).await.expect("B stored the end marker");
-    assert_eq!(
-        rows.len(),
-        expected.len() + 1,
-        "one notice per admission, then the end marker"
-    );
+    let rows = stored_desk_reports(&desk, expected.last().unwrap().0.runtime_id()).await;
+    assert_eq!(rows.len(), expected.len(), "one notice per admission");
     for (row, (accepted, when, tagged)) in rows.iter().zip(expected) {
         let expected_id = runtime_event_alias(accepted.runtime_id());
         assert_eq!(
@@ -3818,6 +3847,138 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
     drop(stock);
     drop(handle);
     let _report = desk.shutdown().await;
+}
+
+/// A custom bridge implementing only the old delivery contract. The witness
+/// stays on the test side: its caller receives only the ordinary session ID.
+struct SessionOnlyDesk {
+    stock: MobSessionBridge,
+    calls: std::sync::atomic::AtomicUsize,
+    witness: std::sync::OnceLock<(meerkat_mob::WorkDeliveryReceipt, SessionId)>,
+}
+
+#[async_trait::async_trait]
+impl SessionBridge for SessionOnlyDesk {
+    async fn deliver_admitted(
+        &self,
+        target: &AgentRuntimeId,
+        delivery: BridgeDelivery,
+    ) -> Result<SessionId, BridgeError> {
+        assert_eq!(
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the legacy door must receive the plain send exactly once and never the tagged send"
+        );
+        let (work, turn) = self
+            .stock
+            .deliver_admitted_with_recipient(target, &delivery)
+            .await?;
+        let session = turn.wait().await.map_err(BridgeError::from)?;
+        assert!(self.witness.set((work, session.clone())).is_ok());
+        Ok(session)
+    }
+
+    async fn create_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+    ) -> Result<MemberRuntimeBinding, BridgeError> {
+        self.stock.create_session(identity, spec, draft).await
+    }
+
+    async fn resume_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+        session: &SessionId,
+        role: Option<&meerkat_mob::ProfileName>,
+    ) -> Result<ResumeSessionOutcome, BridgeError> {
+        self.stock
+            .resume_session(identity, spec, draft, session, role)
+            .await
+    }
+
+    async fn checkpoint_session(
+        &self,
+        target: &AgentRuntimeId,
+        session: &SessionId,
+    ) -> Result<SessionSnapshot, BridgeError> {
+        self.stock.checkpoint_session(target, session).await
+    }
+
+    async fn retire_member(&self, target: &AgentRuntimeId) -> Result<(), BridgeError> {
+        self.stock.retire_member(target).await
+    }
+}
+
+/// The ordinary source-only event was visible for an already present member.
+/// A tagged refusal must not add another event or reach the legacy door.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::identity_first::bridge::RECIPIENT_RECEIPT_DELIVERY;
+    use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
+
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (desk, stock) = report_desk_with_event_log(state.path()).await;
+    let handle = desk.mob_handle();
+    let member = mob_member_id("desk");
+    handle.ensure_member_live(&member).await.unwrap();
+    let addressed = handle
+        .get_member(&member)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_runtime_id;
+    let target = AgentRuntimeId::parse(&public_runtime_alias(&addressed)).unwrap();
+    let legacy = SessionOnlyDesk {
+        stock,
+        calls: Default::default(),
+        witness: Default::default(),
+    };
+    let tagged =
+        json!({"kind": "report", "content": "desk update", "sender_report": {"status": "blocked"}});
+    assert!(matches!(
+        deliver_desk_report(&desk, &legacy, &target, &tagged).await,
+        Err(BridgeError::Unsupported {
+            operation: RECIPIENT_RECEIPT_DELIVERY
+        })
+    ));
+    assert_eq!(legacy.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let reply = deliver_desk_report(&desk, &legacy, &target, &json!("desk update"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let (accepted, session) = legacy.witness.get().expect("one ordinary admission");
+    assert_eq!(&reply, session, "keep the legacy session answer");
+    let expected_id = runtime_event_alias(accepted.runtime_id());
+    let rows = stored_desk_reports(&desk, accepted.runtime_id()).await;
+    drop(legacy);
+    drop(handle);
+    let _shutdown = desk.shutdown().await;
+
+    let [row] = rows.as_slice() else {
+        panic!("expected one ordinary source notice, got {}", rows.len());
+    };
+    assert_eq!(row.member_id.as_deref(), Some(expected_id.as_str()));
+    let crate::UnifiedEvent::Agent {
+        agent_id,
+        event_type,
+        payload,
+    } = &row.event
+    else {
+        panic!("the ordinary source notice is a member event");
+    };
+    assert_eq!(agent_id, &expected_id);
+    assert_eq!(event_type, REPORT_RECEIVED_EVENT);
+    assert_eq!(
+        payload.as_ref(),
+        Some(&json!({"type": REPORT_RECEIVED_EVENT, "source": {"kind": "mob"}}))
+    );
 }
 
 /// The source of a peer gateway's delivery is established from the

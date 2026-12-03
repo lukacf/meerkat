@@ -272,6 +272,8 @@ pub enum MobMachineCatalogInput {
     MarkMemberOperationOwnerEnded,
     UnmarkMemberOperationOwnerEnded,
     ReleaseMemberOperationOwner,
+    BeginPlacedMemberRetirementQuiesce,
+    ResolvePlacedMemberRetirementQuiesce,
 }
 
 impl MobMachineCatalogInput {
@@ -544,6 +546,8 @@ impl MobMachineCatalogInput {
         Self::MarkMemberOperationOwnerEnded,
         Self::UnmarkMemberOperationOwnerEnded,
         Self::ReleaseMemberOperationOwner,
+        Self::BeginPlacedMemberRetirementQuiesce,
+        Self::ResolvePlacedMemberRetirementQuiesce,
     ];
 
     #[must_use]
@@ -819,6 +823,8 @@ impl MobMachineCatalogInput {
             Self::MarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::MarkMemberOperationOwnerEnded,
             Self::UnmarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::UnmarkMemberOperationOwnerEnded,
             Self::ReleaseMemberOperationOwner => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ReleaseMemberOperationOwner,
+            Self::BeginPlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginPlacedMemberRetirementQuiesce,
+            Self::ResolvePlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePlacedMemberRetirementQuiesce,
         }
     }
 
@@ -1121,6 +1127,8 @@ impl MobMachineCatalogInput {
             Self::MarkMemberOperationOwnerEnded => "MarkMemberOperationOwnerEnded",
             Self::UnmarkMemberOperationOwnerEnded => "UnmarkMemberOperationOwnerEnded",
             Self::ReleaseMemberOperationOwner => "ReleaseMemberOperationOwner",
+            Self::BeginPlacedMemberRetirementQuiesce => "BeginPlacedMemberRetirementQuiesce",
+            Self::ResolvePlacedMemberRetirementQuiesce => "ResolvePlacedMemberRetirementQuiesce",
         }
     }
 }

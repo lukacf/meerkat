@@ -3444,6 +3444,9 @@ fn assert_restored_edge_owes_dormant_neighbour(placed: &str, local: &str) {
         },
     )
     .expect("the placed member's retirement starts");
+    // The retiring placed member's trust cleanups require the outcome of
+    // its host's quiesce.
+    quiesce_retiring_placed_member(&mut authority, placed, 0, PlacedRetirementQuiesce::Settled);
     let cleanup = MobMachineInput::CleanupRetiringMemberWiring {
         edge: edge.clone(),
         a_identity: edge.a.clone(),
@@ -5312,4 +5315,801 @@ fn internal_work_needs_a_session_binding_or_peer_and_never_addressability() {
         SubmitWorkRejectReasonKind::NotExternallyAddressable
     );
     check_multi_host_invariants(authority.state());
+}
+
+// ==========================================================================
+// The quiesce a placed member's host runs for the member's retirement:
+// MobMachine holds where it stands, and the retiring member's trust cleanups
+// require its outcome
+// ==========================================================================
+
+use meerkat_mob::machines::mob_machine::PlacedRetirementQuiesce;
+
+/// A placed member at `generation` wired to a Live local member, with the
+/// placed member's retirement started.
+fn retiring_placed_member(
+    placed: &str,
+    local: &str,
+    generation: u64,
+) -> (MobMachineAuthority, WiringEdge) {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-b");
+    bind_owner_bridge(&mut authority);
+    bind_host(&mut authority, &host, 1, HostCaps::FULL);
+    seed_remote_member(
+        &mut authority,
+        placed,
+        generation,
+        &host,
+        SpawnPolicyRuntimeMode::TurnDriven,
+    );
+    seed_local_member(&mut authority, local, 0, SpawnPolicyRuntimeMode::TurnDriven);
+    let edge = WiringEdge::new(identity(placed), identity(local));
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WireMembers { edge: edge.clone() },
+    )
+    .expect("wire accepted");
+    let placed_session = authority
+        .state()
+        .member_session_bindings
+        .get(&identity(placed))
+        .cloned()
+        .expect("the placed member's session is bound");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::Retire {
+            mob_id: MobId("test-mob".to_string()),
+            agent_runtime_id: runtime_id(placed, generation),
+            agent_identity: identity(placed),
+            generation: Generation(generation),
+            releasing: Some(placed_session.clone()),
+            session_id: Some(placed_session),
+        },
+    )
+    .expect("the placed member's retirement starts");
+    (authority, edge)
+}
+
+fn begin_placed_quiesce(placed: &str, generation: u64) -> MobMachineInput {
+    MobMachineInput::BeginPlacedMemberRetirementQuiesce {
+        agent_identity: identity(placed),
+        agent_runtime_id: runtime_id(placed, generation),
+        fence_token: FenceToken(generation + 1),
+    }
+}
+
+fn resolve_placed_quiesce(
+    placed: &str,
+    generation: u64,
+    outcome: PlacedRetirementQuiesce,
+) -> MobMachineInput {
+    MobMachineInput::ResolvePlacedMemberRetirementQuiesce {
+        agent_identity: identity(placed),
+        agent_runtime_id: runtime_id(placed, generation),
+        outcome,
+    }
+}
+
+/// The begin and the outcome of a retiring placed member's host quiesce.
+fn quiesce_retiring_placed_member(
+    authority: &mut MobMachineAuthority,
+    placed: &str,
+    generation: u64,
+    outcome: PlacedRetirementQuiesce,
+) {
+    MobMachineMutator::apply(authority, begin_placed_quiesce(placed, generation))
+        .expect("the quiesce of the retiring placed member begins");
+    MobMachineMutator::apply(
+        authority,
+        resolve_placed_quiesce(placed, generation, outcome),
+    )
+    .expect("the outcome of the quiesce is recorded");
+}
+
+/// The cleanup of the retiring member's wiring edge: one of the arms that
+/// authorize a retiring member's trust cleanups.
+fn cleanup_retiring_wiring(edge: &WiringEdge, placed: &str, generation: u64) -> MobMachineInput {
+    MobMachineInput::CleanupRetiringMemberWiring {
+        edge: edge.clone(),
+        a_identity: edge.a.clone(),
+        b_identity: edge.b.clone(),
+        agent_identity: identity(placed),
+        agent_runtime_id: runtime_id(placed, generation),
+        fence_token: FenceToken(generation + 1),
+        generation: Generation(generation),
+    }
+}
+
+fn placed_quiesce_standing(
+    authority: &MobMachineAuthority,
+    placed: &str,
+    generation: u64,
+) -> Option<PlacedRetirementQuiesce> {
+    authority
+        .state()
+        .placed_retirement_quiesce
+        .get(&runtime_id(placed, generation))
+        .copied()
+}
+
+/// A retiring placed member's trust cleanup is refused until MobMachine
+/// holds an outcome of its host's quiesce: with no entry, and with the entry
+/// that only says the quiesce was requested. `Requested` is no outcome. Each
+/// of the five outcomes admits the cleanup, the ones that say no host ended
+/// anything included, so no outcome holds a retirement.
+#[test]
+fn a_retiring_placed_members_trust_cleanup_requires_the_outcome_of_its_hosts_quiesce() {
+    let (mut authority, edge) = retiring_placed_member("alpha", "beta", 0);
+    let refused_without_an_entry =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_err();
+    MobMachineMutator::apply(&mut authority, begin_placed_quiesce("alpha", 0))
+        .expect("the quiesce begins");
+    let requested = placed_quiesce_standing(&authority, "alpha", 0);
+    let refused_while_requested =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_err();
+    let requested_is_no_outcome = MobMachineMutator::apply(
+        &mut authority,
+        resolve_placed_quiesce("alpha", 0, PlacedRetirementQuiesce::Requested),
+    )
+    .is_err();
+    assert_eq!(
+        (
+            refused_without_an_entry,
+            requested,
+            refused_while_requested,
+            requested_is_no_outcome,
+            placed_quiesce_standing(&authority, "alpha", 0),
+            authority.state().wiring_edges.contains(&edge),
+        ),
+        (
+            true,
+            Some(PlacedRetirementQuiesce::Requested),
+            true,
+            true,
+            Some(PlacedRetirementQuiesce::Requested),
+            true,
+        ),
+        "(the cleanup is refused with no entry, the begin marks the incarnation Requested, \
+         the cleanup is refused while Requested, Requested is refused as an outcome, the entry \
+         still says Requested, the edge still stands)"
+    );
+
+    for outcome in [
+        PlacedRetirementQuiesce::Settled,
+        PlacedRetirementQuiesce::SendsOutstanding,
+        PlacedRetirementQuiesce::NotLive,
+        PlacedRetirementQuiesce::HostDoesNotServe,
+        PlacedRetirementQuiesce::HostUnavailable,
+    ] {
+        let (mut authority, edge) = retiring_placed_member("alpha", "beta", 0);
+        quiesce_retiring_placed_member(&mut authority, "alpha", 0, outcome);
+        let recorded = placed_quiesce_standing(&authority, "alpha", 0);
+        let cleaned =
+            MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+                .is_ok();
+        assert_eq!(
+            (
+                recorded,
+                cleaned,
+                authority.state().wiring_edges.contains(&edge)
+            ),
+            (Some(outcome), true, false),
+            "(the entry holds the outcome, the cleanup is admitted, the edge is gone) for \
+             {outcome:?}"
+        );
+    }
+}
+
+/// A retirement that is taken up again asks for the quiesce again: the begin
+/// marks the incarnation Requested over the outcome of the earlier drive,
+/// and the cleanup is refused again until the new outcome is recorded. An
+/// outcome is recorded once for each request: a second one has no arm.
+#[test]
+fn a_retirement_taken_up_again_marks_the_quiesce_requested_again() {
+    let (mut authority, edge) = retiring_placed_member("alpha", "beta", 0);
+    quiesce_retiring_placed_member(
+        &mut authority,
+        "alpha",
+        0,
+        PlacedRetirementQuiesce::HostUnavailable,
+    );
+    MobMachineMutator::apply(&mut authority, begin_placed_quiesce("alpha", 0))
+        .expect("the quiesce begins again");
+    let requested_again = placed_quiesce_standing(&authority, "alpha", 0);
+    let refused_again =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_err();
+    MobMachineMutator::apply(
+        &mut authority,
+        resolve_placed_quiesce("alpha", 0, PlacedRetirementQuiesce::Settled),
+    )
+    .expect("the second outcome is recorded");
+    let a_second_outcome_is_refused = MobMachineMutator::apply(
+        &mut authority,
+        resolve_placed_quiesce("alpha", 0, PlacedRetirementQuiesce::NotLive),
+    )
+    .is_err();
+    let cleaned =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_ok();
+    assert_eq!(
+        (
+            requested_again,
+            refused_again,
+            a_second_outcome_is_refused,
+            placed_quiesce_standing(&authority, "alpha", 0),
+            cleaned,
+        ),
+        (
+            Some(PlacedRetirementQuiesce::Requested),
+            true,
+            true,
+            Some(PlacedRetirementQuiesce::Settled),
+            true,
+        ),
+        "(the begin of the second drive marks Requested, the cleanup is refused again, a \
+         second outcome for one request is refused, the entry holds the second drive's \
+         outcome, the cleanup is admitted)"
+    );
+}
+
+/// The entry is the incarnation's: an outcome recorded for another
+/// incarnation of the same identity does not answer for the retiring one.
+/// The state holds `Settled` under another generation of the identity while
+/// its generation 0 is retiring with no entry of its own: the cleanup that
+/// names generation 0 is refused until generation 0's own quiesce has an
+/// outcome, and the other incarnation's entry is left as it is.
+#[test]
+fn an_outcome_recorded_for_another_incarnation_does_not_answer_for_the_retiring_one() {
+    let (authority, edge) = retiring_placed_member("alpha", "beta", 0);
+    let mut state: MobMachineState = authority.state().clone();
+    state
+        .placed_retirement_quiesce
+        .insert(runtime_id("alpha", 1), PlacedRetirementQuiesce::Settled);
+    let mut authority = MobMachineAuthority::recover_from_state(state)
+        .expect("a state with an entry of another incarnation recovers");
+    let refused =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_err();
+    quiesce_retiring_placed_member(&mut authority, "alpha", 0, PlacedRetirementQuiesce::NotLive);
+    let cleaned =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "alpha", 0))
+            .is_ok();
+    assert_eq!(
+        (
+            refused,
+            placed_quiesce_standing(&authority, "alpha", 1),
+            placed_quiesce_standing(&authority, "alpha", 0),
+            cleaned,
+        ),
+        (
+            true,
+            Some(PlacedRetirementQuiesce::Settled),
+            Some(PlacedRetirementQuiesce::NotLive),
+            true,
+        ),
+        "(the cleanup of generation 0 is refused on the other incarnation's outcome, that \
+         entry stands, generation 0 has its own outcome, the cleanup is then admitted)"
+    );
+}
+
+/// A member this controller's own runtime holds is marked for no quiesce
+/// (the begin has no arm for it) and its trust cleanup needs none.
+#[test]
+fn a_local_members_retirement_marks_no_quiesce_and_its_cleanup_needs_none() {
+    let mut authority = placed_and_local_members("alpha", "beta");
+    let edge = WiringEdge::new(identity("alpha"), identity("beta"));
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WireMembers { edge: edge.clone() },
+    )
+    .expect("wire accepted");
+    let local_session = authority
+        .state()
+        .member_session_bindings
+        .get(&identity("beta"))
+        .cloned();
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::Retire {
+            mob_id: MobId("test-mob".to_string()),
+            agent_runtime_id: runtime_id("beta", 0),
+            agent_identity: identity("beta"),
+            generation: Generation(0),
+            releasing: local_session.clone(),
+            session_id: local_session,
+        },
+    )
+    .expect("the local member's retirement starts");
+    let begin_refused =
+        MobMachineMutator::apply(&mut authority, begin_placed_quiesce("beta", 0)).is_err();
+    let cleaned =
+        MobMachineMutator::apply(&mut authority, cleanup_retiring_wiring(&edge, "beta", 0)).is_ok();
+    assert_eq!(
+        (
+            begin_refused,
+            authority.state().placed_retirement_quiesce.is_empty(),
+            cleaned,
+        ),
+        (true, true, true),
+        "(the begin is refused for a member that is not host-owned, no entry exists, the \
+         local member's cleanup is admitted without one)"
+    );
+}
+
+// ==========================================================================
+// Every arm that reads the quiesce's outcome, refused and admitted
+// ==========================================================================
+
+use meerkat_mob::machines::mob_machine::{ExternalPeerEdge, ExternalPeerEndpoint, ExternalPeerKey};
+
+/// Two placed members (`alpha`, `gamma`) and two local members with a
+/// published endpoint (`beta`, `delta`), all at generation 0. Wired:
+/// alpha-beta and alpha-gamma. `alpha` also holds an external peer edge and
+/// one retained prior endpoint. `delta` is wired to nobody.
+struct QuiesceArms {
+    authority: MobMachineAuthority,
+    host: HostId,
+    local_edge: WiringEdge,
+    placed_edge: WiringEdge,
+    unwired_edge: WiringEdge,
+    external_key: ExternalPeerKey,
+    external_edge: ExternalPeerEdge,
+    prior_endpoint: MemberPeerEndpoint,
+}
+
+fn quiesce_arms() -> QuiesceArms {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-b");
+    bind_owner_bridge(&mut authority);
+    bind_host(&mut authority, &host, 1, HostCaps::FULL);
+    for placed in ["alpha", "gamma"] {
+        seed_remote_member(
+            &mut authority,
+            placed,
+            0,
+            &host,
+            SpawnPolicyRuntimeMode::TurnDriven,
+        );
+    }
+    for local in ["beta", "delta"] {
+        seed_local_member(&mut authority, local, 0, SpawnPolicyRuntimeMode::TurnDriven);
+        MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::RegisterMemberPeer {
+                agent_identity: identity(local),
+                agent_runtime_id: runtime_id(local, 0),
+                generation: Generation(0),
+                fence_token: FenceToken(1),
+                peer_endpoint: member_endpoint(local, 5),
+            },
+        )
+        .expect("the local member's endpoint is published");
+    }
+    let local_edge = WiringEdge::new(identity("alpha"), identity("beta"));
+    let placed_edge = WiringEdge::new(identity("alpha"), identity("gamma"));
+    let unwired_edge = WiringEdge::new(identity("alpha"), identity("delta"));
+    for edge in [&local_edge, &placed_edge] {
+        MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::WireMembers { edge: edge.clone() },
+        )
+        .expect("wire accepted");
+    }
+    let external_edge = ExternalPeerEdge::new(
+        identity("alpha"),
+        ExternalPeerEndpoint {
+            name: PeerName("outside".to_string()),
+            peer_id: PeerId("outside-peer".to_string()),
+            address: PeerAddress("https://outside.example.test".to_string()),
+            signing_key: PeerSigningKey([7; 32]),
+        },
+    );
+    let external_key = ExternalPeerKey::new(identity("alpha"), PeerName("outside".to_string()));
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WireExternalPeer {
+            key: external_key.clone(),
+            edge: external_edge.clone(),
+        },
+    )
+    .expect("the placed member's external edge is wired");
+    let prior_endpoint = MemberPeerEndpoint::new(
+        PeerName("alpha".to_string()),
+        PeerId("peer-alpha-earlier".to_string()),
+        PeerAddress("tcp://members/alpha-earlier".to_string()),
+        PeerSigningKey([2; 32]),
+    );
+    let mut state: MobMachineState = authority.state().clone();
+    state
+        .member_prior_peer_endpoints
+        .entry(identity("alpha"))
+        .or_default()
+        .insert(prior_endpoint.clone());
+    let authority = MobMachineAuthority::recover_from_state(state)
+        .expect("a state with a retained prior endpoint recovers");
+    QuiesceArms {
+        authority,
+        host,
+        local_edge,
+        placed_edge,
+        unwired_edge,
+        external_key,
+        external_edge,
+        prior_endpoint,
+    }
+}
+
+/// Start the retirement of the placed member `placed` (generation 0).
+fn start_placed_retirement(authority: &mut MobMachineAuthority, placed: &str) {
+    let session = authority
+        .state()
+        .member_session_bindings
+        .get(&identity(placed))
+        .cloned()
+        .expect("the placed member's session is bound");
+    MobMachineMutator::apply(
+        authority,
+        MobMachineInput::Retire {
+            mob_id: MobId("test-mob".to_string()),
+            agent_runtime_id: runtime_id(placed, 0),
+            agent_identity: identity(placed),
+            generation: Generation(0),
+            releasing: Some(session.clone()),
+            session_id: Some(session),
+        },
+    )
+    .expect("the placed member's retirement starts");
+}
+
+/// Whether `input` is admitted by a copy of the machine recovered from
+/// `authority`'s state. The authority itself takes no step.
+fn admitted_on_a_copy(authority: &MobMachineAuthority, input: &MobMachineInput) -> bool {
+    let mut copy = MobMachineAuthority::recover_from_state(authority.state().clone())
+        .expect("the state recovers");
+    MobMachineMutator::apply(&mut copy, input.clone()).is_ok()
+}
+
+/// The states one retiring placed member (`alpha`) passes through: its
+/// retirement started with no entry, the quiesce requested, the quiesce
+/// resolved. Returns whether `input` is admitted in each.
+fn admitted_through_alphas_quiesce(
+    mut authority: MobMachineAuthority,
+    input: &MobMachineInput,
+) -> (bool, bool, bool) {
+    start_placed_retirement(&mut authority, "alpha");
+    let no_entry = admitted_on_a_copy(&authority, input);
+    MobMachineMutator::apply(&mut authority, begin_placed_quiesce("alpha", 0))
+        .expect("the quiesce begins");
+    let requested = admitted_on_a_copy(&authority, input);
+    MobMachineMutator::apply(
+        &mut authority,
+        resolve_placed_quiesce("alpha", 0, PlacedRetirementQuiesce::Settled),
+    )
+    .expect("the outcome is recorded");
+    let resolved = admitted_on_a_copy(&authority, input);
+    (no_entry, requested, resolved)
+}
+
+/// THE ARMS OF A RETIRING MEMBER'S OWN TRUST CLEANUPS, ONE BY ONE. Each of
+/// the five that the cleanup of a wired edge does not reach is refused for
+/// a retiring placed member with no entry and with the entry `Requested`,
+/// and admitted once the quiesce has an outcome.
+#[test]
+fn each_trust_cleanup_arm_of_a_retiring_placed_member_requires_the_quiesces_outcome() {
+    let arms = quiesce_arms();
+    let alpha = identity("alpha");
+    let inputs: Vec<(&str, MobMachineInput)> = vec![
+        (
+            "CleanupRetiringMemberWiring on an edge that is absent",
+            MobMachineInput::CleanupRetiringMemberWiring {
+                edge: arms.unwired_edge.clone(),
+                a_identity: arms.unwired_edge.a.clone(),
+                b_identity: arms.unwired_edge.b.clone(),
+                agent_identity: alpha.clone(),
+                agent_runtime_id: runtime_id("alpha", 0),
+                fence_token: FenceToken(1),
+                generation: Generation(0),
+            },
+        ),
+        (
+            // The retiring member's own overlay: the overlay of a surviving
+            // recipient is asked only where a respawn keeps the topology.
+            "AuthorizeRetiringMemberPeerOverlayCleanup",
+            MobMachineInput::AuthorizeRetiringMemberPeerOverlayCleanup {
+                recipient_identity: alpha.clone(),
+                expected_recipient_endpoint: member_endpoint("alpha", 3),
+                retiring_identity: alpha.clone(),
+                retiring_runtime_id: runtime_id("alpha", 0),
+                fence_token: FenceToken(1),
+                generation: Generation(0),
+            },
+        ),
+        (
+            "AuthorizeRetiringMemberTrustCleanupObserved",
+            MobMachineInput::AuthorizeRetiringMemberTrustCleanupObserved {
+                edge: arms.local_edge.clone(),
+                a_identity: arms.local_edge.a.clone(),
+                a_peer_id: PeerId("peer-alpha".to_string()),
+                b_identity: arms.local_edge.b.clone(),
+                b_peer_id: PeerId("peer-beta".to_string()),
+                agent_identity: alpha.clone(),
+                agent_runtime_id: runtime_id("alpha", 0),
+                fence_token: FenceToken(1),
+                generation: Generation(0),
+            },
+        ),
+        (
+            "CleanupRetiringExternalPeer",
+            MobMachineInput::CleanupRetiringExternalPeer {
+                key: arms.external_key.clone(),
+                edge: arms.external_edge.clone(),
+                agent_identity: alpha.clone(),
+                agent_runtime_id: runtime_id("alpha", 0),
+                fence_token: FenceToken(1),
+                generation: Generation(0),
+            },
+        ),
+        (
+            "CleanupRetiringExternalPeerObservedAbsent",
+            MobMachineInput::CleanupRetiringExternalPeerObservedAbsent {
+                key: arms.external_key.clone(),
+                edge: arms.external_edge.clone(),
+                agent_identity: alpha,
+                agent_runtime_id: runtime_id("alpha", 0),
+                fence_token: FenceToken(1),
+                generation: Generation(0),
+            },
+        ),
+    ];
+    for (arm, input) in inputs {
+        let authority = MobMachineAuthority::recover_from_state(arms.authority.state().clone())
+            .expect("the state recovers");
+        assert_eq!(
+            admitted_through_alphas_quiesce(authority, &input),
+            (false, false, true),
+            "{arm}: (admitted with no entry, with the entry Requested, with an outcome)"
+        );
+    }
+}
+
+/// The inputs of the arms that unwire a member edge or prepare its
+/// unwiring, for one edge of `alpha`.
+fn edge_unwiring_inputs(
+    arms: &QuiesceArms,
+    edge: &WiringEdge,
+) -> Vec<(&'static str, MobMachineInput)> {
+    vec![
+        (
+            "UnwireMembers",
+            MobMachineInput::UnwireMembers { edge: edge.clone() },
+        ),
+        (
+            "AuthorizeMemberTrustUnwiring",
+            MobMachineInput::AuthorizeMemberTrustUnwiring {
+                edge: edge.clone(),
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
+            },
+        ),
+        (
+            "AuthorizeMemberTrustCleanup",
+            MobMachineInput::AuthorizeMemberTrustCleanup {
+                edge: edge.clone(),
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
+            },
+        ),
+        (
+            "AuthorizeMemberEndpointMigrationTrustCleanup",
+            MobMachineInput::AuthorizeMemberEndpointMigrationTrustCleanup {
+                edge: edge.clone(),
+                agent_identity: identity("alpha"),
+                agent_runtime_id: runtime_id("alpha", 0),
+                retained_peer_endpoint: arms.prior_endpoint.clone(),
+            },
+        ),
+        (
+            "AuthorizeRouteRemovalBeforeUnwire",
+            MobMachineInput::AuthorizeRouteRemovalBeforeUnwire {
+                obligation: RouteInstallObligation {
+                    edge: edge.clone(),
+                    host: arms.host.clone(),
+                    kind: RouteObligationKind::Remove,
+                },
+            },
+        ),
+    ]
+}
+
+/// THE ARMS THAT UNWIRE AN EDGE WAIT FOR A RETIRING PLACED ENDPOINT'S
+/// OUTCOME. With one retiring placed endpoint (`alpha`, wired to the local
+/// `beta`) each arm is refused with no entry and with the entry `Requested`,
+/// and admitted once the quiesce has an outcome. The external route removal
+/// has one placed endpoint by its nature and behaves the same.
+#[test]
+fn each_edge_unwiring_arm_waits_for_a_retiring_placed_endpoints_outcome() {
+    let arms = quiesce_arms();
+    let mut inputs = edge_unwiring_inputs(&arms, &arms.local_edge);
+    inputs.push((
+        "AuthorizeExternalRouteRemovalBeforeUnwire",
+        MobMachineInput::AuthorizeExternalRouteRemovalBeforeUnwire {
+            obligation: meerkat_mob::machines::mob_machine::ExternalRouteObligation {
+                edge: arms.external_edge.clone(),
+                host: arms.host.clone(),
+                kind: RouteObligationKind::Remove,
+            },
+        },
+    ));
+    for (arm, input) in inputs {
+        let authority = MobMachineAuthority::recover_from_state(arms.authority.state().clone())
+            .expect("the state recovers");
+        assert_eq!(
+            admitted_through_alphas_quiesce(authority, &input),
+            (false, false, true),
+            "{arm}: (admitted with no entry, with the entry Requested, with an outcome)"
+        );
+    }
+}
+
+/// AN EDGE BETWEEN TWO RETIRING MEMBERS WAITS FOR NO OUTCOME. A destroy and
+/// a retirement batch mark every member retiring at once, local ones
+/// included, and the peer whose trust of a retiring placed member is taken
+/// away is then leaving itself. With `alpha` retiring and no outcome, each
+/// arm is admitted for its edge to `gamma` once `gamma` is retiring too
+/// (placed, no outcome either) and for its edge to `beta` once `beta` is
+/// retiring too (local).
+#[test]
+fn an_edge_between_two_retiring_members_is_unwired_without_an_outcome() {
+    let arms = quiesce_arms();
+    for (peer, edge) in [("gamma", &arms.placed_edge), ("beta", &arms.local_edge)] {
+        for (arm, input) in edge_unwiring_inputs(&arms, edge) {
+            let mut authority =
+                MobMachineAuthority::recover_from_state(arms.authority.state().clone())
+                    .expect("the state recovers");
+            start_placed_retirement(&mut authority, "alpha");
+            let peer_stays = admitted_on_a_copy(&authority, &input);
+            let peer_session = authority
+                .state()
+                .member_session_bindings
+                .get(&identity(peer))
+                .cloned();
+            MobMachineMutator::apply(
+                &mut authority,
+                MobMachineInput::Retire {
+                    mob_id: MobId("test-mob".to_string()),
+                    agent_runtime_id: runtime_id(peer, 0),
+                    agent_identity: identity(peer),
+                    generation: Generation(0),
+                    releasing: peer_session.clone(),
+                    session_id: peer_session,
+                },
+            )
+            .expect("the peer's retirement starts");
+            let peer_retiring = admitted_on_a_copy(&authority, &input);
+            assert_eq!(
+                (
+                    peer_stays,
+                    peer_retiring,
+                    authority.state().placed_retirement_quiesce.is_empty(),
+                ),
+                (false, true, true),
+                "{arm}, peer {peer}: (admitted while the peer stays, once the peer is \
+                 retiring too, no entry anywhere)"
+            );
+        }
+    }
+}
+
+/// AN EDGE WITH NO RETIRING PLACED ENDPOINT IS UNWIRED AS BEFORE. Nobody is
+/// retiring, and then only the local `beta` is: the unwire, its trust
+/// authorization and the route removal of the alpha-beta edge are admitted
+/// with no entry anywhere.
+#[test]
+fn an_edge_with_no_retiring_placed_endpoint_needs_no_outcome() {
+    let arms = quiesce_arms();
+    let inputs: Vec<(&str, MobMachineInput)> = edge_unwiring_inputs(&arms, &arms.local_edge)
+        .into_iter()
+        .filter(|(arm, _)| *arm != "AuthorizeMemberEndpointMigrationTrustCleanup")
+        .collect();
+    for (arm, input) in inputs {
+        let mut authority = MobMachineAuthority::recover_from_state(arms.authority.state().clone())
+            .expect("the state recovers");
+        let nobody_retiring = admitted_on_a_copy(&authority, &input);
+        let local_session = authority
+            .state()
+            .member_session_bindings
+            .get(&identity("beta"))
+            .cloned();
+        MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::Retire {
+                mob_id: MobId("test-mob".to_string()),
+                agent_runtime_id: runtime_id("beta", 0),
+                agent_identity: identity("beta"),
+                generation: Generation(0),
+                releasing: local_session.clone(),
+                session_id: local_session,
+            },
+        )
+        .expect("the local member's retirement starts");
+        let local_retiring = admitted_on_a_copy(&authority, &input);
+        assert_eq!(
+            (
+                nobody_retiring,
+                local_retiring,
+                authority.state().placed_retirement_quiesce.is_empty(),
+            ),
+            (true, true, true),
+            "{arm}: (admitted with nobody retiring, with the local endpoint retiring, no entry)"
+        );
+    }
+}
+
+/// THE STOPPED PHASE'S ARMS WAIT FOR THE OUTCOME TOO. A stopped mob holds
+/// the placed `alpha` retiring (the state is recovered in that phase: a stop
+/// has guards of its own that this fixture does not drive): the unwiring
+/// authorization and the trust cleanup authorization of its edge to the
+/// local `beta`, which stays, are refused with no entry and admitted once
+/// the quiesce has an outcome.
+#[test]
+fn the_stopped_phases_edge_authorizations_wait_for_a_retiring_placed_endpoints_outcome() {
+    let arms = quiesce_arms();
+    let mut authority = MobMachineAuthority::recover_from_state(arms.authority.state().clone())
+        .expect("the state recovers");
+    start_placed_retirement(&mut authority, "alpha");
+    let mut stopped: MobMachineState = authority.state().clone();
+    // What a stop commits beside the phase: the member run starts are held
+    // (the Stopped phase's invariant) and no coordinator is bound.
+    stopped.lifecycle_phase = MobPhase::Stopped;
+    stopped.member_run_starts_held = true;
+    stopped.coordinator_bound = false;
+    let authority = MobMachineAuthority::recover_from_state(stopped)
+        .expect("the stopped state with a retiring placed member recovers");
+    assert_eq!(authority.state().lifecycle_phase, MobPhase::Stopped);
+    let edge = &arms.local_edge;
+    let inputs = [
+        (
+            "AuthorizeMemberTrustUnwiring",
+            MobMachineInput::AuthorizeMemberTrustUnwiring {
+                edge: edge.clone(),
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
+            },
+        ),
+        (
+            "AuthorizeMemberTrustCleanup",
+            MobMachineInput::AuthorizeMemberTrustCleanup {
+                edge: edge.clone(),
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
+            },
+        ),
+    ];
+    for (arm, input) in inputs {
+        let no_entry = admitted_on_a_copy(&authority, &input);
+        let mut resolved = MobMachineAuthority::recover_from_state(authority.state().clone())
+            .expect("the state recovers");
+        MobMachineMutator::apply(&mut resolved, begin_placed_quiesce("alpha", 0))
+            .expect("the quiesce begins in the stopped phase");
+        let requested = admitted_on_a_copy(&resolved, &input);
+        MobMachineMutator::apply(
+            &mut resolved,
+            resolve_placed_quiesce("alpha", 0, PlacedRetirementQuiesce::Settled),
+        )
+        .expect("the outcome is recorded in the stopped phase");
+        assert_eq!(
+            (
+                no_entry,
+                requested,
+                admitted_on_a_copy(&resolved, &input),
+                resolved.state().lifecycle_phase,
+            ),
+            (false, false, true, MobPhase::Stopped),
+            "{arm}: (admitted with no entry, with the entry Requested, with an outcome, the phase)"
+        );
+    }
 }

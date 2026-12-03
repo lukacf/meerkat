@@ -1683,6 +1683,19 @@ impl HostMemberMaterializer {
         Ok(verdict)
     }
 
+    /// End the work a member's session has admitted, ahead of the member's
+    /// retirement (the cancels of the disposal arc, without its archive):
+    /// the session stays live and registered on this host.
+    pub(super) async fn cancel_admitted_work_before_retire_until(
+        &self,
+        session_id: &SessionId,
+        deadline: std::time::Instant,
+    ) -> Result<(), SessionError> {
+        self.disposal
+            .cancel_admitted_work_before_retire_until(session_id, deadline)
+            .await
+    }
+
     /// Runtime-retire-only disposal (non-persistent backend arm, DEC-P3H-6):
     /// runtime retire + binding release; no durable archive exists to write.
     pub async fn release_runtime_only(

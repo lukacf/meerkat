@@ -1274,6 +1274,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         .invariants(&["release_closing_follows_the_phase"]),
                 ),
                 machine_anchor(
+                    "mob_placed_retirement_quiesce_authority",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/retirement_io.rs",
+                    "MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome",
+                    CoverageClaims::none().transitions(&[
+                        "BeginPlacedMemberRetirementQuiesceRunning",
+                        "BeginPlacedMemberRetirementQuiesceStopped",
+                        "ResolvePlacedMemberRetirementQuiesceRunning",
+                        "ResolvePlacedMemberRetirementQuiesceStopped",
+                    ]),
+                ),
+                machine_anchor(
                     "mob_flow_fault_topology_escalation_authority",
                     "MobMachine",
                     "crates/meerkat-mob/src/runtime/flow.rs",

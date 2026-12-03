@@ -31,8 +31,9 @@ use meerkat_mob::runtime::bridge_protocol::BridgeRejectionCause;
 use meerkat_mob::{AgentIdentity, MobEventKind, SpawnMemberSpec};
 use support::{
     ControllingMob, HostFixtureOptions, PeerCommsEndpoint, REAL_COMMS_TEST_LOCK, ScriptedHostPeer,
-    create_controlling_mob, member_client_replying_from_file, member_identity_of, member_realm,
-    scripted_member_client_calling_tool_then_completing, send_peer_text, spawn_host_daemon_fixture,
+    StallGate, create_controlling_mob, member_client_replying_from_file, member_identity_of,
+    member_realm, scripted_member_client_calling_tool_then_completing,
+    scripted_member_client_stalling, send_peer_text, spawn_host_daemon_fixture,
     spawn_peer_comms_endpoint, spawn_scripted_host_peer, spawn_scripted_member_turn_responder,
 };
 
@@ -3046,4 +3047,451 @@ async fn wiring_a_dormant_member_to_a_placed_member_wakes_it_and_the_placed_memb
         "a1 stays Live: a member wired to a placed member is not released"
     );
     fixture.shutdown().await;
+}
+
+// ==========================================================================
+// A placed member's queued peer message at its retirement: its answer is
+// claimed while its sender still trusts the member
+// ==========================================================================
+
+/// A local member is wired to a placed member whose runtime the member host
+/// holds. The placed member's run takes a first message and parks in its
+/// model call; a second message queues behind that run. The mob retires the
+/// placed member, and the answer for the queued message is held right after
+/// its claim, where the member host ends the queued input.
+///
+/// - The answer for the queued message is claimed.
+/// - At that claim the sender still trusts the placed member: a frame the
+///   member sends then is not dropped as one from an untrusted sender.
+/// - The retirement completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_members_queued_message_is_answered_while_its_sender_still_trusts_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let gate = StallGate::new();
+    let mut opts = HostFixtureOptions::named("xhw-pq-host-b").with_member_build();
+    opts.member_llm_client = Some(scripted_member_client_stalling(gate.clone()));
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob("xhw-pq").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let mob_id = controlling.mob_id.to_string();
+
+    spawn_local_worker(&controlling, "a1").await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 materializes on host B");
+    controlling
+        .handle
+        .wire_members_batch([("a1", "b2")])
+        .await
+        .expect("a1 and b2 are wired");
+    wait_until("the route installs to be at rest", || {
+        route_installs_at_rest(&controlling)
+    })
+    .await;
+
+    let b2_row = fixture
+        .host_binding_record(&mob_id)
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row on host B");
+    let b2_peer = fixture
+        .member_comms_runtime(&b2_row.session_id)
+        .await
+        .peer_id()
+        .expect("b2 peer id")
+        .to_string();
+    let a1_session = controlling.member_session_id(&identity("a1")).await;
+    let trusted_before = controlling
+        .local_member_trusts_peer(&a1_session, &b2_peer)
+        .await;
+
+    // The first message is taken by a run of b2, which parks in its model
+    // call; the second one queues behind that run.
+    controlling
+        .handle
+        .send_peer_message(
+            identity("a1"),
+            identity("b2"),
+            "first: a run takes it",
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("a1 -> b2 delivers the first message");
+    tokio::time::timeout(WAIT, gate.wait_until_entered())
+        .await
+        .expect("b2's run parks in its model call");
+    let second = controlling
+        .handle
+        .send_peer_message(
+            identity("a1"),
+            identity("b2"),
+            "second: queued behind the run",
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("a1 -> b2 delivers the second message");
+    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
+        meerkat_core::PeerCorrelationId::from_uuid(second.envelope_id),
+    );
+
+    let retiring = tokio::spawn({
+        let handle = controlling.handle.clone();
+        async move {
+            handle
+                .retire(identity("b2"))
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    // The answer for the queued message is claimed where the member host
+    // ends the queued input. Does its sender still trust the member then?
+    let claimed = tokio::time::timeout(WAIT, held.reached()).await.is_ok();
+    let trusted_at_the_claim = controlling
+        .local_member_trusts_peer(&a1_session, &b2_peer)
+        .await;
+    held.release();
+    gate.release();
+    let retired = tokio::time::timeout(WAIT, retiring)
+        .await
+        .expect("the retirement returns")
+        .expect("the retirement's task is not dropped");
+
+    assert_eq!(
+        (trusted_before, claimed, trusted_at_the_claim, retired),
+        (true, true, true, Ok(())),
+        "(the sender trusted the placed member before the retirement, the answer for the \
+         queued message was claimed, the sender still trusted the member at that claim, the \
+         retirement's answer)"
+    );
+    fixture.shutdown().await;
+}
+
+// ==========================================================================
+// The quiesce of a retiring placed member on its host: what the controller
+// asks, and the outcome MobMachine holds before the trust cleanups
+// ==========================================================================
+
+// These rows read MobMachine's entry through the handle's test accessor, so
+// they and their helpers build only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+use meerkat_mob::machines::mob_machine::PlacedRetirementQuiesce;
+#[cfg(feature = "test-support")]
+use meerkat_mob::runtime::bridge_protocol::HOST_FEATURE_RETIREMENT_QUIESCE;
+
+/// What one retirement of a placed member showed about its host's quiesce.
+#[cfg(feature = "test-support")]
+#[derive(Debug, PartialEq, Eq)]
+struct PlacedQuiesceObserved {
+    /// The entries MobMachine held when the first drive had stopped behind
+    /// the quiesce, at the first trust cleanup of a surviving peer.
+    held_after_the_first_drive: Vec<PlacedRetirementQuiesce>,
+    /// How many feature probes and quiesce commands the host received in
+    /// the first drive.
+    first_drive: (usize, usize),
+    /// The same counts for the drive that took the retirement up again.
+    second_drive: (usize, usize),
+    /// The entries MobMachine holds once the retirement has ended.
+    held_at_the_end: Vec<PlacedRetirementQuiesce>,
+    /// How often the host was asked to release the member.
+    releases: u64,
+}
+
+#[cfg(feature = "test-support")]
+fn probes_and_quiesces(kinds: &[String]) -> (usize, usize) {
+    (
+        kinds.iter().filter(|kind| *kind == "host_features").count(),
+        kinds
+            .iter()
+            .filter(|kind| *kind == "quiesce_member")
+            .count(),
+    )
+}
+
+/// Two members placed on one scripted host and wired; the host is told how
+/// to answer the feature probe and the quiesce; the first drive of b2's
+/// retirement is stopped at the trust cleanup of the surviving c3 (a stage
+/// behind the quiesce), where MobMachine's entry is read; the retirement is
+/// then taken up again and ends.
+#[cfg(feature = "test-support")]
+async fn retire_a_placed_member_on_a_scripted_host(
+    label: &str,
+    mode: support::ScriptedV7Mode,
+    quiesce: Option<&'static str>,
+) -> PlacedQuiesceObserved {
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let b2 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-b2"), true, None).await);
+    let c3 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-c3"), true, None).await);
+    scripted.script_member_identity("b2", member_identity_of(&b2));
+    scripted.script_member_identity("c3", member_identity_of(&c3));
+    scripted.bind_member_endpoint("b2", Arc::clone(&b2));
+    scripted.bind_member_endpoint("c3", Arc::clone(&c3));
+
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 placed");
+    controlling
+        .spawn_placed("worker", "c3", &report.host_id)
+        .await
+        .expect("c3 placed");
+    controlling
+        .handle
+        .wire(identity("b2"), identity("c3"))
+        .await
+        .expect("same-host placed edge converges");
+
+    scripted.serve_v7(mode);
+    scripted.script_quiesce_outcome(quiesce);
+    scripted.reject_remove_peer_trust_for(
+        "c3",
+        BridgeRejectionCause::Unavailable,
+        "injected survivor remove failure",
+    );
+    let b2_responder = spawn_scripted_member_turn_responder(Arc::clone(&b2));
+    let before = probes_and_quiesces(&scripted.received_command_kinds());
+    controlling
+        .handle
+        .retire(identity("b2"))
+        .await
+        .expect_err("the first drive stops at the surviving peer's trust cleanup");
+    let held_after_the_first_drive = controlling.handle.placed_retirement_quiesce_for_test();
+    let after_first = probes_and_quiesces(&scripted.received_command_kinds());
+
+    controlling
+        .handle
+        .redrive_retirement(identity("b2"))
+        .await
+        .expect("the retirement taken up again ends");
+    let after_second = probes_and_quiesces(&scripted.received_command_kinds());
+    let observed = PlacedQuiesceObserved {
+        held_after_the_first_drive,
+        first_drive: (after_first.0 - before.0, after_first.1 - before.1),
+        second_drive: (
+            after_second.0 - after_first.0,
+            after_second.1 - after_first.1,
+        ),
+        held_at_the_end: controlling.handle.placed_retirement_quiesce_for_test(),
+        releases: scripted.release_count(),
+    };
+    b2_responder.shutdown();
+    scripted.shutdown();
+    observed
+}
+
+/// A HOST THAT DOES NOT SERVE THE QUIESCE IS NEVER SENT IT. A host before
+/// protocol V7 refuses the feature probe, and a V7 host that does not list
+/// the feature answers it without the name: for both the controller sends no
+/// `quiesce_member`, MobMachine holds `HostDoesNotServe` before the trust
+/// cleanups, and the retirement goes on as it did before. A retirement taken
+/// up again asks again. The entry is dropped where the retirement's archive
+/// is observed.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_does_not_serve_the_retirement_quiesce_is_never_sent_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    for (label, mode) in [
+        ("xhw-pq-before-v7", support::ScriptedV7Mode::BeforeV7),
+        (
+            "xhw-pq-not-listed",
+            support::ScriptedV7Mode::Features(vec!["prompt_context_fork".to_string()]),
+        ),
+    ] {
+        let observed =
+            retire_a_placed_member_on_a_scripted_host(label, mode, Some("settled")).await;
+        assert_eq!(
+            observed,
+            PlacedQuiesceObserved {
+                held_after_the_first_drive: vec![PlacedRetirementQuiesce::HostDoesNotServe],
+                first_drive: (1, 0),
+                second_drive: (1, 0),
+                held_at_the_end: Vec::new(),
+                releases: 1,
+            },
+            "{label}"
+        );
+    }
+}
+
+/// THE HOST'S ANSWER IS THE OUTCOME MOBMACHINE HOLDS. A host that lists the
+/// feature is sent one `quiesce_member` in each drive of the retirement,
+/// after one probe, and each of its three answers is the entry MobMachine
+/// holds before the trust cleanups. The release still follows the trust
+/// cleanups, once.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_serves_the_retirement_quiesce_is_asked_once_in_each_drive() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    for (label, word, outcome) in [
+        (
+            "xhw-pq-settled",
+            "settled",
+            PlacedRetirementQuiesce::Settled,
+        ),
+        (
+            "xhw-pq-outstanding",
+            "sends_outstanding",
+            PlacedRetirementQuiesce::SendsOutstanding,
+        ),
+        (
+            "xhw-pq-not-live",
+            "not_live",
+            PlacedRetirementQuiesce::NotLive,
+        ),
+    ] {
+        let observed = retire_a_placed_member_on_a_scripted_host(
+            label,
+            support::ScriptedV7Mode::Features(vec![HOST_FEATURE_RETIREMENT_QUIESCE.to_string()]),
+            Some(word),
+        )
+        .await;
+        assert_eq!(
+            observed,
+            PlacedQuiesceObserved {
+                held_after_the_first_drive: vec![outcome],
+                first_drive: (1, 1),
+                second_drive: (1, 1),
+                held_at_the_end: Vec::new(),
+                releases: 1,
+            },
+            "{label}"
+        );
+    }
+}
+
+/// A HOST THAT NEVER ANSWERS THE QUIESCE HOLDS NO RETIREMENT. The host lists
+/// the feature and never answers the command: the stage ends at its own
+/// bound, MobMachine holds `HostUnavailable`, and the drive goes on to the
+/// trust cleanups, where this row stops it. Taken up again against the same
+/// silent host the retirement ends, with the member released.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_never_answers_the_retirement_quiesce_holds_no_retirement() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let observed = retire_a_placed_member_on_a_scripted_host(
+        "xhw-pq-silent",
+        support::ScriptedV7Mode::Features(vec![HOST_FEATURE_RETIREMENT_QUIESCE.to_string()]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        observed,
+        PlacedQuiesceObserved {
+            held_after_the_first_drive: vec![PlacedRetirementQuiesce::HostUnavailable],
+            first_drive: (1, 1),
+            second_drive: (1, 1),
+            held_at_the_end: Vec::new(),
+            releases: 1,
+        }
+    );
+}
+
+/// A DESTROY THAT MARKED A PLACED MEMBER RETIRING AND NOT ITS WIRED PEER IS
+/// FINISHED BY A SECOND ATTEMPT. Two members placed on one host and wired.
+/// The first attempt marks b2 retiring and cannot record the start of c3's
+/// retirement, so it ends incomplete with b2 retiring, c3 not, and no outcome
+/// of b2's quiesce. The second attempt marks c3, asks the host for each
+/// member before the first trust removal, releases both and completes.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_destroy_that_marked_a_placed_member_and_not_its_wired_peer_is_finished_by_a_second_attempt()
+ {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "xhw-destroy-half";
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let b2 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-b2"), true, None).await);
+    let c3 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-c3"), true, None).await);
+    scripted.script_member_identity("b2", member_identity_of(&b2));
+    scripted.script_member_identity("c3", member_identity_of(&c3));
+    scripted.bind_member_endpoint("b2", Arc::clone(&b2));
+    scripted.bind_member_endpoint("c3", Arc::clone(&c3));
+
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 placed");
+    controlling
+        .spawn_placed("worker", "c3", &report.host_id)
+        .await
+        .expect("c3 placed");
+    controlling
+        .handle
+        .wire(identity("b2"), identity("c3"))
+        .await
+        .expect("same-host placed edge converges");
+    scripted.serve_v7(support::ScriptedV7Mode::Features(vec![
+        HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
+    ]));
+    scripted.script_quiesce_outcome(Some("settled"));
+    let b2_responder = spawn_scripted_member_turn_responder(Arc::clone(&b2));
+    let c3_responder = spawn_scripted_member_turn_responder(Arc::clone(&c3));
+    controlling
+        .storage_events_in_memory
+        .fail_next_retirement_started_append_of(&identity("c3"));
+
+    let first = controlling
+        .handle
+        .destroy()
+        .await
+        .expect_err("the first attempt cannot record the start of c3's retirement");
+    let first = match first {
+        meerkat_mob::MobDestroyError::Incomplete { report } => report,
+        other => panic!("expected an incomplete destroy, got {other:?}"),
+    };
+    assert!(
+        first
+            .errors
+            .iter()
+            .any(|error| error.contains("c3: destroy retire admission failed")),
+        "the first attempt stops at c3's admission: {first:?}"
+    );
+    let retiring = controlling
+        .handle
+        .list_members_including_retiring()
+        .await
+        .into_iter()
+        .filter(|member| matches!(member.status, meerkat_mob::MobMemberStatus::Retiring))
+        .map(|member| member.agent_identity)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (
+            retiring,
+            controlling.handle.placed_retirement_quiesce_for_test()
+        ),
+        (vec![identity("b2")], Vec::new()),
+        "b2 alone is retiring and its quiesce has no outcome"
+    );
+
+    let from = scripted.received_command_kinds().len();
+    controlling
+        .handle
+        .destroy()
+        .await
+        .expect("the second attempt finishes the destroy");
+    let second = scripted.received_command_kinds()[from..].to_vec();
+    let at = |kind: &str| second.iter().position(|k| k == kind);
+    assert_eq!(
+        (
+            second.iter().filter(|k| *k == "quiesce_member").count(),
+            scripted.release_count(),
+        ),
+        (2, 2),
+        "each member's host is asked once and each member is released: {second:?}"
+    );
+    assert!(
+        at("quiesce_member").is_some()
+            && at("remove_peer_trust").is_none_or(|removal| at("quiesce_member") < Some(removal)),
+        "the first quiesce stands before the first trust removal: {second:?}"
+    );
+    b2_responder.shutdown();
+    c3_responder.shutdown();
+    scripted.shutdown();
 }

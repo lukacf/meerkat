@@ -100,6 +100,16 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10)
 pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
     Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
 
+/// How long a retirement waits for the host of a placed member to quiesce
+/// it, before it removes the member from its peers' trust: the host's own
+/// wait for the sends of owed answers (a third of a retire's budget), the
+/// cancels before it and the round trips. Half of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 15 of 30 seconds (5 of 10 in a test
+/// build). A host that does not answer within it is recorded as unavailable
+/// and the retirement goes on with the rest of its budget.
+pub(super) const MEMBER_RETIRE_PLACED_QUIESCE_BOUND: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 2);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -3475,6 +3485,26 @@ impl MemberSessionDisposalArc {
             runtime_sessions,
             work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// End the work a member's session has admitted, ahead of the member's
+    /// retirement: its current run and what is queued behind it, by the
+    /// cancels a retirement runs before it ends the session. Nothing is
+    /// archived and the session stays registered. A member host calls it for
+    /// a placed member that its mob is retiring.
+    pub(super) async fn cancel_admitted_work_before_retire_until(
+        &self,
+        session_id: &SessionId,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
+            self.runtime_adapter.as_ref(),
+            self.ops_adapter.as_ref(),
+            &self.work_guards,
+            session_id,
+            deadline,
+        )
+        .await
     }
 
     /// Full member-session disposal with the typed first-serve verdict

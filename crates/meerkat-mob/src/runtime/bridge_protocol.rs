@@ -30,12 +30,13 @@ pub use meerkat_contracts::wire::supervisor_bridge::{
     BridgeLiveControlVerb, BridgeLiveControlledResponse, BridgeLiveOpenPayload,
     BridgeLiveOpenedResponse, BridgeLiveStatusPayload, BridgeMaterializePayload,
     BridgeMaterializedResponse, BridgeMemberEventsPage, BridgeMemberHistoryPage,
-    BridgeMemberIncarnation, BridgeMemberOperatorPayload, BridgeMemberReleasedResponse,
-    BridgeMemberRunStopResponse, BridgeMemberRuntimeState, BridgeMemberVisibleToolsResponse,
-    BridgeMobPeerOverlayHandoff, BridgeObservationResponse, BridgeOutboundTaintPayload,
-    BridgeOutboundTaintTarget, BridgeOutcomeTracking, BridgePeerConnectivity, BridgePeerSpec,
-    BridgePeerTrustPayload, BridgePeerWiringPayload, BridgePollEventsPayload,
-    BridgePromptContextFork, BridgeProtocolVersion, BridgeReadHistoryPayload,
+    BridgeMemberIncarnation, BridgeMemberOperatorPayload, BridgeMemberQuiesceOutcome,
+    BridgeMemberQuiescedResponse, BridgeMemberReleasedResponse, BridgeMemberRunStopResponse,
+    BridgeMemberRuntimeState, BridgeMemberVisibleToolsResponse, BridgeMobPeerOverlayHandoff,
+    BridgeObservationResponse, BridgeOutboundTaintPayload, BridgeOutboundTaintTarget,
+    BridgeOutcomeTracking, BridgePeerConnectivity, BridgePeerSpec, BridgePeerTrustPayload,
+    BridgePeerWiringPayload, BridgePollEventsPayload, BridgePromptContextFork,
+    BridgeProtocolVersion, BridgeQuiesceMemberPayload, BridgeReadHistoryPayload,
     BridgeReadVisibleToolsPayload, BridgeRecordInstructionTargetPayload, BridgeRejectionCause,
     BridgeRejectionReply, BridgeReleaseInstructionTargetPayload, BridgeReleasePayload, BridgeReply,
     BridgeRetireOutcome, BridgeRetirePayload, BridgeRetireResponse,
@@ -49,9 +50,9 @@ pub use meerkat_contracts::wire::supervisor_bridge::{
     BridgeTrackedInputCancelPayload, BridgeTrackedInputCancelResponse, BridgeTurnCorrelation,
     BridgeTurnDirective, BridgeTurnOutcomeAck, BridgeTurnOutcomeRecord,
     HOST_FEATURE_ADOPTED_FIRST_TURN, HOST_FEATURE_INSTRUCTION_TARGET_BIRTH,
-    HOST_FEATURE_PROMPT_CONTEXT_FORK, MaterializeLaunchMode, MaterializeLaunchOutcome,
-    MemberEventCursor, MemberOperatorOp, MemberOperatorOutcome, MemberOperatorReply,
-    MemberOperatorSpawnSpec, MemberSessionDisposal, RuntimeReleaseCause,
+    HOST_FEATURE_PROMPT_CONTEXT_FORK, HOST_FEATURE_RETIREMENT_QUIESCE, MaterializeLaunchMode,
+    MaterializeLaunchOutcome, MemberEventCursor, MemberOperatorOp, MemberOperatorOutcome,
+    MemberOperatorReply, MemberOperatorSpawnSpec, MemberSessionDisposal, RuntimeReleaseCause,
     SUPERVISOR_BRIDGE_BOOTSTRAP_TOKEN_PARAM, SUPERVISOR_BRIDGE_CURRENT_PROTOCOL_VERSION,
     SUPERVISOR_BRIDGE_DEFAULT_PROTOCOL_VERSION, SUPERVISOR_BRIDGE_INTENT,
     SUPERVISOR_BRIDGE_PROTOCOL_VERSION, SUPERVISOR_BRIDGE_SUPPORTED_PROTOCOL_VERSIONS,
@@ -330,6 +331,11 @@ impl_from_bridge_reply!(
     "member_instruction_target_released"
 );
 impl_from_bridge_reply!(
+    BridgeMemberQuiescedResponse,
+    MemberQuiesced,
+    "member_quiesced"
+);
+impl_from_bridge_reply!(
     BridgeHostBindingDescriptorIssuedResponse,
     HostBindingDescriptorIssued,
     "host_binding_descriptor_issued"
@@ -446,6 +452,7 @@ enum ExpectedBridgeReply {
     MemberVisibleTools,
     MemberInstructionTargetRecorded,
     MemberInstructionTargetReleased,
+    MemberQuiesced,
     Rejected,
     Unknown,
 }
@@ -483,6 +490,7 @@ impl ExpectedBridgeReply {
             Self::MemberVisibleTools => "member_visible_tools",
             Self::MemberInstructionTargetRecorded => "member_instruction_target_recorded",
             Self::MemberInstructionTargetReleased => "member_instruction_target_released",
+            Self::MemberQuiesced => "member_quiesced",
             Self::Rejected => "rejected",
             Self::Unknown => "unknown",
         }
@@ -548,6 +556,7 @@ fn expected_reply_kind(command: &BridgeCommand) -> ExpectedBridgeReply {
         BridgeCommand::ReleaseMemberInstructionTarget(_) => {
             ExpectedBridgeReply::MemberInstructionTargetReleased
         }
+        BridgeCommand::QuiesceMember(_) => ExpectedBridgeReply::MemberQuiesced,
         _ => ExpectedBridgeReply::Unknown,
     }
 }
@@ -594,6 +603,7 @@ fn reply_kind(reply: &BridgeReply) -> ExpectedBridgeReply {
         BridgeReply::MemberInstructionTargetReleased(_) => {
             ExpectedBridgeReply::MemberInstructionTargetReleased
         }
+        BridgeReply::MemberQuiesced(_) => ExpectedBridgeReply::MemberQuiesced,
         BridgeReply::Rejected { .. } => ExpectedBridgeReply::Rejected,
         _ => ExpectedBridgeReply::Unknown,
     }

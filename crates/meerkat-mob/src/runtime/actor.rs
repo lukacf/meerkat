@@ -7088,13 +7088,11 @@ enum DestroyMemberDisposal {
 }
 
 /// What a destroy admission hands its cleanup: the report so far, whether
-/// the destroy input is still needed, the roster it admitted against and the
-/// retire trust plans it proved.
+/// the destroy input is still needed and the roster it admitted against.
 struct DestroyAdmission {
     report: super::handle::MobDestroyReport,
     destroy_input_needed: bool,
     entries: Vec<crate::roster::RosterEntry>,
-    trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan>,
 }
 
 struct RetireTrustCleanupPlan {
@@ -56169,6 +56167,7 @@ impl MobActor {
                 .historical_trust_unwire_authorities_by_peer,
             retirement_deadline: None,
             registration_refused: false,
+            destroy_remote_cleanup_ends_at: None,
         }
     }
 
@@ -56271,6 +56270,19 @@ impl MobActor {
                 boxed_arm_future(|| self.dispose_stop_host_loop_for_destroy(ctx))
                     .await
                     .map(|()| None)
+            }
+            DisposalStep::NotifyPeers => {
+                // The destroy cleans a member's wiring in these steps, not
+                // in a retirement's stages. For a placed member the host is
+                // asked to quiesce it first, by the retirement's own steps,
+                // so what its session owes its peers leaves while they
+                // still trust it and MobMachine holds the outcome that the
+                // cleanups of a retiring placed member require.
+                boxed_arm_future(|| {
+                    self.destroy_placed_quiesce(&ctx.entry, ctx.destroy_remote_cleanup_ends_at)
+                })
+                .await?;
+                boxed_arm_future(|| self.execute_step(step, ctx)).await
             }
             _ => boxed_arm_future(|| self.execute_step(step, ctx)).await,
         }
@@ -58956,6 +58968,7 @@ impl MobActor {
         &mut self,
         entry: RosterEntry,
         trust_cleanup_plan: RetireTrustCleanupPlan,
+        cleanup_ends_at: Instant,
     ) -> RemoteDestroyOutcome {
         let identity = entry.agent_identity.clone();
         let agent_identity = entry.agent_identity.clone();
@@ -58983,8 +58996,9 @@ impl MobActor {
             return outcome;
         };
 
-        let ctx =
+        let mut ctx =
             Self::disposal_context_from_entry(&agent_identity, &entry, trust_cleanup_plan, false);
+        ctx.destroy_remote_cleanup_ends_at = Some(cleanup_ends_at);
         // §19.L3/DEC-R2: a PLACED member's one disposal verb is the
         // host-addressed release (dispose_member_for_destroy routes there).
         // The peer-only legs below (observe / force-destroy / supervisor
@@ -59236,7 +59250,7 @@ impl MobActor {
             // bounded; the aggregate deadline is enforced only between these
             // atomic cleanup units so warm retry authority cannot be dropped.
             let outcome = self
-                .destroy_remote_member_for_destroy(entry, trust_cleanup_plan)
+                .destroy_remote_member_for_destroy(entry, trust_cleanup_plan, deadline_at)
                 .await;
 
             if outcome.force_destroyed {
@@ -59668,9 +59682,10 @@ impl MobActor {
 
     /// The admission half of a destroy, shared by a `Destroy` command and a
     /// destroy admitted before start: bind and authority anchors, spawn and
-    /// flow alignment, retire trust plans, then the durable `MobDestroying`
-    /// marker. A retry of an admitted destroy repeats the checks against its
-    /// recovery-owned anchors and appends nothing new.
+    /// flow alignment, then the durable `MobDestroying` marker. A retry of an
+    /// admitted destroy repeats the checks against its recovery-owned anchors
+    /// and appends nothing new. The retire trust plans are not built here:
+    /// the cleanup builds them once every member is marked retiring.
     async fn admit_destroy_cleanup(
         &mut self,
     ) -> Result<DestroyAdmission, super::handle::MobDestroyError> {
@@ -59749,29 +59764,6 @@ impl MobActor {
             let roster = boxed_arm_future(|| self.roster.read()).await;
             roster.list_all().cloned().collect::<Vec<_>>()
         };
-        let mut trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan> =
-            BTreeMap::new();
-        if destroy_input_needed {
-            for entry in &entries {
-                let plan = match boxed_arm_future(|| {
-                    self.member_retire_trust_cleanup_plan(&entry.agent_identity, entry)
-                })
-                .await
-                {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        report.push_error(format!(
-                            "{}: destroy retire trust authority failed: {error}",
-                            entry.agent_identity
-                        ));
-                        return Err(MobDestroyError::Incomplete { report });
-                    }
-                };
-                if plan.has_peers() {
-                    trust_cleanup_plan_by_member.insert(entry.agent_identity.clone(), plan);
-                }
-            }
-        }
         if destroy_input_needed
             && let Err(error) = boxed_arm_future(|| self.record_destroying_event()).await
         {
@@ -59785,7 +59777,6 @@ impl MobActor {
             report,
             destroy_input_needed,
             entries,
-            trust_cleanup_plan_by_member,
         })
     }
 
@@ -59798,7 +59789,6 @@ impl MobActor {
             mut report,
             destroy_input_needed,
             entries,
-            mut trust_cleanup_plan_by_member,
         } = boxed_arm_future(|| self.admit_destroy_cleanup()).await?;
         // Before anything below flushes the routed queue (each member's
         // retire admission does, in cleanup mode), on every attempt.
@@ -59913,6 +59903,34 @@ impl MobActor {
                         entry.agent_identity
                     ));
                     return Err(MobDestroyError::Incomplete { report });
+                }
+            }
+        }
+        // The retire trust plans are built once every member is marked
+        // retiring, so each edge they ask the unwiring authority for has two
+        // retiring ends. An edge between a placed member that is retiring
+        // with no outcome of its host's quiesce and a member that stays is
+        // refused that authority; a destroy leaves no member to stay.
+        let mut trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan> =
+            BTreeMap::new();
+        if destroy_input_needed {
+            for entry in &entries {
+                let plan = match boxed_arm_future(|| {
+                    self.member_retire_trust_cleanup_plan(&entry.agent_identity, entry)
+                })
+                .await
+                {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        report.push_error(format!(
+                            "{}: destroy retire trust authority failed: {error}",
+                            entry.agent_identity
+                        ));
+                        return Err(MobDestroyError::Incomplete { report });
+                    }
+                };
+                if plan.has_peers() {
+                    trust_cleanup_plan_by_member.insert(entry.agent_identity.clone(), plan);
                 }
             }
         }

@@ -1475,6 +1475,18 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         input: MobMachineCatalogInput::EndMemberReleaseClose,
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
     },
+    // The quiesce a placed member's host runs for the member's retirement:
+    // the actor applies its begin in the step that starts the stage and its
+    // outcome in the step that ends it, and the retiring member's trust
+    // cleanups require that outcome. Neither is a surface command.
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::BeginPlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ResolvePlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
+    },
     MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::AdoptLegacyIdentityEntry,
         reason: MobMachineRuntimeInternalReason::IdentityEntryAuthority,

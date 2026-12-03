@@ -11131,6 +11131,21 @@ impl MobHandle {
         )
     }
 
+    /// Where MobMachine holds the quiesce of each retiring placed member's
+    /// host, one value for each marked incarnation, for tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn placed_retirement_quiesce_for_test(
+        &self,
+    ) -> Vec<crate::machines::mob_machine::PlacedRetirementQuiesce> {
+        self.machine_state_watch_rx
+            .borrow()
+            .placed_retirement_quiesce
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// The witness that this mob's runtime runs at [`Self::incarnation`], for
     /// the mob operator grants
     /// (`meerkat_runtime::mob_operator_authority::grant_manage_mob` and the

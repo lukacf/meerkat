@@ -2765,14 +2765,20 @@ impl MetaConsoleAggregator {
 
     /// The spawn registry's labels for each record, in record order: what the
     /// agent-tool spawn path registered for the record's identity in the
-    /// record's own runtime, its `spawned_by` lineage among them. `None` for a
-    /// record the registry does not know, as for a member no agent spawned.
+    /// record's own runtime, its `spawned_by` lineage among them. Told `None`
+    /// for a record the registry does not know, as for a member no agent
+    /// spawned, and not told for a record of a mob whose entries the
+    /// runtime's registry copy cannot tell for this request
+    /// ([`crate::console_spawn::SpawnRegistry::evidence_of_row`]).
     /// Access decisions read a record's lineage here, never from its labels:
     /// an identity's declared labels can carry a lineage claim no spawn made.
     pub(crate) async fn spawn_registry_labels_for_identities(
         &self,
         identities: &[ConsoleIdentityRecord],
-    ) -> ConsoleLogResult<Vec<Option<BTreeMap<String, String>>>> {
+    ) -> ConsoleLogResult<Vec<crate::console_spawn::SpawnEvidence<Option<BTreeMap<String, String>>>>>
+    {
+        use crate::console_spawn::SpawnEvidence;
+
         let entries = self
             .inner
             .runtimes
@@ -2781,7 +2787,7 @@ impl MetaConsoleAggregator {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        let mut registered = vec![None; identities.len()];
+        let mut registered = vec![SpawnEvidence::Told(None); identities.len()];
         for entry in entries {
             let registry = entry
                 .runtime
@@ -2803,11 +2809,15 @@ impl MetaConsoleAggregator {
                     .get("source_mob_id")
                     .map(String::as_str)
                     .unwrap_or(own_mob.as_str());
-                registered[index] =
-                    namespace_match_candidates(&record.identity, &entry.identity_namespace)
-                        .iter()
-                        .find_map(|candidate| registry.labels_of_row(record_mob, candidate))
-                        .cloned();
+                registered[index] = match registry.evidence_of_row(record_mob, &record.identity) {
+                    SpawnEvidence::NotTold => SpawnEvidence::NotTold,
+                    SpawnEvidence::Told(_) => SpawnEvidence::Told(
+                        namespace_match_candidates(&record.identity, &entry.identity_namespace)
+                            .iter()
+                            .find_map(|candidate| registry.labels_of_row(record_mob, candidate))
+                            .cloned(),
+                    ),
+                };
             }
         }
         Ok(registered)

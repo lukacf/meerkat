@@ -7191,29 +7191,29 @@ async fn a_held_members_releases_close_its_registration_once() {
     fixture.finish().await;
 }
 
-/// A retirement whose start meets a release of the same member in progress
-/// is answered "pending" and has started nothing: MobMachine is unchanged
-/// and the member stays seated and Live (the retirement's steps before its
-/// start, the drain of member-live mutations and the close of the member's
-/// live channel when it has one, have run). The member effect lane queues
-/// an effect it may not start yet (the row holds its start by the lane's
-/// test seam, as the graph gate holds it): MobMachine holds no mark for a
-/// close that is queued, so a retire of the member is admitted, and its own
-/// first step queues behind the close. Let go, the close starts first and
-/// MobMachine marks the member; the row keeps the close in the store, so the
-/// retirement reaches its start while the mark stands. Its start is refused
-/// by the machine, and the retire answers that a release of the member is
-/// pending (the code a busy release answers), started nothing and left the
-/// member seated and Live. With the store opened the release answers, the
-/// member is Dormant, and a second retire retires it.
+/// A retirement that meets a release of the same member in progress is
+/// answered "pending" and has run none of its steps: MobMachine is
+/// unchanged, the member stays seated and Live, and neither the drain of
+/// member-live mutations nor the close of the member's live channel has run.
+/// The member effect lane queues an effect it may not start yet (the row
+/// holds its start by the lane's test seam, as the graph gate holds it):
+/// MobMachine holds no mark for a close that is queued, so a retire of the
+/// member is admitted, and its own first stage queues behind the close. Let
+/// go, the close starts first and MobMachine marks the member; the row keeps
+/// the close in the store, so the retirement's first stage starts while the
+/// mark stands. The step that starts it reads the mark, and the retire
+/// answers that a release of the member is pending (the code a busy release
+/// answers). With the store opened the release answers, the member is
+/// Dormant, and a second retire runs both steps and retires it.
 ///
-/// RED: answer the machine's refusal as it comes (drop the retirement's
-/// naming of it at its start). The retire answers the guard's rejection as
-/// an internal error with no wire code ("guard rejected transition from
-/// phase Running for input::Retire").
+/// RED: drop the mark's read from the begin of the retirement's first stage.
+/// The retire is still answered pending, at its start, after it took the
+/// member-live mutation tasks to drain and ran its live close stage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
     use crate::runtime::actor::member_effect_lane::member_effect_start_test_hold;
+    use crate::runtime::actor::retirement_stage_hold;
+    use crate::runtime::actor::retirement_stage_test_hooks as stages;
 
     let mut faults = None;
     let fixture = WakeFixture::build_with_runtime_store(
@@ -7258,6 +7258,10 @@ async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
     };
     queued(1).await;
     let marked_while_queued = release_closing(&fixture, &member);
+    // A hold that never blocks: it only records whether the member's next
+    // live close stage ran.
+    let live_close = retirement_stage_hold::install(&member, "retire-live-close");
+    live_close.release();
     let retire = {
         let handle = fixture.handle.clone();
         let retired = member.clone();
@@ -7288,6 +7292,8 @@ async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
     let residency_at_the_answer = fixture.residency(&member);
     let marked_at_the_answer = release_closing(&fixture, &member);
     let release_answered_in_the_close = release.is_finished();
+    let drains_at_the_answer = stages::live_mutation_drains(&member);
+    let live_close_ran_at_the_answer = live_close.was_entered();
 
     faults.release_unregister_finalizations();
     let released = tokio::time::timeout(WAIT, release)
@@ -7302,6 +7308,8 @@ async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
         .await
         .expect("the second retire answers");
     let ended_retired = retire_ended_retired(&fixture, &member, &second).await;
+    let drains_after_the_second = stages::live_mutation_drains(&member);
+    let live_close_ran_in_the_second = live_close.was_entered();
     assert!(
         marked_while_queued.is_none()
             && !retire_parked_while_queued
@@ -7311,18 +7319,25 @@ async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
             && residency_at_the_answer == Some(mob_dsl::MemberMaterializationPhase::Live)
             && marked_at_the_answer.is_some()
             && !release_answered_in_the_close
+            && drains_at_the_answer == 0
+            && !live_close_ran_at_the_answer
             && released.is_ok()
             && matches!(seated_after_release, Ok(Some(_)))
             && ended_retired
+            && drains_after_the_second == 1
+            && live_close_ran_in_the_second
             && release_closing(&fixture, &member).is_none(),
         "a retire that met a queued release's close: MobMachine held the member marked while \
          the close was queued: {marked_while_queued:?}; the retire was parked while the close \
          was queued: {retire_parked_while_queued}; either had answered then: \
          {answered_while_queued}; the retire answered {retired:?} (wire code {code:?}) with \
          the member {residency_at_the_answer:?}, marked {marked_at_the_answer:?}, the release \
-         answered by then: {release_answered_in_the_close}; the release answered \
+         answered by then: {release_answered_in_the_close}; by that answer the retirement had \
+         taken the member-live mutation tasks {drains_at_the_answer} time(s) and its live \
+         close stage had run: {live_close_ran_at_the_answer}; the release answered \
          {released:?}; the member after it: {seated_after_release:?}; a second retire \
-         answered {second:?}"
+         answered {second:?}, took the tasks {drains_after_the_second} time(s) in all and ran \
+         its live close stage: {live_close_ran_in_the_second}"
     );
     fixture.finish().await;
 }

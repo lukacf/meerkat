@@ -320,6 +320,16 @@ async function scenarioRawMob004({ wasm }) {
     },
     (items) => {
       const eventTypes = collectEventTypes(items);
+      // A failed run ends the member's turn without a completion event: stop
+      // here with the failure the runtime reported instead of polling until
+      // the timeout.
+      const failed = items.filter(
+        (item, index) => eventTypes[index] === 'run_failed',
+      );
+      assert(
+        failed.length === 0,
+        `member run failed: ${JSON.stringify(failed)}`,
+      );
       return (
         eventTypes.includes('text_complete') &&
         (eventTypes.includes('turn_completed') || eventTypes.includes('run_completed'))

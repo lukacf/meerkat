@@ -262,6 +262,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Before a mob is created under an id, the whole directory an earlier mob of that id left is released, whatever it holds: one rename takes it out of the mob's name, so a mob created under the id opens nothing of it, and it is then removed. A release that cannot be made refuses the create with the directory whole and with nothing the host keeps in memory under the id forgotten.
   - When a mob is destroyed, the stores that go with a mob are removed from its directory (the blob store), and the directory with them when nothing else lies there. Anything else there stays until a mob is created under the id.
   - What a release took out of a mob's name and could not remove at once is removed before the next create of a mob under any id; no mob opens it meanwhile. A SQLite database in such a directory is released with what lies beside it under its name (its write-ahead log and index, its rollback journal and the two lock files a store keeps beside its database).
+- **WorkGraph: the host's own decisions count a work item confidential to a named audience, and tell nothing of it to a reader outside the audience.** On a store that keeps named audiences, a target that such an item's binding occupies is occupied for every caller, a binding of such an item onto a member private to a person is held paused at the start like any other, and a resumed run whose claim on such an item lapsed is superseded. What those decisions hand on is reduced where its reader is not given the item:
+  - The refusal of an occupied target (creating a goal, reassigning attention, resuming a binding) names the occupying binding only to a caller that reads it. Any other caller gets the same error code with a text that says the target is occupied and names neither the binding nor its state.
+  - The reason of a superseded resumed run is `its work is no longer this run's to continue` where its cause is a fact of such an item. The cause is in the host's log.
+  - The storage health slot `workgraph_attention` counts a held binding of such an item and does not name it.
+  - A store that keeps no named audiences answers as before.
 
 ### Fixed
 

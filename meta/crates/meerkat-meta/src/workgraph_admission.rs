@@ -1264,6 +1264,53 @@ async fn caller_reads_binding(
         .is_ok()
 }
 
+/// What the storage health slot `workgraph_attention` says of the bindings
+/// a start holds
+/// ([`WorkGraphAdmission::hold_bindings_onto_private_members`]); `None`
+/// when it holds none.
+///
+/// The hold reads as the host, and the health summary is read by more
+/// people than the audience of a work item. So a held binding is named
+/// there only where a reader of no audience reads it through `service`;
+/// a binding of an item confidential to a named audience is counted and
+/// not named. A binding that cannot be read counts as one that is not.
+pub(crate) async fn held_bindings_health_detail(
+    service: &WorkGraphService,
+    held: &[WorkAttentionBindingId],
+) -> Option<String> {
+    if held.is_empty() {
+        return None;
+    }
+    let of_no_audience = service
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience());
+    let mut named = Vec::new();
+    for binding_id in held {
+        if caller_reads_binding(&of_no_audience, None, binding_id).await {
+            named.push(binding_id.to_string());
+        }
+    }
+    let total = held.len();
+    let not_named = total.saturating_sub(named.len());
+    let named = named.join(", ");
+    Some(match (named.is_empty(), not_named) {
+        (_, 0) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused: {named}; reassign each to another member or close its goal"
+        ),
+        (true, _) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused; none is named here, each is of a work item confidential to a named \
+             audience; reassign each to another member or close its goal"
+        ),
+        (false, _) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused: {named}, and {not_named} more of work items confidential to a named \
+             audience, not named here; reassign each to another member or close its goal"
+        ),
+    })
+}
+
 /// Mirror of upstream `mob_agent_owner_key_parts` (meerkat 0.8.22,
 /// meerkat/src/surface.rs — private there): split a lowered
 /// `mob/<mob>/agent/<identity>` owner id into its parts.
@@ -1624,6 +1671,72 @@ mod tests {
             "the binding of an item with an audience onto a member private to a person is held \
              paused with no deadline: {status:?}"
         );
+        runtime.shutdown().await;
+    }
+
+    /// The health summary of a start's hold names no binding of an item
+    /// confidential to a named audience. The hold reads as the host and
+    /// returns every binding it holds; the summary is read by more people
+    /// than the item's audience, so it names the binding every reader is
+    /// given and only counts the other, whatever grant the service it is
+    /// built from states.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_health_summary_of_a_hold_counts_a_binding_of_an_item_with_an_audience_unnamed() {
+        const PRIVATE: &str = "private-helper";
+        let state = tempfile::tempdir().expect("state directory");
+        let (runtime, handed, assigning, finance) =
+            a_runtime_that_keeps_audiences(state.path()).await;
+        Box::pin(runtime.mob_handle().spawn_spec(
+            meerkat_mob::SpawnMemberSpec::new("worker", PRIVATE).with_labels(
+                std::collections::BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "console-caller:v1:someone".to_string(),
+                )]),
+            ),
+        ))
+        .await
+        .expect("the member private to a person spawns");
+        let admission = WorkGraphAdmission::new(
+            runtime.mob_runtime().handle(),
+            runtime.mob_runtime().session_service().cloned(),
+            None,
+        );
+        let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+        let open = a_goal_onto(&assigning, &mob_id, PRIVATE, "a goal every reader is given").await;
+        let confidential = a_goal_onto(&assigning, &mob_id, PRIVATE, "a confidential goal").await;
+        into_the_audience(&assigning, &confidential, &finance).await;
+
+        let held = admission
+            .hold_bindings_onto_private_members(&handed)
+            .await
+            .expect("the start's hold");
+        assert_eq!(held.len(), 2, "the start holds both bindings: {held:?}");
+
+        for service in [&handed, &assigning] {
+            let detail = held_bindings_health_detail(service, &held)
+                .await
+                .expect("a summary of what is held");
+            assert!(
+                detail.starts_with("2 attention binding(s)")
+                    && detail.contains(&open.binding_id.to_string()),
+                "the summary counts both and names the binding every reader is given: {detail}"
+            );
+            assert!(
+                !detail.contains(&confidential.binding_id.to_string())
+                    && !detail.contains(&confidential.work_ref.item_id.to_string()),
+                "the summary names the binding of the item with an audience: {detail}"
+            );
+        }
+        let only_confidential =
+            held_bindings_health_detail(&handed, std::slice::from_ref(&confidential.binding_id))
+                .await
+                .expect("a summary of what is held");
+        assert!(
+            only_confidential.starts_with("1 attention binding(s)")
+                && !only_confidential.contains(&confidential.binding_id.to_string()),
+            "a hold of confidential bindings alone is counted and names none: {only_confidential}"
+        );
+        assert_eq!(held_bindings_health_detail(&handed, &[]).await, None);
         runtime.shutdown().await;
     }
 

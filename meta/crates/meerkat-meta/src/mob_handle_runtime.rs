@@ -14031,22 +14031,21 @@ impl MobRuntime {
             }
             _ => Vec::new(),
         };
-        let held_private_member_bindings_slot =
-            (!held_private_member_bindings.is_empty()).then(|| {
-                crate::storage_health::StorageSlotSummary::degraded(
-                    "workgraph_attention",
-                    format!(
-                        "{} attention binding(s) name a member private to a person and are held \
-                         paused: {}; reassign each to another member or close its goal",
-                        held_private_member_bindings.len(),
-                        held_private_member_bindings
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
-                )
-            });
+        // The summary is read by more people than the audience of a work
+        // item: a held binding of an item confidential to a named audience
+        // is counted in it and not named
+        // (`workgraph_admission::held_bindings_health_detail`).
+        let held_private_member_bindings_slot = match spec.workgraph_service.as_ref() {
+            Some(service) => crate::workgraph_admission::held_bindings_health_detail(
+                service,
+                &held_private_member_bindings,
+            )
+            .await
+            .map(|detail| {
+                crate::storage_health::StorageSlotSummary::degraded("workgraph_attention", detail)
+            }),
+            None => None,
+        };
         // A member created under one of the console's runtime-plane
         // identities before every creation path refused them still comes up.
         crate::member_comms_id::warn_reserved_identity_members(&handle).await;

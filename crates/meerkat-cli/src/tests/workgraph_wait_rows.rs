@@ -809,6 +809,58 @@ async fn the_schedule_tools_of_a_run_do_not_show_or_write_the_hosts_carrier() {
     );
 }
 
+/// A wait opened on rkat's schedule host, over the realm's own stores. The
+/// schedule tools of a run, which stand on a schedule service the run makes
+/// for itself over the realm's schedule store, list no schedule of the wait:
+/// the timer the host armed for its deadline is the host's own. The wait is
+/// still read by its id, waiting, with the deadline it was opened with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schedule_tools_of_a_run_do_not_list_a_waits_timer_and_the_wait_reads_its_deadline() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-timer-hidden");
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    // The service a run's schedule tools stand on, as the run makes it.
+    let run_service = persistence.schedule_service();
+    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let _surface = the_persistent_surface_over(&scope, manifest, persistence).await;
+
+    let waiter = SessionId::new();
+    let wait = a_wait_in(
+        &workgraph,
+        serde_json::json!({ "kind": "session", "session_id": waiter.to_string() }),
+        std::time::Duration::from_secs(3600),
+    )
+    .await;
+    assert_eq!(
+        run_service
+            .list()
+            .await
+            .expect("the schedules of the realm's store")
+            .len(),
+        1,
+        "the host armed one schedule for the wait: its timer"
+    );
+
+    let listed = a_schedule_tool_call(&run_service, "meerkat_schedule_list", serde_json::json!({}))
+        .await
+        .expect("the list");
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("the list as JSON");
+    assert_eq!(
+        listed["schedules"],
+        serde_json::json!([]),
+        "the schedule tools list no schedule of the wait: {listed}"
+    );
+
+    let row = the_row_of(&workgraph, &wait).await;
+    assert_eq!(row.state, meerkat::WorkWaitState::Waiting, "{row:?}");
+    assert_eq!(
+        row.deadline_at, wait.deadline_at,
+        "the wait reads the deadline it was opened with: {row:?}"
+    );
+}
+
 /// A realm whose store answers no session hosting claims (the locks beside
 /// it cannot be trusted on its filesystem): rkat cannot tell whether another
 /// process serves a stored session there, so it makes none live, for a

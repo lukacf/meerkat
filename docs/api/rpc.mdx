@@ -3333,10 +3333,9 @@ the `schedule/*` methods treat a caller as the schedule tools do:
   a schedule to one of them, is `INVALID_PARAMS` with `host runnable '<name>'
   is reserved by the host: a caller cannot create a schedule on it or retarget
   one to it`;
-- a wait's timer is an ordinary schedule: it is listed and readable, and may
-  be paused or deleted;
-- a wait's carrier is a schedule of the host's own. `schedule/list` leaves it
-  out. Its id reads as an id that names nothing: `schedule/get`,
+- a wait's timer and a wait's carrier are schedules of the host's own.
+  `schedule/list` leaves them out. The id of one reads as an id that names
+  nothing: `schedule/get`,
   `schedule/update`, `schedule/pause`, `schedule/resume` and
   `schedule/delete` answer exactly what they answer for such an id, and
   change nothing; `schedule/occurrences` answers the empty list it answers

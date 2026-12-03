@@ -70,6 +70,7 @@ type PersistentSessionServiceParts = (
     Arc<dyn meerkat_mob::MobSessionService>,
     Arc<meerkat_runtime::MeerkatMachine>,
     Arc<dyn BinaryBlobStore>,
+    meerkat_meta::HostBlobStores,
     Option<ScheduleHostInputs>,
     Option<WorkGraphParts>,
     meerkat_meta::storage_health::ResolvedStorageSummary,
@@ -928,7 +929,8 @@ fn open_state_dir_console_stores(
     })
 }
 
-/// Returns (session_service, runtime_adapter, binary_blob_store).
+/// Returns (session_service, runtime_adapter, binary_blob_store,
+/// host_blob_stores, ...).
 ///
 /// The session service and explicit runtime adapter share the same runtime
 /// store. The service acquires that adapter before its schedule, voice, and
@@ -975,8 +977,15 @@ fn build_persistent_session_service(
 
     let binary_blob_store: Arc<dyn BinaryBlobStore> =
         Arc::new(ObjectStoreBlobStore::local(layout.blob_root())?);
-    let blob_store: Arc<dyn meerkat_core::BlobStore> =
-        Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+    // The launch's store, and beside it one store for each mob this host
+    // creates, in the directory the launch keeps for that mob: the session
+    // service, the runtime machine and the member builder are all given
+    // this one face, which answers a mob's own store for that mob's
+    // members.
+    let host_blob_stores = meerkat_meta::HostBlobStores::over_directory(Arc::new(
+        Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+    ));
+    let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
     let adapter = Arc::new(
         meerkat_runtime::MeerkatMachine::persistent(
             Arc::clone(&runtime_store),
@@ -1181,6 +1190,7 @@ fn build_persistent_session_service(
         service,
         adapter,
         binary_blob_store,
+        host_blob_stores,
         schedule_host_inputs,
         workgraph,
         meerkat_meta::storage_health::ResolvedStorageSummary::new(
@@ -3609,6 +3619,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             service,
             adapter,
             binary_blob_store,
+            host_blob_stores,
             schedule_host_inputs,
             workgraph,
             resolved_storage,
@@ -3720,6 +3731,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         }
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         let mut resolved_storage = resolved_storage;
         // The M4 census covered nine slots and not this one, which is why an
         // in-memory mob storage on a persistent launch was invisible to
@@ -3747,8 +3759,13 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         // Build the ephemeral path manually to thread project/context roots
         // into AgentFactory (MobBootstrapSpec::ephemeral doesn't accept them).
         let binary_blob_store: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
-        let blob_store: Arc<dyn meerkat_core::BlobStore> =
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+        // The launch's store, and a store in memory for each mob this host
+        // creates beside its launch mob: the same composition as the
+        // persistent launch's.
+        let host_blob_stores = meerkat_meta::HostBlobStores::in_memory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let adapter = Arc::new(
@@ -3874,6 +3891,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .context("failed to install ephemeral gateway agent mob tools")?;
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         // The service's session and blob stores are explicitly process-local;
         // no disk-backed session store is advertised by this launch.
         let mut slots = vec![

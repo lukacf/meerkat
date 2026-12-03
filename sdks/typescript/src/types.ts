@@ -1282,6 +1282,12 @@ export type WireMemberInboxQueuedPart = DeepReadonly<Generated.WireMemberInboxQu
 export type WireMemberInboxInputsPart = DeepReadonly<Generated.WireMemberInboxInputsPart>;
 export type WireMemberInboxDeliveredPart = DeepReadonly<Generated.WireMemberInboxDeliveredPart>;
 export type WireMemberInboxCountPart = DeepReadonly<Generated.WireMemberInboxCountPart>;
+export type MobReportingMember = DeepReadonly<Generated.MobReportingMember>;
+export type MobRetireMemberResult = DeepReadonly<Generated.MobRetireMemberResult>;
+export type MobReleaseMemberResult = DeepReadonly<Generated.MobReleaseMemberResult>;
+export type MobReleaseOutcome = Generated.MobReleaseOutcome;
+export type MobKeepNotRecorded = DeepReadonly<Generated.MobKeepNotRecorded>;
+export type MobKeepNotRecordedReason = Generated.MobKeepNotRecordedReason;
 export type WireCompactionRequestOutcome = Generated.WireCompactionRequestOutcome;
 export type RecallInputResult = DeepReadonly<Generated.RecallInputResult>;
 export type WireQueuedInputRecall = DeepReadonly<Generated.WireQueuedInputRecall>;
@@ -1622,6 +1628,8 @@ export type {
   WorkOwnerKey,
   WorkOwnerKind,
   WorkWaitCondition,
+  WorkWaitEndedBy,
+  WorkWaitOn,
   WorkWaitState,
   WorkWaitStatusPage,
   WorkWaitStatusRequest,

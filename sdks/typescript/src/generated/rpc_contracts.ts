@@ -206,6 +206,8 @@ import type {
   MobProfileUpdateParams,
   MobReconcileParams,
   MobReconcileResult,
+  MobReleaseMemberParams,
+  MobReleaseMemberResult,
   MobResolveIdentityConvergenceBlockParams,
   MobResolveIdentityConvergenceBlockResult,
   MobRespawnParams,
@@ -1144,6 +1146,10 @@ export interface RpcMethodContracts {
   "workgraph/waits": {
     params: WorkWaitStatusRequest;
     result: (WorkWaitStatusPage) & Record<string, unknown>;
+  };
+  "mob/release_member": {
+    params: MobReleaseMemberParams;
+    result: (MobReleaseMemberResult) & Record<string, unknown>;
   };
 }
 

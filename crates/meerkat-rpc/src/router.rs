@@ -3338,6 +3338,11 @@ impl MethodRouter {
                 routed_arm(|| handlers::mob::handle_retire(id, params, &self.mob_state)).await
             }
             #[cfg(feature = "mob")]
+            "mob/release_member" => {
+                routed_arm(|| handlers::mob::handle_release_member(id, params, &self.mob_state))
+                    .await
+            }
+            #[cfg(feature = "mob")]
             "mob/respawn" => {
                 routed_arm(|| handlers::mob::handle_respawn(id, params, &self.mob_state)).await
             }
@@ -7052,18 +7057,22 @@ mod tests {
         );
         assert_eq!(result["capabilities"]["features"]["event_replay"], false);
 
-        // `mob/claim_callback_route` is a method name, not a topology claim:
-        // it is the one catalog name allowed past the token scan.
+        // `mob/claim_callback_route` and `mob/release_member` are method
+        // names, not topology claims (the second holds "lease" only inside
+        // "release"): they are the two catalog names allowed past the token
+        // scan.
         let mut projection = result.clone();
         let methods = projection["endpoints"]["rpc_methods"]
             .as_array_mut()
             .expect("the projection lists the callable methods");
         let listed = methods.len();
-        methods.retain(|method| method != "mob/claim_callback_route");
+        methods.retain(|method| {
+            method != "mob/claim_callback_route" && method != "mob/release_member"
+        });
         assert_eq!(
-            methods.len() + 1,
+            methods.len() + 2,
             listed,
-            "the claim method is listed once: {result}"
+            "the claim method and the release method are each listed once: {result}"
         );
         let text = serde_json::to_string(&projection).expect("result serializes");
         for forbidden in ["topology", "registry", "lease", "claim", "project"] {
@@ -14856,6 +14865,17 @@ mod tests {
     }
 
     /// Extract the result JSON value from a successful response.
+    /// A release answer with its `session_id` taken out: the answer's other
+    /// members, for an exact comparison, and the session it named.
+    fn release_answer(mut answer: serde_json::Value) -> (serde_json::Value, String) {
+        let session = answer
+            .as_object_mut()
+            .and_then(|answer| answer.remove("session_id"))
+            .and_then(|session| session.as_str().map(str::to_string))
+            .expect("the release answers the session of the member it released");
+        (answer, session)
+    }
+
     fn result_value(resp: &RpcResponse) -> serde_json::Value {
         assert!(
             resp.error.is_none(),
@@ -32175,6 +32195,814 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
                 .error
                 .clone()
                 .unwrap_or_else(|| panic!("{context}: {response:?}"))
+        }
+
+        /// `mob/release_member` reaches the shared mob state: an idle
+        /// member's live session in this process is released, the member
+        /// stays seated on that session, and its next send wakes it there.
+        #[cfg(feature = "mob")]
+        #[tokio::test]
+        async fn release_member_releases_an_idle_member_and_its_next_send_wakes_it() {
+            let (router, _runtime, _temp) = keyed_router(false).await;
+            let mob_id = create_doors_mob(&router, "mob-release-member").await;
+            spawn_worker(&router, &mob_id, "worker", "worker-1").await;
+            let mob = meerkat_mob::MobId::from(mob_id.as_str());
+            let worker = meerkat_mob::AgentIdentity::from("worker-1");
+            let service = router.mob_state.session_service();
+            let session = router
+                .mob_state
+                .mob_resolve_bridge_session_id(&mob, &worker)
+                .await
+                .expect("the session read answers")
+                .expect("the member is bound to a session");
+
+            // A member right after its spawn is refused retryably until its
+            // runtime binding has landed.
+            let released = tokio::time::timeout(STATUS_WAIT, async {
+                loop {
+                    let response = router
+                        .dispatch(make_request(
+                            "mob/release_member",
+                            serde_json::json!({
+                                "mob_id": &mob_id,
+                                "agent_identity": "worker-1"
+                            }),
+                        ))
+                        .await
+                        .expect("mob/release_member response");
+                    if response.error.is_none() {
+                        return response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the idle member's release is admitted");
+            assert_eq!(
+                release_answer(result_value(&released)).0,
+                serde_json::json!({
+                    "mob_id": &mob_id,
+                    "agent_identity": "worker-1",
+                    "release": "released",
+                    "reporting_members": [],
+                    "mob_kept": false
+                }),
+                "the release answers the member it was asked for, and nobody reported to it"
+            );
+            assert!(
+                !service
+                    .live_session_actor_registered(&session)
+                    .await
+                    .expect("the live session read answers"),
+                "the released member holds no live session in this process"
+            );
+            assert_eq!(
+                router
+                    .mob_state
+                    .mob_resolve_bridge_session_id(&mob, &worker)
+                    .await
+                    .expect("the session read answers"),
+                Some(session.clone()),
+                "the released member stays seated on its session"
+            );
+
+            let woken = member_send_to(&router, &mob_id, "worker-1", "wake up", None).await;
+            assert!(
+                woken.error.is_none(),
+                "a send to the released member is admitted: {woken:?}"
+            );
+            tokio::time::timeout(STATUS_WAIT, async {
+                while !service
+                    .live_session_actor_registered(&session)
+                    .await
+                    .expect("the live session read answers")
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the send wakes the member on its session");
+
+            let unknown = router
+                .dispatch(make_request(
+                    "mob/release_member",
+                    serde_json::json!({ "mob_id": &mob_id, "agent_identity": "nobody" }),
+                ))
+                .await
+                .expect("mob/release_member response");
+            assert!(
+                unknown.error.is_some(),
+                "a member the mob does not hold is refused: {unknown:?}"
+            );
+        }
+
+        /// The model requests so far whose messages hold `mark`.
+        #[cfg(feature = "mob")]
+        fn requests_holding(requests: &std::sync::Mutex<Vec<Vec<Message>>>, mark: &str) -> usize {
+            let requests = requests.lock().expect("recorded requests lock");
+            requests
+                .iter()
+                .filter(|messages| format!("{messages:?}").contains(mark))
+                .count()
+        }
+
+        /// One unkeyed send of `mark` to `member` that is admitted and
+        /// reaches the model.
+        #[cfg(feature = "mob")]
+        async fn served(
+            router: &MethodRouter,
+            requests: &std::sync::Mutex<Vec<Vec<Message>>>,
+            mob_id: &str,
+            member: &str,
+            mark: &str,
+        ) {
+            let sent = member_send_to(router, mob_id, member, mark, None).await;
+            assert!(sent.error.is_none(), "the send of {mark}: {sent:?}");
+            tokio::time::timeout(STATUS_WAIT, async {
+                while requests_holding(requests, mark) == 0 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mark} reaches the model"));
+        }
+
+        /// A member whose seating member was retired refuses an unkeyed send
+        /// typed, and still takes a keyed one: the keyed send is committed
+        /// under its key and delivered into the member's session without the
+        /// member's dispatch report, so the model is asked once, before any
+        /// release. The host's release of the member and a replay of the key
+        /// deliver nothing again.
+        #[cfg(feature = "mob")]
+        #[tokio::test]
+        async fn a_keyed_send_reaches_a_member_whose_seating_member_was_retired_once() {
+            const KEYED: &str = "KEYED-ITEM-7";
+            let (router, runtime, _temp) = keyed_router(true).await;
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.set_default_llm_client(Some(Arc::new(RecordingMockLlmClient::new(
+                Arc::clone(&requests),
+            ))));
+            let mob_id = create_doors_mob(&router, "mob-keyed-survivor").await;
+            let mob = meerkat_mob::MobId::from(mob_id.as_str());
+            spawn_worker(&router, &mob_id, "worker", "seating").await;
+            served(&router, &requests, &mob_id, "seating", "SEATING-ITEM").await;
+            let seating_session = router
+                .mob_state
+                .mob_resolve_bridge_session_id(&mob, &meerkat_mob::AgentIdentity::from("seating"))
+                .await
+                .expect("the session read answers")
+                .expect("the seating member is bound to a session");
+            let handle = router.mob_state.handle_for(&mob).await.expect("the handle");
+            let mut spec = meerkat_mob::SpawnMemberSpec::new(
+                "worker",
+                meerkat_mob::AgentIdentity::from("survivor"),
+            );
+            spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+            handle
+                .spawn_spec_with_generated_owner_context(spec, seating_session)
+                .await
+                .expect("the survivor is seated under the seating member's session");
+            served(&router, &requests, &mob_id, "survivor", "EARLIER-ITEM").await;
+
+            let retired = router
+                .dispatch(make_request(
+                    "mob/retire",
+                    serde_json::json!({ "mob_id": &mob_id, "agent_identity": "seating" }),
+                ))
+                .await
+                .expect("mob/retire response");
+            assert!(retired.error.is_none(), "the retire: {retired:?}");
+
+            // The unkeyed send is refused, typed.
+            let unkeyed = member_send_to(&router, &mob_id, "survivor", "UNKEYED-ITEM", None).await;
+            let unkeyed = refused(&unkeyed, "the unkeyed send after the retire is refused");
+            assert_eq!(
+                unkeyed.data,
+                Some(serde_json::json!({
+                    "kind": "member_operation_owner_ended",
+                    "retryable": false
+                })),
+                "the unkeyed refusal is typed"
+            );
+
+            // The keyed send in the same window is committed and delivered.
+            let keyed = member_send_to(&router, &mob_id, "survivor", KEYED, Some("item-7")).await;
+            assert!(keyed.error.is_none(), "the keyed send commits: {keyed:?}");
+            let delivery = result_value(&keyed)["continuation"]["delivery_id"].clone();
+            let applied = tokio::time::timeout(STATUS_WAIT, async {
+                loop {
+                    let status = keyed_send_status(&router, &mob_id, "survivor", "item-7").await;
+                    if let meerkat::ContinuationStatus::Applied { session, input, .. } = status
+                        && requests_holding(&requests, KEYED) > 0
+                    {
+                        return (session, input);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the keyed send is delivered while the unkeyed door refuses");
+            let survivor_session = router
+                .mob_state
+                .mob_resolve_bridge_session_id(&mob, &meerkat_mob::AgentIdentity::from("survivor"))
+                .await
+                .expect("the session read answers")
+                .expect("the survivor is bound to a session");
+            assert_eq!(applied.0, survivor_session, "into the survivor's session");
+            assert_eq!(
+                requests_holding(&requests, KEYED),
+                1,
+                "the model is asked once for the keyed work, before any release"
+            );
+
+            // The host releases the survivor, and the key is sent again.
+            tokio::time::timeout(STATUS_WAIT, async {
+                loop {
+                    let response = router
+                        .dispatch(make_request(
+                            "mob/release_member",
+                            serde_json::json!({
+                                "mob_id": &mob_id,
+                                "agent_identity": "survivor"
+                            }),
+                        ))
+                        .await
+                        .expect("mob/release_member response");
+                    if response.error.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the release is admitted once the survivor is idle");
+            let again = member_send_to(&router, &mob_id, "survivor", KEYED, Some("item-7")).await;
+            let replay = result_value(&again)["continuation"].clone();
+            assert_eq!(
+                replay["delivery_id"], delivery,
+                "the replay names the delivery"
+            );
+            assert_eq!(
+                replay["status"],
+                serde_json::json!({
+                    "state": "admitted",
+                    "session_id": applied.0.to_string(),
+                    "input_id": applied.1.to_string()
+                }),
+                "the replay answers the one admitted input"
+            );
+
+            // Nothing is delivered a second time.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let holding: Vec<String> = {
+                let requests = requests.lock().expect("recorded requests lock");
+                requests
+                    .iter()
+                    .map(|messages| format!("{messages:?}"))
+                    .filter(|text| text.contains(KEYED))
+                    .collect()
+            };
+            assert_eq!(holding.len(), 1, "the keyed work reached the model once");
+            assert!(
+                holding[0].contains("EARLIER-ITEM"),
+                "with the survivor's earlier work in the request"
+            );
+            assert_eq!(
+                requests_holding(&requests, "UNKEYED-ITEM"),
+                0,
+                "the refused unkeyed send reached the model in no request"
+            );
+        }
+
+        /// The answers of `mob/retire` and `mob/release_member` name the
+        /// members whose dispatched work reported to the member: the retire
+        /// of a seating member names the member it seated, and the release
+        /// of that member names the member it seated in turn. Nothing is
+        /// released for a named member: it is refused until its own release.
+        #[cfg(feature = "mob")]
+        #[tokio::test]
+        async fn retire_and_release_answers_name_the_members_that_report_to_the_member() {
+            let (router, runtime, _temp) = keyed_router(false).await;
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.set_default_llm_client(Some(Arc::new(RecordingMockLlmClient::new(
+                Arc::clone(&requests),
+            ))));
+            let mob_id = create_doors_mob(&router, "mob-reporting-members").await;
+            let mob = meerkat_mob::MobId::from(mob_id.as_str());
+            let handle = router.mob_state.handle_for(&mob).await.expect("the handle");
+            spawn_worker(&router, &mob_id, "worker", "seating").await;
+            served(&router, &requests, &mob_id, "seating", "SEATING-ITEM").await;
+            // The seating member seats the survivor, and the survivor seats
+            // a second member, each under its own session.
+            for (member, seated_by, item) in [
+                ("survivor", "seating", "SURVIVOR-ITEM"),
+                ("second", "survivor", "SECOND-ITEM"),
+            ] {
+                let owner = router
+                    .mob_state
+                    .mob_resolve_bridge_session_id(
+                        &mob,
+                        &meerkat_mob::AgentIdentity::from(seated_by),
+                    )
+                    .await
+                    .expect("the session read answers")
+                    .expect("the seating member is bound to a session");
+                let mut spec = meerkat_mob::SpawnMemberSpec::new(
+                    "worker",
+                    meerkat_mob::AgentIdentity::from(member),
+                );
+                spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+                handle
+                    .spawn_spec_with_generated_owner_context(spec, owner)
+                    .await
+                    .expect("the member is seated under the session that seats it");
+                served(&router, &requests, &mob_id, member, item).await;
+            }
+
+            let retired = router
+                .dispatch(make_request(
+                    "mob/retire",
+                    serde_json::json!({ "mob_id": &mob_id, "agent_identity": "seating" }),
+                ))
+                .await
+                .expect("mob/retire response");
+            assert_eq!(
+                result_value(&retired),
+                serde_json::json!({
+                    "retired": true,
+                    "reporting_members": [{ "mob_id": &mob_id, "agent_identity": "survivor" }]
+                }),
+                "the retire names the member the retired one seated"
+            );
+
+            let released = tokio::time::timeout(STATUS_WAIT, async {
+                loop {
+                    let response = router
+                        .dispatch(make_request(
+                            "mob/release_member",
+                            serde_json::json!({
+                                "mob_id": &mob_id,
+                                "agent_identity": "survivor"
+                            }),
+                        ))
+                        .await
+                        .expect("mob/release_member response");
+                    if response.error.is_none() {
+                        return response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the release is admitted once the survivor is idle");
+            assert_eq!(
+                release_answer(result_value(&released)).0,
+                serde_json::json!({
+                    "mob_id": &mob_id,
+                    "agent_identity": "survivor",
+                    "release": "released",
+                    "reporting_members": [{ "mob_id": &mob_id, "agent_identity": "second" }],
+                    "mob_kept": false
+                }),
+                "the release names the member the released one seated"
+            );
+
+            // The named member was not released: it is refused, typed, until
+            // its own release, whose answer names nobody.
+            let refusal = member_send_to(&router, &mob_id, "second", "REFUSED-ITEM", None).await;
+            let refusal = refused(&refusal, "the named member is refused until it is released");
+            assert_eq!(
+                refusal.data,
+                Some(serde_json::json!({
+                    "kind": "member_operation_owner_ended",
+                    "retryable": false
+                })),
+                "the named member's refusal is typed"
+            );
+            let released = tokio::time::timeout(STATUS_WAIT, async {
+                loop {
+                    let response = router
+                        .dispatch(make_request(
+                            "mob/release_member",
+                            serde_json::json!({ "mob_id": &mob_id, "agent_identity": "second" }),
+                        ))
+                        .await
+                        .expect("mob/release_member response");
+                    if response.error.is_none() {
+                        return response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the named member's own release is admitted");
+            assert_eq!(
+                result_value(&released)["reporting_members"],
+                serde_json::json!([]),
+                "the named member seated nobody"
+            );
+            served(&router, &requests, &mob_id, "second", "AFTER-ITEM").await;
+        }
+
+        /// One `mob/turn_start` to `member`, awaited on its own task: the
+        /// caller that waits for the turn.
+        #[cfg(feature = "mob")]
+        fn waiting_turn(
+            router: &MethodRouter,
+            mob_id: &str,
+            member: &'static str,
+            prompt: &'static str,
+        ) -> tokio::task::JoinHandle<RpcResponse> {
+            let router = router.clone();
+            let mob_id = mob_id.to_string();
+            tokio::spawn(async move {
+                router
+                    .dispatch(make_request(
+                        "mob/turn_start",
+                        serde_json::json!({
+                            "mob_id": mob_id,
+                            "agent_identity": member,
+                            "prompt": prompt,
+                        }),
+                    ))
+                    .await
+                    .expect("mob/turn_start response")
+            })
+        }
+
+        /// A caller that waits on a member's turn receives that turn's
+        /// answer, once, when the turn was started before the member's
+        /// seating member was retired and ends after it, and when it was
+        /// started before the member that seated it was released and ends
+        /// after that release.
+        #[cfg(feature = "mob")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_waiting_caller_receives_its_turn_across_the_retire_and_the_release() {
+            const BOUND: Duration = Duration::from_mins(1);
+            let (router, runtime, _temp) = keyed_router(true).await;
+            let calls = Arc::new(tokio::sync::watch::channel(0usize).0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            runtime.set_default_llm_client(Some(Arc::new(GatedLlmClient {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+                requests: Arc::clone(&requests),
+            })));
+            let holding = |mark: &str| {
+                let requests = requests.lock().expect("recorded requests lock");
+                requests.iter().filter(|text| text.contains(mark)).count()
+            };
+            let mut seen = calls.subscribe();
+            let mob_id = create_doors_mob(&router, "mob-waiting-caller").await;
+            let mob = meerkat_mob::MobId::from(mob_id.as_str());
+            let handle = router.mob_state.handle_for(&mob).await.expect("the handle");
+            let session_of = |member: &'static str| {
+                let state = Arc::clone(&router.mob_state);
+                let mob = mob.clone();
+                async move {
+                    state
+                        .mob_resolve_bridge_session_id(
+                            &mob,
+                            &meerkat_mob::AgentIdentity::from(member),
+                        )
+                        .await
+                        .expect("the session read answers")
+                        .expect("the member is bound to a session")
+                }
+            };
+            // The seating member seats the survivor, the survivor seats a
+            // second member, and each runs one turn.
+            spawn_worker(&router, &mob_id, "worker", "seating").await;
+            for (member, owner, prompt) in [
+                ("seating", None, "SEATING-ITEM"),
+                ("survivor", Some("seating"), "EARLIER-ITEM"),
+                ("second", Some("survivor"), "SECOND-EARLIER-ITEM"),
+            ] {
+                if let Some(owner) = owner {
+                    let mut spec = meerkat_mob::SpawnMemberSpec::new(
+                        "worker",
+                        meerkat_mob::AgentIdentity::from(member),
+                    );
+                    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+                    handle
+                        .spawn_spec_with_generated_owner_context(spec, session_of(owner).await)
+                        .await
+                        .expect("the member is seated under the session that seats it");
+                }
+                release.add_permits(1);
+                let first =
+                    tokio::time::timeout(BOUND, waiting_turn(&router, &mob_id, member, prompt))
+                        .await
+                        .expect("the first turn is answered")
+                        .expect("turn task");
+                assert!(
+                    first.error.is_none(),
+                    "the first turn of {member}: {first:?}"
+                );
+            }
+
+            // The caller's turn on the survivor is held at the model while
+            // the seating member is retired.
+            let before = *calls.borrow();
+            let waited = waiting_turn(&router, &mob_id, "survivor", "WAITED-ACROSS-THE-RETIRE");
+            tokio::time::timeout(BOUND, seen.wait_for(|calls| *calls > before))
+                .await
+                .expect("the waited turn reaches the model")
+                .expect("call counter stays open");
+            let retired = tokio::time::timeout(
+                BOUND,
+                router.dispatch(make_request(
+                    "mob/retire",
+                    serde_json::json!({ "mob_id": &mob_id, "agent_identity": "seating" }),
+                )),
+            )
+            .await
+            .expect("the retire answers while the survivor's turn runs")
+            .expect("mob/retire response");
+            assert_eq!(
+                result_value(&retired),
+                serde_json::json!({
+                    "retired": true,
+                    "reporting_members": [{ "mob_id": &mob_id, "agent_identity": "survivor" }]
+                }),
+                "the retire answers, and names the survivor"
+            );
+            let survivor_session = session_of("survivor").await;
+            release.add_permits(1);
+            let answered = tokio::time::timeout(BOUND, waited)
+                .await
+                .expect("the waiting caller is answered")
+                .expect("turn task");
+            assert!(
+                answered.error.is_none(),
+                "the caller waiting across the retire is answered its turn: {answered:?}"
+            );
+            let turn = result_value(&answered);
+            assert_eq!(turn["text"], "gated reply", "with the turn's text");
+            assert_eq!(
+                turn["session_id"],
+                survivor_session.to_string(),
+                "run on the survivor's own session"
+            );
+
+            // The caller's turn on the second member is held at the model
+            // while the host releases the survivor, which seated it.
+            let before = *calls.borrow();
+            let waited = waiting_turn(&router, &mob_id, "second", "WAITED-ACROSS-THE-RELEASE");
+            tokio::time::timeout(BOUND, seen.wait_for(|calls| *calls > before))
+                .await
+                .expect("the waited turn reaches the model")
+                .expect("call counter stays open");
+            let released = tokio::time::timeout(BOUND, async {
+                loop {
+                    let response = router
+                        .dispatch(make_request(
+                            "mob/release_member",
+                            serde_json::json!({ "mob_id": &mob_id, "agent_identity": "survivor" }),
+                        ))
+                        .await
+                        .expect("mob/release_member response");
+                    if response.error.is_none() {
+                        return response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the survivor's release is admitted while the second member's turn runs");
+            assert_eq!(
+                release_answer(result_value(&released)).0,
+                serde_json::json!({
+                    "mob_id": &mob_id,
+                    "agent_identity": "survivor",
+                    "release": "released",
+                    "reporting_members": [{ "mob_id": &mob_id, "agent_identity": "second" }],
+                    "mob_kept": false
+                }),
+                "the release answers, and names the second member"
+            );
+            let second_session = session_of("second").await;
+            release.add_permits(1);
+            let answered_second = tokio::time::timeout(BOUND, waited)
+                .await
+                .expect("the waiting caller is answered")
+                .expect("turn task");
+            assert!(
+                answered_second.error.is_none(),
+                "the caller waiting across the release is answered its turn: {answered_second:?}"
+            );
+            let turn = result_value(&answered_second);
+            assert_eq!(turn["text"], "gated reply", "with the turn's text");
+            assert_eq!(
+                turn["session_id"],
+                second_session.to_string(),
+                "run on the second member's own session"
+            );
+
+            // Each waited turn reached the model once.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                holding("WAITED-ACROSS-THE-RETIRE"),
+                1,
+                "the turn waited across the retire reached the model once"
+            );
+            assert_eq!(
+                holding("WAITED-ACROSS-THE-RELEASE"),
+                1,
+                "the turn waited across the release reached the model once"
+            );
+        }
+
+        /// One call of `tool` on the agent mob tools of `session`.
+        #[cfg(feature = "mob")]
+        async fn agent_mob_tool(
+            router: &MethodRouter,
+            session: &meerkat_core::SessionId,
+            tool: &str,
+            args: serde_json::Value,
+        ) -> serde_json::Value {
+            use meerkat_core::AgentToolDispatcher as _;
+            let tools = meerkat_mob_mcp::AgentMobToolSurface::new(
+                Arc::clone(&router.mob_state),
+                None,
+                meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                    .expect("generated create-only authority"),
+                "claude-sonnet-4-5".to_string(),
+                session.clone(),
+                None,
+                None,
+                None,
+            );
+            let raw = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+            let outcome = tools
+                .dispatch(meerkat_core::types::ToolCallView {
+                    id: "member-call",
+                    name: tool,
+                    args: &raw,
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
+            serde_json::from_str(&outcome.result.text_content())
+                .unwrap_or_else(|_| serde_json::json!(outcome.result.text_content()))
+        }
+
+        /// `mob/release_member` answers `mob_kept`: true when the release
+        /// recorded that the member's mob stands although the session of the
+        /// member that created it is archived, false for a second release
+        /// and for a member of a mob the host created.
+        #[cfg(feature = "mob")]
+        #[tokio::test]
+        async fn the_release_answer_says_when_it_kept_a_mob_whose_creator_was_retired() {
+            let (router, runtime, _temp) = keyed_router(false).await;
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.set_default_llm_client(Some(Arc::new(RecordingMockLlmClient::new(
+                Arc::clone(&requests),
+            ))));
+            let mob_id = create_doors_mob(&router, "mob-kept-parent").await;
+            let mob = meerkat_mob::MobId::from(mob_id.as_str());
+            spawn_worker(&router, &mob_id, "worker", "seating").await;
+            served(&router, &requests, &mob_id, "seating", "SEATING-ITEM").await;
+            let seating_session = router
+                .mob_state
+                .mob_resolve_bridge_session_id(&mob, &meerkat_mob::AgentIdentity::from("seating"))
+                .await
+                .expect("the session read answers")
+                .expect("the seating member is bound to a session");
+
+            // The seating member creates a mob with its own tool and seats
+            // the survivor in it.
+            let created = "mob-kept-created";
+            let answer = agent_mob_tool(
+                &router,
+                &seating_session,
+                "mob_create",
+                serde_json::json!({ "definition": {
+                    "id": created,
+                    "profiles": { "worker": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true },
+                        "peer_description": "worker",
+                        "external_addressable": true,
+                        "runtime_mode": "turn_driven"
+                    } }
+                } }),
+            )
+            .await;
+            assert_eq!(answer["mob_id"], created, "mob_create: {answer}");
+            agent_mob_tool(
+                &router,
+                &seating_session,
+                "mob_spawn_member",
+                serde_json::json!({
+                    "mob_id": created,
+                    "profile": "worker",
+                    "member_id": "survivor",
+                    "runtime_mode": "turn_driven"
+                }),
+            )
+            .await;
+            served(&router, &requests, created, "survivor", "SURVIVOR-ITEM").await;
+
+            let release =
+                |target_mob: &'static str, member: &'static str, expected: Option<String>| {
+                    let router = &router;
+                    async move {
+                        let mut params = serde_json::json!({
+                            "mob_id": target_mob,
+                            "agent_identity": member
+                        });
+                        if let Some(expected) = expected {
+                            params["expected_session_id"] = serde_json::json!(expected);
+                        }
+                        tokio::time::timeout(STATUS_WAIT, async {
+                            loop {
+                                let response = router
+                                    .dispatch(make_request("mob/release_member", params.clone()))
+                                    .await
+                                    .expect("mob/release_member response");
+                                if response.error.is_none() {
+                                    return result_value(&response);
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        })
+                        .await
+                        .expect("the release is admitted once the member is idle")
+                    }
+                };
+
+            // While the creator is seated a release records nothing.
+            let creator_seated = release(created, "survivor", None).await;
+            assert_eq!(
+                creator_seated["mob_kept"], false,
+                "nothing to keep while the creator is seated: {creator_seated}"
+            );
+            assert_eq!(
+                creator_seated["release"], "released",
+                "the live member is released: {creator_seated}"
+            );
+
+            let retired = router
+                .dispatch(make_request(
+                    "mob/retire",
+                    serde_json::json!({ "mob_id": &mob_id, "agent_identity": "seating" }),
+                ))
+                .await
+                .expect("mob/retire response");
+            assert_eq!(
+                result_value(&retired)["retired"],
+                true,
+                "the creator is retired: {retired:?}"
+            );
+
+            // The member was released while its creator was seated and holds
+            // nothing live: the ordinary release releases nothing and still
+            // goes on to the keep.
+            let (kept, kept_session) = release_answer(release(created, "survivor", None).await);
+            assert_eq!(
+                kept,
+                serde_json::json!({
+                    "mob_id": created,
+                    "agent_identity": "survivor",
+                    "release": "nothing_to_release",
+                    "reporting_members": [],
+                    "mob_kept": true
+                }),
+                "the release after the creator's retire kept the mob"
+            );
+            // The same call again, carrying the answered session as its
+            // expectation: the member that holds the seat is the one it
+            // names and is dormant, so the call releases nothing and goes on
+            // to no keep.
+            let (again, again_session) =
+                release_answer(release(created, "survivor", Some(kept_session.clone())).await);
+            assert_eq!(
+                again,
+                serde_json::json!({
+                    "mob_id": created,
+                    "agent_identity": "survivor",
+                    "release": "nothing_to_release",
+                    "reporting_members": [],
+                    "mob_kept": false
+                }),
+                "a repeat with the answered session finds nothing to release"
+            );
+            assert_eq!(again_session, kept_session, "and names the same session");
+            // An expectation that is not the seat's session releases nobody:
+            // the answer says so and carries no session.
+            let stale = release(created, "survivor", Some(seating_session.to_string())).await;
+            assert_eq!(
+                stale,
+                serde_json::json!({
+                    "mob_id": created,
+                    "agent_identity": "survivor",
+                    "release": "stale",
+                    "reporting_members": [],
+                    "mob_kept": false
+                }),
+                "an expectation that is not the seat's session releases nobody"
+            );
+            served(&router, &requests, created, "survivor", "AFTER-ITEM").await;
         }
 
         /// The keyed and the unkeyed member send share one external

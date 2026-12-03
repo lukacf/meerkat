@@ -1769,8 +1769,9 @@ fn wait_row(path: &std::path::Path, wait_id: &WorkWaitId) -> (String, i64) {
 }
 
 /// A wait row this code cannot read (one a later release wrote, for one)
-/// fails no update of its item. An update that leaves the item open reads no
-/// wait at all. The update that closes the item ends the waits that read,
+/// fails no update of its item. An update that leaves the item open passes
+/// over the row without a line. The update that closes the item ends the
+/// waits that read,
 /// tells the timer, and passes over the row that does not: the row is left
 /// stored as it is, neither ended nor woken, the store says so in one line
 /// that names the item and the row's key and nothing of the row's content,
@@ -1802,8 +1803,8 @@ async fn a_wait_row_that_does_not_read_fails_no_update_of_its_item() {
     let lines = CapturedLines::default();
     let capturing = tracing::subscriber::set_default(lines.clone());
 
-    // An update that leaves the item open: no wait is read, so the row that
-    // does not read is not met.
+    // An update that leaves the item open: it ends no wait, and the row
+    // that does not read is passed over without a line.
     let renamed = tool(
         &service,
         "workgraph_update",
@@ -1824,7 +1825,7 @@ async fn a_wait_row_that_does_not_read_fails_no_update_of_its_item() {
     assert_eq!(wait_row(&path, &unread.wait_id), row_before);
     assert!(
         lines.with(unread.wait_id.as_str()).is_empty(),
-        "an update that reads no wait logs nothing about one: {:?}",
+        "an update that leaves the item open logs nothing about a wait row: {:?}",
         lines.with(unread.wait_id.as_str())
     );
 

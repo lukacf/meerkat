@@ -104,6 +104,10 @@ from .generated.types import (
     WireMemberInboxInputRow as WireMemberInboxInputRow,
     WireMemberInboxDeliveredRow as WireMemberInboxDeliveredRow,
     WireMemberInboxSenderCounts as WireMemberInboxSenderCounts,
+    MobKeepNotRecorded as MobKeepNotRecorded,
+    MobReleaseMemberResult as MobReleaseMemberResult,
+    MobReportingMember as MobReportingMember,
+    MobRetireMemberResult as MobRetireMemberResult,
     WireCompactionRequestOutcome as WireCompactionRequestOutcome,
     RecallInputResult as RecallInputResult,
     WireQueuedInputRecall as WireQueuedInputRecall,
@@ -775,8 +779,10 @@ from .generated.types import WorkGraphEventRecord as WorkGraphEventRecord  # noq
 from .generated.types import WorkGraphFeedPage as WorkGraphFeedPage  # noqa: E402
 
 # The typed read of waits (`workgraph/waits`): its request, its answer, one
-# row of it, and the three closed words a row holds.
+# row of it, and the five words a row holds.
 from .generated.types import WorkWaitCondition as WorkWaitCondition  # noqa: E402
+from .generated.types import WorkWaitEndedBy as WorkWaitEndedBy  # noqa: E402
+from .generated.types import WorkWaitOn as WorkWaitOn  # noqa: E402
 from .generated.types import WorkWaitState as WorkWaitState  # noqa: E402
 from .generated.types import WorkWaitStatusPage as WorkWaitStatusPage  # noqa: E402
 from .generated.types import WorkWaitStatusRequest as WorkWaitStatusRequest  # noqa: E402

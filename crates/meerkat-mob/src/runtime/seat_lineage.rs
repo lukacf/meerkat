@@ -125,6 +125,7 @@ pub struct MemberSeat {
     recorded_by: Option<SeatRecorder>,
     sealed_by: Option<SeatSealer>,
     session: Option<SessionId>,
+    operation_owner: Option<SessionId>,
 }
 
 impl MemberSeat {
@@ -138,7 +139,24 @@ impl MemberSeat {
             recorded_by: None,
             sealed_by: None,
             session: None,
+            operation_owner: None,
         }
+    }
+
+    /// This record with the session the member's dispatched work reports
+    /// to, for a seat whose spawn ran under an operation owner.
+    pub(crate) fn with_operation_owner(mut self, owner: Option<SessionId>) -> Self {
+        self.operation_owner = owner;
+        self
+    }
+
+    /// The session the member's dispatched work reported to when it was
+    /// seated: the operation owner its spawn ran under, a session other
+    /// than its own. `None` for a seat whose spawn ran under none, and for a
+    /// row written before the record held it (such a row does not say).
+    #[must_use]
+    pub fn operation_owner_session(&self) -> Option<&SessionId> {
+        self.operation_owner.as_ref()
     }
 
     /// A record the runtime's seat step writes for a seat of `kind` that
@@ -524,7 +542,11 @@ pub(crate) fn compose_seat(
     match &observations.carried {
         Some(CarriedSeat::Kept(seat)) => Some(seat.clone()),
         Some(CarriedSeat::OlderRow) => None,
-        None => Some(compose_new_seat(observations, facts)),
+        // The operation owner the spawn runs under is recorded with the
+        // seat, whatever kind the seat reads as: the kind does not say it.
+        None => Some(
+            compose_new_seat(observations, facts).with_operation_owner(facts.owner_session.clone()),
+        ),
     }
 }
 
@@ -766,6 +788,11 @@ struct StoredSeatParts {
     /// roster names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<SessionId>,
+    /// The session the member's dispatched work reported to when it was
+    /// seated, for a spawn that ran under an operation owner. A reader that
+    /// predates this member ignores it; a row written before it holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_owner_session: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -811,6 +838,7 @@ impl MemberSeat {
                 .sealed_by
                 .map(|sealed_by| sealed_by.stored_word().to_string()),
             session: self.caller_session().cloned(),
+            operation_owner_session: self.operation_owner.clone(),
         };
         serde_json::to_value(parts).ok().map(StoredSeatLineage)
     }
@@ -868,6 +896,7 @@ impl MemberSeat {
             recorded_by: Some(recorded_by),
             sealed_by,
             session: stored.session.clone(),
+            operation_owner: stored.operation_owner_session.clone(),
         })
     }
 }

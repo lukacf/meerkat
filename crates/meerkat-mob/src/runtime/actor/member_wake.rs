@@ -62,6 +62,9 @@ pub(in crate::runtime) enum MemberWakeFailure {
     /// A peer send from a member that is itself waking, to a member that is
     /// not live: refused instead of waiting (no wait cycle between builds).
     SenderWaking,
+    /// MobMachine holds the member marked as one whose operation owner
+    /// ended: nothing wakes it until its host releases it.
+    OperationOwnerEnded,
 }
 
 impl MemberWakeFailure {
@@ -97,6 +100,10 @@ impl MemberWakeFailure {
                 hold,
                 cause_data,
             },
+            // The refusal a host delivery gets from a member whose
+            // operation owner ended, while the member is live and when it
+            // is not.
+            Self::OperationOwnerEnded => MobError::MemberOperationOwnerEnded,
             // Only a peer send carries a sender residency; a host delivery
             // never gets this answer.
             Self::SenderWaking => MobError::Internal(format!(
@@ -119,6 +126,12 @@ impl MemberWakeFailure {
                 })
             }
             Self::SenderWaking => PeerWakeDenial::Refused(PeerWakeRefusal::SenderWaking),
+            // The peer-message vocabulary has no member of its own for this:
+            // the sender is told the member's host has preparation pending
+            // for it, which is the release its host owes it.
+            Self::OperationOwnerEnded => {
+                PeerWakeDenial::Refused(PeerWakeRefusal::HostPreparationPending)
+            }
         }
     }
 
@@ -138,6 +151,18 @@ impl MemberWakeFailure {
 pub(in crate::runtime) type MemberWakeAnswer = Result<MemberWakeOutcome, MemberWakeFailure>;
 /// The reply channel of one wake caller.
 pub(in crate::runtime) type MemberWakeReply = oneshot::Sender<MemberWakeAnswer>;
+
+/// Why the explicit resume's member authorization reserved nothing for a
+/// member: the resume neither prepares nor rebuilds it, and goes on with the
+/// other members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ExplicitResumeMemberNotReserved {
+    /// The member's host preparation is owed.
+    Held,
+    /// The member is marked as one whose operation owner ended, and its
+    /// host has not released it.
+    OperationOwnerEnded,
+}
 
 /// What a caller on the actor gets back for a wake it applied.
 pub(in crate::runtime) enum MemberWakeAdmission {
@@ -764,6 +789,7 @@ impl MobActor {
                 }
                 mob_dsl::MobMachineEffect::MemberWakeFeedbackResolved { .. }
                 | mob_dsl::MobMachineEffect::MemberWakeClassified { .. }
+                | mob_dsl::MobMachineEffect::MemberWakeRefusedOperationOwnerEnded { .. }
                 | mob_dsl::MobMachineEffect::MemberMaterializationReleased { .. } => {
                     residency_changed = true;
                 }
@@ -1111,6 +1137,14 @@ impl MobActor {
                 ));
             }
         };
+        // MobMachine refused the wake because the member is marked as one
+        // whose operation owner ended: it took no wake verdict, and the
+        // caller is answered why.
+        if let Some(failure) =
+            Self::wake_refused_operation_owner_ended(transition.effects(), &dsl_identity)
+        {
+            return MemberWakeAdmission::Failed(failure);
+        }
         let classified = transition.effects().iter().find_map(|effect| match effect {
             mob_dsl::MobMachineEffect::MemberWakeClassified {
                 agent_identity,
@@ -1176,6 +1210,86 @@ impl MobActor {
         }
     }
 
+    /// The failure for a wake of `identity` that MobMachine refused because
+    /// the member is marked as one whose operation owner ended and its host
+    /// has not released it: the machine says so by an effect of its own and
+    /// takes no wake verdict. `None` when `effects` hold no such refusal.
+    pub(in crate::runtime) fn wake_refused_operation_owner_ended<'a>(
+        effects: impl IntoIterator<Item = &'a mob_dsl::MobMachineEffect>,
+        identity: &mob_dsl::AgentIdentity,
+    ) -> Option<MemberWakeFailure> {
+        effects
+            .into_iter()
+            .any(|effect| {
+                matches!(
+                    effect,
+                    mob_dsl::MobMachineEffect::MemberWakeRefusedOperationOwnerEnded {
+                        agent_identity,
+                        ..
+                    } if agent_identity == identity
+                )
+            })
+            .then_some(MemberWakeFailure::OperationOwnerEnded)
+    }
+
+    /// Whether `effects` say that the live materialization of `identity`, a
+    /// member marked as one whose operation owner ended, was observed
+    /// missing: MobMachine opened no revival and took no revival verdict.
+    pub(in crate::runtime) fn live_materialization_operation_owner_ended<'a>(
+        effects: impl IntoIterator<Item = &'a mob_dsl::MobMachineEffect>,
+        identity: &mob_dsl::AgentIdentity,
+    ) -> bool {
+        effects.into_iter().any(|effect| {
+            matches!(
+                effect,
+                mob_dsl::MobMachineEffect::MemberLiveMaterializationOperationOwnerEnded {
+                    agent_identity,
+                    ..
+                } if agent_identity == identity
+            )
+        })
+    }
+
+    /// What `effects` say the explicit resume's member authorization
+    /// answered for a member it reserved nothing for: MobMachine recorded no
+    /// resume work and opened no wake attempt for it, and says why by an
+    /// effect of its own for each cause. `None` when the authorization
+    /// reserved the member or joined its open wake.
+    pub(in crate::runtime) fn explicit_resume_member_not_reserved<'a>(
+        effects: impl IntoIterator<Item = &'a mob_dsl::MobMachineEffect>,
+        identity: &mob_dsl::AgentIdentity,
+    ) -> Option<ExplicitResumeMemberNotReserved> {
+        effects.into_iter().find_map(|effect| match effect {
+            mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. } => {
+                Some(ExplicitResumeMemberNotReserved::Held)
+            }
+            mob_dsl::MobMachineEffect::ExplicitResumeMemberOperationOwnerEnded {
+                agent_identity,
+            } if agent_identity == identity => {
+                Some(ExplicitResumeMemberNotReserved::OperationOwnerEnded)
+            }
+            _ => None,
+        })
+    }
+
+    /// Says that the explicit resume left `identity` as it is because the
+    /// member's operation owner ended. A member whose host preparation is
+    /// owed is left without a word, as before.
+    pub(in crate::runtime) fn note_explicit_resume_member_not_reserved(
+        &self,
+        identity: &AgentIdentity,
+        answer: ExplicitResumeMemberNotReserved,
+    ) {
+        if answer == ExplicitResumeMemberNotReserved::OperationOwnerEnded {
+            tracing::info!(
+                mob_id = %self.definition.id,
+                agent_identity = %identity,
+                "the explicit resume did not rebuild a member: its operation owner ended and \
+                 its host has not released it"
+            );
+        }
+    }
+
     /// The counted drift path: a routing miss or a liveness probe
     /// observed the live materialization of a member the machine holds Live.
     /// The machine's drift arm moves it to Waking under a new attempt, which
@@ -1221,6 +1335,11 @@ impl MobActor {
                 );
             }
         };
+        // The member is marked as one whose operation owner ended:
+        // MobMachine opened no revival, and the caller is answered why.
+        if Self::live_materialization_operation_owner_ended(transition.effects(), &dsl_identity) {
+            return MemberWakeAdmission::Failed(MemberWakeFailure::OperationOwnerEnded);
+        }
         let classified = transition.effects().iter().find_map(|effect| match effect {
             mob_dsl::MobMachineEffect::MemberLiveMaterializationClassified {
                 agent_identity,
@@ -2346,8 +2465,9 @@ impl MobActor {
         &mut self,
         identity: AgentIdentity,
         scope: Option<Box<crate::runtime::MemberDeliveryScope>>,
-        reply_tx: oneshot::Sender<Result<crate::runtime::ReleaseOutcome, MobError>>,
+        reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
     ) {
+        use crate::runtime::MemberReleaseDetail;
         match self
             .prepare_member_release(&identity, scope.as_deref())
             .await
@@ -2356,22 +2476,25 @@ impl MobActor {
                 let _ = reply_tx.send(Err(error));
             }
             Ok(MemberReleasePreparation::Stale) => {
-                let _ = reply_tx.send(Ok(crate::runtime::ReleaseOutcome::Stale));
+                let _ = reply_tx.send(Ok(MemberReleaseDetail::Stale));
             }
             Ok(MemberReleasePreparation::NothingMaterialized) => {
-                let _ = reply_tx.send(Ok(crate::runtime::ReleaseOutcome::Released));
+                let _ = reply_tx.send(Ok(MemberReleaseDetail::NothingToRelease));
             }
             #[cfg(feature = "runtime-adapter")]
             Ok(MemberReleasePreparation::Target(MemberReleaseTarget::KeepMaterialized {
                 adapter,
                 session_id,
             })) => {
+                // What the release does when it succeeds: where no durable
+                // session would outlive a close, it closes nothing.
                 self.spawn_work("release_member", async move {
                     let result = keep_member_materialized(adapter, session_id, &identity).await;
-                    let _ =
-                        reply_tx.send(result.map(|()| crate::runtime::ReleaseOutcome::Released));
+                    let _ = reply_tx.send(result.map(|()| MemberReleaseDetail::NothingToRelease));
                 });
             }
+            // What the release does when it succeeds here: it closes the
+            // member's registration.
             #[cfg(feature = "runtime-adapter")]
             Ok(MemberReleasePreparation::Target(MemberReleaseTarget::Close {
                 adapter,
@@ -2381,9 +2504,10 @@ impl MobActor {
                     .current_session_registration_witness(&session_id)
                     .await
                 else {
-                    // Nothing is registered: nothing is materialized to
-                    // release.
-                    let _ = reply_tx.send(Ok(crate::runtime::ReleaseOutcome::Released));
+                    // Nothing is registered any more: the release's detail
+                    // for a member whose registration it set out to close
+                    // is `Released`, as where the close closes nothing.
+                    let _ = reply_tx.send(Ok(MemberReleaseDetail::Released));
                     return;
                 };
                 let Some(entry) = self.roster.read().await.get(&identity).cloned() else {
@@ -2406,7 +2530,7 @@ impl MobActor {
         entry: &crate::roster::RosterEntry,
         adapter: Arc<meerkat_runtime::MeerkatMachine>,
         registration: meerkat_runtime::RuntimeSessionRegistrationWitness,
-        reply_tx: oneshot::Sender<Result<crate::runtime::ReleaseOutcome, MobError>>,
+        reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
     ) {
         let closing = MemberReleaseClosing {
             identity: entry.agent_identity.clone(),
@@ -2912,7 +3036,7 @@ struct MemberReleaseClosing {
 /// closing (the close began).
 #[cfg(feature = "runtime-adapter")]
 struct MemberReleaseCloseShared {
-    reply: Option<oneshot::Sender<Result<crate::runtime::ReleaseOutcome, MobError>>>,
+    reply: Option<oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>>,
     begun: bool,
 }
 
@@ -2981,9 +3105,12 @@ impl super::member_effect_lane::MemberEffectCommit for MemberReleaseCloseCommit 
                 actor.end_member_release_close(&closing, end.closed);
             }
             if let Some(reply) = reply {
+                // The release's detail for a member whose registration it
+                // set out to close, as before the close reported its end to
+                // MobMachine: `Released`, whatever the close closed.
                 let _ = reply.send(
                     end.answer
-                        .map(|()| crate::runtime::ReleaseOutcome::Released),
+                        .map(|()| crate::runtime::MemberReleaseDetail::Released),
                 );
             }
             super::member_effect_lane::MemberEffectAck::Settled

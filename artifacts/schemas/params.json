@@ -39151,6 +39151,48 @@
     "title": "MobReconcileParams",
     "type": "object"
   },
+  "MobReleaseMemberParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/release_member`: the member to release, and\noptionally the session the caller expects that member to be on.\n\nWithout `expected_session_id` the call is the ordinary release of the\nmember that holds the seat when the call is handled. With it the call\nreleases that member only while the seat's occupant is on exactly that\nsession; when it is not (another member holds the identity now, or the\nseat is empty) the call releases nobody and does nothing else\n(`release: \"stale\"` in the answer). A match is no evidence of an earlier\nrelease: a matching call is a release in its own right, of the member\nthat holds the seat now. A caller that sends the `session_id` of an\nearlier answer here cannot act on a member seated since.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "expected_session_id": {
+        "description": "The session the caller expects the member to be on.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "mob_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity"
+    ],
+    "title": "MobReleaseMemberParams",
+    "type": "object"
+  },
+  "MobReleaseMemberRequest": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Optional request body of the REST release route\n(`POST /mob/{id}/members/{agent_identity}/release`): the expectation of\n[`MobReleaseMemberParams`], for a member the path names.",
+    "properties": {
+      "expected_session_id": {
+        "description": "The session the caller expects the member to be on.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "MobReleaseMemberRequest",
+    "type": "object"
+  },
   "MobRespawnParams": {
     "$defs": {
       "WireContentBlock": {

@@ -214,6 +214,8 @@ from .types import (
     MobProfileUpdateParams,
     MobReconcileParams,
     MobReconcileResult,
+    MobReleaseMemberParams,
+    MobReleaseMemberResult,
     MobResolveIdentityConvergenceBlockParams,
     MobResolveIdentityConvergenceBlockResult,
     MobRespawnParams,
@@ -1961,3 +1963,11 @@ class RpcRequest(Protocol):
         params: WorkWaitStatusRequest,
         /,
     ) -> Awaitable[WorkWaitStatusPage]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/release_member"],
+        params: MobReleaseMemberParams,
+        /,
+    ) -> Awaitable[MobReleaseMemberResult]: ...

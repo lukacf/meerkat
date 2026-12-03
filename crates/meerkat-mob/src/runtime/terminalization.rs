@@ -772,6 +772,22 @@ mod tests {
             Ok(self.events.read().await.clone())
         }
 
+        async fn append_record(
+            &self,
+            _record: crate::event::NewMobJournalRecord,
+        ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+            Err(MobStoreError::Internal(
+                "this test store keeps no host records".to_string(),
+            ))
+        }
+
+        async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+            Ok(crate::event::MobJournal::new(
+                self.events.read().await.clone(),
+                Vec::new(),
+            ))
+        }
+
         async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
             Ok(self
                 .events

@@ -830,6 +830,96 @@ async fn copilot_door_a_create_at_a_level_during_an_unexplained_exchange_refusal
 }
 
 // ---------------------------------------------------------------------------
+// A model the account does not serve
+// ---------------------------------------------------------------------------
+
+/// The one model the account of the next row lists. The door's model
+/// ([`COPILOT_MODEL`]) is a catalog model its list does not hold.
+const COPILOT_OTHER_MODEL: &str = "gpt-5.5";
+
+/// The script of an account whose list holds another model only: one
+/// token and its listing.
+fn an_account_that_lists_another_model() -> Vec<(u16, Value)> {
+    vec![
+        (
+            200,
+            json!({
+                "token": MINTED_TOKENS[0],
+                "expires_at": chrono::Utc::now().timestamp() + 3600,
+                "refresh_in": 1800,
+                "endpoints": {"api": "https://127.0.0.1:9"}
+            }),
+        ),
+        (
+            200,
+            json!({
+                "data": [{
+                    "id": COPILOT_OTHER_MODEL,
+                    "policy": {"state": "enabled"},
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                }]
+            }),
+        ),
+    ]
+}
+
+/// A create that names a catalog model the account's list does not hold is
+/// the caller's choice of model: HTTP 400 `INVALID_PARAMS`, and `details`
+/// is the typed refusal whole (`kind: "account_model_refused"`, not
+/// retryable, the reason `not_offered`, the model, the route's provider and
+/// binding, and the ids the account offers as the list states them). The
+/// caller reads it from typed members, never from the text.
+///
+/// The session is not built: the account was asked for one token and one
+/// listing and nothing else. The answer names no credential material.
+#[tokio::test]
+async fn copilot_door_a_create_for_a_model_the_account_does_not_serve_is_the_callers_input() {
+    let door = CopilotDoor::open_scripted(an_account_that_lists_another_model()).await;
+    let answer = post(
+        &door.state,
+        "/sessions",
+        json!({
+            "prompt": "Reply briefly.",
+            "model": COPILOT_MODEL,
+            "provider": "openai",
+            "auth_binding": {"realm": COPILOT_REALM, "binding": COPILOT_BINDING}
+        }),
+    )
+    .await;
+    println!("REST DOOR [create, a model the account does not serve] {answer:?}");
+    let (status, payload) = &answer;
+    assert_eq!(
+        (*status, payload["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_PARAMS")),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["details"],
+        json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": COPILOT_MODEL,
+                "available": [COPILOT_OTHER_MODEL],
+                "realm_id": COPILOT_REALM,
+                "binding_id": COPILOT_BINDING
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable"
+        }),
+        "{payload}"
+    );
+    assert_eq!(
+        (door.requests)(),
+        2,
+        "one mint and its listing: nothing was built and nothing else was asked"
+    );
+    assert_names_no_credential("create, a model the account does not serve", payload);
+}
+
+// ---------------------------------------------------------------------------
 // A client that is handed in
 // ---------------------------------------------------------------------------
 

@@ -1051,17 +1051,24 @@ async fn agent_events_sse_handler(
     // record's bound.
     let mut prime_age = StreamPrimeAge::primed(std::time::Instant::now());
     // An agent private to another person is answered as a name no member
-    // holds, by what this view answers such a name: a refusal where the
-    // access rules refuse a name they know nothing of (a deny the name
-    // cannot rule out, or no allow that reaches it), a member the console
-    // does not hold otherwise. A runtime alias that names no member is
-    // answered so above, whatever the rules say.
+    // holds, by what this view answers such a name: the access rules judge
+    // the name as the request spelled it, as a name no entry describes
+    // ([`AccessView::decide_name_no_entry_describes`]), so a rule that
+    // names exactly that name decides the stream as it decides it where no
+    // member holds the name. The answer is a refusal where the rules refuse
+    // such a name (a deny the name cannot rule out, or no allow that
+    // reaches it), a member the console does not hold otherwise. A runtime
+    // alias that names no member is answered so above, whatever the rules
+    // say.
     if let Some(live) = live_view.as_ref()
         && agent_stream_hidden(live.view(), &agent_id, &policy_identity)
     {
-        let absent = crate::http_console::ConsoleAbsentNames::fresh().absent_spelling(&agent_id);
+        let view = live.view();
         if !crate::member_comms_id::is_reserved_generated_alias(&agent_id)
-            && !agent_stream_allowed(live.view(), &absent, &absent)
+            && view.enforced()
+            && !view
+                .decide_name_no_entry_describes(ACTION_AGENT_VIEW, &agent_id)
+                .is_allow()
         {
             return Err(sse_access_denied(ACTION_AGENT_VIEW));
         }

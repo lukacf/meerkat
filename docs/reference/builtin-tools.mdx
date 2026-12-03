@@ -96,7 +96,7 @@ may apply explicit presets of their own.
 | `workgraph_add_evidence` | WorkGraph | No | `work_graph` | Add evidence |
 | `workgraph_attention_reassign` | WorkGraph | No | `work_graph` | Reassign a WorkGraph attention binding |
 | `workgraph_policy_escalate` | WorkGraph | No | `work_graph` | Monotonically tighten a WorkGraph completion policy |
-| `workgraph_wait` | WorkGraph | Conditional | `work_graph` + a schedule host that serves the store's waits | Wait for an item to close, until a deadline; listed only while such a host runs |
+| `workgraph_wait` | WorkGraph | Conditional | `work_graph` + a schedule host that serves the store's waits | Wait on an item until a deadline: for its close or for new evidence, over the item or over its checklist; listed only while such a host runs |
 | `workgraph_wait_status` | WorkGraph | Conditional | `work_graph` + a store that keeps waits a host can serve | Read how the caller's waits and their wakes stand; listed with or without a host running |
 
 ## Enabling and disabling tools
@@ -192,7 +192,7 @@ Beyond static factory flags and per-build overrides, tool visibility can be chan
 
 **Staging:** External callers stage filter updates via `ToolScopeHandle::stage_external_filter(filter)`. The staged filter is NOT applied immediately — the current turn is unaffected.
 
-**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. A `ToolConfigChanged` event is emitted and a typed `tool_config` system notice is recorded in the conversation.
+**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. When the base list or the visible set changed, a `ToolConfigChanged` event is emitted; a typed `tool_config` system notice is recorded in the conversation when the visible set changed.
 
 **Filter types:**
 - `ToolFilter::All` — no restriction (default)
@@ -1233,7 +1233,7 @@ attention controls.
 | `workgraph_add_evidence` | Add an evidence reference |
 | `workgraph_attention_reassign` | Reassign an attention binding with a current authority projection |
 | `workgraph_policy_escalate` | Monotonically tighten an item's completion policy |
-| `workgraph_wait` | Wait for an item to close, until a deadline; offered only while a schedule host serves the store's waits (see [below](#workgraph_wait-wait-for-an-item-with-a-deadline)) |
+| `workgraph_wait` | Wait on an item until a deadline: for its close or for new evidence, over the item or over its checklist; offered only while a schedule host serves the store's waits (see [below](#workgraph_wait-wait-for-an-item-with-a-deadline)) |
 | `workgraph_wait_status` | Read how the caller's own waits and their wakes stand (see [below](#workgraph_wait_status-how-waits-and-their-wakes-stand)) |
 
 For operating guidance, load the `workgraph-workflow` companion skill when it
@@ -1270,10 +1270,36 @@ server. `workgraph_snapshot` answers whole items as before. See
 ### `workgraph_wait`: wait for an item with a deadline
 
 `workgraph_wait` records that the caller wants to be told when a work item
-closes, and until when it is willing to wait. It answers at once and never
-blocks the turn. When the item closes first, the waiter is woken once. When
-`deadline_at` passes first, the waiter is woken once and, if an owner holds
-the item then, that owner is woken once too.
+reaches a condition, and until when it is willing to wait. It answers at
+once and never blocks the turn. When the condition is met first, the waiter
+is woken once. When `deadline_at` passes first, the waiter is woken once
+and, if an owner holds the item then, that owner is woken once too.
+
+The condition is the item's close (`until: "closed"`) or the first evidence
+record added after the wait was opened (`until: "evidence"`). With
+`on: "checklist"` it is judged over the item's direct entries, the items
+with a `parent` edge to it, instead of the item: with `on: "checklist"`, `until: "evidence"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened.
+A wait for evidence, and a wait on a checklist, also end when the item
+itself closes with the condition not met; the wake then says the item
+closed first, and a wait for evidence reads `item_closed`, not `satisfied`.
+When the condition is met and the item is closed at once, the condition
+counts. The
+[WorkGraph reference](/reference/workgraph-reference#what-a-wait-waits-for)
+has the rules.
+
+What a host that offers the tool checks itself: the WorkGraph service opens
+a wait under the caller's realm and namespace. On a store that keeps named
+audiences it opens a wait only on an item the caller is given, and a wait
+on a checklist only for a reader of every audience of the namespace (any
+other caller is refused it, whatever the item, and can still wait on an
+item it is given); it checks nothing else per item.
+A wait on a checklist speaks of the item's entries: its receipt carries
+their evidence count (`evidence_count_at_open`), and its two refusals at
+open say that the item has no entries or that its checklist is already
+complete. A host that hides some items of a namespace from some callers at
+a door of its own must apply that door to the item before it serves
+`workgraph_wait` for it. An item of another namespace or realm is answered
+as an id no item has.
 
 The tool is listed only while a schedule host serves the waits of the
 WorkGraph store behind the tools: such a host lends the store the timer that
@@ -1295,7 +1321,8 @@ call that names it is answered as an unknown tool.
 | Argument | Type | Required | Meaning |
 |----------|------|----------|---------|
 | `id` | string | yes | The work item to wait for |
-| `until` | `"closed"` | yes | The condition: the item reaches a terminal status |
+| `until` | `"closed"` \| `"evidence"` | yes | The condition: a terminal status, or an evidence record added after the wait was opened |
+| `on` | `"item"` \| `"checklist"` | no | What the condition is judged over: the item (default) or its direct entries |
 | `deadline_at` | RFC 3339 timestamp | yes | When the wait gives up; must be after the store's current time |
 | `realm_id`, `namespace` | string | no | As for the other WorkGraph tools |
 
@@ -1330,7 +1357,10 @@ The result is a receipt:
 
 `machine_state` is shown shortened; the
 [WorkGraph reference](/reference/workgraph-reference#waits) lists the wait's
-fields. `timer_schedule_id` is the schedule that fires the deadline, visible
+fields. The wait of a call with `on: "checklist"` carries `on`, and the wait
+of a call with `until: "evidence"` carries `evidence_count_at_open`, the
+evidence count the wait starts from; a wait for the close of the item itself
+carries neither. `timer_schedule_id` is the schedule that fires the deadline, visible
 in the caller's schedule list as `workgraph wait <wait id>`.
 `waiter_wake` is `delivered` when the arming host delivers a wake to this
 kind of waiter and `owed_only` when it does not (the wake is then recorded
@@ -1340,14 +1370,15 @@ wakes: `session`, `mob_agent_owner`, `other_owner`.
 
 | Error code | When |
 |------------|------|
-| `invalid_arguments` | An argument does not parse; `deadline_at` is not after the store's current time; an agent's call names `waiter` |
+| `invalid_arguments` | An argument does not parse; `deadline_at` is not after the store's current time; an agent's call names `waiter`; with `on: "checklist"` on a store that keeps named audiences, the caller is not a reader of every audience of the namespace |
 | `not_found` | The scope holds no such item |
-| `invalid_transition` | The item is already closed: there is nothing to wait for |
+| `invalid_transition` | There is nothing to wait for: the item is already closed; with `on: "checklist"`, the item has no entries, or, for `until: "closed"`, its checklist is already complete |
 | `capability_unavailable` | No host arms wait deadlines for this store (the raw handler's answer; an agent's tool surface answers that the tool is not currently callable), or the host did not arm this one; no wait was opened |
 | `store_error` | The store could not record the wait |
 
 Pausing or deleting the timer schedule does not cancel the wait, and there
-is no cancel: a wait ends when its item closes or its deadline is observed.
+is no cancel: a wait ends when its condition is met, when its item closes
+or when its deadline is observed.
 What the woken turn receives, how a wake ends and the stated limits are in
 the [WorkGraph reference](/reference/workgraph-reference#waits).
 
@@ -1408,8 +1439,14 @@ wait that does not exist.
 ```
 
 A row holds the wait's own facts and nothing else: no waiter, no owner and no
-text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
-is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+text of the item. `until` is `closed` or `evidence`. A wait on a checklist
+also carries `on: "checklist"`, and a wait for evidence
+`evidence_count_at_open`; both are absent from the row of a wait for the
+close of the item itself. `state` is `waiting`, `satisfied`, `timed_out` or
+`item_closed` (a wait for evidence whose item closed first); `ended_at`
+is absent while the wait is waiting. An ended wait for evidence or on a
+checklist also says what ended it: `ended_by` is `condition_met`,
+`item_closed_first` or `deadline_passed`. `waiter_wake` and `owner_wake` are each
 `not_owed`, `owed`, `delivered`, `undeliverable` (the recipient is durably
 gone, so the wake ended) or `owner_not_found` (no host found the owner for
 the whole age a wake is kept). `truncated` is `true` when there are more
@@ -2012,7 +2049,11 @@ names the slots its session held, by name only. Three rules follow:
   with (their grant lacks a recorded slot, or the slot has no value): it ends
   as needing attention with the code `shell_secret_slot_refused`. A host's own
   monitor route holds no slot and leaves such a record exactly as stored, for
-  the session's own tools. A custody that cannot answer decides nothing.
+  the session's own tools. Once the session is over (archived, or the session
+  service that serves the route answers that it holds no such session), its
+  monitors end with its other jobs, cancelled as jobs of a session that is
+  over; that end reads no slot and runs nothing. A custody that cannot answer
+  decides nothing.
 - A background job that waited under a limit on running processes reads its
   slot values when it starts, not when it was submitted. If the session's
   tools were built again meanwhile and no longer hold a slot the job was

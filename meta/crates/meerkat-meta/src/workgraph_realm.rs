@@ -204,6 +204,13 @@ const MIGRATION_TRACE_TARGET: &str = "meta::workgraph_realm_migration";
 /// a no-op. Edges of the original item are not carried (an attention overlay
 /// reads the goal and its binding, not the item's links).
 ///
+/// A binding of an item confidential to a named audience is left where it
+/// is: the migration reads as a reader of no audience, so it does not list
+/// that binding, does not count or name it in the report, and completes.
+/// Moving it would re-create its goal in the mob's realm, and a goal is
+/// created with no audience, so every reader of that realm would be given
+/// it.
+///
 /// Never returns an error for a store or write failure: the failure is
 /// recorded in the report's outcome with everything completed before it, so
 /// bootstrap can proceed and the operator sees the state on `meta/capabilities`.
@@ -592,6 +599,114 @@ mod tests {
             .await
             .expect("list attention")
             .attention
+    }
+
+    /// A binding of an item confidential to a named audience is left where
+    /// it is. Two legacy bindings name members of another mob; the item of
+    /// one is given an audience. The migration moves the other, and of the
+    /// confidential one it counts nothing, names nothing in its report and
+    /// writes nothing: its goal stays in the parent realm with its audience
+    /// and its binding as they were, and no goal of it appears in the
+    /// child's realm, where it would have none.
+    #[tokio::test]
+    async fn migration_leaves_a_binding_of_an_item_with_an_audience_where_it_is() {
+        let memory = MemoryWorkGraphStore::new();
+        memory
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(memory);
+        let parent = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("parent"),
+            WorkNamespace::default(),
+        );
+        let child = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("child"),
+            WorkNamespace::default(),
+        );
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        let host = parent.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        let public = seed_legacy_binding(
+            &parent,
+            member_key("child", "reviewer"),
+            "child reviewer goal",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+        let confidential = seed_legacy_binding(
+            &parent,
+            member_key("child", "writer"),
+            "child writer goal, confidential",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+        let item = host
+            .get(None, None, confidential.work_ref.item_id.clone())
+            .await
+            .expect("the item to hide");
+        host.set_audience(
+            None,
+            None,
+            item.id.clone(),
+            item.revision,
+            Some(finance.clone()),
+        )
+        .await
+        .expect("the item, moved into the audience");
+
+        let applied =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert_eq!(applied.outcome, WorkGraphRealmMigrationOutcome::Completed);
+        assert_eq!(
+            applied.scanned_bindings, 1,
+            "the confidential item's binding is not counted"
+        );
+        assert_eq!(applied.migrated.len(), 1, "{:?}", applied.migrated);
+        assert_eq!(
+            applied.migrated[0].binding_id,
+            public.binding_id.to_string()
+        );
+        let report = serde_json::to_string(&applied).expect("the report");
+        assert!(
+            !report.contains(&confidential.binding_id.to_string())
+                && !report.contains(&item.id.to_string())
+                && !report.contains("writer"),
+            "the report names the confidential item, its binding or its owner: {report}"
+        );
+
+        // As the host reads: the confidential goal and its binding are as
+        // they were, and the child's realm holds the one moved goal only.
+        let kept = host
+            .get(None, None, item.id.clone())
+            .await
+            .expect("the confidential item, still in the parent realm");
+        assert_eq!(kept.audience().expect("its audience"), Some(finance));
+        assert!(
+            bindings_in(&host)
+                .await
+                .iter()
+                .any(|binding| binding.binding_id == confidential.binding_id
+                    && matches!(binding.status, WorkAttentionStatus::Active)),
+            "the confidential item's binding is left active in the parent realm"
+        );
+        let moved = bindings_in(
+            &child
+                .clone()
+                .with_audience_grant(meerkat::WorkGraphAudienceGrant::host()),
+        )
+        .await;
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(
+            moved[0].target,
+            WorkAttentionTarget::LoweredOwner {
+                owner_key: member_key("child", "reviewer")
+            }
+        );
     }
 
     #[tokio::test]

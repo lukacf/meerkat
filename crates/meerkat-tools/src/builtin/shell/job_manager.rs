@@ -620,6 +620,13 @@ impl JobEndDeliveryLedger for DurableJobEndDeliveryLedger {
             }
         }
     }
+
+    /// The realm this ledger's records are stored under. A host's own job
+    /// route and the session's tools can bind one registry under different
+    /// realms; the registry keeps the ledger of each and asks both.
+    fn record_scope(&self) -> String {
+        self.realm_id.clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,7 +899,10 @@ impl JobManager {
 
     /// The registry this manager projects its jobs into reaches the durable
     /// job records through the ledger installed here, whichever of the two
-    /// (the registry, the durable runtime) the manager was given last.
+    /// (the registry, the durable runtime) the manager was given last. The
+    /// registry keeps one ledger per realm: this one replaces the ledger an
+    /// earlier manager of the same realm installed and stands beside the
+    /// ledger of a manager of another realm bound to the same registry.
     fn install_job_end_delivery_ledger(&self) {
         if let Some(durable) = self.durable.as_ref() {
             self.ops_registry
@@ -7651,6 +7661,123 @@ mod durable_tests {
                 DurableJobBehind::NoRecord,
             ],
             "the lost job's end is answered typed as the lost-worker end, the ended job by its id alone, the operation of no job by no record"
+        );
+    }
+
+    /// The ledger where two managers of one session bind one registry under
+    /// different realms, as on a host whose own job route (the host's
+    /// realm) binds the registry of a mob member's session (the mob's
+    /// realm). The session's job ran and ended under the session's realm,
+    /// and the route's manager is built after the session's tools, so its
+    /// ledger is installed later. The registry's ledger still finds the
+    /// session's record: the end is answered by the job's id, its host
+    /// event is claimed once, and the take of a completed run is written to
+    /// the job's record. A registration of the session built later then
+    /// registers no operation for the end and puts nothing of it into the
+    /// completion feed.
+    #[tokio::test]
+    async fn a_route_manager_of_another_realm_on_the_sessions_registry_leaves_the_sessions_ends_their_records()
+     {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        // The session's tools, under the fixture's realm.
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let ended = job_that_ended(
+            &service,
+            session_id.clone(),
+            "ended-under-the-session-realm",
+        )
+        .await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let _session_tools = session_dispatcher(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime.clone(),
+            config.clone(),
+        );
+        // The host's own job route for the session: the host's realm, the
+        // same stores, the session's registry, built after the session's
+        // tools.
+        let route_runtime = DurableShellJobRuntime::new(
+            "host-realm",
+            session_id.clone(),
+            job_store.clone(),
+            Arc::new(FsBlobStore::new(temp.path().join("blobs"))),
+            Arc::new(NoopDeliveryProjector),
+        )
+        .expect("the route's durable shell runtime");
+        let _route = JobManager::new(config.clone())
+            .bind_canonical_async_ops(session_id.clone(), registry.clone())
+            .with_durable_job_runtime(route_runtime);
+
+        let ledger = OpsLifecycleRegistry::job_end_delivery_ledger(registry.as_ref())
+            .expect("the shell installed its ledgers at the registry");
+        let operation = operation_id_for_job(&JobId::from_string(ended.as_str()));
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&operation))
+                .await,
+            vec![DurableJobBehind::Job(ended.to_string())],
+            "the session's end is answered by its job's id with the route's ledger installed after the session's"
+        );
+        assert_eq!(
+            ledger
+                .claim_end_host_events(std::slice::from_ref(&operation))
+                .await,
+            vec![EndHostEventClaim::RecordedNow],
+            "the end's host event is claimed at the job's record"
+        );
+        assert_eq!(
+            ledger
+                .claim_end_host_events(std::slice::from_ref(&operation))
+                .await,
+            vec![EndHostEventClaim::RecordedBefore],
+            "a second claim finds the event recorded before"
+        );
+        ledger
+            .record_ends_taken(std::slice::from_ref(&operation))
+            .await;
+        let record = job_store
+            .get(&ended)
+            .await
+            .expect("read the job's record")
+            .expect("the store holds the job");
+        assert!(
+            record.machine_state.end_taken_by_completed_run,
+            "the take of a completed run was not written to the job's record"
+        );
+
+        // A registration of the session built later, with a job an earlier
+        // host left running so that its first model call starts the shell's
+        // recovery pass over all the session's jobs.
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let later_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let later_feed = later_registry.completion_feed_handle();
+        let later = session_dispatcher(&temp, &session_id, later_registry.clone(), runtime, config);
+        later.poll_external_updates().await;
+        later.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "staging: the model call found the lost job and started the recovery pass"
+        );
+        let told: Vec<OperationId> = later_feed
+            .list_since(0)
+            .entries
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        assert!(
+            !told.contains(&operation),
+            "the recovery pass put the taken end into the feed again: {told:?}"
+        );
+        assert!(
+            OpsLifecycleRegistry::snapshot(later_registry.as_ref(), &operation)
+                .expect("the registry answers")
+                .is_none(),
+            "the recovery pass registered an end a completed run took"
         );
     }
 

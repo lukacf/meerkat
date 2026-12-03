@@ -1,7 +1,9 @@
 //! A host's build preparation that never answers: the mob's wake bound is
-//! how long a wake waits for the host. The call is dropped then, so the
-//! member's next wake asks the host again and a retirement of the member is
-//! not held behind it.
+//! how long a wake, a start's restore of a member and an explicit resume's
+//! rebuild of one wait for the host. The call is dropped then, so the
+//! member's next wake asks the host again, a retirement of the member is not
+//! held behind it, a start returns, and an explicit resume leaves no task
+//! behind in the mob's work.
 
 use super::*;
 
@@ -18,23 +20,62 @@ impl Drop for MarksDropped {
     }
 }
 
-/// A host whose first build preparation never answers; every later one is
-/// prepared. It counts every preparation asked and records that its first
-/// call was dropped.
+/// A host that never answers one build preparation: the first it is asked
+/// for `member`, or the first at all when it names none. Every other one is
+/// prepared. It counts the preparations asked for that member (or all of
+/// them) and records that its unanswered call was dropped.
 struct NeverAnswersFirstPreparation {
+    member: Option<AgentIdentity>,
     entered: tokio::sync::Notify,
     asked: AtomicUsize,
     first_call_dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NeverAnswersFirstPreparation {
+    fn new(member: Option<AgentIdentity>) -> Arc<Self> {
+        Arc::new(Self {
+            member,
+            entered: tokio::sync::Notify::new(),
+            asked: AtomicUsize::new(0),
+            first_call_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Whether the unanswered call was dropped within `within`.
+    async fn first_call_dropped_within(&self, within: Duration) -> bool {
+        tokio::time::timeout(within, async {
+            while !self.first_call_dropped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Whether the host was asked `count` preparations within `within`.
+    async fn asked_within(&self, count: usize, within: Duration) -> bool {
+        tokio::time::timeout(within, async {
+            while self.asked.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
 }
 
 #[async_trait]
 impl crate::runtime::MemberBuildPreparer for NeverAnswersFirstPreparation {
     async fn prepare_member_build(
         &self,
-        _request: crate::runtime::MemberBuildPreparation,
+        request: crate::runtime::MemberBuildPreparation,
     ) -> Result<crate::runtime::MemberBuildPrepared, crate::runtime::MemberBuildPreparationRefusal>
     {
-        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+        let counted = self
+            .member
+            .as_ref()
+            .is_none_or(|member| member == &request.agent_identity);
+        if counted && self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
             let _dropped = MarksDropped(Arc::clone(&self.first_call_dropped));
             self.entered.notify_one();
             std::future::pending::<()>().await;
@@ -66,11 +107,7 @@ impl WokenIntoAnUnansweredPreparation {
     async fn new(label: &str) -> (Self, tokio::task::JoinHandle<Result<(), MobError>>) {
         let mob = CrashedStoreMob::new(label, 2).await;
         let (member, _session) = mob.sessions[1].clone();
-        let preparer = Arc::new(NeverAnswersFirstPreparation {
-            entered: tokio::sync::Notify::new(),
-            asked: AtomicUsize::new(0),
-            first_call_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
+        let preparer = NeverAnswersFirstPreparation::new(None);
         let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
             mob.events.clone(),
             mob.runtime_metadata.clone(),
@@ -115,13 +152,7 @@ impl WokenIntoAnUnansweredPreparation {
 
     /// Whether the host's first call was dropped within `within`.
     async fn first_call_dropped_within(&self, within: Duration) -> bool {
-        tokio::time::timeout(within, async {
-            while !self.preparer.first_call_dropped.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .is_ok()
+        self.preparer.first_call_dropped_within(within).await
     }
 
     /// The member's published phase once it is `phase`, or what it is when
@@ -130,15 +161,35 @@ impl WokenIntoAnUnansweredPreparation {
         &self,
         phase: dsl::MemberMaterializationPhase,
     ) -> Option<dsl::MemberMaterializationPhase> {
-        let key = dsl::AgentIdentity::from_domain(&self.member);
-        let mut published = self.handle.machine_state_watch_rx.clone();
-        let _ = tokio::time::timeout(
-            ROW_STEP,
-            published.wait_for(|state| state.member_materialization.get(&key) == Some(&phase)),
-        )
-        .await;
-        phase_of(&self.handle, &self.member)
+        phase_settling_at(&self.handle, &self.member, phase).await
     }
+}
+
+/// `member`'s published phase once it is `phase`, or what it is when the
+/// row's step ends.
+async fn phase_settling_at(
+    handle: &MobHandle,
+    member: &AgentIdentity,
+    phase: dsl::MemberMaterializationPhase,
+) -> Option<dsl::MemberMaterializationPhase> {
+    let key = dsl::AgentIdentity::from_domain(member);
+    let mut published = handle.machine_state_watch_rx.clone();
+    let _ = tokio::time::timeout(
+        ROW_STEP,
+        published.wait_for(|state| state.member_materialization.get(&key) == Some(&phase)),
+    )
+    .await;
+    phase_of(handle, member)
+}
+
+/// What the machine owes `member` at its boot, if anything.
+fn owed_of(handle: &MobHandle, member: &AgentIdentity) -> Option<dsl::MemberBootObligationCause> {
+    handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_boot_obligation_owed
+        .get(&dsl::AgentIdentity::from_domain(member))
+        .copied()
 }
 
 /// What is read of a member whose host never answered the build preparation
@@ -304,6 +355,221 @@ async fn a_member_retired_beside_a_build_preparation_its_host_never_answers_reti
             wake_refusal: Some("member_retiring"),
             first_call_dropped: true,
             retired: true,
+        }
+    );
+}
+
+/// How long the start row waits for the start before it calls it hung.
+const START_HANG_GUARD: Duration = Duration::from_secs(20);
+
+/// What is read of a member that owes boot work, whose host never answered
+/// the build preparation of the start's restore of it.
+#[derive(Debug, PartialEq, Eq)]
+struct StartedBesideAnUnansweredPreparation {
+    phase_after_the_start: Option<dsl::MemberMaterializationPhase>,
+    /// The machine still owes the member its boot work after the start.
+    owed_after_the_start: bool,
+    /// How many build preparations the host was asked for by the start.
+    asked_by_the_start: usize,
+    /// The host's unanswered call was dropped.
+    first_call_dropped: bool,
+    /// The owed retry asked the host a second time.
+    asked_again_by_the_retry: bool,
+    /// The member's runtime ran the turn it owed.
+    owed_turn_ran: bool,
+    phase_at_the_end: Option<dsl::MemberMaterializationPhase>,
+}
+
+/// A member owes boot work across a restart (a background operation
+/// completion its runtime owes), so the start restores it, and its host
+/// never answers the build preparation of that restore. The start waits for
+/// the host for the mob's wake bound and then drops the call: it returns
+/// with the mob running, the member Dormant and still owed its boot work.
+/// The owed retry wakes the member, asks the host again, and the member's
+/// runtime delivers the completion as a turn.
+///
+/// RED without the bound on the host's call: the start waits on the host for
+/// good and never returns; the row's hang guard ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_host_never_answers_a_boot_members_build_preparation_returns_and_retries() {
+    let mob = CrashedStoreMob::new("boot-rows-unanswered-preparation-start", 2).await;
+    let (owed_member, owed) = mob.sessions[1].clone();
+    mob.store
+        .persist_ops_lifecycle(
+            &LogicalRuntimeId::for_session(&owed),
+            &undelivered_completion(&owed),
+        )
+        .await
+        .expect("the completion is durable");
+    let preparer = NeverAnswersFirstPreparation::new(None);
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_build_preparer(preparer.clone())
+    .with_member_wake_retry_backoff(HOST_ANSWER_BOUND, HOST_ANSWER_BOUND)
+    .with_member_wake_timeout(HOST_ANSWER_BOUND);
+
+    let handle = tokio::time::timeout(START_HANG_GUARD, Box::pin(builder.resume()))
+        .await
+        .expect(
+            "the start returns: a host that never answers a boot member's build preparation \
+             does not hold it",
+        )
+        .expect("the start succeeds");
+    assert_eq!(
+        handle.status().await.expect("the mob's phase"),
+        MobState::Running
+    );
+    let phase_after_the_start = phase_of(&handle, &owed_member);
+    let owed_cause_after_the_start = owed_of(&handle, &owed_member);
+    let asked_by_the_start = preparer.asked.load(Ordering::SeqCst);
+    let first_call_dropped = preparer.first_call_dropped.load(Ordering::SeqCst);
+
+    let asked_again_by_the_retry = preparer.asked_within(2, ROW_STEP).await;
+    let owed_turn_ran = tokio::time::timeout(ROW_STEP, async {
+        while !mob.service.has_started_turn_for(&owed).await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let phase_at_the_end =
+        phase_settling_at(&handle, &owed_member, dsl::MemberMaterializationPhase::Live).await;
+    eprintln!("owed after the start: {owed_cause_after_the_start:?}");
+
+    let read = StartedBesideAnUnansweredPreparation {
+        phase_after_the_start,
+        owed_after_the_start: owed_cause_after_the_start.is_some(),
+        asked_by_the_start,
+        first_call_dropped,
+        asked_again_by_the_retry,
+        owed_turn_ran,
+        phase_at_the_end,
+    };
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        StartedBesideAnUnansweredPreparation {
+            phase_after_the_start: Some(dsl::MemberMaterializationPhase::Dormant),
+            owed_after_the_start: true,
+            asked_by_the_start: 1,
+            first_call_dropped: true,
+            asked_again_by_the_retry: true,
+            owed_turn_ran: true,
+            phase_at_the_end: Some(dsl::MemberMaterializationPhase::Live),
+        }
+    );
+}
+
+/// What is read of an explicit resume of a stopped mob whose host never
+/// answers the build preparation of one member it rebuilds.
+#[derive(Debug, PartialEq, Eq)]
+struct LiftedBesideAnUnansweredPreparation {
+    /// The explicit resume answered Ok, with the mob running.
+    lift_answered_running: bool,
+    /// Every other member is live after the explicit resume.
+    others_live: bool,
+    /// The host's unanswered call was dropped.
+    first_call_dropped: bool,
+    /// The owed retry asked the host for the member a second time.
+    asked_again_by_the_retry: bool,
+    phase_at_the_end: Option<dsl::MemberMaterializationPhase>,
+    /// The tasks the mob counts as its work once the member is live.
+    work_tasks_at_the_end: usize,
+}
+
+/// An explicit resume of a stopped mob rebuilds its members, and the host
+/// never answers the build preparation of one of them. The mob's wake bound
+/// ends that member's part (Dormant, its owed retry armed) and the explicit
+/// resume answers Ok with every other member live. The host's call is
+/// dropped at the same bound, so the task that prepared the member's rebuild
+/// ends: once the owed retry has asked the host again and the member is
+/// live, the mob counts no task as its work.
+///
+/// RED without the bound on the host's call: the task that awaits the host
+/// stays in the mob's work for good, so the mob counts one work task and
+/// never stands idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_resume_whose_host_never_answers_a_members_build_preparation_leaves_no_work() {
+    let mob = CrashedStoreMob::with_stop("boot-rows-unanswered-preparation-lift", 3, true).await;
+    let (unanswered, _session) = mob.sessions[1].clone();
+    let preparer = NeverAnswersFirstPreparation::new(Some(unanswered.clone()));
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_restore_policy(crate::runtime::MemberRestorePolicy::Eager)
+    .with_member_build_preparer(preparer.clone())
+    .with_member_wake_retry_backoff(Duration::from_secs(1), Duration::from_secs(1))
+    .with_member_wake_timeout(HOST_ANSWER_BOUND);
+    let handle = tokio::time::timeout(ROW_STEP, Box::pin(builder.resume()))
+        .await
+        .expect("the reconstruction answers")
+        .expect("the reconstruction succeeds");
+    assert_eq!(
+        handle.status().await.expect("the mob's phase"),
+        MobState::Stopped
+    );
+    assert_eq!(preparer.asked.load(Ordering::SeqCst), 0);
+
+    let lifted = tokio::time::timeout(ROW_STEP, handle.resume())
+        .await
+        .expect("the explicit resume answers at the mob's wake bound");
+    let lift_answered_running =
+        lifted.is_ok() && handle.status().await.expect("the mob's phase") == MobState::Running;
+    let others_live = mob
+        .sessions
+        .iter()
+        .filter(|(identity, _)| identity != &unanswered)
+        .all(|(identity, _)| {
+            phase_of(&handle, identity) == Some(dsl::MemberMaterializationPhase::Live)
+        });
+    let first_call_dropped = preparer
+        .first_call_dropped_within(HOST_ANSWER_BOUND * 2)
+        .await;
+
+    let asked_again_by_the_retry = preparer.asked_within(2, ROW_STEP).await;
+    let phase_at_the_end =
+        phase_settling_at(&handle, &unanswered, dsl::MemberMaterializationPhase::Live).await;
+    // The mob's own count of its work, read until it is none or the row's
+    // bound for it ends: an owed retry's timer counts while it is armed.
+    let mut work_tasks_at_the_end = usize::MAX;
+    let _ = tokio::time::timeout(HOST_ANSWER_BOUND * 3, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("the mob is observed");
+            work_tasks_at_the_end = observed.accounted.work_tasks;
+            if work_tasks_at_the_end == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    eprintln!("the explicit resume answered {lifted:?}");
+
+    let read = LiftedBesideAnUnansweredPreparation {
+        lift_answered_running,
+        others_live,
+        first_call_dropped,
+        asked_again_by_the_retry,
+        phase_at_the_end,
+        work_tasks_at_the_end,
+    };
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        LiftedBesideAnUnansweredPreparation {
+            lift_answered_running: true,
+            others_live: true,
+            first_call_dropped: true,
+            asked_again_by_the_retry: true,
+            phase_at_the_end: Some(dsl::MemberMaterializationPhase::Live),
+            work_tasks_at_the_end: 0,
         }
     );
 }

@@ -310,7 +310,15 @@ impl ShellTool {
             .job_manager
             .confinement_binding(&self.config.confinement)
             .map_err(std::io::Error::other)?;
-        let environment = super::custody_spawn::environment(&self.config, &effective_dir);
+        // A declared secret slot with no value refuses the call here, before
+        // anything is spawned.
+        let environment = super::custody_spawn::environment(
+            &self.config,
+            self.job_manager.secret_slots(),
+            &effective_dir,
+            confinement,
+        )
+        .await?;
         let spawned = super::custody_spawn::spawn_in_custody(
             &self.job_manager.custody_binding(),
             super::custody_spawn::SpawnIdentity {
@@ -323,7 +331,8 @@ impl ShellTool {
                 program: shell_path.as_os_str(),
                 args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &effective_dir,
-                environment: &environment,
+                environment: &environment.variables,
+                clear_host_environment: environment.clear_host_environment,
                 stdin: stdin.map(str::as_bytes),
             },
             entry,
@@ -384,6 +393,12 @@ impl ShellTool {
         };
 
         let containment_error = containment_result.err();
+        // Who ended the streams. A call that timed out was stopped by the
+        // launch. A command whose shell exited can have left a process that
+        // still held them: the termination then signalled a group with a
+        // member left, and that member did not end its writing itself. Read
+        // here, before the guard can move into the retry owner.
+        let ended_by_launch = timed_out || process_group.signalled_live_group();
         // A dispatched kill fences execution but does not observe every
         // descendant's exit. The existing watcher retains durable custody
         // until the whole group is observed exited, including on errors.
@@ -417,10 +432,21 @@ impl ShellTool {
             return Err(ShellError::Io(err));
         }
 
+        // A secret slot's value never reaches the result: the launch's own
+        // list holds the values it injected. Streams the launch ended did
+        // not end where the command would have ended them.
         Ok(ShellOutput {
             exit_code,
-            stdout: stdout_bytes.bounded_text(caps.stdout_chars),
-            stderr: stderr_bytes.bounded_text(caps.stderr_chars),
+            stdout: stdout_bytes.bounded_text_redacted(
+                caps.stdout_chars,
+                &environment.slot_values,
+                ended_by_launch,
+            ),
+            stderr: stderr_bytes.bounded_text_redacted(
+                caps.stderr_chars,
+                &environment.slot_values,
+                ended_by_launch,
+            ),
             timed_out,
             duration_secs,
             stdout_lossy: stdout_bytes.lossy(),

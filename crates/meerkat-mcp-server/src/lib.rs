@@ -2560,6 +2560,17 @@ pub struct MeerkatSessionHistoryInput {
     pub limit: Option<usize>,
 }
 
+/// Arguments of `meerkat_no_action_record`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MeerkatNoActionRecordInput {
+    /// The session whose record is asked for.
+    session_id: String,
+    /// The run the caller asks about. With it, the record is answered only
+    /// if it is that run's.
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MeerkatBlobGetInput {
     pub blob_id: String,
@@ -3294,6 +3305,12 @@ fn base_tool_descriptors() -> Vec<BaseToolDescriptor> {
             request_lifecycle: RequestLifecycle::LongRunningObservation,
         },
         BaseToolDescriptor {
+            name: "meerkat_no_action_record",
+            description: "Read a session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
+            input_schema: || meerkat_tools::schema_for::<MeerkatNoActionRecordInput>(),
+            request_lifecycle: RequestLifecycle::LongRunningObservation,
+        },
+        BaseToolDescriptor {
             name: "meerkat_blob_get",
             description: "Fetch raw blob bytes and metadata by blob id.",
             input_schema: || meerkat_tools::schema_for::<MeerkatBlobGetInput>(),
@@ -3611,6 +3628,11 @@ pub async fn handle_tools_call_with_notifier(
                 .await
                 .map_err(ToolCallError::internal)
         }
+        "meerkat_no_action_record" => {
+            let input: MeerkatNoActionRecordInput = serde_json::from_value(arguments.clone())
+                .map_err(|e| ToolCallError::invalid_params(format!("Invalid arguments: {e}")))?;
+            handle_meerkat_no_action_record(state, input).await
+        }
         "meerkat_blob_get" => {
             let input: MeerkatBlobGetInput = serde_json::from_value(arguments.clone())
                 .map_err(|e| ToolCallError::invalid_params(format!("Invalid arguments: {e}")))?;
@@ -3689,9 +3711,9 @@ pub async fn handle_tools_call_with_notifier(
             ToolCallError::method_not_found(format!("Unknown tool: {tool_name}")),
         ),
         name if name.starts_with("workgraph_") => {
-            meerkat::handle_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
+            meerkat::answer_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
                 .await
-                .map_err(map_workgraph_tool_error)
+                .map_err(map_workgraph_tool_refusal)
                 .and_then(|payload| wrap_tool_payload(payload).map_err(ToolCallError::internal))
         }
         #[cfg(feature = "mob")]
@@ -4785,6 +4807,19 @@ fn map_workgraph_tool_error(error: meerkat::WorkGraphToolError) -> ToolCallError
     ToolCallError::new(code, error.message, None)
 }
 
+/// A refused WorkGraph tool call: the error's code and message as
+/// [`map_workgraph_tool_error`] maps them, and in `data` what the refusal
+/// says of its caller, under the member name a successful answer carries it
+/// by. A refusal that says nothing of its caller has no `data`, as before.
+fn map_workgraph_tool_refusal(refusal: meerkat::WorkGraphToolRefusal) -> ToolCallError {
+    let audience_membership = refusal.audience_membership;
+    let mut error = map_workgraph_tool_error(refusal.error);
+    if let Some(marker) = audience_membership {
+        error.data = Some(json!({ meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER: marker }));
+    }
+    error
+}
+
 async fn apply_patch_preview(
     config_runtime: &meerkat_core::ConfigRuntime,
     patch: &Value,
@@ -4945,6 +4980,44 @@ async fn handle_meerkat_history(
     let payload_value = serde_json::to_value(payload)
         .map_err(|e| format!("Failed to serialize session history: {e}"))?;
     wrap_tool_payload(payload_value)
+}
+
+/// `meerkat_no_action_record`: the session's no-action record, the id and
+/// the reason of a run that ended by declaring no action, or `record: null`
+/// when nothing is on record. With `run_id`, only that run's record is
+/// answered. The answer is the wire `SessionNoActionRecordResult`, the one
+/// `session/no_action_record` answers over JSON-RPC.
+async fn handle_meerkat_no_action_record(
+    state: &MeerkatMcpState,
+    input: MeerkatNoActionRecordInput,
+) -> Result<Value, ToolCallError> {
+    let session_id = meerkat::SessionId::parse(&input.session_id)
+        .map_err(|error| ToolCallError::invalid_params(invalid_session_id_message(error)))?;
+    // A caller that asks about one run names it: the record is then
+    // answered only if it is that run's.
+    let asked_run = input
+        .run_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|error| ToolCallError::invalid_params(format!("run_id is not a run id: {error}")))?
+        .map(meerkat_core::lifecycle::RunId);
+    let record = state
+        .service
+        .read_no_action_record(&session_id)
+        .await
+        .map_err(|e| {
+            ToolCallError::internal(format!(
+                "Failed to read the session's no-action record: {e}"
+            ))
+        })?;
+    let payload = serde_json::to_value(
+        meerkat_contracts::SessionNoActionRecordResult::from_record_for(record, asked_run.as_ref()),
+    )
+    .map_err(|e| {
+        ToolCallError::internal(format!("Failed to serialize the no-action record: {e}"))
+    })?;
+    wrap_tool_payload(payload).map_err(ToolCallError::internal)
 }
 
 async fn handle_meerkat_blob_get(
@@ -7353,6 +7426,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;
+    mod secret_slot_subject_tests;
     use meerkat::surface::{
         CancelActionInstallOutcome, SurfaceRequestExecutor, noop_request_action,
     };
@@ -8568,6 +8642,195 @@ mod tests {
         assert!(
             text.contains("timed out after"),
             "the 1 s override stops the 5 s command: {text}"
+        );
+    }
+
+    /// A session run through `meerkat_run` on `state`. With `declared`, the
+    /// model answers the run's first request by calling `no_action` with
+    /// that reason; without it the model answers in prose.
+    async fn session_run_once(
+        state: &MeerkatMcpState,
+        llm: &ToolCallScriptLlmClient,
+        declared: Option<&str>,
+    ) -> meerkat::SessionId {
+        if let Some(reason) = declared {
+            llm.arm_call("no_action", json!({ "reason": reason }));
+        }
+        let run_input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "look at what woke you",
+            "model": "claude-sonnet-4-5",
+            "provider": "anthropic",
+            "enable_builtins": true,
+            "enable_workgraph": false,
+        }))
+        .expect("run input");
+        session_id_of(
+            Box::pin(handle_meerkat_run(state, run_input, None, None))
+                .await
+                .expect("meerkat_run succeeds"),
+        )
+    }
+
+    /// What `meerkat_no_action_record` answers for `arguments`.
+    async fn no_action_record_answer(state: &MeerkatMcpState, arguments: Value) -> Value {
+        match Box::pin(handle_tools_call(
+            state,
+            "meerkat_no_action_record",
+            &arguments,
+        ))
+        .await
+        {
+            Ok(answer) => unwrap_payload(answer),
+            Err(error) => panic!("meerkat_no_action_record answers {arguments}: {error:?}"),
+        }
+    }
+
+    /// The server lists `meerkat_no_action_record` with a session id it
+    /// requires and a run id it does not.
+    #[test]
+    fn test_tools_list_names_the_no_action_record_tool() {
+        let tools = tools_list();
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "meerkat_no_action_record")
+            .unwrap_or_else(|| {
+                let names: Vec<&str> = tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .filter(|name| name.starts_with("meerkat_") && !name.contains("_mob_"))
+                    .collect();
+                panic!("meerkat_no_action_record is not listed; the base tools are {names:?}")
+            });
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["properties"]["session_id"]["type"], "string");
+        assert!(
+            schema["properties"]["run_id"].is_object(),
+            "the tool takes an optional run id: {schema}"
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["session_id"]),
+            "only the session id is required: {schema}"
+        );
+    }
+
+    /// A run that ended by declaring no action is answered with its id and
+    /// its reason, and asking with that run's id answers the same record.
+    #[tokio::test]
+    async fn test_no_action_record_answers_the_run_that_declared() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let session = session_run_once(&state, &llm, Some("nothing_to_do")).await;
+
+        let answer =
+            no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
+        assert_eq!(
+            answer["record"]["reason"], "nothing_to_do",
+            "the declared reason is on record: {answer}"
+        );
+        let run_id = answer["record"]["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the record names its run: {answer}"))
+            .to_string();
+        uuid::Uuid::parse_str(&run_id).expect("the run id is a run id");
+        assert_eq!(
+            answer,
+            json!({ "record": { "run_id": run_id, "reason": "nothing_to_do" } }),
+            "the answer is the wire result and nothing else"
+        );
+
+        let for_that_run = no_action_record_answer(
+            &state,
+            json!({ "session_id": session.to_string(), "run_id": run_id }),
+        )
+        .await;
+        assert_eq!(
+            for_that_run, answer,
+            "asking with the declaring run's id answers its record"
+        );
+    }
+
+    /// A session whose run answered in prose has nothing on record: the
+    /// answer is `record: null`, with a run id and without one.
+    #[tokio::test]
+    async fn test_no_action_record_is_null_when_nothing_is_on_record() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let session = session_run_once(&state, &llm, None).await;
+
+        let answer =
+            no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
+        assert_eq!(answer, json!({ "record": null }));
+        let for_a_run = no_action_record_answer(
+            &state,
+            json!({
+                "session_id": session.to_string(),
+                "run_id": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(for_a_run, json!({ "record": null }));
+    }
+
+    /// With the id of another run, the record of the run that declared is
+    /// not answered.
+    #[tokio::test]
+    async fn test_no_action_record_of_another_run_is_not_answered() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let session = session_run_once(&state, &llm, Some("already_done")).await;
+
+        let on_record =
+            no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
+        assert_eq!(
+            on_record["record"]["reason"], "already_done",
+            "the session holds a record: {on_record}"
+        );
+        let another_run = uuid::Uuid::new_v4().to_string();
+        assert_ne!(on_record["record"]["run_id"], another_run.as_str());
+        let answer = no_action_record_answer(
+            &state,
+            json!({ "session_id": session.to_string(), "run_id": another_run }),
+        )
+        .await;
+        assert_eq!(
+            answer,
+            json!({ "record": null }),
+            "another run's id answers no record"
+        );
+    }
+
+    /// A run id that is not a run id is refused as invalid parameters, and
+    /// is not read as a request without one.
+    #[tokio::test]
+    async fn test_no_action_record_refuses_a_run_id_that_is_not_one() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let session = session_run_once(&state, &llm, Some("superseded")).await;
+
+        let refused = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_no_action_record",
+            &json!({ "session_id": session.to_string(), "run_id": "not-a-run" }),
+        ))
+        .await
+        .expect_err("a malformed run id is refused");
+        assert_eq!(refused.code, -32602, "invalid parameters: {refused:?}");
+        assert!(
+            refused.message.contains("run_id is not a run id"),
+            "the refusal names the member: {refused:?}"
         );
     }
 
@@ -19355,6 +19618,74 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             .expect("tool payload text");
         let payload: Value = serde_json::from_str(text).expect("json payload");
         assert_eq!(payload["items"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A refused WorkGraph tool call says of its caller what an answer says.
+    /// For a caller whose audience membership the host could not read, an
+    /// answer carries `audience_membership: "unreadable"`; a refusal carries
+    /// the same member, typed, in the error's `data`, with the code and the
+    /// message it has for every other caller. A refusal made on a service
+    /// value with no membership source has no `data`.
+    #[tokio::test]
+    async fn test_handle_tools_call_workgraph_refusal_says_of_its_caller_what_an_answer_says() {
+        struct NotReadable;
+
+        #[async_trait::async_trait]
+        impl meerkat::WorkGraphAudienceMembership for NotReadable {
+            async fn grant_for(
+                &self,
+                _caller: &meerkat::WorkOwnerKey,
+            ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+                Err(meerkat::WorkGraphError::Store(
+                    "the host's membership source is not readable".to_string(),
+                ))
+            }
+        }
+
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let mut state = MeerkatMcpState::new_with_store(store).await;
+        let absent = json!({ "id": "item_that_names_nothing" });
+
+        let plain = Box::pin(handle_tools_call(&state, "workgraph_get", &absent))
+            .await
+            .expect_err("an id that names nothing");
+        assert_eq!(plain.code, -32601);
+        assert_eq!(plain.data, None, "{plain:?}");
+
+        state.workgraph_service = state
+            .workgraph_service
+            .clone()
+            .with_audience_membership(Arc::new(NotReadable))
+            .for_caller(
+                meerkat::WorkOwnerKey::session("a-session-the-host-cannot-answer-for")
+                    .expect("a caller key"),
+            )
+            .await
+            .expect("a copy bound to the caller");
+
+        let refused = Box::pin(handle_tools_call(&state, "workgraph_get", &absent))
+            .await
+            .expect_err("an id that names nothing");
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (plain.code, plain.message.as_str())
+        );
+        assert_eq!(
+            refused.data,
+            Some(json!({ "audience_membership": "unreadable" })),
+            "{refused:?}"
+        );
+
+        let listed = Box::pin(handle_tools_call(&state, "workgraph_list", &json!({})))
+            .await
+            .expect("the list");
+        let payload: Value = serde_json::from_str(
+            listed["content"][0]["text"]
+                .as_str()
+                .expect("tool payload text"),
+        )
+        .expect("json payload");
+        assert_eq!(payload["audience_membership"], "unreadable", "{payload}");
     }
 
     /// The MCP server's WorkGraph and schedule tools answer a write as

@@ -20,7 +20,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::tools::{
-    LinkScope, MutationAnswer, all_workgraph_tool_definitions, run_workgraph_tools_call,
+    LinkScope, MutationAnswer, WorkGraphToolRefusal, all_workgraph_tool_definitions,
+    answer_workgraph_tools_call, refusal_text_for_caller, say_of_the_caller,
 };
 use crate::{
     AttentionContextProjection, AttentionProjectionRequest, CloseWorkItemRequest,
@@ -371,10 +372,20 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         // dispatched in: the member whose session it is, else the session
         // itself. A dispatch with no runtime identity acts for no caller.
         // The host is asked only for a call whose answer depends on the
-        // caller, so its failure refuses nothing else.
+        // caller, so its failure refuses nothing else. Once the host said
+        // anything about audiences on this surface's value every answer
+        // depends on the caller. With a membership source installed, which
+        // items a read is given is the source's answer for the caller. With
+        // a grant set by hand, the grant is the standing of a dispatch with
+        // no session only: a bound caller takes nothing of it, so a
+        // session's reads are answered from its bound copy as its writes
+        // are, and one session is never judged by two grants.
         let bound;
         let service = match context.origin_session_id() {
-            Some(session_id) if call_depends_on_caller(call.name, &args) => {
+            Some(session_id)
+                if call_depends_on_caller(call.name, &args)
+                    || self.service.audiences_are_judged_per_caller() =>
+            {
                 bound = self
                     .service
                     .for_session_caller(session_id)
@@ -392,7 +403,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             if !allowed.contains(call.name) {
                 return Err(ToolError::access_denied(call.name));
             }
-            validate_attention_projection_current(&self.service, projection, call.name).await?;
+            validate_attention_projection_current(service, projection, call.name).await?;
             normalize_attention_scoped_args(projection, call.name, &mut args)?;
             validate_attention_scoped_call(projection, call.name, &args)?;
             if call.name == "workgraph_close" && projection.authority.can_close_if_policy_allows {
@@ -430,14 +441,16 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // write, so a call that names another answer writes nothing. The
             // write and the receipt's read go through the caller's service,
             // so the close's events name the caller as every write's do.
+            // The scoped close does not pass the tool entry. Its answer and
+            // its refusals say of the caller what the entry's say.
             let answer = MutationAnswer::of(&args, MutationAnswer::Receipt)
                 .map_err(|error| ToolError::invalid_arguments(call.name, error.message))?;
             let closed = service.goal_request_close(request).await.map_err(|error| {
                 ToolError::ExecutionFailed {
-                    message: error.to_string(),
+                    message: refusal_text_for_caller(service, &error),
                 }
             })?;
-            let result = crate::tools::mutation_answer(
+            let mut result = crate::tools::mutation_answer(
                 service,
                 answer,
                 closed.item,
@@ -445,8 +458,9 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             )
             .await
             .map_err(|error| ToolError::ExecutionFailed {
-                message: format!("{} (code {})", error.message, error.code),
+                message: WorkGraphToolRefusal::of(service, error).to_string(),
             })?;
+            say_of_the_caller(service, &mut result);
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         // An agent's tool dispatch: a write that names no answer answers its
@@ -467,11 +481,14 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             ),
             None => LinkScope::Whole,
         };
+        // A refusal says of its caller what an answer would have said: the
+        // message the model reads is rendered from the typed refusal, made
+        // from the copy bound for this dispatch.
         let result =
-            run_workgraph_tools_call(service, call.name, &args, MutationAnswer::Receipt, &links)
+            answer_workgraph_tools_call(service, call.name, &args, MutationAnswer::Receipt, &links)
                 .await
-                .map_err(|error| ToolError::ExecutionFailed {
-                    message: format!("{} (code {})", error.message, error.code),
+                .map_err(|refusal| ToolError::ExecutionFailed {
+                    message: refusal.to_string(),
                 })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
@@ -2353,6 +2370,37 @@ mod tests {
             crate::WorkGraphStoreKind::Custom
         }
 
+        // What the memory store says about audiences is the memory store's
+        // here too: a store that wraps another forwards it, and decides a
+        // reader's item by key as the wrapped store does.
+        fn keeps_audiences(&self) -> bool {
+            self.inner.keeps_audiences()
+        }
+
+        async fn opt_into_named_audiences(&self) -> Result<(), crate::WorkGraphError> {
+            self.inner.opt_into_named_audiences().await
+        }
+
+        async fn audience_history(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<crate::WorkGraphAudienceHistory, crate::WorkGraphError> {
+            self.inner.audience_history(realm_id, namespace).await
+        }
+
+        async fn reader_is_given_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &crate::WorkItemId,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<bool, crate::WorkGraphError> {
+            self.inner
+                .reader_is_given_item(realm_id, namespace, id, reader)
+                .await
+        }
+
         async fn get_store_time_utc(
             &self,
         ) -> Result<chrono::DateTime<chrono::Utc>, crate::WorkGraphError> {
@@ -3878,5 +3926,179 @@ mod tests {
                 "301ceb38468bc0f685dd07f9069b4f930e8a017709131b795772f1f7a5d59c75",
             )
         );
+    }
+
+    const READABLE_CALLER: &str = "ops/readable";
+    const UNREADABLE_CALLER: &str = "ops/unreadable";
+
+    /// A host's membership source that answers for one caller and cannot be
+    /// read for any other.
+    struct OneReadableCaller;
+
+    #[async_trait]
+    impl crate::WorkGraphAudienceMembership for OneReadableCaller {
+        async fn grant_for(
+            &self,
+            caller: &crate::WorkOwnerKey,
+        ) -> Result<crate::WorkGraphAudienceGrant, crate::WorkGraphError> {
+            if caller.id.as_str() == READABLE_CALLER {
+                Ok(crate::WorkGraphAudienceGrant::outside_every_audience())
+            } else {
+                Err(crate::WorkGraphError::Store(
+                    "the host's membership source is not readable".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn bound_to(host: &WorkGraphService, caller: &str) -> WorkGraphService {
+        let key: crate::WorkOwnerKey =
+            serde_json::from_value(json!({ "kind": "agent", "id": caller })).expect("an owner key");
+        host.for_caller(key)
+            .await
+            .expect("a copy bound to the caller")
+    }
+
+    /// A goal whose attention may close it when its policy allows, and the
+    /// projection of that attention.
+    async fn closable_goal(
+        host: &WorkGraphService,
+        completion_policy: WorkCompletionPolicy,
+        session: &str,
+    ) -> (crate::WorkItem, AttentionContextProjection) {
+        let session_id = meerkat_core::SessionId::parse(session).expect("valid session id");
+        let goal = host
+            .create_goal(GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: "a goal with no audience".to_string(),
+                description: None,
+                target: GoalAttentionTarget::Session { session_id },
+                mode: WorkAttentionMode::Pursue,
+                completion_policy,
+                delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                projection_policy: AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("create goal");
+        let projection = host
+            .attention_projection(crate::AttentionProjectionRequest {
+                binding_id: goal.attention.binding_id,
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("projection")
+            .projection;
+        (goal.item, projection)
+    }
+
+    /// The attention-scoped close of `item`, made by `service`'s caller.
+    async fn scoped_close(
+        service: WorkGraphService,
+        projection: AttentionContextProjection,
+        item: &crate::WorkItem,
+    ) -> Result<Value, ToolError> {
+        let surface = WorkGraphToolSurface::with_attention_projection(service, projection);
+        let args = serde_json::value::RawValue::from_string(
+            json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "status": "completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let outcome = surface
+            .dispatch(ToolCallView {
+                id: "call-scoped-close",
+                name: "workgraph_close",
+                args: &args,
+            })
+            .await?;
+        Ok(serde_json::from_str(&outcome.result.text_content()).unwrap())
+    }
+
+    /// The text of a refusal the surface made as an execution failure.
+    fn execution_failure(error: ToolError) -> String {
+        match error {
+            ToolError::ExecutionFailed { message } => Some(message),
+            _ => None,
+        }
+        .expect("an execution failure")
+    }
+
+    /// THE ATTENTION-SCOPED CLOSE SAYS OF ITS CALLER WHAT THE TOOL ENTRY
+    /// SAYS. The scoped close answers through the goal's own close and not
+    /// through the tool entry. For a caller whose audience membership the
+    /// host could not read, its answer carries the membership member and
+    /// its refusal ends with the same words as the entry's refusals; for a
+    /// caller the host answers for, the answer and the refusal's text are
+    /// what they were.
+    #[tokio::test]
+    async fn a_scoped_close_says_of_an_unreadable_caller_what_the_tool_entry_says() {
+        let host = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()))
+            .with_audience_membership(Arc::new(OneReadableCaller));
+        let readable = bound_to(&host, READABLE_CALLER).await;
+        let unreadable = bound_to(&host, UNREADABLE_CALLER).await;
+        assert!(!readable.audience_membership_unreadable());
+        assert!(unreadable.audience_membership_unreadable());
+        let clause = "; audience_membership: unreadable (your audience membership could not be read, so your view may be incomplete)";
+
+        // A refusal: the goal's policy asks for the host's confirmation.
+        let (held, projection) = closable_goal(
+            &host,
+            WorkCompletionPolicy::HostConfirmed,
+            "019e63c2-0000-7000-8000-0000000000a1",
+        )
+        .await;
+        let plain = execution_failure(
+            scoped_close(readable.clone(), projection.clone(), &held)
+                .await
+                .expect_err("the readable caller's close needs the host's confirmation"),
+        );
+        assert!(!plain.contains("audience_membership"), "{plain}");
+        let told = execution_failure(
+            scoped_close(unreadable.clone(), projection, &held)
+                .await
+                .expect_err("the unreadable caller's close needs the host's confirmation"),
+        );
+        assert_eq!(told, format!("{plain}{clause}"));
+
+        // An answer: a goal its own attention may close. The scoped close
+        // answers its receipt, as every close on an agent's surface does.
+        let (open, projection) = closable_goal(
+            &host,
+            WorkCompletionPolicy::SelfAttest,
+            "019e63c2-0000-7000-8000-0000000000a2",
+        )
+        .await;
+        let answer = scoped_close(unreadable, projection, &open)
+            .await
+            .expect("the unreadable caller's close");
+        assert_eq!(answer["receipt"]["id"], json!(open.id));
+        assert_eq!(answer["audience_membership"], json!("unreadable"));
+
+        let (open, projection) = closable_goal(
+            &host,
+            WorkCompletionPolicy::SelfAttest,
+            "019e63c2-0000-7000-8000-0000000000a3",
+        )
+        .await;
+        let answer = scoped_close(readable, projection, &open)
+            .await
+            .expect("the readable caller's close");
+        assert_eq!(answer["receipt"]["id"], json!(open.id));
+        assert!(answer.get("audience_membership").is_none(), "{answer}");
     }
 }

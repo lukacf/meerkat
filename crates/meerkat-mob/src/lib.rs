@@ -501,7 +501,7 @@ pub use runtime::{
 pub use runtime::{
     MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
     MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
-    MemberInboxUnread,
+    MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
 };
 pub use runtime::{MemberRespawn, MemberRotationRecord, ReleaseOutcome, RotationTarget};
 #[cfg(feature = "runtime-adapter")]

@@ -1469,11 +1469,15 @@ impl HostOfMobs {
     async fn release_what_the_host_kept_of(&self, mob_id: &MobId) -> Option<FailedRelease> {
         #[cfg(test)]
         destroy_seam::park("release", mob_id.as_str()).await;
-        if let Err(error) = self
+        // The releases run to their end on a task the runtime's shutdown
+        // joins, whatever becomes of this request: a destroy that is
+        // abandoned while it waits here has released what the host kept
+        // all the same.
+        let released = self
             .resolver
-            .release_topology_state_of_a_destroyed_mob(mob_id)
-            .await
-        {
+            .release_what_the_host_kept_of_a_destroyed_mob(mob_id)
+            .await;
+        if let Err(error) = released.topology_state {
             tracing::warn!(
                 mob_id = %mob_id,
                 release = "topology state",
@@ -1486,11 +1490,7 @@ impl HostOfMobs {
         // change the destroy's answer. What it left is no other mob's to
         // read: a create under the id releases the whole directory first
         // and is refused until that succeeds.
-        if let Err(error) = self
-            .resolver
-            .release_stores_of_a_destroyed_mob(mob_id)
-            .await
-        {
+        if let Err(error) = released.stores {
             tracing::warn!(
                 mob_id = %mob_id,
                 release = "stores",
@@ -1498,11 +1498,7 @@ impl HostOfMobs {
                 "a release owed after a mob's destroy failed; the destroy's answer stands"
             );
         }
-        match self
-            .resolver
-            .release_memory_of_a_destroyed_mob(mob_id)
-            .await
-        {
+        match released.memory {
             Ok(DestroyedMobMemory::Done) => None,
             // A mob stands under the id by now, its memory is kept and the
             // call released nothing. The destroy's answer is what it was

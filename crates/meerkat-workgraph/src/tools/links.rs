@@ -118,12 +118,14 @@ fn seen_from<'a>(edge: &'a WorkEdge, item_id: &WorkItemId) -> (LinkDirection, &'
 /// that item.
 ///
 /// Called only after the existing get has checked scope and read the item.
-/// The item's edges are read by its id. Under [`LinkScope::Whole`] the item
-/// at each edge's other end is read by its id through the service's own
-/// get, so a reader sees of a linked item what that read gives it: an edge
-/// whose other item the read does not answer is left out. `links_total`
-/// counts the item's edges. Under [`LinkScope::Named`] no other item is
-/// read at all.
+/// The item's edges are read by its id; a reader a named audience could
+/// hide something from is given, and counted, only the edges whose other
+/// item it is given ([`WorkGraphService::item_edges`]). Under
+/// [`LinkScope::Whole`] the item at each edge's other end is read by its id
+/// through the service's own get, so a reader sees of a linked item what
+/// that read gives it: an edge whose other item the read does not answer is
+/// left out. `links_total` counts the edges the reader was given. Under
+/// [`LinkScope::Named`] no other item is read at all.
 pub(super) async fn add_to(
     service: &WorkGraphService,
     realm_id: &str,

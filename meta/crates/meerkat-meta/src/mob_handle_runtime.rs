@@ -12631,7 +12631,8 @@ where
 /// This is that obligation made typed rather than left to a convention. It is
 /// only produced when a lift is genuinely owed, it is consumed by value so it
 /// cannot be discharged twice, and there is no boolean anywhere that says
-/// "skip the lift".
+/// "skip the lift". A candidate launch owes none: it lifts nothing, so none
+/// is produced for it.
 #[must_use = "a prepared mob stays Stopped until this activation is consumed, and a Stopped mob cannot spawn"]
 pub(crate) struct PendingMobActivation {
     handle: MobHandle,
@@ -13462,6 +13463,10 @@ impl MobRuntime {
     /// The honest wrapper: any caller that gets a `MobRuntime` from here can
     /// spawn into it. Identity-first composition uses `Self::prepare` instead,
     /// because it must interpose registration before the lift.
+    ///
+    /// One launch is the exception: a candidate
+    /// (`CompositionAuthority::NonAuthoritative`) over a stored mob that
+    /// reads `Stopped` lifts nothing and returns the mob stopped.
     pub async fn bootstrap(spec: MobBootstrapSpec) -> Result<Self, MobRuntimeError> {
         let (runtime, pending) = Self::prepare(spec).await?;
         if let Some(pending) = pending {
@@ -13814,6 +13819,20 @@ impl MobRuntime {
             // leaving every downstream actuator to discover a stopped mob and
             // interpret it for itself. Any failure stays typed.
             match default_mob_phase_after_its_load(&handle).await? {
+                // A candidate launch lifts nothing: it stages no activation,
+                // so nothing carries one out. A resume would journal in the
+                // shared mob store, and the candidate's shutdown stops
+                // nothing, so the store would be handed back lifted. The
+                // stopped mob is served as it is.
+                meerkat_mob::MobState::Stopped
+                    if !spec.composition_authority.speaks_for_composition() =>
+                {
+                    tracing::info!(
+                        mob_id = %mob_id,
+                        "candidate launch: the stored mob reads Stopped and is served stopped; \
+                         nothing resumes it, and the authoritative launch lifts it"
+                    );
+                }
                 // Defer the lift until the resolver has its handle and the
                 // delivery owner is armed. Identity-first composition also
                 // needs its owners registered before machine-authorized

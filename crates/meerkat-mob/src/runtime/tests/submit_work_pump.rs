@@ -64,6 +64,7 @@ async fn submit(
         content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
         requester: None,
         sender_label: None,
+        operator_notice: None,
         governed_input: None,
         expected_session_id: None,
     });

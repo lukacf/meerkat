@@ -218,7 +218,7 @@ pub fn schedule_tools_list() -> Vec<Value> {
         ),
         tool_descriptor(
             "meerkat_schedule_update",
-            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule revision increments on each successful update. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and, when the update sets the target, target: the kind and ids of the target as it is stored) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
+            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule's revision goes up by one only when the update changes the stored trigger, target, misfire_policy, overlap_policy or missing_target_policy; an update of only the name, the description, the labels or the planning horizon keeps the revision, and so do a pause and a resume. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and, when the update sets the target, target: the kind and ids of the target as it is stored) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
             update_schedule_schema(),
         ),
         tool_descriptor(
@@ -6529,6 +6529,143 @@ mod tests {
             !retargeted.to_string().contains("a second prompt"),
             "the receipt's target carries no action text: {retargeted}"
         );
+        Ok(())
+    }
+
+    /// WHICH WRITES MOVE A SCHEDULE'S REVISION, as the description of
+    /// `meerkat_schedule_update` states it. Through the dispatcher an agent
+    /// calls: an update of the name, the description, the labels or the
+    /// planning horizon keeps the revision, and so do an update that sets the
+    /// trigger, the target and the three policies to what the schedule
+    /// holds, a pause and a resume. An update that changes the trigger, the
+    /// target or one of the three policies moves it up by one, each of them.
+    #[tokio::test]
+    async fn an_update_moves_the_revision_only_when_it_changes_the_trigger_the_target_or_a_policy()
+    -> Result<(), String> {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let dispatcher = ScheduleToolDispatcher::new(service);
+        let request = prompt_schedule_request("revision row");
+        let create = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        let (created, _) = dispatched(&dispatcher, "meerkat_schedule_create", &create).await?;
+        let id = created["schedule_id"].clone();
+        let revision_of = |answer: &Value| {
+            answer["revision"]
+                .as_u64()
+                .ok_or_else(|| format!("the answer names no revision: {answer}"))
+        };
+        let update = |request: UpdateScheduleRequest| -> Result<Value, String> {
+            let mut arguments = serde_json::to_value(request).map_err(|error| error.to_string())?;
+            arguments["schedule_id"] = id.clone();
+            Ok(arguments)
+        };
+        let by_id = json!({ "schedule_id": id });
+        let mut revision = revision_of(&created)?;
+
+        let keeping = [
+            (
+                "a rename",
+                "meerkat_schedule_update",
+                update(UpdateScheduleRequest {
+                    name: Some("renamed".into()),
+                    ..UpdateScheduleRequest::default()
+                })?,
+            ),
+            (
+                "another description",
+                "meerkat_schedule_update",
+                update(UpdateScheduleRequest {
+                    description: Some("described again".into()),
+                    ..UpdateScheduleRequest::default()
+                })?,
+            ),
+            (
+                "other labels",
+                "meerkat_schedule_update",
+                update(UpdateScheduleRequest {
+                    labels: Some(BTreeMap::from([("team".to_string(), "a".to_string())])),
+                    ..UpdateScheduleRequest::default()
+                })?,
+            ),
+            (
+                "another planning horizon",
+                "meerkat_schedule_update",
+                update(UpdateScheduleRequest {
+                    planning_horizon_days: Some(3),
+                    planning_horizon_occurrences: Some(4),
+                    ..UpdateScheduleRequest::default()
+                })?,
+            ),
+            (
+                "the trigger, the target and the policies the schedule holds",
+                "meerkat_schedule_update",
+                update(UpdateScheduleRequest {
+                    trigger: Some(request.trigger.clone()),
+                    target: Some(request.target.clone()),
+                    misfire_policy: Some(request.misfire_policy.clone()),
+                    overlap_policy: Some(request.overlap_policy.clone()),
+                    missing_target_policy: Some(request.missing_target_policy.clone()),
+                    ..UpdateScheduleRequest::default()
+                })?,
+            ),
+            ("a pause", "meerkat_schedule_pause", by_id.clone()),
+            ("a resume", "meerkat_schedule_resume", by_id.clone()),
+        ];
+        for (what, name, arguments) in keeping {
+            let (receipt, _) = dispatched(&dispatcher, name, &arguments).await?;
+            assert_eq!(
+                revision_of(&receipt)?,
+                revision,
+                "{what} keeps the revision: {receipt}"
+            );
+        }
+
+        let moving = [
+            (
+                "another trigger",
+                UpdateScheduleRequest {
+                    trigger: Some(interval_trigger(120)),
+                    ..UpdateScheduleRequest::default()
+                },
+            ),
+            (
+                "another target",
+                UpdateScheduleRequest {
+                    target: Some(prompt_target("another revision row")),
+                    ..UpdateScheduleRequest::default()
+                },
+            ),
+            (
+                "another misfire policy",
+                UpdateScheduleRequest {
+                    misfire_policy: Some(MisfirePolicy::CatchUpWithin { window_seconds: 60 }),
+                    ..UpdateScheduleRequest::default()
+                },
+            ),
+            (
+                "another overlap policy",
+                UpdateScheduleRequest {
+                    overlap_policy: Some(OverlapPolicy::AllowConcurrent),
+                    ..UpdateScheduleRequest::default()
+                },
+            ),
+            (
+                "another missing target policy",
+                UpdateScheduleRequest {
+                    missing_target_policy: Some(MissingTargetPolicy::Skip),
+                    ..UpdateScheduleRequest::default()
+                },
+            ),
+        ];
+        for (what, request) in moving {
+            let (receipt, _) =
+                dispatched(&dispatcher, "meerkat_schedule_update", &update(request)?).await?;
+            revision += 1;
+            assert_eq!(
+                revision_of(&receipt)?,
+                revision,
+                "{what} moves the revision up by one: {receipt}"
+            );
+        }
         Ok(())
     }
 

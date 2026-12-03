@@ -4161,3 +4161,44 @@ fn an_escalation_reaches_the_host_as_meta_on_error_and_resolves_with_the_same_id
     assert_eq!(read["events"].as_array().map(Vec::len), Some(2), "{read}");
     gateway.shutdown_and_reap();
 }
+
+/// An announcement carries no urgent notice. `meta/mob_announcements/announce`
+/// with a `notice` parameter is refused as invalid params and announces
+/// nothing: the same key and body sent without the parameter afterwards is
+/// a first announcement, not a replay of one the refused call made.
+#[test]
+fn an_announcement_with_a_notice_parameter_is_refused_and_announces_nothing() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let mut gateway = boot("announce-notice", state.path(), &host_config, None);
+
+    let plain = json!({
+        "source_key": "urgent-announcement",
+        "topics": [TOPIC],
+        "body": "card declined during checkout"
+    });
+    let mut marked = plain.clone();
+    marked["notice"] = json!("urgent");
+    let refused = gateway.request("meta/mob_announcements/announce", marked, RPC_TIMEOUT);
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "an announcement that names a notice is refused as invalid params: {refused}"
+    );
+    assert!(
+        refused.get("result").is_none(),
+        "a refused announcement answers no result: {refused}"
+    );
+
+    let announced = gateway.call("meta/mob_announcements/announce", plain);
+    assert_eq!(
+        announced["replayed"],
+        json!(false),
+        "the refused call announced nothing under the key: {announced}"
+    );
+    gateway.shutdown_and_reap();
+}

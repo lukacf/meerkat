@@ -4205,6 +4205,31 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        Box::pin(self.send_scoped_as(request, scope, sender, None)).await
+    }
+
+    /// [`Self::send_scoped`] for a send made as the operator's urgent
+    /// notice ([`crate::operator_notice`]): its frame records `mark`, which
+    /// its dispatch and every redispatch carry to the member's admission,
+    /// and the mark is part of the request, so the same key with and
+    /// without it is an idempotency conflict.
+    pub(crate) async fn send_operator_notice_scoped(
+        &self,
+        request: ConsoleSendRequest,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        Box::pin(self.send_scoped_as(request, scope, sender, Some(mark))).await
+    }
+
+    async fn send_scoped_as(
+        &self,
+        request: ConsoleSendRequest,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
         validate_send_request(&request)?;
         let Some(resolved) = Box::pin(self.resolve_send_member(&request.identity)).await? else {
             return Err(ConsoleSendError::UnknownIdentity(request.identity));
@@ -4230,6 +4255,30 @@ impl MetaConsoleAggregator {
 
         let content = content_input_from_value(&request.content)?;
         let handling_mode = parse_handling_mode(request.handling_mode.as_deref())?;
+        // A notice is for the member's next turn, and only a member with a
+        // local session takes one: refused before anything is reserved.
+        // (A member placed on another host is refused at its dispatch, as
+        // a skill selection is: the send's frame then reads delivery
+        // failed and nothing is delivered.)
+        if operator_notice.is_some() {
+            if handling_mode == HandlingMode::Steer {
+                return Err(ConsoleSendError::InvalidRequest(
+                    crate::operator_notice::STEER_REFUSAL.to_string(),
+                ));
+            }
+            let local_session = resolved
+                .handle
+                .get_member(&resolved.member.agent_identity)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|entry| entry.bridge_session_id().is_some());
+            if !local_session {
+                return Err(ConsoleSendError::InvalidRequest(
+                    crate::operator_notice::LANE_REFUSAL.to_string(),
+                ));
+            }
+        }
         // A peer-only member has no local session and so no host-human skill
         // carrier: refuse a selection before the interaction is reserved.
         //
@@ -4289,6 +4338,11 @@ impl MetaConsoleAggregator {
             &handling_mode_value,
             &request.selected_skill_keys(),
         );
+        let request_fingerprint = crate::operator_notice::fingerprint_with(
+            request_fingerprint,
+            operator_notice,
+            hash_short,
+        );
         let resend = ClassicResend {
             resolved: &resolved,
             host_policy: &host_policy,
@@ -4317,7 +4371,8 @@ impl MetaConsoleAggregator {
                     && existing.payload.get("origin_kind").and_then(Value::as_str)
                         == request.origin_kind.map(ConsoleTurnOrigin::as_str)
                     && request.skill_refs.is_empty()
-                    && existing.payload.get("skill_refs").is_none();
+                    && existing.payload.get("skill_refs").is_none()
+                    && operator_notice.is_none();
             if !same_request {
                 return Err(ConsoleSendError::IdempotencyConflict(
                     request.idempotency_key,
@@ -4431,6 +4486,11 @@ impl MetaConsoleAggregator {
             caused_by_frame_id: None,
         };
         redact_frame(host_policy.as_ref(), &mut new_frame);
+        // A notice's frame records its mark, kept over a redacted payload:
+        // the dispatch below, and every redispatch, reads it there.
+        if let Some(mark) = operator_notice {
+            crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
+        }
 
         let _ = SendState::Requested
             .apply(SendTransition::PersistAccepted)
@@ -5074,8 +5134,10 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(self.reserve_identity_first_send(request, None, session_id, scope, sender, false))
-            .await
+        Box::pin(
+            self.reserve_identity_first_send(request, None, session_id, scope, sender, false, None),
+        )
+        .await
     }
 
     /// [`Self::reserve_identity_first_interaction_scoped`] for a governed
@@ -5094,8 +5156,10 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(self.reserve_identity_first_send(request, None, session_id, scope, sender, true))
-            .await
+        Box::pin(
+            self.reserve_identity_first_send(request, None, session_id, scope, sender, true, None),
+        )
+        .await
     }
 
     /// [`Self::reserve_identity_first_interaction_scoped`] for a send to a
@@ -5117,8 +5181,36 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(self.reserve_identity_first_send(request, mob, session_id, scope, sender, false))
-            .await
+        Box::pin(
+            self.reserve_identity_first_send(request, mob, session_id, scope, sender, false, None),
+        )
+        .await
+    }
+
+    /// [`Self::reserve_identity_first_interaction_for_mob`] for a send made
+    /// as the operator's urgent notice ([`crate::operator_notice`]): its
+    /// frame records `mark`, which every dispatch made from the frame
+    /// carries, and the mark is part of the request, so the same key with
+    /// and without it is an idempotency conflict.
+    pub(crate) async fn reserve_operator_notice_interaction_for_mob(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        session_id: Option<&str>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<ScopedReservation, ConsoleSendError> {
+        Box::pin(self.reserve_identity_first_send(
+            request,
+            mob,
+            session_id,
+            scope,
+            sender,
+            false,
+            Some(mark),
+        ))
+        .await
     }
 
     /// [`Self::reserve_governed_interaction_scoped`] for a send to a member
@@ -5132,8 +5224,10 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(self.reserve_identity_first_send(request, mob, session_id, scope, sender, true))
-            .await
+        Box::pin(
+            self.reserve_identity_first_send(request, mob, session_id, scope, sender, true, None),
+        )
+        .await
     }
 
     /// [`Self::send_scoped`] for a send to a member of the mob `mob`, as
@@ -5156,6 +5250,23 @@ impl MetaConsoleAggregator {
             return Err(ConsoleSendError::UnknownIdentity(request.identity));
         }
         Box::pin(self.send_scoped(request, scope, sender)).await
+    }
+
+    /// [`Self::send_for_mob`] for a send made as the operator's urgent
+    /// notice, as [`Self::send_operator_notice_scoped`] takes it.
+    pub(crate) async fn send_operator_notice_for_mob(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        validate_send_request(&request)?;
+        if self.names_another_mob(mob)? {
+            return Err(ConsoleSendError::UnknownIdentity(request.identity));
+        }
+        Box::pin(self.send_operator_notice_scoped(request, scope, sender, mark)).await
     }
 
     /// [`Self::binary_blob_store_for_identity`] for a member of the mob
@@ -5221,6 +5332,7 @@ impl MetaConsoleAggregator {
             .get()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn reserve_identity_first_send(
         &self,
         request: ConsoleSendRequest,
@@ -5229,8 +5341,23 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
         governed: bool,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
         validate_send_request(&request)?;
+        // A notice is for the member's next turn, and a governed send
+        // carries none: refused before anything is recorded.
+        if operator_notice.is_some() {
+            if governed {
+                return Err(ConsoleSendError::InvalidRequest(
+                    crate::operator_notice::GOVERNED_REFUSAL.to_string(),
+                ));
+            }
+            if parse_handling_mode(request.handling_mode.as_deref())? == HandlingMode::Steer {
+                return Err(ConsoleSendError::InvalidRequest(
+                    crate::operator_notice::STEER_REFUSAL.to_string(),
+                ));
+            }
+        }
         let _content = content_input_from_value(&request.content)?;
         let owner = self
             .inner
@@ -5294,6 +5421,11 @@ impl MetaConsoleAggregator {
             &handling_mode_value,
             &request.selected_skill_keys(),
         );
+        let request_fingerprint = crate::operator_notice::fingerprint_with(
+            request_fingerprint,
+            operator_notice,
+            hash_short,
+        );
         if let Some(existing) = self
             .inner
             .store
@@ -5315,7 +5447,8 @@ impl MetaConsoleAggregator {
                     && existing.payload.get("origin_kind").and_then(Value::as_str)
                         == request.origin_kind.map(ConsoleTurnOrigin::as_str)
                     && request.skill_refs.is_empty()
-                    && existing.payload.get("skill_refs").is_none();
+                    && existing.payload.get("skill_refs").is_none()
+                    && operator_notice.is_none();
             if !same_request {
                 return Err(ConsoleSendError::IdempotencyConflict(
                     request.idempotency_key,
@@ -5381,6 +5514,11 @@ impl MetaConsoleAggregator {
         // nothing ([`governed_send_submitted_nothing`]).
         if governed && let Some(payload) = new_frame.payload.as_object_mut() {
             payload.insert(GOVERNED_SEND_FIELD.to_string(), Value::Bool(true));
+        }
+        // So does a notice's frame record its mark: a dispatch made from
+        // the stored frame carries the mark the send was accepted with.
+        if let Some(mark) = operator_notice {
+            crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
         }
         let witness = FrameWitness::of_capture(new_frame.source.member_provenance.take());
         let outcome = append_frame(&self.inner, new_frame, witness, FrameWriter::SendOrMark)
@@ -7675,19 +7813,23 @@ fn spawn_console_send_dispatch(
         let _claim = claim;
         // The sender's requester and label, as the send's own frame recorded
         // them, so a redispatch after a restart carries the same ones.
-        let sender = ConsoleSender::of_frame_payload(&user_frame.payload);
-        let attribution = ConsoleHumanAttribution::of_sender(sender.as_ref());
-        match dispatch_message_to_resolved_member(
-            &resolved,
-            content,
-            &skill_references,
-            handling_mode,
-            &accepted_from_frame(&user_frame),
-            &attribution,
-        )
-        .await
-        {
-            Ok(_) => {
+        // So does its notice mark: a frame whose recorded notice this
+        // build cannot read is never dispatched as ordinary work.
+        let dispatched = match ConsoleHumanAttribution::of_frame_payload(&user_frame.payload) {
+            Ok(attribution) => dispatch_message_to_resolved_member(
+                &resolved,
+                content,
+                &skill_references,
+                handling_mode,
+                &accepted_from_frame(&user_frame),
+                &attribution,
+            )
+            .await
+            .map(drop),
+            Err(refusal) => Err(ConsoleSendError::InvalidRequest(refusal)),
+        };
+        match dispatched {
+            Ok(()) => {
                 faults::after_console_admission();
                 let _ = dispatching.apply(SendTransition::MarkDelivered);
                 if let Err(err) = update_frame_status_and_emit(

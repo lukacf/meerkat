@@ -1716,6 +1716,35 @@ impl MobResolver {
         }
     }
 
+    /// Remove the stores that go with a mob from the directory of the mob
+    /// `mob_id`, a mob this host served beside its default mob and its mob
+    /// set destroyed ([`crate::hosted_mob_state`]). What destroys a mob of
+    /// the host calls it after the mob set's destroy answered, beside
+    /// [`Self::release_topology_state_of_a_destroyed_mob`], with the
+    /// resolver its door keeps.
+    ///
+    /// The mob set's records decide, not the caller: a mob the set hosts
+    /// under that id keeps its stores, and the call fails and removes
+    /// nothing. What it could not remove is removed, with the whole
+    /// directory, by the release before the next create under the id. A
+    /// call that names the default mob, whose stores are the launch's own,
+    /// fails; a runtime that is gone has nothing left to release. It loads
+    /// no mob and opens no store.
+    pub(crate) async fn release_stores_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> std::io::Result<()> {
+        if mob_id == &self.default_resolved.mob_id {
+            return Err(std::io::Error::other(format!(
+                "the mob {mob_id} is the default mob: its stores are the launch's own"
+            )));
+        }
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.release_stores(mob_id).await,
+            None => Ok(()),
+        }
+    }
+
     /// Release the agent memory of the mob `mob_id`, a mob this host served
     /// beside its default mob and its mob set destroyed: the one directory
     /// of that mob below the launch's memory root, with every file in it.

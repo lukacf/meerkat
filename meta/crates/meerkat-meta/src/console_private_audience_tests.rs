@@ -73,6 +73,14 @@ fn member_requests(name: &str) -> Vec<(&'static str, Value)> {
                 "input_id": "00000000-0000-4000-8000-000000000001",
             }),
         ),
+        (
+            "meta/input_facts",
+            json!({
+                "identity": name,
+                "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
+                "input_id": "00000000-0000-4000-8000-000000000001",
+            }),
+        ),
         ("meta/schedule/list", json!({ "identity": name })),
         (
             "meta/agent_memory/recall",
@@ -7583,6 +7591,345 @@ async fn the_hosts_own_member_creation_takes_a_role_label() -> TestResult {
             .get("role"),
         Some(&"team".to_string()),
         "the SDK gateway's ensure_member seats the member with the host's label"
+    );
+    Ok(())
+}
+
+/// `meta/input_facts` reads the notice and acknowledgement facts of an input
+/// from one of the identity's own sessions, so it needs the per-agent view
+/// grant on that identity, exactly as `meta/send_status` does: an unmapped
+/// method would be exempt from the access gate and advertised to every
+/// caller.
+#[test]
+fn input_facts_is_gated_by_the_agent_view_grant_on_its_identity() {
+    let identity = "personal:alice";
+    let params = json!({
+        "identity": identity,
+        "session_id": "019a0000-0000-7000-8000-000000000000",
+        "input_id": "019a0000-0000-7000-8000-000000000001",
+    });
+    assert_eq!(
+        console_rpc_access_requirements("meta/input_facts", &params),
+        Some(vec![(ACTION_AGENT_VIEW, Some(identity.to_string()))]),
+    );
+    assert_eq!(
+        console_rpc_access_requirements("meta/input_facts", &params),
+        console_rpc_access_requirements("meta/send_status", &params),
+        "input_facts and send_status must carry identical access requirements"
+    );
+}
+
+/// A caller a private member is hidden from is answered by
+/// `meta/input_facts` exactly as by `meta/send_status` for the same member
+/// and the same parameters: the two whole answers are equal with nothing
+/// replaced, so the read tells such a caller nothing the status read does
+/// not. The member's owner is answered by the read itself: for a session the
+/// member never had, with the status read's own refusal.
+#[tokio::test]
+async fn input_facts_answers_a_hidden_member_as_send_status_does() -> TestResult {
+    let (_temp_dir, runtime) = runtime("hidden-input-facts").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let bob = bearer(bob_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let params = json!({
+        "identity": "alpha-side",
+        "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
+        "input_id": "00000000-0000-4000-8000-000000000001",
+    });
+
+    let hidden_status = console_rpc_as(&app, Some(&bob), "meta/send_status", params.clone()).await;
+    let hidden_facts = console_rpc_as(&app, Some(&bob), "meta/input_facts", params.clone()).await;
+    assert!(
+        !hidden_status["error"].is_null(),
+        "control: the status read refuses a caller the member is hidden from: {hidden_status:#}"
+    );
+    assert_eq!(
+        hidden_facts.to_string(),
+        hidden_status.to_string(),
+        "meta/input_facts answers a caller the member is hidden from as meta/send_status does"
+    );
+
+    let owners_status =
+        console_rpc_as(&app, Some(&alice), "meta/send_status", params.clone()).await;
+    let owners_facts = console_rpc_as(&app, Some(&alice), "meta/input_facts", params).await;
+    assert_ne!(
+        owners_status.to_string(),
+        hidden_status.to_string(),
+        "control: the status read answers the member's owner for the member: {owners_status:#}"
+    );
+    assert!(
+        !owners_status["error"].is_null(),
+        "control: the member never had the session: {owners_status:#}"
+    );
+    assert_eq!(
+        owners_facts["error"], owners_status["error"],
+        "meta/input_facts refuses a session the member never had as meta/send_status does: \
+         {owners_facts:#}"
+    );
+    Ok(())
+}
+
+/// The console advertises `meta/input_facts` where it advertises
+/// `meta/send_status`: with an identity runtime, and not without one.
+#[tokio::test]
+async fn the_console_advertises_input_facts_where_it_advertises_send_status() -> TestResult {
+    let (_temp_dir, runtime) = runtime("advertised-input-facts").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let without_identities = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&without_identities, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let with_identities = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    for (console, app, served) in [
+        ("with an identity runtime", &with_identities, true),
+        ("without an identity runtime", &without_identities, false),
+    ] {
+        let capabilities = console_rpc_as(app, Some(&alice), "meta/capabilities", json!({})).await;
+        let methods = capabilities["result"]["methods"]
+            .as_array()
+            .ok_or("the capabilities list the methods")?;
+        let advertised = |method: &str| methods.iter().any(|candidate| candidate == method);
+        assert_eq!(
+            advertised("meta/send_status"),
+            served,
+            "control: a console {console}: {methods:?}"
+        );
+        assert_eq!(
+            advertised("meta/input_facts"),
+            served,
+            "a console {console} advertises meta/input_facts as it does meta/send_status: \
+             {methods:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A console schedule defines a later send, and a later send carries no
+/// urgent notice: a schedule created with `"notice": "urgent"` is refused as
+/// invalid params, naming the parameter, and no schedule is defined, so the
+/// content is never sent later as ordinary work.
+#[tokio::test]
+async fn a_console_schedule_refuses_a_notice_and_defines_nothing() -> TestResult {
+    let (_temp_dir, runtime) = runtime("schedule-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    runtime.console_schedules().attach(
+        meerkat::ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::default())),
+        crate::schedule_wiring::ScheduleFiringHostBinding::external_driver(),
+    );
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+
+    let refused = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/create",
+        json!({
+            "identity": "alpha-side",
+            "content": "Stop the rollout.",
+            "trigger": {
+                "type": "interval",
+                "start_at_utc": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                "every_seconds": 3600,
+            },
+            "name": "Urgent later",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "a schedule with a notice is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the parameter: {refused:#}"
+    );
+    let listed = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/list",
+        json!({ "identity": "alpha-side" }),
+    )
+    .await;
+    assert!(listed["error"].is_null(), "{listed:#}");
+    assert!(
+        !listed.to_string().contains("Urgent later"),
+        "the refused schedule is not defined: {listed:#}"
+    );
+    Ok(())
+}
+
+/// A change of a console schedule carries no urgent notice either: an update
+/// with `"notice": "urgent"` is refused as invalid params, naming the
+/// parameter, and the schedule keeps the content and the name it had. The
+/// same update without the parameter changes them.
+#[tokio::test]
+async fn a_console_schedule_update_refuses_a_notice_and_changes_nothing() -> TestResult {
+    let (_temp_dir, runtime) = runtime("schedule-update-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    runtime.console_schedules().attach(
+        meerkat::ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::default())),
+        crate::schedule_wiring::ScheduleFiringHostBinding::external_driver(),
+    );
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let created = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/create",
+        json!({
+            "identity": "alpha-side",
+            "content": "Post the morning summary.",
+            "trigger": {
+                "type": "interval",
+                "start_at_utc": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                "every_seconds": 3600,
+            },
+            "name": "Morning summary",
+        }),
+    )
+    .await;
+    assert!(created["error"].is_null(), "{created:#}");
+    let schedule_id = created["result"]["schedule_id"].clone();
+    assert!(schedule_id.is_string(), "{created:#}");
+    let listed = || async {
+        console_rpc_as(
+            &app,
+            Some(&alice),
+            "meta/schedule/list",
+            json!({ "identity": "alpha-side" }),
+        )
+        .await
+        .to_string()
+    };
+
+    let refused = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha-side",
+            "schedule_id": schedule_id,
+            "content": "Stop the rollout.",
+            "name": "Urgent later",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "an update with a notice is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the parameter: {refused:#}"
+    );
+    let after_the_refusal = listed().await;
+    assert!(
+        after_the_refusal.contains("Morning summary")
+            && !after_the_refusal.contains("Urgent later"),
+        "the schedule is what it was: {after_the_refusal}"
+    );
+
+    let changed = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha-side",
+            "schedule_id": schedule_id,
+            "content": "Post the evening summary.",
+            "name": "Evening summary",
+        }),
+    )
+    .await;
+    assert!(
+        changed["error"].is_null(),
+        "control: the same update without the parameter is taken: {changed:#}"
+    );
+    assert!(
+        listed().await.contains("Evening summary"),
+        "control: the update changed the schedule"
+    );
+    Ok(())
+}
+
+/// A recovery of a Console send takes the send's identity, origin and key
+/// and nothing else: a recovery that carries `notice` is refused as invalid
+/// params, naming the field, where the same recovery without it is answered
+/// by the method (no send of the caller has the key). A recovery therefore
+/// never reads a notice mark, and none can be offered to it.
+#[tokio::test]
+async fn a_console_send_recovery_refuses_a_notice_field() -> TestResult {
+    let (_temp_dir, runtime) = runtime("recovery-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let recovery = json!({
+        "identity": "alpha-side",
+        "origin": "console",
+        "idempotency_key": "never-sent",
+    });
+
+    let unmarked = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/console/recover_send",
+        recovery.clone(),
+    )
+    .await;
+    assert_eq!(
+        unmarked["error"]["data"]["kind"],
+        json!("send_not_found"),
+        "control: the method answers a recovery without the field: {unmarked:#}"
+    );
+    let mut marked = recovery;
+    marked["notice"] = json!("urgent");
+    let refused = console_rpc_as(&app, Some(&alice), "meta/console/recover_send", marked).await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "a recovery with a notice field is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the field: {refused:#}"
     );
     Ok(())
 }

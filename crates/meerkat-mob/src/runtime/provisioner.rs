@@ -2107,8 +2107,9 @@ pub trait MobProvisioner: Send + Sync {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
-        let _ = (member_ref, req, completion_tx);
+        let _ = (member_ref, req, completion_tx, operator_notice);
         Err(MobError::UnsupportedForMode {
             mode: crate::MobRuntimeMode::AutonomousHost,
             reason: "host human input is not supported by this provisioner".to_string(),
@@ -7295,6 +7296,7 @@ impl SessionBackend {
             llm_identity_applied_tx,
             meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
             None,
+            None,
         )
         .await
     }
@@ -7309,6 +7311,7 @@ impl SessionBackend {
         llm_identity_applied_tx: Option<super::handle::MemberTurnLlmIdentityAppliedSender>,
         replay_policy: meerkat_runtime::accept::InputReplayPolicy,
         custody: Option<super::handle::GovernedInputCustody>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<Option<super::handle::MemberInputAdmission>, MobError> {
         let adapter = self.runtime_adapter.as_ref().ok_or_else(|| {
             MobError::Internal(format!(
@@ -7347,8 +7350,22 @@ impl SessionBackend {
             )?;
             // A host's custody is handed to native admission here, which
             // alone settles it from this point.
-            let accept_result =
-                match custody.and_then(super::handle::GovernedInputCustody::into_native) {
+            let custody = custody.and_then(super::handle::GovernedInputCustody::into_native);
+            let accept_result = if let Some(mark) = operator_notice {
+                // The host's urgent operator notice goes in through the
+                // runtime's notice entry: the mark is that call's
+                // argument, and no input carries it.
+                adapter
+                    .accept_operator_notice_with_completion_for_attachment(
+                        state.witness(),
+                        input,
+                        mark,
+                        replay_policy,
+                        custody,
+                    )
+                    .await
+            } else {
+                match custody {
                     Some(custody) => adapter
                         .accept_input_with_completion_for_attachment_and_replay_policy_with_custody(
                             state.witness(),
@@ -7366,7 +7383,8 @@ impl SessionBackend {
                             )
                             .await
                     }
-                };
+                }
+            };
 
             let (outcome, handle) = match accept_result {
                 Ok(result) => result,
@@ -16886,9 +16904,14 @@ impl MobProvisioner for SessionBackend {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "admit host human turn")?;
         let input = Self::runtime_input_from_turn_request(&req)?;
+        // The operator's notice mark is handed to the runtime here and
+        // nowhere else in the mob: this is the host human input's own
+        // admission, and every other work reaches the member through an
+        // admission that carries none.
         self.admit_runtime_input_with_replay_policy(
             &session_id,
             input,
@@ -16897,6 +16920,7 @@ impl MobProvisioner for SessionBackend {
             None,
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
             None,
+            operator_notice,
         )
         .await
         .map(drop)
@@ -16927,6 +16951,7 @@ impl MobProvisioner for SessionBackend {
             None,
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
             custody,
+            None,
         )
         .await?
         .ok_or_else(|| {
@@ -21476,11 +21501,12 @@ impl MobProvisioner for MultiBackendProvisioner {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
         match member_ref {
             MemberRef::Session { .. } => {
                 self.session
-                    .admit_host_human_turn(member_ref, req, completion_tx)
+                    .admit_host_human_turn(member_ref, req, completion_tx, operator_notice)
                     .await
             }
             MemberRef::BackendPeer { .. } => Err(MobError::UnsupportedForMode {

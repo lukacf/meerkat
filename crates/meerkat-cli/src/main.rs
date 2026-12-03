@@ -18697,6 +18697,10 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
             .await
     }
 
+    // `resolve_identity_target` is left to the trait's provided answer: the
+    // stock mob host this wrapper asks states none of its own, so handing
+    // it on would cost a hydration for the same answer.
+
     async fn deliver_identity_target(
         &self,
         occurrence: &meerkat::Occurrence,
@@ -18714,6 +18718,35 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
         meerkat_mob_mcp::MobMcpScheduleHost::new(state)
             .deliver_identity_target(occurrence, identity, binding)
             .await
+    }
+
+    /// Whether the stock mob host holds the mob of the member `binding`
+    /// names, asked over the mob state this wrapper has already hydrated.
+    /// Answering must load nothing, and the wrapper's only route to the
+    /// stock mob host is its hydrated mob state: while the cache holds
+    /// none, or its lock is held (a hydration may be under way, and the
+    /// question does not wait for it), the wrapper cannot say and starts
+    /// nothing. The first delivery's hydration is what lets a later
+    /// occurrence be answered: the sequence the wait host describes for
+    /// the stock mob host.
+    async fn identity_holding(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        let hydrated = self
+            .mob_state_cache
+            .state
+            .try_lock()
+            .ok()
+            .and_then(|cached| cached.clone());
+        match hydrated {
+            Some(state) => {
+                meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+                    .identity_holding(binding)
+                    .await
+            }
+            None => meerkat::surface::MobIdentityHolding::CannotSay,
+        }
     }
 
     /// A redelivery is the mob host's to decide: its existing-only answer

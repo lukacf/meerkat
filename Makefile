@@ -397,6 +397,8 @@ ci-lanes-selftest:
 	@node scripts/ci-release-projection-selftest.mjs
 	@echo "$(GREEN)Checking that the CI gate requires exactly the lanes the job conditions run...$(NC)"
 	@node scripts/ci-gate-consistency-selftest.mjs
+	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows...$(NC)"
+	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs
 	@echo "$(GREEN)Self-testing the reasoning effort execution receipt (generator, schemas, row manifest)...$(NC)"
@@ -641,7 +643,7 @@ machine-codegen: xtask-build
 # does not fit any local or CI budget. MACHINE_VERIFY_PART runs one part of
 # the lane: machine-verify (the bounded adaptive witness, then
 # `machine-verify --all` with those skips) or one audit shard
-# (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-am, audits-as..audits-at,
+# (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at,
 # audits-av, audits-az, audits-ba..audits-bd);
 # without it every part runs.
 # Nightly runs the machine-verify part, and ci.yml's tlc-audits job runs the

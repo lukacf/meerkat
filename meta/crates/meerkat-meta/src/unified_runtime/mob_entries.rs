@@ -484,6 +484,43 @@ impl MobEntries {
         }
     }
 
+    /// Remove, after the mob set destroyed the mob `mob_id`, the stores of
+    /// that mob that go with a mob, from the mob's own directory
+    /// ([`MobResolver::release_stores_of_a_destroyed_mob`](super::mob_entry::MobResolver::release_stores_of_a_destroyed_mob),
+    /// [`HostedMobState::release_at_destroy`](crate::hosted_mob_state::HostedMobState::release_at_destroy)):
+    /// the one release at a destroy for every such store. The stores that
+    /// stay until a mob is created under the id are left where they are.
+    ///
+    /// As the topology state's release: one pass first, so the entry of a
+    /// mob the set no longer manages goes, and with it what held that
+    /// mob's stores open; then, under the one hold of the table's passes,
+    /// the check that the set hosts no mob under the id, and the removal. A
+    /// mob the set hosts under that id (the destroy did not happen, a new
+    /// mob took the id, the mob is only not loaded) keeps its stores: the
+    /// call fails and removes nothing. A launch that keeps its stores in
+    /// memory, and a table no runtime is bound to yet, have no directory to
+    /// release. It loads no mob and opens no store.
+    pub(super) async fn release_stores(&self, mob_id: &MobId) -> std::io::Result<()> {
+        let Some(state) = self
+            .host
+            .get()
+            .and_then(|host| host.launch_mob.hosted_mob_state())
+        else {
+            return Ok(());
+        };
+        let Some(set) = self.set() else {
+            return Ok(());
+        };
+        let _one_at_a_time = self.pass.lock().await;
+        self.pass_under_the_hold().await;
+        if self.hosts_under_the_hold(&set, mob_id).await? {
+            return Err(std::io::Error::other(format!(
+                "the mob {mob_id} is hosted: its stores are kept"
+            )));
+        }
+        state.release_at_destroy(mob_id)
+    }
+
     /// Whether the mob set hosts a mob under `mob_id` now (it manages it,
     /// holds it before activation, keeps its store quarantined, or knows it
     /// and has not loaded it), or the runtime still holds an entry of one.
@@ -2054,7 +2091,9 @@ impl HostMobEntryWiring for MobEntries {
     ///
     /// The releases that can refuse the create come first: the store's
     /// records, the console frames, the memory of a hosted mob, the
-    /// announcements. What the host keeps in its memory and cannot fail to
+    /// announcements, and last of them the directory of the stores that
+    /// were the mob's alone ([`crate::hosted_mob_state`]), which goes whole.
+    /// What the host keeps in its memory and cannot fail to
     /// forget (the labels) goes last, so a create one of those releases
     /// refused has forgotten none of it.
     ///
@@ -2259,6 +2298,33 @@ impl HostMobEntryWiring for MobEntries {
                 "the mob '{mob_id}' cannot be created: what an earlier mob of that id left \
                  with the announcements could not be released"
             )));
+        }
+        // The directory of the stores that were the earlier mob's alone
+        // (`crate::hosted_mob_state`), with everything in it: the one
+        // release of every such store, and the last release that can
+        // refuse the create. It comes after every other release that can
+        // refuse, so a create one of those refused has left the directory
+        // untouched, and before anything below is forgotten, so a
+        // directory that cannot be released refuses the create with the
+        // directory whole and with nothing the host keeps in memory under
+        // the id gone. What an interrupted release of any mob left under a
+        // released name is finished first.
+        if let Some(state) = host.launch_mob.hosted_mob_state() {
+            state.finish_releases();
+            if let Err(error) = state.release_before_create(mob_id) {
+                // The release's own words stay with the host: they can
+                // name a path of the state directory.
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    error = %error,
+                    "the stores an earlier mob of this id left with the host could not be \
+                     released; the create is refused"
+                );
+                return Err(MobError::WiringError(format!(
+                    "the mob '{mob_id}' cannot be created: the stores an earlier mob of that \
+                     id left with the host could not be released"
+                )));
+            }
         }
         // What cannot fail goes last, once every release above that can
         // refuse the create is done: a create one of them refused has

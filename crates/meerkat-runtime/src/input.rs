@@ -431,6 +431,24 @@ pub struct PromptInput {
     pub turn_metadata: Option<RuntimeTurnMetadata>,
 }
 
+/// A host operator's mark on a prompt it sends to a member.
+///
+/// A small closed vocabulary, so a send cannot invent urgency words. It is
+/// an argument of the host's notice entries
+/// ([`crate::MeerkatMachine::accept_operator_notice_with_completion`] and
+/// its siblings), never a member of an input: only a host-bound send path
+/// can make a prompt a notice, from a typed field of the send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OperatorNoticeMark {
+    /// An urgent notice: the member's next turn takes it before every other
+    /// queued input, the turn names the notice by its input id, and the
+    /// operator can read whether the member was told of it and whether the
+    /// member acknowledged it.
+    Urgent,
+}
+
 impl PromptInput {
     /// Create a new operator prompt with default header.
     pub fn new(text: impl Into<String>, turn_metadata: Option<RuntimeTurnMetadata>) -> Self {
@@ -1434,6 +1452,34 @@ fn external_event_projection_text(event: &ExternalEventInput) -> String {
     meerkat_core::interaction::format_external_event_projection(source_name, body)
 }
 
+/// The id a peer message's notice shows on its `Delivery ID` line, when it
+/// shows one: the sender's envelope id, which the comms bridge stamps as the
+/// input's correlation id. It is exactly the `in_reply_to` of the reply
+/// capability the same input mints ([`peer_reply_capability`]).
+///
+/// Only a message (the message convention, or none) from a canonical peer
+/// shows one. A request, a response and a lifecycle notice show none, and so
+/// does a message whose sender is no canonical peer id.
+///
+/// The notice renderer and the reading of an acknowledgement's id both ask
+/// here, so the id a member is shown and the id it can acknowledge cannot
+/// come apart.
+pub(crate) fn peer_message_delivery_id(
+    peer: &PeerInput,
+) -> Option<meerkat_core::interaction::InteractionId> {
+    if !matches!(&peer.convention, Some(PeerConvention::Message) | None) {
+        return None;
+    }
+    let InputOrigin::Peer { peer_id, .. } = &peer.header.source else {
+        return None;
+    };
+    meerkat_core::comms::PeerId::parse(peer_id).ok()?;
+    peer.header
+        .correlation_id
+        .as_ref()
+        .map(|correlation| meerkat_core::InteractionId(correlation.0))
+}
+
 fn peer_notice_renderable(peer: &PeerInput) -> Option<CoreRenderable> {
     let (peer_id, display_name) = match &peer.header.source {
         InputOrigin::Peer {
@@ -1500,19 +1546,10 @@ fn peer_notice_renderable(peer: &PeerInput) -> Option<CoreRenderable> {
     let notice_peer = meerkat_core::comms::PeerId::parse(&peer_id)
         .ok()
         .map(|id| SystemNoticePeer { id, display_name });
-    // A peer message from a canonical peer names its delivery: the sender's
-    // envelope id, which the comms bridge stamps as the correlation id. It is
-    // exactly the `in_reply_to` of the reply capability the same input mints
-    // ([`peer_reply_capability`]), so the id the model reads is the one
-    // `reply_to_peer` accepts.
-    let delivery_id = if matches!(kind, CommsNoticeKind::Message) && notice_peer.is_some() {
-        peer.header
-            .correlation_id
-            .as_ref()
-            .map(|correlation| meerkat_core::InteractionId(correlation.0))
-    } else {
-        None
-    };
+    // A peer message from a canonical peer names its delivery
+    // ([`peer_message_delivery_id`]): the id the model reads is the one
+    // `reply_to_peer` accepts and the one an acknowledgement names.
+    let delivery_id = peer_message_delivery_id(peer);
     // The delivery the sender says this message answers (its signed
     // `in_reply_to`): shown on message notices only.
     let in_reply_to = if matches!(kind, CommsNoticeKind::Message) {

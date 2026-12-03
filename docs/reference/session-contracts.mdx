@@ -1718,6 +1718,103 @@ The stop intent lives in machine state and is not recovered after a crash. A
 process that dies mid-stop recovers the run's staged inputs like any other
 interrupted run.
 
+## Urgent operator notice and input acknowledgement
+
+A host can send a member a prompt as an urgent operator notice, and can
+read from the notice's stored input row whether the member was told of it
+and whether the member acknowledged it.
+
+**Who can send one.** Only a host. The mark
+(`meerkat_runtime::OperatorNoticeMark::Urgent`) is an argument of host
+entries and no member of any input, so an input read from a wire, a store or
+a tool cannot make itself a notice, and no agent tool reaches one of these
+entries:
+
+- `MeerkatMachine::accept_operator_notice_with_completion`, and its two
+  siblings with the custody and attachment forms of the ordinary accept
+  entries (`accept_operator_notice_with_completion_and_custody`,
+  `accept_operator_notice_with_completion_for_attachment`);
+- a mob host's human input built with
+  `WorkSpec::with_operator_notice(OperatorNoticeMark::Urgent)`; any other
+  work that carries the mark is refused before admission, and so is a
+  member placed on another host;
+- the host's keyed send,
+  `MobMcpState::mob_member_send_keyed_notice_as_host`, over
+  `ContinuationOwnerService::submit_operator_notice_for_member_incarnation`.
+
+The entry refuses, as a failed validation and before anything is admitted,
+an input that is not a prompt, a prompt whose origin is neither the operator
+nor the system (the origin a keyed host send is delivered with), a prompt
+with `Steer` handling, a prompt with a supersession key, and a prompt that
+is not durable (a restart discards an ephemeral input of a session that has
+a store, and with it a notice its member may have been shown).
+
+**What the member's turn sees.** The member's next turn takes the notice
+before every other queued input; notices among themselves run in the order
+they were sent. The turn first shows two lines the runtime writes:
+
+```
+Urgent notice from the operator. Read it before your other work and acknowledge it.
+Delivery ID: <input id>
+```
+
+and then the notice's own content. The notice keeps its place: when its turn
+fails it is the next turn again, a deferral behind queued work does not move
+it, and a staging refusal counts an attempt and leaves it where it stands.
+
+**Told.** The stored row's `operator_notice` is present only on an input
+admitted as a notice. Its `told_at` is set when the member was first told
+of the notice: the run that shows it applies it, which an ordinary turn does
+when it completes, or the member acknowledges it inside its turn, whichever
+comes first. A turn that is showing the notice and has not completed reads
+no `told_at` until the member acknowledges.
+Told means at least once and never goes back: a notice whose turn then fails
+waits again, still told.
+
+**Acknowledged.** `MeerkatMachine::acknowledge_input(session_id, input_id)`
+is one acknowledgement for any input, not only for a notice. It reads
+nothing else and answers `InputAcknowledgement`:
+
+| Answer | When |
+|--------|------|
+| `Acknowledged { acknowledged_at }` | The first acknowledgement of an input a run of the session took, or of a told notice. The row's `acknowledged_at` is set. |
+| `AlreadyAcknowledged { acknowledged_at }` | Any later one. It names the first time and changes nothing. |
+| `NotTold` | No turn has shown the input: it waits in the queue, or a failed run returned an ordinary input there. Never the answer for a told notice. |
+| `Closed` | A run took the input, nobody acknowledged it, and its record has left the live session (the session is initializing or destroyed, or the input is no longer live work). Nothing is written. |
+| `Ok(None)` | The session holds no such input. An input of another session reads the same. |
+
+An acknowledgement whose durable commit fails is not taken: the caller gets
+the durability refusal, the store holds no acknowledgement, and the session
+needs a reload.
+
+**Replay.** The mark is part of an exact replay although no input carries
+it. Under the exact contract a retry of a notice's key is its replay only
+when it is sent as a notice again, and an ordinary prompt's key sent as a
+notice is a conflict (`verify_exact_operator_notice_replay` verifies a
+notice's row). The keyed host send binds the mark into its key the same way.
+
+**What is stored.** The notice's stored prompt is an ordinary prompt whose
+first injected context is the two lines above; the row gains two optional
+keys, `operator_notice` and `acknowledged_at`. An earlier release reads past
+both keys, runs the input as ordinary work (the member still sees the two
+lines) and drops the keys when it rewrites the row. A keyed host send that
+was committed and not yet delivered keeps its mark on the owner's private
+continuation row; an earlier release started on that store reads past the
+mark and delivers the send as an ordinary continuation.
+
+**Withheld copies.** A row released to a reader that may not receive the
+input's result carries neither the notice facts nor the acknowledgement
+time, and says so: `InputState::result_payload_withheld()`. A reader that
+answers those facts answers "not known" for such a copy. Every copy
+released to such a reader is marked, also while the row holds neither
+fact, so that reader's answer is the same before and after the member
+acknowledges and tells it nothing of whether the member acknowledged. The
+copy still carries the input's own content, including the two lines.
+
+**Limits.** The browser runtime binds no continuation service and refuses
+the keyed notice send. A governed runtime refuses it as it refuses every
+keyed member send.
+
 ## See also
 
 - [Architecture](/reference/architecture)

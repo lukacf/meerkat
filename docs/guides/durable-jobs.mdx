@@ -101,7 +101,10 @@ agent's next model request, with the one exception the list names:
   session finds its jobs at the first use of its shell at the latest, so an
   agent that does not use the shell again may not be told, and
   `shell_job_status` still answers the job by its id. That notice names the
-  job by its operation id, not by the job id of the start receipt. A host
+  job by its operation id, not by the job id of the start receipt. Where
+  recovery terminated the job's process, which was still running, the
+  recovery notice reports the job instead, under its job id, and the
+  ordinary notice is not added beside it. A host
   that is stopped or killed while a job-end turn is queued or running is
   such a restart and loses that one wake: that turn is not kept across it
   (one that was running is not continued; what it had committed stays in
@@ -110,6 +113,40 @@ agent's next model request, with the one exception the list names:
 - A cancellation that is only requested, and the cancellation of a job that
   was not running or whose worker was lost. A running job's committed
   cancellation is the end that wakes the agent.
+
+A job's end counts as taken when the turn that told it completes. If the turn
+whose request carried the notice fails or is cancelled, the end is told
+again: the first request of the session's next turn carries it, once per
+turn, until a turn completes. Several ends are held so together: an end that
+arrives while another is taken by no turn is told beside it, each by one
+notice in the request and under its own job, and the turn that completes
+takes all it was told. For a job the agent itself started, the idle
+agent then gets its turn for the job, with the durable record. A limit:
+after a turn that failed hard, that turn's own notice stays in the transcript
+where its failure committed it, and the job-end turn adds the record beside
+it. The `background_job_completed` event of a durable job is emitted once
+per end, when the end is first told; telling it again emits none, also after
+the session was unloaded and built again or its host was started again. The
+job's own durable record holds that its event was emitted and whether a
+completed turn took its end, and it is written before the event is emitted.
+A session built again tells an end no completed turn took, without a second
+event, and tells nothing of an end a completed turn took (`shell_job_status`
+still answers the job). Where the transcript kept the end's durable record
+or its notice (a job-end turn that was cut off after a round had committed,
+also by a kill of the host), the session built again tells the end by what
+the transcript kept and adds no notice beside it: the kept block is matched
+by the job's id, read from the job's durable record. If the job store cannot
+be read at that moment, the end is told by a notice, also beside a kept
+record; it is never left untold. An end whose event was not yet emitted when the
+session was unloaded gets it once, in the turn of the rebuilt session that
+first uses its shell. An event is never emitted twice and can be lost in
+three cases: the host stops between writing the record and emitting the
+event; an earlier release ended the job (its record holds nothing of the
+event, and none is emitted on a guess; a job that an earlier release started
+and this release ends gets its event like any other); the job store cannot
+be read or written when the event is due. While
+an end that a turn told is taken by no completed turn, the session stays
+loaded: a notice for something else does not unload it.
 
 This is a bounded behaviour, not automatic continuation without end: at most
 eight such turns in a row, then the ordinary notice. The count starts again
@@ -151,13 +188,31 @@ leave when the session's next operation ends. An end the attempt did not
 observe (a lost worker, a job that needs attention) starts no turn and is not
 kept.
 
-An end that a turn reports only by the ordinary notice has two limits. If
-the host is killed in that turn, the end is reported again after the restart,
-at the latest once the session's shell is used, and that notice names the job
-by its operation id. If the turn ends in failure on a living host before any model
-request succeeded, the end is not reported again; `shell_job_status` still
-answers the job. The durable record of a handed-over end has neither limit:
-it is kept in the transcript.
+An end that a turn reports only by the ordinary notice has these limits. A
+turn that ends in failure or is cancelled on a living host does not lose the
+end: the session stays loaded and its next turn reports the end again, as
+above. If the host is killed in that turn, the end is reported again after
+the restart, at the latest once the session's shell is used, and that notice
+names the job by its operation id. The session is also unloaded, and the
+record that the end was told and not taken goes with it, where it cannot go
+on: a failure after which the runtime tears the session down (for example a
+session whose live state is gone), a store whose fence another writer took,
+and a host that unloads the session itself. A session built again after such
+a teardown or after the host's own
+unload is told the end by the failed turn's own notice, where its failure
+committed it to the transcript. Where nothing kept that notice (the turn was
+cancelled, or a resumed run was kept for the next start), the end is reported
+at the latest once the session's shell is used, by the ordinary notice that names the job by its operation id; an agent
+that does not use its shell again may not be told, and `shell_job_status`
+still answers the job. The takeover of a store by another writer is a stated
+limit that no test exercises: the host that lost the store tears the session
+down, and the new owner starts it from the store, whose cursor holds
+completed tellings only. A session keeps its 256 most recent ends for the
+notice: an end pushed out of that window before a turn's request listed it
+is told by no notice while the session stays loaded, and `shell_job_status`
+still answers its job; an end of the agent's own job that waits for its
+governed turn is kept past the window, as above. The durable record of a
+handed-over end has no such limit: it is kept in the transcript.
 
 The job record and its terminal delivery survive restart, but the Unix process
 does not become resumable. If the process is lost, the current attempt becomes

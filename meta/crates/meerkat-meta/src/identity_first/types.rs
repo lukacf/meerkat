@@ -1631,6 +1631,91 @@ pub struct DeferredIdentity {
     pub reason: DeferredIdentityReason,
 }
 
+/// What `meta/input_facts` answers: the facts of one input in a session an
+/// identity has had, or none when that session holds no such input. It
+/// says nothing of any other input: no sequence, no position, no count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct InputFactsResult {
+    /// The input's facts; `None` when the session holds no such input.
+    #[serde(default)]
+    pub facts: Option<InputFacts>,
+}
+
+/// The facts of one input that its sender may know: whether it is an
+/// urgent operator notice and whether the member was told of it, and
+/// whether the member acknowledged it. A fact reads not known on a copy
+/// whose facts the runtime withheld.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct InputFacts {
+    #[serde(default)]
+    pub notice: InputNoticeFact,
+    #[serde(default)]
+    pub acknowledged: InputAcknowledgedFact,
+}
+
+/// Whether an input is an urgent operator notice, and how far it has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputNoticeFact {
+    /// The input is not an urgent operator notice.
+    None,
+    /// A notice the member has not been told of: no turn that shows it has
+    /// completed and the member has not acknowledged it. A turn that is
+    /// showing the notice now reads waiting until one of the two happens.
+    Waiting,
+    /// A notice the member was told of, first at `at`: the turn that shows
+    /// it completed, or the member acknowledged it inside that turn. It
+    /// stays told when the turn it was acknowledged in fails and the
+    /// notice waits again.
+    Told { at: chrono::DateTime<chrono::Utc> },
+    /// The runtime withheld the fact from this read.
+    #[default]
+    NotKnown,
+}
+
+/// Whether the member of the session acknowledged an input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputAcknowledgedFact {
+    /// The member has not acknowledged the input.
+    NotAcknowledged,
+    /// The member acknowledged the input at `at`.
+    Acknowledged { at: chrono::DateTime<chrono::Utc> },
+    /// The runtime withheld the fact from this read.
+    #[default]
+    NotKnown,
+}
+
+impl InputFacts {
+    /// The facts a stored input row holds. A copy the runtime released
+    /// without them reads not known on both, never as an input that is no
+    /// notice or that nobody acknowledged.
+    pub(crate) fn of_stored_row(row: &meerkat_runtime::input_state::InputState) -> Self {
+        if row.result_payload_withheld() {
+            return Self::default();
+        }
+        let notice = match row.operator_notice {
+            None => InputNoticeFact::None,
+            Some(notice) => match notice.told_at {
+                None => InputNoticeFact::Waiting,
+                Some(at) => InputNoticeFact::Told { at },
+            },
+        };
+        let acknowledged = match row.acknowledged_at {
+            None => InputAcknowledgedFact::NotAcknowledged,
+            Some(at) => InputAcknowledgedFact::Acknowledged { at },
+        };
+        Self {
+            notice,
+            acknowledged,
+        }
+    }
+}
+
 /// Typed snapshot for bootstrap observability and readiness barriers. It is
 /// built from the host's roster: an identity created at runtime (Core's
 /// created entry, which no roster lists) is not in it, though the identity

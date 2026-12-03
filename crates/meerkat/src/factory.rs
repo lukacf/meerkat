@@ -4531,6 +4531,43 @@ struct AccountModelDefinition {
     connection: meerkat_llm_core::provider_runtime::ResolvedConnection,
 }
 
+/// Build the text client of `target`. When the route does not build the
+/// client and the account behind the connection states that it does not
+/// serve the model
+/// ([`meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::account_model`]:
+/// it does not offer it, lists it with a policy that is not enabled, lists
+/// it with no endpoints, or offers it only on endpoints Meerkat does not
+/// speak), the failure is that statement ([`FactoryError::AccountModel`])
+/// in place of the client error. The account is asked only after its route
+/// did not build the client: a model whose route builds is never asked
+/// about. An account whose model list is not loaded, and one that offers
+/// the model, keep the client error. Nothing is read from the error's text.
+fn build_text_client_or_account_refusal(
+    registry: &meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry,
+    target: meerkat_llm_core::provider_runtime::ResolvedTextTarget,
+) -> Result<Arc<dyn LlmClient>, FactoryError> {
+    use meerkat_llm_core::provider_runtime::{
+        AccountModelLookup, AccountModelRefusal, ProviderClientError,
+    };
+
+    let connection = target.connection().clone();
+    let model = target.identity().model.clone();
+    let error = match registry.build_text_client(target) {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if matches!(error, ProviderClientError::ClientInit(_)) {
+        match registry.account_model(&connection, &model) {
+            AccountModelLookup::Refused(AccountModelRefusal::ModelsUnavailable { .. }) => {}
+            AccountModelLookup::Refused(refusal) => {
+                return Err(FactoryError::AccountModel(Box::new(refusal)));
+            }
+            _ => {}
+        }
+    }
+    Err(FactoryError::ClientBuild(error))
+}
+
 /// Output of `AgentFactory::resolve_llm_client_phase` (build_agent phase 3).
 struct ResolvedLlmClientPhase {
     llm_client: Option<Arc<dyn LlmClient>>,
@@ -7356,9 +7393,8 @@ impl AgentFactory {
                             "resolved text target identity mismatch".to_string(),
                         )
                     })?;
-                    let client = provider_registry
-                        .build_text_client(text_target)
-                        .map_err(FactoryError::ClientBuild)?;
+                    let client =
+                        build_text_client_or_account_refusal(&provider_registry, text_target)?;
                     return Ok(LlmClientForIdentity { client, selection });
                 }
                 // A credential command the host refused ends resolution with
@@ -11060,11 +11096,22 @@ impl AgentFactory {
         // 9a. Compose tools with comms gateway.
         #[cfg(feature = "comms")]
         if let Some(ref runtime) = comms_runtime {
+            // A session over machine-prepared bindings can acknowledge its
+            // own arrivals: the authority is read from those bindings, is
+            // bound to their session and names no other. A standalone build
+            // has none, and its acknowledgement tool stays unavailable.
+            let arrival_acknowledger = match resolved_mode {
+                RuntimeBuildMode::SessionOwned(bindings) => {
+                    meerkat_runtime::session_arrival_acknowledger(bindings)
+                }
+                RuntimeBuildMode::StandaloneEphemeral => None,
+            };
             let composed = compose_tools_with_comms_and_post_commit_hooks(
                 tools,
                 tool_usage_instructions,
                 runtime.tool_material(),
                 Arc::clone(&post_commit_hooks),
+                arrival_acknowledger,
             )
             .map_err(|e| BuildAgentError::Config(format!("Failed to compose comms tools: {e}")))?;
             tools = composed.0;
@@ -13444,19 +13491,13 @@ impl AgentFactory {
                                     BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
                                 })?
                         } else {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                         #[cfg(not(feature = "openai-realtime"))]
                         {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                     }
                 }
@@ -27643,6 +27684,81 @@ mod tests {
             shared_runtime.peer_comms_handle().is_some(),
             "session-owned shared runtime should install the PeerComms machine handle"
         );
+    }
+
+    /// A session built over bindings its machine prepared is offered
+    /// `acknowledge_arrival`: the factory attaches that session's own
+    /// acknowledgement authority, read from those bindings. A standalone
+    /// build of the same factory has no runtime that holds its arrivals, and
+    /// is not offered the tool; the send tools stay as they were in both.
+    #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_session_over_machine_prepared_bindings_is_offered_the_acknowledgement_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let visible_names = |agent: &DynAgent| -> Vec<String> {
+            agent
+                .tool_scope()
+                .visible_tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+        let build_for = |mode: meerkat_core::RuntimeBuildMode, session: Option<Session>| {
+            let mut build = AgentBuildConfig::new("gpt-5.4");
+            build.llm_client_override = Some(Arc::new(meerkat_client::TestClient::default()));
+            build.resume_session = session;
+            build.runtime_build_mode = mode;
+            build.override_builtins = ToolCategoryOverride::Disable;
+            build
+        };
+        let factory_with = |name: &str| {
+            AgentFactory::new(temp.path().join(name))
+                .builtins(false)
+                .with_comms_runtime(Arc::new(
+                    meerkat_comms::CommsRuntime::inproc_only(&format!(
+                        "{name}-{}",
+                        meerkat_core::SessionId::new()
+                    ))
+                    .unwrap(),
+                ))
+        };
+
+        let session = Session::new();
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("session runtime bindings");
+        let owned = factory_with("session-owned")
+            .build_agent(
+                build_for(
+                    meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    Some(session),
+                ),
+                &Config::default(),
+            )
+            .await
+            .expect("session-owned build should succeed");
+        let names = visible_names(&owned);
+        assert!(
+            names.contains(&"acknowledge_arrival".to_string()),
+            "a session over machine-prepared bindings can acknowledge: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
+
+        let standalone = factory_with("standalone")
+            .build_agent(
+                build_for(meerkat_core::RuntimeBuildMode::StandaloneEphemeral, None),
+                &Config::default(),
+            )
+            .await
+            .expect("standalone build should succeed");
+        let names = visible_names(&standalone);
+        assert!(
+            !names.contains(&"acknowledge_arrival".to_string()),
+            "a standalone build holds no acknowledgement authority: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

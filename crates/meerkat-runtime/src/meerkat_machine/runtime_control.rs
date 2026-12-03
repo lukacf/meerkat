@@ -18023,6 +18023,7 @@ impl MeerkatMachine {
                     expected_attachment: None,
                     // An external event is no peer message: it carries none.
                     peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
                 },
                 turn_context,
             )
@@ -18071,6 +18072,78 @@ impl MeerkatMachine {
         input: Input,
         custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
     ) -> AcceptInputWithCompletionFuture<'a> {
+        self.accept_prompt_with_completion_and_custody(session_id, input, None, custody)
+    }
+
+    /// Admit `input` as an urgent operator notice carrying `mark`: the
+    /// member's next turn takes it before every other queued input, the
+    /// turn names it by its input id, and its stored row reads whether the
+    /// member was told of it and whether the member acknowledged it
+    /// ([`Self::acknowledge_input`]).
+    ///
+    /// The mark is this call's argument and no member of the input: only a
+    /// host that calls a notice entry can make a prompt a notice. The
+    /// entry refuses, with `ValidationFailed` and before anything is
+    /// admitted, an input that is not a prompt, a prompt whose origin is
+    /// neither the operator nor the system, a prompt with steer handling,
+    /// a prompt with a supersession key, and a prompt that is not durable.
+    /// A keyed notice replays as any
+    /// keyed input (key only here); the mark is part of an exact replay
+    /// ([`crate::verify_exact_operator_notice_replay`]).
+    pub async fn accept_operator_notice_with_completion(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        match self
+            .execute_meerkat_machine_ingress_command(MeerkatMachineCommand::AcceptWithCompletion {
+                session_id: session_id.clone(),
+                input,
+                register_completion: true,
+                replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                admission_requirement: crate::accept::AdmissionRequirement::Any,
+                member_residency: MemberResidencyExpectation::Unfenced,
+                expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: Some(mark),
+            })
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected operator notice accept result: {other:?}"
+            ))),
+        }
+    }
+
+    /// [`Self::accept_input_with_completion_and_custody`] for an urgent
+    /// operator notice carrying `mark`
+    /// ([`Self::accept_operator_notice_with_completion`]). The replay
+    /// contract is `ExactPrompt`, and the mark is part of it: a duplicate is
+    /// the same prompt admitted as a notice with the same mark.
+    pub fn accept_operator_notice_with_completion_and_custody<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+        custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        self.accept_prompt_with_completion_and_custody(session_id, input, Some(mark), custody)
+    }
+
+    fn accept_prompt_with_completion_and_custody<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+        custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
         // Construct before boxing: even a never-polled future owns its cleanup.
         let custody = crate::input_admission_custody::NativeInputAdmissionGuard::new(custody);
         let session_id = session_id.clone();
@@ -18092,6 +18165,7 @@ impl MeerkatMachine {
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
                         peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                        operator_notice,
                     },
                     Some(custody),
                 )
@@ -18251,6 +18325,7 @@ impl MeerkatMachine {
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: None,
                     peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
                 },
                 None,
                 "accept_input_with_completion",
@@ -18286,6 +18361,7 @@ impl MeerkatMachine {
                     member_residency,
                     expected_attachment: None,
                     peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
                 },
                 None,
                 "fenced accept",
@@ -18323,6 +18399,7 @@ impl MeerkatMachine {
                     member_residency,
                     expected_attachment: None,
                     peer_message_marks,
+                    operator_notice: None,
                 },
                 custody,
                 "peer accept",
@@ -18476,8 +18553,14 @@ impl MeerkatMachine {
         replay_policy: crate::accept::InputReplayPolicy,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        self.accept_input_for_attachment_with_optional_custody(witness, input, replay_policy, None)
-            .await
+        self.accept_input_for_attachment_with_optional_custody(
+            witness,
+            input,
+            replay_policy,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Transfer an existing process-local input resource owner at the same
@@ -18502,6 +18585,34 @@ impl MeerkatMachine {
             input,
             replay_policy,
             Some(custody),
+            None,
+        ))
+    }
+
+    /// Exact-attachment ingress for an urgent operator notice carrying
+    /// `mark` ([`Self::accept_operator_notice_with_completion`]), with the
+    /// attachment fence of
+    /// [`Self::accept_input_with_completion_for_attachment_and_replay_policy`]
+    /// and, when `custody` is given, the custody transfer of
+    /// [`Self::accept_input_with_completion_for_attachment_and_replay_policy_with_custody`].
+    /// Under `ExactPrompt` the mark is part of the replay: a duplicate is
+    /// the same prompt admitted as a notice with the same mark.
+    pub fn accept_operator_notice_with_completion_for_attachment<'a>(
+        &'a self,
+        witness: &'a RuntimeExecutorAttachmentWitness,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+        replay_policy: crate::accept::InputReplayPolicy,
+        custody: Option<Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        // Construct before boxing: even a never-polled future owns its cleanup.
+        let custody = custody.map(crate::input_admission_custody::NativeInputAdmissionGuard::new);
+        Box::pin(self.accept_input_for_attachment_with_optional_custody(
+            witness,
+            input,
+            replay_policy,
+            custody,
+            Some(mark),
         ))
     }
 
@@ -18511,6 +18622,7 @@ impl MeerkatMachine {
         input: Input,
         replay_policy: crate::accept::InputReplayPolicy,
         admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
         if replay_policy == crate::accept::InputReplayPolicy::ExactPrompt
@@ -18537,6 +18649,7 @@ impl MeerkatMachine {
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: Some(witness.clone()),
                     peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice,
                 },
                 admission_custody,
             )
@@ -18611,6 +18724,7 @@ impl MeerkatMachine {
                     expected_attachment: Some(witness.clone()),
                     // An external event is no peer message: it carries none.
                     peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
                 },
                 turn_context,
             )
@@ -18682,6 +18796,7 @@ impl MeerkatMachine {
                 member_residency,
                 expected_attachment: Some(witness.clone()),
                 peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             })
             .await?
         {
@@ -19480,6 +19595,7 @@ impl MeerkatMachine {
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
                         peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                        operator_notice: None,
                     },
                 )
                 .await?

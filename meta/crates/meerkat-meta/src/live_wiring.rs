@@ -2619,6 +2619,9 @@ async fn handle_strict_experimental_live_method<B: SessionAgentBuilder + 'static
             })
         }
         "meta/live/send_input" => {
+            if let Some(refusal) = live_send_input_notice_refusal(params, &rpc_id) {
+                return Some(refusal);
+            }
             let parsed: StrictLiveSendInputParams = match parse_live_params(params, &rpc_id) {
                 Ok(parsed) => parsed,
                 Err(response) => return Some(*response),
@@ -5206,12 +5209,25 @@ async fn handle_live_refresh<B: SessionAgentBuilder + 'static>(
     }
 }
 
+/// The refusal of `meta/live/send_input` for params that name a `notice`:
+/// live input carries no urgent notice, and a parameter read past would
+/// deliver the input as ordinary input without a word. Both forms of the
+/// method ask this before anything else. None when the parameter is absent
+/// or `null`.
+fn live_send_input_notice_refusal(params: &Value, rpc_id: &Value) -> Option<JsonRpcResponse> {
+    crate::operator_notice::refusal_on_method_without_notice("meta/live/send_input", params)
+        .map(|message| live_error(rpc_id.clone(), INVALID_PARAMS_CODE, message))
+}
+
 async fn handle_live_send_input(
     ctx: &GatewayLiveContext,
     machine: &Arc<MeerkatMachine>,
     params: &Value,
     rpc_id: Value,
 ) -> JsonRpcResponse {
+    if let Some(refusal) = live_send_input_notice_refusal(params, &rpc_id) {
+        return refusal;
+    }
     let parsed: LiveSendInputParams = match parse_live_params(params, &rpc_id) {
         Ok(p) => p,
         Err(resp) => return *resp,
@@ -5569,6 +5585,35 @@ mod tests {
 
     #[cfg(feature = "openai-live-test")]
     use meerkat::experimental_gpt_live::ExperimentalLiveBoundChannelActivator as _;
+
+    /// `meta/live/send_input` carries no urgent notice: params that name a
+    /// `notice` are refused as invalid params, naming the method, before
+    /// the input is read; params without one, or with `null`, are not.
+    #[test]
+    fn live_send_input_refuses_a_notice_parameter() {
+        use serde_json::json;
+        let input = json!({ "channel_id": "live-1", "chunk": { "kind": "text", "text": "stop" } });
+        let mut marked = input.clone();
+        marked["notice"] = json!("urgent");
+        let refused = live_send_input_notice_refusal(&marked, &json!(7))
+            .expect("a notice on live input is refused");
+        assert_eq!(refused.id, json!(7));
+        assert!(refused.result.is_none());
+        let error = refused.error.expect("the refusal is an error");
+        assert_eq!(error.code, INVALID_PARAMS_CODE);
+        assert!(
+            error
+                .message
+                .contains("meta/live/send_input takes no notice"),
+            "the refusal names the method: {}",
+            error.message
+        );
+
+        assert!(live_send_input_notice_refusal(&input, &json!(8)).is_none());
+        let mut null = input;
+        null["notice"] = Value::Null;
+        assert!(live_send_input_notice_refusal(&null, &json!(9)).is_none());
+    }
 
     /// A live open refused because another live open holds Meerkat's
     /// one-at-a-time open admission answers `-32054` with the typed,

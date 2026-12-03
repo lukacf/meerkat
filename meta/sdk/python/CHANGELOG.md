@@ -52,6 +52,22 @@ All notable changes to the Python SDK are documented here.
   answer the member leaves it `None`, and an item that is read never carries
   it.
 
+- Urgent notices. `MetaRuntime.send(..., idempotency_key=..., notice="urgent")`
+  makes a keyed send the operator's urgent notice: the member's next turn
+  takes it before every other queued input. `IdentityAgentHandle.send` and
+  `MobHandle.send_identity` take the same keyword. A notice needs a key and
+  does not combine with `handling_mode="steer"`; both are refused with
+  `ValueError` before any call. `input_facts(identity, session_id, input_id)`
+  on the runtime and the mob handle, and `input_facts(session_id, input_id)`
+  on the agent handle, read `meta/input_facts`: an `InputFactsResult` whose
+  `facts` is `None` when the session holds no such input, and otherwise an
+  `InputFacts` with the two facts `notice` and `acknowledged`, each an
+  `InputFact` (`state`, `at`, `raw`). A state this SDK does not know is kept
+  as sent, a fact the answer does not carry reads `not_known`, and an added
+  member never fails the read. A gateway that does not advertise
+  `meta/input_facts` would send a notice as ordinary work, so the notice is
+  refused there with `CapabilityUnavailableError` before anything is sent.
+
 ### Changed
 
 - `MetaRuntime.on_decision_notice(handler)`: with a stdio gateway of this

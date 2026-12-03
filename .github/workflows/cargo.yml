@@ -1205,11 +1205,26 @@ jobs:
         with:
           shared-key: ci-sdk-host
 
-      - name: Build RPC binary for SDK smoke tests
-        run: ./scripts/repo-cargo build -p meerkat-rpc
+      # As ci.yml's sdk-host: one invocation builds rkat-rpc and the scene
+      # fixture of the suites' WorkGraph named audiences rows together.
+      - name: Build RPC binary and the WorkGraph audiences fixture for the SDK suites
+        run: ./scripts/repo-cargo build -p meerkat-rpc --bin rkat-rpc -p surface-build-fixtures --bin workgraph_audience_scene
 
+      # The rows take both binaries by name only; the switch fails a row
+      # that would otherwise be skipped
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs).
       - name: Python + TypeScript SDK tests
-        run: make -j2 test-sdk-python test-sdk-typescript
+        env:
+          MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+        run: |
+          target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
+          [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
+          export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
+          export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
+            [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
+          done
+          make -j2 test-sdk-python test-sdk-typescript
 
   audit:
     name: Security audit

@@ -1907,6 +1907,13 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning",
             "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
             "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped",
+            // The quiesce a placed member's host runs for the member's
+            // retirement: its begin and its outcome, after every variant
+            // before them.
+            "BeginPlacedMemberRetirementQuiesceRunning",
+            "BeginPlacedMemberRetirementQuiesceStopped",
+            "ResolvePlacedMemberRetirementQuiesceRunning",
+            "ResolvePlacedMemberRetirementQuiesceStopped",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

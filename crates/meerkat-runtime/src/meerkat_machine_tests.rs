@@ -58913,6 +58913,33 @@ fn v7_operator_instruction_target_commands_are_classified() {
     }
 }
 
+/// Protocol V7 (a placed member that is being retired): the quiesce of its
+/// session is host-addressed, admitted and served off the member drain by the
+/// host daemon, as `ReleaseMember` is; a member drain that receives one keeps
+/// its fail-closed reply.
+#[test]
+fn v7_quiesce_of_a_retiring_placed_member_is_classified() {
+    use crate::meerkat_machine_types::{
+        OffDrainResponder, SupervisorBridgeCommandAdmissionRoute, SupervisorBridgeCommandKind,
+        SupervisorBridgeCommandRealization,
+    };
+
+    let kind = SupervisorBridgeCommandKind::QuiesceMember;
+    assert_eq!(kind.variant_name(), "QuiesceMember");
+    assert_eq!(
+        kind.admission_route(),
+        SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed,
+        "{kind:?} is host-addressed: MobHostBindingAuthority admits it"
+    );
+    assert_eq!(
+        kind.realization(),
+        SupervisorBridgeCommandRealization::RealizedOffDrain {
+            by: OffDrainResponder::HostDaemon,
+        },
+        "{kind:?} is served by the mob host daemon"
+    );
+}
+
 /// Multi-host mobs phase 6 (§7.4, DEC-P6E-1): the observation pair and
 /// member-input cancellation commands are served by member-drain arms and the
 /// manifest says so; the live-channel family stays fail-closed until phase 6b.

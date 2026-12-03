@@ -95560,6 +95560,10 @@ struct MobRuntimeParitySnapshotSummary {
     // its registration, with the runtime id being closed, read from the
     // runtime's formal state.
     member_release_closing: BTreeMap<String, String>,
+    // The quiesce a placed member's host runs for the member's retirement:
+    // each marked incarnation with where its quiesce stands, read from the
+    // runtime's formal state.
+    placed_retirement_quiesce: BTreeMap<String, String>,
     runtime_retire_refusal_codes: BTreeMap<String, String>,
     runtime_retire_refusal_reasons: BTreeMap<String, String>,
     runtime_retire_pending_sessions: BTreeMap<String, String>,
@@ -96920,6 +96924,15 @@ async fn mob_runtime_parity_snapshot_summary(
         .iter()
         .map(|(identity, runtime_id)| (format!("{identity:?}"), format!("{runtime_id:?}")))
         .collect::<BTreeMap<_, _>>();
+    // The quiesce of a retiring placed member, read the same way: each
+    // marked incarnation with its standing.
+    let placed_retirement_quiesce = handle
+        .machine_state_watch_rx
+        .borrow()
+        .placed_retirement_quiesce
+        .iter()
+        .map(|(runtime_id, standing)| (format!("{runtime_id:?}"), format!("{standing:?}")))
+        .collect::<BTreeMap<_, _>>();
     let host_binding_generation_highwater = dsl_t2
         .as_ref()
         .map(|snap| {
@@ -97503,6 +97516,7 @@ async fn mob_runtime_parity_snapshot_summary(
         member_custody_unrestored,
         member_custody_unrestored_causes,
         member_release_closing,
+        placed_retirement_quiesce,
         runtime_retire_refusal_codes,
         runtime_retire_refusal_reasons,
         runtime_retire_pending_sessions,
@@ -97758,6 +97772,15 @@ fn mob_runtime_parity_field_value(
         "member_release_closing" => Some(MobRuntimeParityExprValue::Map(
             snapshot
                 .member_release_closing
+                .keys()
+                .map(|k| (k.clone(), 0u64))
+                .collect(),
+        )),
+        // The quiesce of a retiring placed member, from the runtime's formal
+        // state.
+        "placed_retirement_quiesce" => Some(MobRuntimeParityExprValue::Map(
+            snapshot
+                .placed_retirement_quiesce
                 .keys()
                 .map(|k| (k.clone(), 0u64))
                 .collect(),

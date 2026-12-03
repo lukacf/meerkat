@@ -33,7 +33,7 @@ pub use meerkat_machine_schema::catalog::dsl::mob_machine::{
     MemberRestorePolicyKind, MemberWakeAbandonCause, MemberWakeAbandonKind, MemberWakeCause,
     MemberWakeFeedbackVerdict, MemberWakeRefusalKind, MemberWakeRetryableKind,
     MemberWakeVerdictKind, PeerInputClass, PeerNoticeDisposition, PeerTransportKind,
-    RuntimeEpochId,
+    PlacedRetirementQuiesce, RuntimeEpochId,
 };
 // A seated member's unrestored custody restore and the cause it met: the
 // schema's own types, one definition for both instantiations of the machine.

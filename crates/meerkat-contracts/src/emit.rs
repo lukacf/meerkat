@@ -385,8 +385,10 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireToolResult": schema_for!(crate::wire::WireToolResult),
         "ExecutionPlacement": schema_for!(meerkat_core::ExecutionPlacement),
         "ExecutionPlacementIdentity": schema_for!(meerkat_core::ExecutionPlacementIdentity),
-        "ScheduleListResult": schema_for!(crate::wire::ScheduleListResult),
-        "ScheduleOccurrencesResult": schema_for!(crate::wire::ScheduleOccurrencesResult),
+        // The released contract names; the types that answer them hold the
+        // released projections and the optional keys beside them.
+        "ScheduleListResult": schema_for!(crate::wire::ScheduleListAnswer),
+        "ScheduleOccurrencesResult": schema_for!(crate::wire::ScheduleOccurrencesAnswer),
         "AttentionBindingRequest": schema_for!(meerkat_workgraph::AttentionBindingRequest),
         "AttentionBindingResult": schema_for!(meerkat_workgraph::AttentionBindingResult),
         "AttentionDelegatedAuthority": schema_for!(meerkat_workgraph::AttentionDelegatedAuthority),
@@ -707,7 +709,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "EventsLatestCursorResult": schema_for!(crate::wire::EventsLatestCursorResult),
         "EventsListSinceResult": schema_for!(crate::wire::EventsListSinceResult),
         "EventsSnapshotResult": schema_for!(crate::wire::EventsSnapshotResult),
-        "Schedule": schema_for!(crate::wire::Schedule),
+        "Schedule": schema_for!(crate::wire::ScheduleAnswer),
         "WireGrantGatedTools": schema_for!(crate::wire::WireGrantGatedTools),
         "WireToolGrantSubject": schema_for!(crate::wire::WireToolGrantSubject),
         "WireToolGrantTarget": schema_for!(crate::wire::WireToolGrantTarget),
@@ -895,10 +897,12 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "ScheduleIdParams": schema_for!(crate::wire::ScheduleIdParams),
         "ListSchedulesParams": schema_for!(crate::wire::ListSchedulesParams),
         "ScheduleOccurrencesParams": schema_for!(crate::wire::ScheduleOccurrencesParams),
-        "UpdateScheduleParams": schema_for!(crate::wire::UpdateScheduleParams),
+        // The released contract names; the params read the released
+        // requests and the optional members beside them.
+        "UpdateScheduleParams": schema_for!(crate::wire::ScheduleUpdateParams),
         "ScheduleToolCallParams": schema_for!(crate::wire::ScheduleToolCallParams),
-        "CreateScheduleRequest": schema_for!(meerkat_schedule::CreateScheduleRequest),
-        "UpdateScheduleRequest": schema_for!(meerkat_schedule::UpdateScheduleRequest),
+        "CreateScheduleRequest": schema_for!(crate::wire::ScheduleCreateParams),
+        "UpdateScheduleRequest": schema_for!(crate::wire::ScheduleUpdateBody),
         "ApprovalRequestParams": schema_for!(crate::wire::ApprovalRequestParams),
         "ApprovalGetParams": schema_for!(crate::wire::ApprovalGetParams),
         "ApprovalListParams": schema_for!(crate::wire::ApprovalListParams),
@@ -1861,6 +1865,100 @@ mod tests {
         );
 
         fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The schedule methods keep their released contract names. The schema
+    /// each name publishes is the released one plus optional members: the
+    /// same required list, the released properties, and the gained ones.
+    #[test]
+    fn released_schedule_contract_names_gain_only_optional_members() {
+        use schemars::schema_for;
+        use std::collections::BTreeSet;
+        fn shape(schema: serde_json::Value) -> (BTreeSet<String>, BTreeSet<String>) {
+            let properties = schema["properties"]
+                .as_object()
+                .map(|properties| properties.keys().cloned().collect())
+                .unwrap_or_default();
+            let required = schema["required"]
+                .as_array()
+                .map(|required| {
+                    required
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (properties, required)
+        }
+        let value = |schema| serde_json::to_value(schema).expect("a schema encodes");
+        let definition_members = [
+            "condition",
+            "expires_at_utc",
+            "overdue",
+            "read_at_wake",
+            "successor",
+        ];
+        let cases = [
+            (
+                "Schedule",
+                value(schema_for!(crate::wire::Schedule)),
+                value(schema_for!(crate::wire::ScheduleAnswer)),
+                &[
+                    "condition",
+                    "ended",
+                    "expires_at_utc",
+                    "overdue",
+                    "read_at_wake",
+                    "successor",
+                ][..],
+            ),
+            (
+                "Occurrence",
+                value(schema_for!(crate::wire::Occurrence)),
+                value(schema_for!(crate::wire::OccurrenceAnswer)),
+                &[
+                    "condition_not_met",
+                    "missed_due_times",
+                    "superseded_by_occurrence",
+                ][..],
+            ),
+            (
+                "CreateScheduleRequest",
+                value(schema_for!(meerkat_schedule::CreateScheduleRequest)),
+                value(schema_for!(crate::wire::ScheduleCreateParams)),
+                &definition_members[..],
+            ),
+            (
+                "UpdateScheduleRequest",
+                value(schema_for!(meerkat_schedule::UpdateScheduleRequest)),
+                value(schema_for!(crate::wire::ScheduleUpdateBody)),
+                &definition_members[..],
+            ),
+            (
+                "UpdateScheduleParams",
+                value(schema_for!(crate::wire::UpdateScheduleParams)),
+                value(schema_for!(crate::wire::ScheduleUpdateParams)),
+                &definition_members[..],
+            ),
+        ];
+        for (name, released, published, gained) in cases {
+            assert_eq!(
+                published["title"], name,
+                "the schema is published under the released name"
+            );
+            let (released_properties, released_required) = shape(released);
+            let (properties, required) = shape(published);
+            assert_eq!(
+                required, released_required,
+                "{name}: nothing new is required"
+            );
+            let mut expected = released_properties;
+            expected.extend(gained.iter().map(|member| (*member).to_string()));
+            assert_eq!(
+                properties, expected,
+                "{name}: the released members and the gained ones"
+            );
+        }
     }
 
     #[test]

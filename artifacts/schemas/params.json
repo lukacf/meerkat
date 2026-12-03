@@ -21998,6 +21998,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -22631,6 +22646,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -23290,8 +23340,28 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Request payload for schedule/create: a schedule's definition.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The name of a condition the host registered: the host checks it\nbefore each occurrence fires, and an occurrence whose condition is\nnot met ends skipped and never fires."
+      },
       "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: no due time after it fires, and once it has\npassed the schedule reads ended as expired.",
+        "format": "date-time",
         "type": [
           "string",
           "null"
@@ -23319,6 +23389,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire when several are due at once, beside\na `catch_up_within` misfire policy: each (the default) or the newest\nonly."
+      },
       "overlap_policy": {
         "$ref": "#/$defs/OverlapPolicy",
         "default": "skip_if_running"
@@ -23338,6 +23419,27 @@
           "integer",
           "null"
         ]
+      },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads for the turn it wakes: work\nitems, read when the wake is delivered as the woken target would\nread them, and files, named and not carried. The prompt is not\nchanged.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule that takes this one's place once it has expired; the\nexpired schedule's `ended` then names it."
       },
       "target": {
         "$ref": "#/$defs/TargetBinding"
@@ -49896,6 +49998,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -50529,6 +50646,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -51188,7 +51340,19 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Request payload for schedule/update.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's condition: a name sets it, `null` removes it, and\nleaving the member out keeps it. Changing it is no new revision."
+      },
       "description": {
         "type": [
           "string",
@@ -51200,6 +51364,14 @@
         "minimum": 0,
         "type": [
           "integer",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: a time sets or moves it, `null` removes it,\nand leaving the member out keeps it.",
+        "format": "date-time",
+        "type": [
+          "string",
           "null"
         ]
       },
@@ -51238,6 +51410,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire; leaving the member out keeps the\nchoice."
+      },
       "overlap_policy": {
         "anyOf": [
           {
@@ -51264,8 +51447,29 @@
           "null"
         ]
       },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads: a list replaces what the\nschedule holds, `null` or an empty list removes it, and leaving the\nmember out keeps it. Changing it is no new revision.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
       "schedule_id": {
         "type": "string"
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's successor: a schedule id sets it, `null` removes it,\nand leaving the member out keeps it. Changing it is no new revision."
       },
       "target": {
         "anyOf": [
@@ -52318,6 +52522,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -52951,6 +53170,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -53610,7 +53864,19 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What an update of a schedule states. A member left out keeps what the schedule has.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's condition: a name sets it, `null` removes it, and\nleaving the member out keeps it. Changing it is no new revision."
+      },
       "description": {
         "type": [
           "string",
@@ -53622,6 +53888,14 @@
         "minimum": 0,
         "type": [
           "integer",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: a time sets or moves it, `null` removes it,\nand leaving the member out keeps it.",
+        "format": "date-time",
+        "type": [
+          "string",
           "null"
         ]
       },
@@ -53660,6 +53934,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire; leaving the member out keeps the\nchoice."
+      },
       "overlap_policy": {
         "anyOf": [
           {
@@ -53685,6 +53970,27 @@
           "integer",
           "null"
         ]
+      },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads: a list replaces what the\nschedule holds, `null` or an empty list removes it, and leaving the\nmember out keeps it. Changing it is no new revision.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's successor: a schedule id sets it, `null` removes it,\nand leaving the member out keeps it. Changing it is no new revision."
       },
       "target": {
         "anyOf": [

@@ -3534,13 +3534,16 @@ impl JobManager {
         // A recorded monitor whose launch resolved named secret slots is run
         // again only by a manager that holds every one of them. Any other
         // manager would start the command from the host's whole environment,
-        // which its first launch never had: it starts nothing. Who then ends
-        // the monitor is the session alone: the manager the session's own
-        // shell tool holds ([`Self::judges_session_queue`]), whose present
-        // grant lacks a recorded name, ends it with the code that says why.
-        // A host's own route (built from the shell configuration alone, it
-        // holds no slot and cannot know the session's grant) leaves the
-        // record as it is, for the session's own tools.
+        // which its first launch never had: it starts nothing. While the
+        // session stands, who then ends the monitor is the session alone: the
+        // manager the session's own shell tool holds
+        // ([`Self::judges_session_queue`]), whose present grant lacks a
+        // recorded name, ends it with the code that says why. A host's own
+        // route (built from the shell configuration alone, it holds no slot
+        // and cannot know the session's grant) leaves the record as it is,
+        // for the session's own tools. A session that is over has no tools
+        // left: its monitors are ended with its other jobs, as at its archive
+        // ([`end_session_shell_jobs`]), which reads no slot and runs nothing.
         if runner_spec.secret_slots.iter().any(|recorded| {
             !self
                 .secret_slots

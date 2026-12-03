@@ -140,6 +140,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `rt.mobs.standing(mobId)` resolves `MobStanding` (`supportsMobStanding`,
   `parseMobStanding`, and the same vocabularies). See
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
+- An agent's `mob_member_input_cause` and `mob_member_load` (two new agent mob tools of Meerkat: what one input of a member the agent owns answers and what it replaced, and how loaded that member is) keep to the private-agent audience like `mob_member_inbox`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read and whatever else the call holds. They are mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny them, so add `mob_member_input_cause` and `mob_member_load` to that list to deny them (an earlier Meerkat release does not know the names and can refuse to build a member whose deny list holds one). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before either tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling.
 
 ### Changed
 

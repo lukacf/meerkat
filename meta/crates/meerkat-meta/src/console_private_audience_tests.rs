@@ -4998,10 +4998,7 @@ impl meerkat_core::AgentToolDispatcher for OwnedMemberTools {
                 meerkat_core::types::ToolResult::new(call.id.to_string(), "{}".to_string(), false),
             ))
         };
-        if !matches!(
-            call.name,
-            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
-        ) {
+        if !ONE_MEMBER_TOOLS.contains(&call.name) {
             return done();
         }
         let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
@@ -5024,6 +5021,41 @@ impl meerkat_core::AgentToolDispatcher for OwnedMemberTools {
             }
         }
     }
+}
+
+/// The agent mob tools that name one member by `member_id` and answer a
+/// member private to a person the calling agent does not act for as a name
+/// no member holds: the check, the three reads of one member (its inbox,
+/// why one of its inputs is where it is, its load) and the retire, which
+/// stands at the end because it is the one that would change something.
+const ONE_MEMBER_TOOLS: [&str; 5] = [
+    "mob_check_member",
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+    "mob_retire_member",
+];
+
+/// The three reads of one member among [`ONE_MEMBER_TOOLS`]: the tools that
+/// check their member argument for Meta's reserved spelling before any
+/// member is looked up.
+const ONE_MEMBER_READS: [&str; 3] = [
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+];
+
+/// A well-formed input id that no member holds.
+const AN_INPUT_ID: &str = "018f6f2e-7c1a-7b3c-9d4e-5f6a7b8c9d0e";
+
+/// The arguments of the one-member tool `tool` naming `member` of `mob`.
+/// The read of an input's cause also names an input, by a well-formed id.
+fn one_member_tool_args(tool: &str, mob: &str, member: &str) -> Value {
+    let mut args = json!({ "mob_id": mob, "member_id": member });
+    if tool == "mob_member_input_cause" {
+        args["input_id"] = json!(AN_INPUT_ID);
+    }
+    args
 }
 
 /// One agent mob tool call `name` with `args`, through `tools`.
@@ -5148,13 +5180,13 @@ async fn mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one() -
         member_session(&runtime, "alpha").await?,
     );
     let mut absent_answers = BTreeMap::new();
-    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let hidden = answer(
-            agent_tool_call(&shared, tool, check("alpha-side")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-side")).await,
             "alpha-side",
         );
         let absent = answer(
-            agent_tool_call(&shared, tool, check("alpha-gone")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-gone")).await,
             "alpha-gone",
         );
         assert_eq!(
@@ -5336,6 +5368,159 @@ async fn mob_member_inbox_answers_a_reserved_spelling_alike_whoever_holds_it() -
     Ok(())
 }
 
+/// An agent's `mob_member_input_cause` and `mob_member_load` that name a
+/// member in Meta's reserved internal spelling are refused as invalid
+/// arguments before meerkat's tool runs, as `mob_member_inbox` is: a rule
+/// written against a member's public name is not passed by its encoded
+/// spelling. A public name reaches each tool.
+#[tokio::test]
+async fn the_reads_of_one_member_refuse_a_member_named_in_the_reserved_spelling() -> TestResult {
+    const MOB: &str = "reserved-member-read-name";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let reads = ["mob_member_input_cause", "mob_member_load"];
+    for tool in reads {
+        assert!(
+            ONE_MEMBER_READS.contains(&tool),
+            "{tool} is a read of one member"
+        );
+        for reserved in ["rt:beta:1", "mk--beta"] {
+            let refused =
+                agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, reserved)).await;
+            match refused {
+                Err(meerkat_core::ToolError::InvalidArguments { reason, .. }) => assert!(
+                    reason.contains("reserved"),
+                    "{tool} {reserved}: the refusal says the name is reserved: {reason}"
+                ),
+                other => panic!("{tool} {reserved}: refused as invalid arguments: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tools never ran for a reserved name: {:?}",
+        tools.calls()
+    );
+
+    for tool in reads {
+        let _ = agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "beta")).await;
+    }
+    assert_eq!(
+        tools.calls(),
+        reads.map(str::to_string).to_vec(),
+        "a public name reaches each tool"
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_input_cause` and `mob_member_load` answer a
+/// reserved spelling the same way in the two set-ups this row builds: the
+/// roster's encoded spelling of a side chat of a member whose name holds
+/// `:`, private to a person the calling agent does not act for, and a
+/// spelling of the same form that no member holds. Both are refused as a
+/// reserved name, in the same words, and Meerkat's tool runs for neither.
+#[tokio::test]
+async fn the_reads_of_one_member_answer_a_reserved_spelling_alike_whoever_holds_it() -> TestResult {
+    const MOB: &str = "reserved-member-read-private";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(
+        &runtime,
+        "worker",
+        crate::member_comms_id::mob_member_id("router:main").as_str(),
+        &[],
+    )
+    .await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(
+        &app,
+        Some(&bearer(alice_claims())),
+        "router:main",
+        "router:main-side",
+    )
+    .await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let held = crate::member_comms_id::mob_member_id("router:main-side");
+    let unheld = crate::member_comms_id::mob_member_id("router:nobody-side");
+    let row = runtime
+        .handle()
+        .get_member(&held)
+        .await?
+        .ok_or("the side chat is seated under the roster's encoded spelling")?;
+    assert!(
+        crate::access::private_owner(&row.labels).is_some(),
+        "the side chat is private to a person: {:?}",
+        row.labels
+    );
+    assert!(
+        runtime.handle().get_member(&unheld).await?.is_none(),
+        "no member holds the other spelling"
+    );
+    for spelling in [&held, &unheld] {
+        assert!(
+            crate::member_comms_id::uses_reserved_roster_marker(spelling.as_str()),
+            "{} is a reserved spelling",
+            spelling.as_str()
+        );
+    }
+
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    for tool in ["mob_member_input_cause", "mob_member_load"] {
+        let mut answers = Vec::new();
+        for (spelling, public) in [
+            (held.as_str(), "router:main-side"),
+            (unheld.as_str(), "router:nobody-side"),
+        ] {
+            let outcome =
+                agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, spelling)).await;
+            let text = match outcome {
+                Ok(outcome) => format!("ok: {outcome:?}"),
+                Err(error) => format!("error: {error:?}"),
+            };
+            answers.push(text.replace(spelling, "<member>").replace(public, "<name>"));
+        }
+        let [of_held, of_unheld] = answers.as_slice() else {
+            panic!("{tool}: two answers: {answers:?}");
+        };
+        assert_eq!(
+            of_held, of_unheld,
+            "{tool}: a reserved spelling a private member holds answers as one no member holds"
+        );
+        assert!(
+            of_held.contains("InvalidArguments") && of_held.contains("reserved"),
+            "{tool}: both are refused as a reserved name: {of_held}"
+        );
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tools ran for neither: {:?}",
+        tools.calls()
+    );
+    Ok(())
+}
+
 /// The arguments of a daily `meerkat_schedule_create` named `name` aimed at
 /// `target`.
 /// Who is private to a person is said by the member's own roster row, not
@@ -5369,7 +5554,6 @@ async fn per_member_tools_hide_a_private_member_this_process_has_not_built() -> 
     );
     // A record that knows no member of the mob.
     let unread = crate::private_owners::PrivateOwners::default();
-    let check = |member: &str| json!({ "mob_id": MOB, "member_id": member });
     let answer = |outcome: Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>,
                   name: &str| {
         let text = match outcome {
@@ -5386,13 +5570,13 @@ async fn per_member_tools_hide_a_private_member_this_process_has_not_built() -> 
         member_session(&runtime, "alpha").await?,
         unread.clone(),
     );
-    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let hidden = answer(
-            agent_tool_call(&shared, tool, check("alpha-side")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-side")).await,
             "alpha-side",
         );
         let absent = answer(
-            agent_tool_call(&shared, tool, check("alpha-gone")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-gone")).await,
             "alpha-gone",
         );
         assert_eq!(
@@ -5715,11 +5899,12 @@ async fn council_and_wiring_tools_answer_a_private_member_as_an_absent_one() -> 
     Ok(())
 }
 
-/// Meerkat's own `mob_check_member` and `mob_retire_member` keep to the
-/// audience without Meta's wrapper around them: with manage scope, a shared
-/// member's agent naming a member private to a person it does not act for
-/// is answered exactly as for a name no member holds, and the private
-/// member stays seated.
+/// Meerkat's own `mob_check_member` and `mob_retire_member`, and its reads
+/// of one member (`mob_member_inbox`, `mob_member_input_cause`,
+/// `mob_member_load`), keep to the audience without Meta's wrapper around
+/// them: with manage scope, a shared member's agent naming a member private
+/// to a person it does not act for is answered exactly as for a name no
+/// member holds, and the private member stays seated.
 #[tokio::test]
 async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_one() -> TestResult {
     const MOB: &str = "private-check-unwrapped";
@@ -5730,16 +5915,21 @@ async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_on
     let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
     assert!(forked["error"].is_null(), "{forked:#}");
     let (tools, _session) = agent_mob_tools_of(&runtime, "alpha").await?;
-    let member = |member: &str| json!({ "mob_id": MOB, "member_id": member });
 
-    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let absent = masked_tool_answer(
-            agent_tool_call(&tools, tool, member("alpha-gone")),
+            agent_tool_call(&tools, tool, one_member_tool_args(tool, MOB, "alpha-gone")),
             "alpha-gone",
         )
         .await;
+        // The tool's own answer for a name no member holds, and not the
+        // answer of a call the surface does not know.
+        assert!(
+            absent.starts_with("error:") && absent.contains("mob member not found"),
+            "{tool}: a name no member holds is answered as not found: {absent}"
+        );
         let hidden = masked_tool_answer(
-            agent_tool_call(&tools, tool, member("alpha-side")),
+            agent_tool_call(&tools, tool, one_member_tool_args(tool, MOB, "alpha-side")),
             "alpha-side",
         )
         .await;
@@ -5756,6 +5946,64 @@ async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_on
             .is_some(),
         "the private member stays seated"
     );
+    Ok(())
+}
+
+/// Meta's wrapper around Meerkat's own `mob_member_input_cause` answers a
+/// member private to a person the calling agent does not act for exactly
+/// as a name no member holds, whatever the call says of the input: with a
+/// well-formed input id, with a text that is no input id and with no input
+/// id at all. What is asked of a member is judged after the member is
+/// settled, so the answers for the two names never differ.
+#[tokio::test]
+async fn an_inputs_cause_read_answers_a_private_member_as_absent_whatever_the_input_id()
+-> TestResult {
+    const MOB: &str = "private-input-cause-wrapped";
+    const TOOL: &str = "mob_member_input_cause";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let (tools, session) = agent_mob_tools_of(&runtime, "alpha").await?;
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools, overrides, &runtime, session,
+    );
+    let asked = |member: &str, input_id: Option<&str>| {
+        let mut args = json!({ "mob_id": MOB, "member_id": member });
+        if let Some(input_id) = input_id {
+            args["input_id"] = json!(input_id);
+        }
+        args
+    };
+    for (input_id, said) in [
+        (Some(AN_INPUT_ID), "a well-formed input id"),
+        (Some("no-input-id"), "a text that is no input id"),
+        (None, "no input id"),
+    ] {
+        let absent = masked_tool_answer(
+            agent_tool_call(&shared, TOOL, asked("alpha-gone", input_id)),
+            "alpha-gone",
+        )
+        .await;
+        assert!(
+            absent.starts_with("error:") && absent.contains("mob member not found"),
+            "with {said}, a name no member holds is answered as not found: {absent}"
+        );
+        let hidden = masked_tool_answer(
+            agent_tool_call(&shared, TOOL, asked("alpha-side", input_id)),
+            "alpha-side",
+        )
+        .await;
+        assert_eq!(
+            hidden, absent,
+            "with {said}, a private member answers as for a name no member holds"
+        );
+    }
     Ok(())
 }
 

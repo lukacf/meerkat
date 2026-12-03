@@ -5312,6 +5312,38 @@ reasoning_effort_levels = ["low", "high"]
         );
     }
 
+    /// A RUN CONTINUED AFTER A RESTART ON ITS DURABLE INPUTS. A run that was
+    /// cut while it held an ephemeral input beside a durable one is
+    /// continued by the next host: the executor is handed the same run as a
+    /// resumed run, with the durable input alone. Where that input carries a
+    /// started attention turn, the check reads the resumed run as staged
+    /// before, whatever the loop stated of it, and refuses it before it
+    /// runs: the turn is not run again, nothing is written and its start
+    /// stays recorded under the same count.
+    #[tokio::test]
+    async fn a_continued_run_that_carries_a_started_attention_turn_is_not_run_again() {
+        use meerkat_core::lifecycle::{RunFirstDispatch, RuntimeExecutionKind};
+
+        let scene = StartedTurnScene::new().await;
+        let continued = staged_primitive(Some(RuntimeExecutionKind::ResumeRun));
+        for stated in [
+            None,
+            Some(RunFirstDispatch::NotShown),
+            Some(RunFirstDispatch::Shown),
+        ] {
+            let dispatch = WorkGraphAttentionTurnDispatch::of(stated, &continued);
+            scene
+                .check(&scene.overlay, dispatch)
+                .await
+                .expect_err("a continued run that carries a started turn is not run again");
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1),
+                "stated {stated:?}"
+            );
+        }
+    }
+
     /// A CARRIER THAT CANNOT BE READ, STAGED BEFORE. It is not a turn that
     /// carries no start: the check refuses it and writes nothing.
     #[tokio::test]

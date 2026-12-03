@@ -890,17 +890,8 @@ them.
   write whose commit call failed answers `WorkGraphError::CommitNotKnown`
   (both named under Breaking). On a host that did not opt in
   the entries write and answer as before.
-  `WorkGraphService::mark_attention_unweighed_for_write(binding, notice)`
-  is the mark a producer sends for a write it was told of: it takes the
-  notice of that write and reads the writer from the notice's origin and
-  from nothing its caller types. A notice whose origin names nobody, and
-  a notice that names a binding, state no writer; a notice of an item's
-  write by a member or a host operator names that writer, and after a
-  run that ended incomplete, or behind an outstanding start, only such a
-  mark by another than the binding's own target owes a turn, once. A
-  notice of another item or of another binding of the item is refused
-  (`AttentionTurnRefusal::NotTheBindingsItem`). The
-  copies of a service share its observer. A refused write and a read tell
+  The observer is notified after commit and does not mark the write again.
+  Copies of a service share its observer. A refused write and a read tell
   nothing. The observer's provided method `attention_turn_resolved` is
   called with an `AttentionTurnResolvedNotice` (realm, namespace, binding)
   after a started attention turn is completed or withdrawn through the

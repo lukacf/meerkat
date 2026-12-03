@@ -1473,7 +1473,28 @@ async fn workgraph_method_answer(
                 .goal_attention_status(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            let mut answer = to_result_value(&result);
+            // Console access to this mob is not access to activity in other
+            // mobs sharing the ledger. Keep the public continuity facts, not
+            // the store-wide counters. The binding's own weighing is intact.
+            if matches!(surface, WorkgraphSurface::Console { .. })
+                && let Some(read) = answer
+                    .get_mut("attention_continuity")
+                    .and_then(Value::as_object_mut)
+            {
+                read.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "continuity" | "enrolled" | "ledger_epoch" | "verdict" | "witness"
+                    )
+                });
+                if let Some(witness) = read.get_mut("witness").and_then(Value::as_object_mut) {
+                    witness.retain(|key, _| {
+                        matches!(key.as_str(), "witness" | "names_ledger" | "epoch")
+                    });
+                }
+            }
+            Ok(answer)
         }
         "meta/workgraph/create" => {
             // The released request and, beside it in the same params, the
@@ -2162,6 +2183,8 @@ async fn workgraph_method_answer(
                 .ok_or_else(|| invalid_params("reason is required and must be non-empty"))?
                 .to_string();
             let namespace = parse_namespace(&object)?;
+            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
+                .await?;
             // The binding as this mob's graph holds it: a graph without it
             // answers as it answers every read of that binding.
             service

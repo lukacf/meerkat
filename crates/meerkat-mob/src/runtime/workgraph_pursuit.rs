@@ -186,44 +186,80 @@ use super::handle::{ExactTurnTerminal, MemberInputAdmission, MemberTurnHandle, M
 pub type WorkGraphPursuitPredicate =
     Arc<dyn Fn(&meerkat::WorkAttentionBinding) -> bool + Send + Sync>;
 
-/// What a mob's pursuit is told through its route, in the order told: a
-/// committed write of its realm, or that a started attention turn of its
-/// realm was resolved.
-enum RouteNotice {
-    Committed(meerkat::WorkGraphCommitNotice),
-    Resolved(meerkat::AttentionTurnResolvedNotice),
+/// The guard is taken before the notice leaves its sender, not when the
+/// pursuit task is next polled. A closed receiver never took this work.
+struct GuardedNotice {
+    told: Told,
+    guard: super::work_guard::WorkGuard,
 }
 
-type NoticeSender = mpsc::UnboundedSender<RouteNotice>;
+impl GuardedNotice {
+    fn send(
+        sender: &mpsc::UnboundedSender<Self>,
+        guards: &super::work_guard::WorkGuardCounter,
+        told: Told,
+    ) {
+        let notice = Self {
+            told,
+            guard: guards.take("workgraph_pursuit_notice"),
+        };
+        if let Err(mpsc::error::SendError(undelivered)) = sender.send(notice) {
+            undelivered.guard.settle();
+        }
+    }
+}
+
+enum RouteOwner {
+    Unbound(Vec<Told>),
+    Bound(super::work_guard::WorkGuardCounter),
+}
+
+struct NoticeRoute {
+    bind: u64,
+    sender: mpsc::UnboundedSender<GuardedNotice>,
+    owner: RouteOwner,
+}
+
+impl NoticeRoute {
+    fn send(&mut self, told: Told) {
+        match &mut self.owner {
+            RouteOwner::Unbound(pending) => pending.push(told),
+            RouteOwner::Bound(guards) => GuardedNotice::send(&self.sender, guards, told),
+        }
+    }
+
+    fn bind(&mut self, guards: &super::work_guard::WorkGuardCounter) {
+        if let RouteOwner::Unbound(pending) = &mut self.owner {
+            for told in pending.drain(..) {
+                GuardedNotice::send(&self.sender, guards, told);
+            }
+            self.owner = RouteOwner::Bound(guards.clone());
+        }
+    }
+}
 
 /// The notices of each attached mob's realm go to that mob's pursuit.
 #[derive(Default)]
 struct PursuitRoutes {
-    by_realm: Mutex<HashMap<String, NoticeSender>>,
+    by_realm: Mutex<HashMap<String, NoticeRoute>>,
 }
 
 impl PursuitRoutes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, NoticeSender>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, NoticeRoute>> {
         self.by_realm.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl meerkat::WorkGraphCommitObserver for PursuitRoutes {
-    /// Called on the path of the write: it only passes the notice on.
     fn committed(&self, notice: meerkat::WorkGraphCommitNotice) {
-        let route = self.lock().get(notice.realm_id()).cloned();
-        if let Some(route) = route {
-            // A pursuit that ended takes no more notices.
-            let _ = route.send(RouteNotice::Committed(notice));
+        if let Some(route) = self.lock().get_mut(notice.realm_id()) {
+            route.send(Told::Write(notice));
         }
     }
 
-    /// Called on the path of the resolution: it only passes the notice
-    /// on.
     fn attention_turn_resolved(&self, notice: meerkat::AttentionTurnResolvedNotice) {
-        let route = self.lock().get(&notice.realm_id).cloned();
-        if let Some(route) = route {
-            let _ = route.send(RouteNotice::Resolved(notice));
+        if let Some(route) = self.lock().get_mut(&notice.realm_id) {
+            route.send(Told::Resolved(notice));
         }
     }
 }
@@ -692,9 +728,14 @@ impl WorkGraphPursuit {
         let bind = self.binds.take(service.default_realm_id());
         let (route, notices) = mpsc::unbounded_channel();
         if self.weighs_writes {
-            self.routes
-                .lock()
-                .insert(service.default_realm_id().to_string(), route);
+            self.routes.lock().insert(
+                service.default_realm_id().to_string(),
+                NoticeRoute {
+                    bind,
+                    sender: route,
+                    owner: RouteOwner::Unbound(Vec::new()),
+                },
+            );
         }
         // A pursuit that weighs no write keeps no route: nothing is told
         // to it, and its task ends with its start-time pass.
@@ -723,7 +764,7 @@ pub struct OpenedWorkGraphPursuit {
     pursues: WorkGraphPursuitPredicate,
     /// Taken by the bind. Still here at the drop, the pursuit was never
     /// bound and its route goes with it.
-    notices: Option<mpsc::UnboundedReceiver<RouteNotice>>,
+    notices: Option<mpsc::UnboundedReceiver<GuardedNotice>>,
     routes: Arc<PursuitRoutes>,
     passes: Arc<PursuitPasses>,
     waiting: Arc<PursuitWaiting>,
@@ -752,6 +793,11 @@ impl OpenedWorkGraphPursuit {
             )));
         }
         if let Some(notices) = self.notices.take() {
+            if let Some(route) = self.routes.lock().get_mut(self.service.default_realm_id())
+                && route.bind == self.bind
+            {
+                route.bind(&mob.work_guards);
+            }
             tokio::spawn(pursue(
                 mob.observer(),
                 self.service.clone(),
@@ -776,7 +822,9 @@ impl Drop for OpenedWorkGraphPursuit {
         // taken out of the map as an ended pursuit's is.
         if let Some(notices) = self.notices.take() {
             drop(notices);
-            self.routes.lock().retain(|_, route| !route.is_closed());
+            self.routes
+                .lock()
+                .retain(|_, route| !route.sender.is_closed());
             self.binds
                 .give_up(self.service.default_realm_id(), self.bind);
         }
@@ -787,7 +835,10 @@ impl Drop for OpenedWorkGraphPursuit {
 /// and the host's predicate; and what the pursuit keeps while it waits.
 struct Weighing {
     mob: MobHandle,
+    /// Host-only reads of the bindings and the ledger.
     service: meerkat::WorkGraphService,
+    /// Keeps the membership source for projections delivered to a member.
+    member_service: meerkat::WorkGraphService,
     pursues: WorkGraphPursuitPredicate,
     passes: Arc<PursuitPasses>,
     /// The bindings behind whose outstanding start a write waits.
@@ -796,7 +847,7 @@ struct Weighing {
     binds: Arc<PursuitBinds>,
     bind: u64,
     /// Where the end of a handed-over turn is told to the pursuit's task.
-    ends: mpsc::UnboundedSender<TurnEnded>,
+    ends: mpsc::UnboundedSender<GuardedNotice>,
     /// The bindings this pursuit has warned about once: written, pursued,
     /// and bound to a target that is no member on the roster.
     nobody_to_ask: Mutex<HashSet<meerkat::WorkAttentionBindingId>>,
@@ -899,6 +950,7 @@ impl Weighing {
         handle: MemberTurnHandle,
     ) {
         let ends = self.ends.clone();
+        let guards = self.mob.work_guards.clone();
         let binding_id = binding_id.clone();
         let turn = turn.clone();
         let admission = handle.admission();
@@ -927,13 +979,17 @@ impl Weighing {
                 );
             }
             // A pursuit that ended takes no more ends.
-            let _ = ends.send(TurnEnded {
-                binding_id,
-                turn,
-                handed_over,
-                admission,
-                end,
-            });
+            GuardedNotice::send(
+                &ends,
+                &guards,
+                Told::TurnEnded(TurnEnded {
+                    binding_id,
+                    turn,
+                    handed_over,
+                    admission,
+                    end,
+                }),
+            );
         });
     }
 }
@@ -951,7 +1007,7 @@ async fn pursue(
     mob: MobHandle,
     service: meerkat::WorkGraphService,
     pursues: WorkGraphPursuitPredicate,
-    mut notices: mpsc::UnboundedReceiver<RouteNotice>,
+    mut notices: mpsc::UnboundedReceiver<GuardedNotice>,
     routes: Arc<PursuitRoutes>,
     passes: Arc<PursuitPasses>,
     bound: Bound,
@@ -964,7 +1020,10 @@ async fn pursue(
     } = bound;
     let weighing = Arc::new(Weighing {
         mob,
-        service,
+        service: service
+            .clone()
+            .with_audience_grant(meerkat::WorkGraphAudienceGrant::host()),
+        member_service: service,
         pursues,
         passes,
         waiting,
@@ -1007,13 +1066,12 @@ async fn pursue(
         }
         // A pursuit that weighs no write has no route: its line of notices
         // is closed, and it ends here after its pass.
-        let told = tokio::select! {
+        let GuardedNotice { told, guard } = tokio::select! {
             notice = notices.recv() => match notice {
-                Some(RouteNotice::Committed(notice)) => Told::Write(notice),
-                Some(RouteNotice::Resolved(notice)) => Told::Resolved(notice),
+                Some(notice) => notice,
                 None => break,
             },
-            Some(ended) = turn_ends.recv() => Told::TurnEnded(ended),
+            Some(ended) = turn_ends.recv() => ended,
             _ = closed.wait_for(Option::is_some) => break,
         };
         // Nothing is weighed for a mob that does not run. The mob can have
@@ -1023,6 +1081,7 @@ async fn pursue(
         // then. A pursuit that no longer speaks for the mob, or whose
         // mob's actor ended, ends here and weighs nothing more.
         if !the_pursuit_may_ask(&weighing, &mut standing, Since::ItLastAsked).await {
+            guard.settle();
             break;
         }
         let about = told.about();
@@ -1034,6 +1093,7 @@ async fn pursue(
                     Told::Resolved(notice) => start_resolved(&weighing, notice).await,
                     Told::TurnEnded(ended) => turn_ended(&weighing, ended).await,
                 }
+                guard.settle();
             }
         });
         if let Err(death) = weighed.await {
@@ -1045,8 +1105,17 @@ async fn pursue(
             );
         }
     }
-    drop(notices);
-    routes.lock().retain(|_, route| !route.is_closed());
+    // A normal stop or replacement discards pending notices deliberately.
+    // Close both receivers first so a racing sender settles its own guard.
+    notices.close();
+    turn_ends.close();
+    while let Ok(notice) = notices.try_recv() {
+        notice.guard.settle();
+    }
+    while let Ok(notice) = turn_ends.try_recv() {
+        notice.guard.settle();
+    }
+    routes.lock().retain(|_, route| !route.sender.is_closed());
 }
 
 /// What a bound pursuit watches while it waits: the mob's phase, whether
@@ -1276,7 +1345,23 @@ async fn prepare_turn(
         );
         return None;
     };
-    let projection = pursuable_projection(&weighing.mob, &weighing.service, binding).await?;
+    // A host can discover a binding without giving the target its item or
+    // its parents. Build the continuation only from the target's own view.
+    let target = match crate::lower_agent_identity_owner_key(weighing.mob.mob_id(), member) {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(%error, "could not resolve the pursuit target's WorkGraph identity");
+            return None;
+        }
+    };
+    let reader = match weighing.member_service.for_caller(target).await {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::warn!(%error, "could not bind a WorkGraph reader for the pursuit target");
+            return None;
+        }
+    };
+    let projection = pursuable_projection(&weighing.mob, &reader, binding).await?;
     match meerkat::surface::workgraph_attention_continuation(&projection) {
         Ok(continuation) => Some(PreparedTurn {
             member: member.clone(),
@@ -1789,12 +1874,9 @@ fn say_an_earlier_turn_ended_incomplete(
 
 /// How a hand-over that did not happen is reported to the start entry.
 ///
-/// Two typed answers of the hand-over's own call say that nothing was
-/// handed over: the member session's, that it declines the input before
-/// accepting it (`RuntimeDriverError::InputRefused`), and the mob's, that
-/// the member was not made ready for the delivery and nothing was
-/// delivered (`MobError::MemberWakeRefused`). Those are refusals, and the
-/// entry takes the start back, so the turn is owed again. Every other
+/// A closed mob admission, a refused member wake, and an input the runtime
+/// explicitly refused all establish that nothing was handed over. On these
+/// refusals the entry takes the start back, so the turn is owed again. Every other
 /// error is a failure and leaves the record "started": among them are
 /// errors after which it is not known whether the input reached the
 /// session, and this module does not tell the others apart from those.
@@ -1805,6 +1887,7 @@ pub(super) fn hand_over_error(error: MobError) -> meerkat::AttentionTurnHandOver
             error: meerkat_runtime::RuntimeDriverError::InputRefused { .. },
             ..
         } | MobError::MemberWakeRefused { .. }
+            | MobError::AdmissionClosed { .. }
     ) {
         meerkat::AttentionTurnHandOverError::Refused(error)
     } else {

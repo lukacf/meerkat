@@ -339,31 +339,6 @@ impl WorkGraphCommitNotice {
     }
 }
 
-/// Who made the write `notice` tells of, as a mark of the attention ledger
-/// takes it. This is the one place where the origin of a commit becomes
-/// the writer of a mark, and it reads the notice and nothing else.
-///
-/// - A notice whose origin names nobody states nothing.
-/// - A notice that names a binding tells of a write to that binding, which
-///   advanced no item: nothing is stated of a writer of the item, whoever
-///   made it.
-/// - A notice of an item's write whose origin names a member or a host
-///   operator names that writer. That the writer is another than a pursuer
-///   of the item is the caller's to know before it sends the mark
-///   ([`WorkGraphService::mark_attention_unweighed_for_write`]); the store
-///   compares the name with the binding's own target as well.
-///
-/// Nothing is raised here: an origin that names nobody never becomes a
-/// name, and no name is made from anything but the origin.
-pub(crate) fn attention_write_attribution(
-    notice: &WorkGraphCommitNotice,
-) -> AttentionWriteAttribution {
-    if notice.binding_id.is_some() {
-        return AttentionWriteAttribution::NotStated;
-    }
-    writer_of(&notice.origin)
-}
-
 /// Who a commit origin names as the maker of an item write, as the
 /// attention weighing ledger takes it. An origin that names nobody states
 /// nothing; a member is named by the owner key its tools write under, a
@@ -907,7 +882,9 @@ impl WorkGraphService {
         let (item, event) = WorkGraphMachine::create_item_in_audience(
             request, realm_id, namespace, now, &audience,
         )?;
-        self.store.insert_item(item, event).await
+        let item = self.store.insert_item(item, event).await?;
+        self.notify_item(&item);
+        Ok(item)
     }
 
     /// Set or clear the audience of an item, bound to the revision the
@@ -935,8 +912,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) =
             WorkGraphMachine::set_audience(item, expected_revision, audience.as_ref(), now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -5264,73 +5240,6 @@ impl WorkGraphService {
         Some(AttentionBindingCreator::NotStated)
     }
 
-    /// Mark the record of `binding` unweighed for the committed write
-    /// `notice` tells of: a producer's act when a write to the binding's
-    /// work is told to it, before it asks for a start.
-    ///
-    /// The mark carries who made the write, and the only source of that is
-    /// the notice: a value this service made at the commit, with the origin
-    /// the writing service value was given by its host. Nothing a caller
-    /// types is read for it. A notice whose origin names nobody, and a
-    /// notice that names a binding, state no writer. A notice of an item's
-    /// write whose origin names a member or a host operator names that
-    /// writer.
-    ///
-    /// That matters after a run that ended incomplete, and while the
-    /// binding's start is outstanding: there the attention machine takes
-    /// only a mark that names a writer who is not the binding's own
-    /// target, and that mark owes one turn. A mark that names nobody is
-    /// refused there and nothing is written. The caller sends a named
-    /// notice only for a write it knows was made by another than a
-    /// pursuer of the item: a producer that knows a member to pursue the
-    /// item through another binding does not send that member's write
-    /// here.
-    ///
-    /// `binding` is the binding as the caller read it; its revision is the
-    /// mark's fence. A notice of another item, or of another binding of
-    /// the item, is refused as not the binding's
-    /// ([`crate::AttentionTurnRefusal::NotTheBindingsItem`]) before
-    /// anything is read. The machine takes a mark only where a turn can be
-    /// owed for it; elsewhere it answers its typed refusal and nothing is
-    /// written. The binding must be of a realm and namespace this service
-    /// is scoped to.
-    pub async fn mark_attention_unweighed_for_write(
-        &self,
-        binding: &WorkAttentionBinding,
-        notice: &WorkGraphCommitNotice,
-    ) -> Result<(), crate::AttentionTurnRefusal> {
-        let work_ref = &binding.work_ref;
-        if notice.realm_id != work_ref.realm_id
-            || notice.namespace != work_ref.namespace
-            || notice.item_id != work_ref.item_id
-            || notice
-                .binding_id
-                .as_ref()
-                .is_some_and(|written| written != &binding.binding_id)
-        {
-            return Err(crate::AttentionTurnRefusal::NotTheBindingsItem);
-        }
-        let Some(handle) = self.store().attention_weighing_ledger() else {
-            return Err(crate::AttentionTurnRefusal::NoLedger);
-        };
-        self.scope(
-            Some(work_ref.realm_id.clone()),
-            Some(work_ref.namespace.clone()),
-        )
-        .map_err(|error| crate::AttentionTurnRefusal::Store(Box::new(error)))?;
-        handle
-            .ledger()
-            .mark_unweighed(
-                &work_ref.realm_id,
-                &work_ref.namespace,
-                &binding.binding_id,
-                binding.machine_state.revision,
-                attention_write_attribution(notice),
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Tell the observer, when one is installed, that a committed write
     /// advanced `binding`'s revision or made the binding.
     fn notify_binding(&self, binding: &WorkAttentionBinding) {
@@ -6756,67 +6665,32 @@ mod tests {
         );
     }
 
-    /// THE WRITER OF A MARK IS THE NOTICE'S ORIGIN AND NOTHING ELSE. One
-    /// row for each notice the service makes: an origin that names nobody
-    /// states nothing; a member's and a host operator's write of an item
-    /// name that writer; and a notice that names a binding states nothing,
-    /// whoever made the write.
     #[test]
-    fn the_writer_of_a_mark_is_read_from_the_notices_origin_alone() {
-        use super::{WorkGraphCommitNotice, WorkGraphCommitOrigin, attention_write_attribution};
+    fn the_item_write_mark_names_the_writer_of_the_commit() {
+        use super::{WorkGraphCommitOrigin, writer_of};
         use crate::store::{AttentionWriteAttribution, AttentionWriter};
 
         let member = WorkOwnerKey::agent("mob/rows/agent/writer").expect("a member's key");
-        let notice = |origin: WorkGraphCommitOrigin, binding: Option<&str>| WorkGraphCommitNotice {
-            realm_id: "realm".to_string(),
-            namespace: WorkNamespace::default(),
-            item_id: WorkItemId::generated(),
-            binding_id: binding.map(|id| WorkAttentionBindingId::new(id).expect("a binding id")),
-            item_revision: binding.is_none().then_some(3),
-            origin,
-        };
         assert_eq!(
-            attention_write_attribution(&notice(WorkGraphCommitOrigin::Unattributed, None)),
-            AttentionWriteAttribution::NotStated,
-            "a write nobody is named for states no writer"
+            writer_of(&WorkGraphCommitOrigin::Unattributed),
+            AttentionWriteAttribution::NotStated
         );
         assert_eq!(
-            attention_write_attribution(&notice(
-                WorkGraphCommitOrigin::Member(member.clone()),
-                None
-            )),
+            writer_of(&WorkGraphCommitOrigin::Member(member.clone())),
             AttentionWriteAttribution::AnotherThanAPursuer {
-                writer: AttentionWriter::Member(member.clone()),
-            },
-            "a member's write of an item names the member"
+                writer: AttentionWriter::Member(member)
+            }
         );
         assert_eq!(
-            attention_write_attribution(&notice(
-                WorkGraphCommitOrigin::Operator {
-                    principal: "operator-of-the-row".to_string(),
-                },
-                None
-            )),
+            writer_of(&WorkGraphCommitOrigin::Operator {
+                principal: "writer".into()
+            }),
             AttentionWriteAttribution::AnotherThanAPursuer {
                 writer: AttentionWriter::HostOperator {
-                    principal: "operator-of-the-row".to_string(),
-                },
-            },
-            "a host operator's write of an item names the operator"
+                    principal: "writer".into()
+                }
+            }
         );
-        for origin in [
-            WorkGraphCommitOrigin::Unattributed,
-            WorkGraphCommitOrigin::Member(member),
-            WorkGraphCommitOrigin::Operator {
-                principal: "operator-of-the-row".to_string(),
-            },
-        ] {
-            assert_eq!(
-                attention_write_attribution(&notice(origin.clone(), Some("attention_of_the_row"))),
-                AttentionWriteAttribution::NotStated,
-                "a notice that names a binding states no writer of the item: {origin:?}"
-            );
-        }
     }
 
     /// THE STORE'S MARKED WRITES ARE USED ONLY ON A HOST THAT OPTED IN TO THE

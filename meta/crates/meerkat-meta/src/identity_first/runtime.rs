@@ -14541,7 +14541,7 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core(identity, expected_alias, expected, input, false)
+        self.dispatch_core(identity, expected_alias, expected, input, false, None)
             .await
     }
 
@@ -14555,9 +14555,17 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
         track_turn: bool,
+        wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core_admit(identity, expected_alias, expected, input, track_turn)
-            .await
+        self.dispatch_core_admit(
+            identity,
+            expected_alias,
+            expected,
+            input,
+            track_turn,
+            wake_context,
+        )
+        .await
     }
 
     /// Admission for [`Self::dispatch_core`]; the same admission-first
@@ -14569,6 +14577,7 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
         track_turn: bool,
+        wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
@@ -14868,7 +14877,30 @@ impl IdentityRuntime {
             } else {
                 let mut door_retried = false;
                 let attempt = loop {
-                    let attempt = bridge.deliver_admitted(rid, delivery.clone()).await;
+                    // A scheduled wake's context goes with the delivery. A
+                    // bridge that carries none refuses typed before it
+                    // delivers anything, and the released delivery is made
+                    // under the same delivery identity.
+                    let attempt = match wake_context {
+                        Some(context) => {
+                            match bridge
+                                .deliver_admitted_with_wake_context(
+                                    rid,
+                                    delivery.clone(),
+                                    context.clone(),
+                                )
+                                .await
+                            {
+                                Err(BridgeError::Unsupported { operation })
+                                    if operation == super::bridge::WAKE_CONTEXT_DELIVERY =>
+                                {
+                                    bridge.deliver_admitted(rid, delivery.clone()).await
+                                }
+                                attempt => attempt,
+                            }
+                        }
+                        None => bridge.deliver_admitted(rid, delivery.clone()).await,
+                    };
                     if let Err(error) = &attempt
                         && self
                             .door_retries(identity, &mut door_retried, door_refusal_of(error))
@@ -15012,7 +15044,14 @@ impl IdentityRuntime {
         let input = input.clone();
         self.run_tracked_foreground(async move {
             runtime
-                .dispatch_core(&identity, expected_alias.as_deref(), None, &input, true)
+                .dispatch_core(
+                    &identity,
+                    expected_alias.as_deref(),
+                    None,
+                    &input,
+                    true,
+                    None,
+                )
                 .await
                 .map(|outcome| Ticketed {
                     admission: outcome.admission,
@@ -15024,11 +15063,17 @@ impl IdentityRuntime {
 
     /// Scheduler delivery pinned to a generated alias, returning the exact
     /// bridge session that accepted the work while the lifecycle lock held.
-    pub(crate) async fn dispatch_member_alias_with_session_tracked(
+    ///
+    /// `wake_context`, where the delivery is a scheduled wake's, is the
+    /// request-only context the schedule host composed for the turn the
+    /// wake starts, handed to the session bridge with the admitted delivery
+    /// ([`SessionBridge::deliver_admitted_with_wake_context`]).
+    pub(crate) async fn dispatch_member_alias_with_session_tracked_and_wake(
         self: &Arc<Self>,
         identity: &AgentIdentity,
         expected_alias: &str,
         input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<Option<SessionId>, IdentityRuntimeError> {
         let runtime = Arc::clone(self);
         let identity = identity.clone();
@@ -15036,7 +15081,14 @@ impl IdentityRuntime {
         let input = input.clone();
         self.run_tracked_foreground(async move {
             runtime
-                .dispatch_with_expected_member_alias(&identity, Some(&expected_alias), &input)
+                .dispatch_core(
+                    &identity,
+                    Some(&expected_alias),
+                    None,
+                    &input,
+                    false,
+                    wake_context.as_ref(),
+                )
                 .await
                 .map(|outcome| outcome.session_id)
         })

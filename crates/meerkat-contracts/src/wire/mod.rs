@@ -320,8 +320,10 @@ pub use runtime::{
     WireRuntimeState,
 };
 pub use schedule::{
-    ListSchedulesParams, Occurrence, Schedule, ScheduleIdParams, ScheduleListResult,
-    ScheduleOccurrencesParams, ScheduleOccurrencesResult, UpdateScheduleParams,
+    ListSchedulesParams, Occurrence, OccurrenceAnswer, OverdueAnswer, Schedule, ScheduleAnswer,
+    ScheduleCreateParams, ScheduleIdParams, ScheduleListAnswer, ScheduleListResult,
+    ScheduleOccurrencesAnswer, ScheduleOccurrencesParams, ScheduleOccurrencesResult,
+    ScheduleUpdateBody, ScheduleUpdateParams, UpdateScheduleParams,
 };
 pub use session::{
     ActivateInstructionParams, ForkSessionAtParams, ForkSessionReplaceParams, InterruptResult,

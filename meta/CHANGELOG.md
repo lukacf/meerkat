@@ -292,6 +292,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `monitors/start` for a session the gateway's session service does not hold is refused as session not found. 0.9.19 started the monitor and kept its results in the gateway's one store.
   - A stored shell, monitor or callback job whose origin session the gateway no longer holds is ended as cancelled (origin session archived) at recovery or when it is next met, and is not run again; 0.9.19 ran or ended such a job as lost. The recovery of stored shell jobs and monitors at the gateway's start logs the session once and goes on to the other sessions. `jobs/cancel` for such a job answers its ended record, and `jobs/retry` for it is refused as session not found with nothing recorded. A job of such a session whose attempt still holds its lease keeps the cancel request until that attempt reads it or its lease runs out. A monitor recorded under a named secret slot is ended the same way once its session is gone: that end reads no slot and runs nothing, and while the session stands the gateway still leaves such a record to the session's own tools.
   - A store that cannot be answered for another reason ends nothing: the recovery pass is run again, and a callback job stays as it is with nothing claimed.
+- The identity change's refusal for owned mobs counts only mobs that still end with the archive of the session that created them. A mob a member created ends once its creator's session is archived; where the host kept such a mob (a host's release of one of its members records that in the mob's journal), the archive or removal of the agent whose session created it is no longer refused for that mob, and `owns_mobs` does not name it. A mob that was not kept is refused and named as before.
 
 ### Deprecated
 
@@ -320,15 +321,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answered, the answer is the write's receipt. The gate passes a schedule
   on when its own read holds the schedule at the answered revision with
   the answered target and is one it answers to that member. A schedule it
-  does not answer to the member is answered as an id no schedule holds; a
+  does not answer to the member is answered as an id no schedule holds,
+  and so is one the read that judges the answer cannot read (the gate's
+  first read of a call still refuses a schedule it cannot read with
+  `cannot be read now`); a
   schedule redefined at each of three reads is refused with
   `the schedule was written while it was read; read it again`; a
   successful answer of any of these tools that is no JSON object is
-  refused. Limit: the gate compares the revision and the target, so a
-  write that changes neither (a pause, a resume, a new name) is not told
-  apart; the answer is then the schedule as the tools read it, at the
-  revision and target the gate judged. (Shown by tests over a stand-in for
-  the schedule tools.)
+  refused. (Shown by tests over a stand-in for the schedule tools.)
+  Limits: the gate compares the revision and the target, so a write that
+  changes neither (a pause, a resume, or an update of only the name, the
+  description, the labels, the planning horizon, `read_at_wake`,
+  `condition` or `successor`) is not told apart; the
+  answer is then the schedule as the tools read it, at the revision and
+  target the gate judged. Two more, as in 0.9.19:
+  `meerkat_schedule_occurrences` for a schedule by id is answered on the
+  gate's verdict alone, and its rows carry the target each occurrence was
+  planned for; and a pause, a resume or a delete the verdict let through
+  acts on the schedule as it stands when the schedule tools act.
 - Scheduled deliveries for a mob a gateway does not serve itself (a mob a member created, which Meerkat's own mob host holds under the gateway's two schedule lanes): two questions a schedule host asks beside a delivery now reach that host. One is the redelivery of a fire whose earlier attempt recorded its dispatch, the other is which session an identity is in. The two lanes (the launch mob's, and the lanes of the other mobs the gateway serves) left three provided methods of the schedule mob host unanswered, so the methods' defaults answered for the lane alone: a late fire whose admission nothing in the lane proves was answered as never admitted, and its occurrence ended misfired, without the wrapped host's own record being asked; and the wrapped host was not asked to resolve a session (Meerkat's own mob host resolves none today, so that forward changes no answer yet).
   - A redelivery is split by which host delivered the fire. A lane itself delivers two forms to a mob the gateway serves: a message for a member, and a plain prompt for a member's identity (one that brings no system prompt, skills or further instructions of its own). For those a lane keeps the default: an admitted fire is delivered again through the lane's own delivery, whose stable-key admission answers a replay, and a late fire nothing in the lane proves was admitted is never delivered fresh and loads no mob. Every other redelivery goes to the wrapped host, the host its delivery hands that fire to: one for a mob the mob set says the gateway does not serve, one for an identity that names no member of a mob, and, also for a mob the gateway serves, a flow's run, a helper, an identity prompt that brings a system prompt, skills or instructions of its own, and an identity target whose action is not a prompt. The one exception, a mob set that cannot be read, has its own point in this entry. One limit: a message or a plain prompt for a member name the lane finds no identity and no roster entry for is handed to the wrapped host's delivery after the lookup, and its late unproven redelivery still keeps the lane's default (never admitted).
   - Which session an identity is in stays split by the mob: a lane resolves none for a member of a mob the gateway serves, or of a mob the mob set cannot be read for.

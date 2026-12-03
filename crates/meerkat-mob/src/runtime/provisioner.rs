@@ -9278,7 +9278,10 @@ impl PreparedServiceActorTransaction {
         // The owner outlives a caller whose own future is dropped: it holds
         // a work guard from here to its end.
         let work_guard = self.work_guards.take("actor_create_owner");
-        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
+        // The owner task's future is built in a frame of its own and handed
+        // to the spawner as a pointer: handed over by value it sat once in
+        // this poll frame and once more in each frame of the spawn below it.
+        let owner_task = meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let mut transaction = self;
             let revivable = route.is_revivable();
             let refusals = super::registration_hook::HostRefusalSlot::default();
@@ -9491,18 +9494,26 @@ impl PreparedServiceActorTransaction {
                         // A held setup stopped at its bound carries no build
                         // diagnostics: it keeps its typed failure, with the
                         // abort's cleanup error in it.
-                        (MobError::HeldSpawnExpired { member, cleanup: None }, Err(cleanup_error)) => {
+                        (
                             MobError::HeldSpawnExpired {
                                 member,
-                                cleanup: Some(Box::new(cleanup_error)),
-                            }
-                        }
-                        (MobError::HeldSpawnAborted { member, cleanup: None }, Err(cleanup_error)) => {
+                                cleanup: None,
+                            },
+                            Err(cleanup_error),
+                        ) => MobError::HeldSpawnExpired {
+                            member,
+                            cleanup: Some(Box::new(cleanup_error)),
+                        },
+                        (
                             MobError::HeldSpawnAborted {
                                 member,
-                                cleanup: Some(Box::new(cleanup_error)),
-                            }
-                        }
+                                cleanup: None,
+                            },
+                            Err(cleanup_error),
+                        ) => MobError::HeldSpawnAborted {
+                            member,
+                            cleanup: Some(Box::new(cleanup_error)),
+                        },
                         (materialization_error, Err(cleanup_error)) => {
                             // Build diagnostics may contain host-local command
                             // stderr or backend detail. Keep both diagnostics
@@ -9523,7 +9534,8 @@ impl PreparedServiceActorTransaction {
                     let _ = result_tx.send(Err(error));
                 }
             }
-        }));
+        });
+        cleanup_spawner.spawn_detached(work_guard.settled_after(owner_task));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned actor create for '{wait_session_id}' ended without a result: {error}"
@@ -9600,7 +9612,10 @@ impl PreparedServiceActorTransaction {
         // The owner outlives a caller whose own future is dropped: it holds
         // a work guard from here to its end.
         let work_guard = self.work_guards.take("attachment_commit_owner");
-        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
+        // The owner task's future is built in a frame of its own and handed
+        // to the spawner as a pointer: handed over by value it sat once in
+        // this poll frame and once more in each frame of the spawn below it.
+        let owner_task = meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let mut transaction = self;
             // Teardowns handed off while B is still held. They are adopted by
             // the transaction below and joined only after B is released.
@@ -9744,11 +9759,9 @@ impl PreparedServiceActorTransaction {
 
             match commit_result {
                 Ok((committed_state, committed_operation)) => {
-                    if let Err(payload) = result_tx.send(Ok((
-                        committed_state,
-                        committed_operation,
-                        transaction,
-                    ))) {
+                    if let Err(payload) =
+                        result_tx.send(Ok((committed_state, committed_operation, transaction)))
+                    {
                         let Ok((_state, committed_operation, transaction)) = payload else {
                             tracing::error!(
                                 %session_id,
@@ -9779,7 +9792,8 @@ impl PreparedServiceActorTransaction {
                     let _ = result_tx.send(Err(error));
                 }
             }
-        }));
+        });
+        cleanup_spawner.spawn_detached(work_guard.settled_after(owner_task));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned local attachment transaction for '{wait_session_id}' ended without a result: {error}"
@@ -14560,6 +14574,19 @@ impl SessionBackend {
     /// and final built-surface verification. The returned owner finishes
     /// it.
     async fn provision_member_until_created(
+        &self,
+        req: ProvisionMemberRequest,
+    ) -> Result<ProvisionFinish, MobError> {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.provision_member_until_created_body(req)
+        })
+        .await
+    }
+
+    /// [`Self::provision_member_until_created`]'s body, built in a frame of its own.
+    async fn provision_member_until_created_body(
         &self,
         mut req: ProvisionMemberRequest,
     ) -> Result<ProvisionFinish, MobError> {

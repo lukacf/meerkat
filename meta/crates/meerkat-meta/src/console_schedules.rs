@@ -1361,9 +1361,11 @@ impl ConsoleScheduleToolGate {
     /// (the schedule was redefined between the two reads), the tools are
     /// asked again, [`READS_OF_ONE_SCHEDULE`] times in all, and then the
     /// read is [`JudgedRead::KeptChanging`]. A write that is no new revision
-    /// and sets no target (a pause, a resume, a new name) is not told apart:
-    /// the answer then is the schedule as the tools read it, of the revision
-    /// and target this gate judged.
+    /// and sets no target is not told apart: a pause, a resume, and an update
+    /// of only the name, the description, the labels, the planning horizon,
+    /// `read_at_wake`, `condition` or `successor`. The answer then is the
+    /// schedule as the tools read it, of the revision and target this gate
+    /// judged.
     ///
     /// # Errors
     /// The tools' own refusal of the call, and [`answer_not_read`] for a

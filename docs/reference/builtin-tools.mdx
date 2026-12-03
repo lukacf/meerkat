@@ -2012,7 +2012,11 @@ names the slots its session held, by name only. Three rules follow:
   with (their grant lacks a recorded slot, or the slot has no value): it ends
   as needing attention with the code `shell_secret_slot_refused`. A host's own
   monitor route holds no slot and leaves such a record exactly as stored, for
-  the session's own tools. A custody that cannot answer decides nothing.
+  the session's own tools. Once the session is over (archived, or the session
+  service that serves the route answers that it holds no such session), its
+  monitors end with its other jobs, cancelled as jobs of a session that is
+  over; that end reads no slot and runs nothing. A custody that cannot answer
+  decides nothing.
 - A background job that waited under a limit on running processes reads its
   slot values when it starts, not when it was submitted. If the session's
   tools were built again meanwhile and no longer hold a slot the job was

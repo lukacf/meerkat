@@ -158,6 +158,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/spawn": (Mob, "spawn"),
     "mob/spawn_many": (Mob, "spawn_many"),
     "mob/retire": (Mob, "retire"),
+    "mob/release_member": (Mob, "release_member"),
     "mob/respawn": (Mob, "respawn"),
     "mob/wire": (Mob, "wire"),
     "mob/wire_members_batch": (Mob, "wire_members_batch"),

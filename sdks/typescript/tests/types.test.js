@@ -3712,7 +3712,12 @@ describe("Parity wrappers", () => {
         successor: "sch-2",
         ended: { reason: "expired", at_utc: "2026-07-12T09:00:01Z", successor: "sch-2" },
       },
-      "schedule/resume": { ...released, read_at_wake: fromLater },
+      "schedule/resume": {
+        ...released,
+        read_at_wake: fromLater,
+        // An end whose reason a later release added.
+        ended: { reason: "retired", at_utc: "2026-07-12T09:00:01Z" },
+      },
       "schedule/occurrences": {
         occurrences: [
           { ...occurrence, condition_not_met: true },
@@ -3741,6 +3746,9 @@ describe("Parity wrappers", () => {
     const later = await client.resumeSchedule("sch-1");
     assert.deepEqual(later.readAtWake, fromLater);
     assert.equal(later.scheduleId, "sch-1");
+    // So is the reason of an end: one this SDK does not know is kept as sent.
+    assert.equal(later.ended.reason, "retired");
+    assert.equal(later.ended.atUtc, "2026-07-12T09:00:01Z");
 
     // An occurrence its condition skipped says so; another does not.
     const { occurrences } = await client.listScheduleOccurrences("sch-1");
@@ -4114,7 +4122,7 @@ describe("Parity wrappers", () => {
   });
 
   it("keeps a wait status word it does not know and answers the rest of the list", async () => {
-    // The three words of a wait row are status words of a read; the
+    // The five words of a wait row are status words of a read; the
     // server's vocabularies may grow. A word this SDK does not know is kept
     // as it is. A value that is no word at all is still refused.
     const client = new MeerkatClient();
@@ -4128,9 +4136,12 @@ describe("Parity wrappers", () => {
       state: "held_by_host",
       waiter_wake: "parked",
       owner_wake: "not_owed",
+      on: "subtree",
+      ended_by: "host_retired",
     };
+    const { on: _on, ended_by: _endedBy, ...withoutTheNewWords } = row;
     const known = {
-      ...row,
+      ...withoutTheNewWords,
       wait_id: "wait-2",
       until: "closed",
       state: "waiting",
@@ -4139,6 +4150,8 @@ describe("Parity wrappers", () => {
     const answers = [
       { waits: [row, known], truncated: false },
       { waits: [{ ...row, state: 7 }], truncated: false },
+      { waits: [{ ...row, on: 7 }], truncated: false },
+      { waits: [{ ...row, ended_by: 7 }], truncated: false },
     ];
     let calls = 0;
     client.request = async () => answers[calls++];
@@ -4146,11 +4159,49 @@ describe("Parity wrappers", () => {
     const page = await client.listWorkGraphWaits();
     assert.deepEqual(page.waits, [row, known]);
 
-    await assert.rejects(
-      client.listWorkGraphWaits(),
-      (error) =>
-        error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
-    );
+    for (let refused = 0; refused < 3; refused += 1) {
+      await assert.rejects(
+        client.listWorkGraphWaits(),
+        (error) =>
+          error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+      );
+    }
+  });
+
+  it("reads a wait for evidence and a wait on a checklist", async () => {
+    // Such a wait carries what it waits for and over what, the evidence
+    // count it was opened at and, once ended, what ended it. `item_closed`
+    // is the state of a wait for evidence whose item closed first.
+    const client = new MeerkatClient();
+    const timestamp = "2026-12-01T12:00:00Z";
+    const forEvidence = {
+      wait_id: "wait-1",
+      item_id: "prep-dentist-ride",
+      until: "evidence",
+      deadline_at: timestamp,
+      created_at: timestamp,
+      state: "item_closed",
+      ended_at: timestamp,
+      waiter_wake: "owed",
+      owner_wake: "not_owed",
+      evidence_count_at_open: 2,
+      ended_by: "item_closed_first",
+    };
+    const onChecklist = {
+      ...forEvidence,
+      wait_id: "wait-2",
+      on: "checklist",
+      state: "satisfied",
+      ended_by: "condition_met",
+      evidence_count_at_open: 0,
+    };
+    client.request = async () => ({
+      waits: [forEvidence, onChecklist],
+      truncated: false,
+    });
+
+    const page = await client.listWorkGraphWaits();
+    assert.deepEqual(page.waits, [forEvidence, onChecklist]);
   });
 
   it("fails closed on malformed WorkGraph list entries (generated parsers)", async () => {

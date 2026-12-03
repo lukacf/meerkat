@@ -93,6 +93,7 @@ impl ConsoleVoiceHost for RosterVoiceHost {
         _principal: &str,
         _private_owner_key: Option<&str>,
         identity: &str,
+        _spelled: Option<&str>,
     ) -> Result<bool, VoiceError> {
         Ok(self.asked_for(identity))
     }
@@ -102,6 +103,7 @@ impl ConsoleVoiceHost for RosterVoiceHost {
         _principal: &str,
         _private_owner_key: Option<&str>,
         identity: &str,
+        _spelled: Option<&str>,
     ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
         if self.asked_for(identity) {
             Ok(Arc::clone(&self.session) as Arc<dyn ConsoleVoiceSession>)
@@ -557,6 +559,103 @@ async fn a_topology_apply_answers_a_hidden_endpoint_in_the_words_of_a_name_no_me
         free.to_string().replace(FREE, "<member>"),
         "an end that names a member private to another person is not answered in the words of \
          an end no member holds"
+    );
+    Ok(())
+}
+
+/// The voice door asks the access rules about the name as its caller
+/// spelled it. Under rules that allow every caller a call by exact names,
+/// the readiness and a call from its open to its close answer a member
+/// private to another person as they answer a name no member holds, and
+/// neither with the rules' refusal. The voice host is never asked under the
+/// private member's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voice_call_allowed_by_exact_names_answers_a_hidden_member_as_a_name_no_member_holds()
+-> TestResult {
+    const PRIVATE: &str = "voice-private";
+    let state = tempfile::tempdir()?;
+    let runtime =
+        persistent_gateway_runtime_in(state.path(), "voice-names-exact-rules", "", "").await?;
+    seeded_member(&runtime, "worker", MEMBER, &[]).await?;
+    let access = AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec!["root@example.test".to_string()],
+        rules: vec![AccessRule {
+            id: "everyone-calls-two-exact-names".to_string(),
+            subjects: vec!["*".to_string()],
+            actions: vec!["agent.view".to_string(), "agent.send".to_string()],
+            agents: vec![PRIVATE.to_string(), FREE.to_string()],
+            ..AccessRule::default()
+        }],
+        ..crate::access::AccessControlConfig::default()
+    })?;
+    let host = RosterVoiceHost::holding(&[MEMBER, PRIVATE]);
+    let app = console_json_router_with_state(enforced_console(&runtime, Some(access.clone())))
+        .layer(axum::Extension(ConsoleVoiceController::new(
+            Arc::clone(&host) as Arc<dyn ConsoleVoiceHost>,
+        )));
+    let alice = bearer(alice_claims());
+    let bob = bearer(bob_claims());
+    let console = VoiceConsole {
+        _state: state,
+        app,
+        host,
+        access,
+        alice,
+        bob,
+    };
+    // The console's records hold a member of this name, private to the
+    // first person.
+    let first_person = caller_scope(&console.app, &console.alice).await?;
+    let second_person = caller_scope(&console.app, &console.bob).await?;
+    console
+        .access
+        .record_agent_attributes(crate::access::AgentResourceAttributes {
+            identity: PRIVATE.to_string(),
+            agent_id: None,
+            role: Some("worker".to_string()),
+            labels: BTreeMap::from([(crate::access::PRIVATE_TO_LABEL.to_string(), first_person)]),
+        });
+    assert!(
+        console
+            .access
+            .view_for_caller(Some("bob@example.test"), Some(&second_person))
+            .hides_agent(PRIVATE),
+        "control: the member is hidden from the second person"
+    );
+    let readiness_then_a_call = |name: &str, request: &str| {
+        let mut requests = vec![(VOICE_READINESS_METHOD, json!({ "identity": name }))];
+        requests.extend(a_call_from_open_to_close(name, request));
+        requests
+    };
+    let hidden = answers(
+        &console,
+        readiness_then_a_call(PRIVATE, "call-hidden"),
+        PRIVATE,
+        "call-hidden",
+    )
+    .await;
+    let free = answers(
+        &console,
+        readiness_then_a_call(FREE, "call-free"),
+        FREE,
+        "call-free",
+    )
+    .await;
+    assert!(
+        free[0].contains(r#""available":false"#) && free[1].contains("voice_unavailable"),
+        "control: the rules allow the name no member holds, and the voice host answers it: \
+         {free:?}"
+    );
+    assert_eq!(
+        console.host.times_asked_under(PRIVATE),
+        0,
+        "control: the voice host is never asked under the private member's name"
+    );
+    let wrong = differences(&hidden, &free);
+    assert!(
+        wrong.is_empty(),
+        "a call the rules allow by exact names: {wrong:#?}"
     );
     Ok(())
 }

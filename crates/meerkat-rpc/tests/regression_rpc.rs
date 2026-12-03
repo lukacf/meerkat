@@ -1529,6 +1529,7 @@ async fn initialize_methods_list_complete() {
             "mob/spawn",
             "mob/spawn_many",
             "mob/retire",
+            "mob/release_member",
             "mob/respawn",
             "mob/wire",
             "mob/unwire",

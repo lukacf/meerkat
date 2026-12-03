@@ -1301,6 +1301,65 @@ class GatingQuestionSetResult:
 
 
 @dataclass(frozen=True)
+class GatingAlert:
+    """An open alert an agent raised with ``alert_user``
+    (``meta/gating/alerts``).
+
+    ``pending_id`` is the id the acknowledgement takes (the id the agent's
+    tool answered) and ``subject_digest`` the digest it sends back as
+    ``presented_digest``; ``origin`` names the agent that raised the alert
+    and ``text`` is what it says.
+    """
+    pending_id: str
+    text: str
+    subject_digest: str
+    origin: GatingOrigin | None = None
+    created_at_ms: int | None = None
+    deadline_at_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GatingAlert:
+        def millis(value: Any) -> int | None:
+            return value if type(value) is int and value >= 0 else None
+
+        return cls(
+            pending_id=data["pending_id"],
+            text=data["text"],
+            subject_digest=data["subject_digest"],
+            origin=GatingOrigin.from_dict(data.get("origin")),
+            created_at_ms=millis(data.get("created_at_ms")),
+            deadline_at_ms=millis(data.get("deadline_at_ms")),
+        )
+
+
+@dataclass(frozen=True)
+class GatingAlertResult:
+    """The recorded end of an alert a person acknowledged: ``kind`` is
+    ``alert`` and ``outcome`` is ``acknowledged``, with the time of the
+    acknowledgement. :attr:`acknowledged` says whether the answer is that
+    one; an answer of another kind or outcome is kept as the gateway wrote
+    it and is not an acknowledgement."""
+    pending_id: str
+    kind: str
+    outcome: str
+    decided_at_ms: int | None = None
+
+    @property
+    def acknowledged(self) -> bool:
+        return self.kind == "alert" and self.outcome == "acknowledged"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GatingAlertResult:
+        decided = data.get("decided_at_ms")
+        return cls(
+            pending_id=data["pending_id"],
+            kind=data["kind"],
+            outcome=data["outcome"],
+            decided_at_ms=decided if type(decided) is int and decided >= 0 else None,
+        )
+
+
+@dataclass(frozen=True)
 class MemoryStoreInfo:
     """Information about a memory store."""
     store: str

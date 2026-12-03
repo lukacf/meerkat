@@ -3420,6 +3420,200 @@ mod tests {
         assert!(matches!(err, ToolError::ExecutionFailed { .. }));
     }
 
+    /// A host's timer that arms every deadline, so that the wait is offered
+    /// and a refusal of it is not the refusal of a store without a timer.
+    struct ArmingTimer;
+
+    #[async_trait]
+    impl crate::WorkWaitTimer for ArmingTimer {
+        async fn arm(
+            &self,
+            request: &crate::WorkWaitTimerRequest,
+        ) -> Result<crate::WorkWaitTimerArmed, crate::WorkWaitTimerError> {
+            Ok(crate::WorkWaitTimerArmed::new(
+                format!("deadline-of-{}", request.wait_id),
+                crate::WorkWaitWakeDelivery::OwedOnly,
+                Vec::new(),
+            ))
+        }
+
+        fn wakes_may_be_owed(&self) {}
+    }
+
+    /// A SESSION CONFINED TO ONE WORK ITEM IS REFUSED EVERY WAIT. The tools
+    /// of such a session are the ones its attention authority names, and no
+    /// authority names `workgraph_wait` or `workgraph_wait_status`. So a
+    /// wait on a checklist, which would be judged over items the session
+    /// may not read, is refused there as a wait on the session's own item
+    /// is: the session's own surface does not hold the tool, and a host's
+    /// broad surface that dispatches the call under the session's attention
+    /// context denies it. Nothing is opened either way. The same calls
+    /// without the confinement open their waits.
+    #[tokio::test]
+    async fn a_session_confined_to_one_item_is_refused_a_wait_on_a_checklist_and_every_other_wait()
+    {
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        crate::WorkGraphStore::wait_timer_slot(store.as_ref())
+            .expect("the store keeps a timer slot")
+            .install(Arc::new(ArmingTimer));
+        let service = WorkGraphService::new(store);
+        let goal = scoped_goal(
+            &service,
+            "The item the session is bound to",
+            "019e63c2-0000-7000-8000-000000000051",
+            WorkAttentionMode::Review,
+            WorkCompletionPolicy::SelfAttest,
+            AttentionDelegatedAuthority::AddEvidence,
+        )
+        .await;
+        let entry = service
+            .create(crate::CreateWorkItemRequest {
+                title: "An entry of the item".to_string(),
+                ..crate::CreateWorkItemRequest::default()
+            })
+            .await
+            .expect("create the entry");
+        service
+            .link(crate::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: crate::WorkEdgeKind::Parent,
+                from_id: entry.id.clone(),
+                to_id: goal.item.id.clone(),
+            })
+            .await
+            .expect("link the entry");
+        let waits = [
+            ("closed", None),
+            ("evidence", None),
+            ("closed", Some("checklist")),
+            ("evidence", Some("checklist")),
+        ];
+        let arguments = |until: &str, on: Option<&str>| {
+            let mut arguments = json!({
+                "id": goal.item.id,
+                "until": until,
+                "deadline_at": chrono::Utc::now() + chrono::Duration::hours(1),
+                "waiter": {
+                    "kind": "session",
+                    "session_id": "019e63c2-0000-7000-8000-000000000051",
+                },
+            });
+            if let Some(on) = on {
+                arguments["on"] = json!(on);
+            }
+            serde_json::value::RawValue::from_string(arguments.to_string()).unwrap()
+        };
+
+        // The session's own surface: built from its projection, it holds
+        // neither wait tool, with a timer installed.
+        let scoped = scoped_surface(&service, &goal.attention.binding_id).await;
+        let offered: Vec<String> = scoped
+            .tools()
+            .iter()
+            .map(|tool| tool.name.as_str().to_string())
+            .collect();
+        assert!(
+            !offered
+                .iter()
+                .any(|name| name.starts_with("workgraph_wait")),
+            "a confined session is offered a wait tool: {offered:?}"
+        );
+        for (until, on) in waits {
+            let args = arguments(until, on);
+            for name in ["workgraph_wait", "workgraph_wait_status"] {
+                let refused = scoped
+                    .dispatch(ToolCallView {
+                        id: "call-confined-wait",
+                        name,
+                        args: &args,
+                    })
+                    .await
+                    .expect_err("the confined session's surface holds no wait tool");
+                assert!(
+                    matches!(refused, ToolError::NotFound { .. }),
+                    "{name} until {until} on {on:?}: {refused:?}"
+                );
+            }
+        }
+
+        // A host's broad surface holds the tools; the session's attention
+        // context, carried by the turn, denies them.
+        let projection = service
+            .attention_projection(crate::AttentionProjectionRequest {
+                binding_id: goal.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("projection")
+            .projection;
+        let overlay = WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)
+            .expect("attention projection must produce a turn overlay");
+        let blocked: Vec<String> = overlay
+            .blocked_tools
+            .iter()
+            .flatten()
+            .map(|name| name.as_str().to_string())
+            .collect();
+        for name in ["workgraph_wait", "workgraph_wait_status"] {
+            assert!(
+                blocked.iter().any(|blocked| blocked == name),
+                "the confined turn's overlay does not block {name}: {blocked:?}"
+            );
+        }
+        let context = ToolDispatchContext::default().with_turn_metadata(overlay.dispatch_context);
+        let broad = WorkGraphToolSurface::new(service.clone());
+        for (until, on) in waits {
+            let args = arguments(until, on);
+            let denied = broad
+                .dispatch_with_context(
+                    ToolCallView {
+                        id: "call-confined-wait",
+                        name: "workgraph_wait",
+                        args: &args,
+                    },
+                    &context,
+                )
+                .await
+                .expect_err("the session's attention context denies the wait");
+            assert!(
+                matches!(denied, ToolError::AccessDenied { .. }),
+                "until {until} on {on:?}: {denied:?}"
+            );
+        }
+        let waiter = GoalAttentionTarget::Session {
+            session_id: meerkat_core::SessionId::parse("019e63c2-0000-7000-8000-000000000051")
+                .expect("valid session id"),
+        };
+        let opened = service
+            .wait_status(crate::WorkWaitStatusRequest::of_waiter(waiter.clone()))
+            .await
+            .expect("the status read");
+        assert!(
+            opened.waits.is_empty(),
+            "a refused wait was opened: {opened:?}"
+        );
+
+        // Without the confinement the same calls open their waits.
+        for (until, on) in waits {
+            let args = arguments(until, on);
+            broad
+                .dispatch(ToolCallView {
+                    id: "call-unconfined-wait",
+                    name: "workgraph_wait",
+                    args: &args,
+                })
+                .await
+                .unwrap_or_else(|error| panic!("until {until} on {on:?}: {error:?}"));
+        }
+        let opened = service
+            .wait_status(crate::WorkWaitStatusRequest::of_waiter(waiter))
+            .await
+            .expect("the status read");
+        assert_eq!(opened.waits.len(), waits.len(), "{opened:?}");
+    }
+
     #[tokio::test]
     async fn broad_surface_dispatches_attention_reassign_with_turn_context_only() {
         let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));

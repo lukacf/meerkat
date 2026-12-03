@@ -211,7 +211,7 @@ impl<'de> Deserialize<'de> for SignerId {
 }
 
 /// An Ed25519 public key, stored as validated lowercase hex and backed by a
-/// parsed [`VerifyingKey`]. Hex is decoded and the key parsed once at
+/// parsed key. Hex is decoded and the key parsed once at
 /// deserialization, so lookup/verify never re-parse raw text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed25519PublicKeyHex {
@@ -220,6 +220,38 @@ pub struct Ed25519PublicKeyHex {
 }
 
 impl Ed25519PublicKeyHex {
+    /// The public key with these 32 bytes: the compressed Edwards point of
+    /// the key, as RFC 8032 encodes a public key. Refuses bytes that are no
+    /// Ed25519 point, as parsing the hex form does.
+    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ParseVocabularyError> {
+        let key = VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| ParseVocabularyError("public key is not a valid Ed25519 point"))?;
+        Ok(Self {
+            hex: hex::encode(bytes),
+            key,
+        })
+    }
+
+    /// The public key of the signing key whose 32-byte secret seed is
+    /// `seed` (the private key of RFC 8032, what a signing key file holds):
+    /// the key that verifies what
+    /// [`sign_digest_with_seed`](crate::signing::sign_digest_with_seed) signs
+    /// with that seed.
+    pub fn from_signing_seed(seed: &[u8; 32]) -> Self {
+        let key = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key();
+        Self {
+            hex: hex::encode(key.to_bytes()),
+            key,
+        }
+    }
+
+    /// The 32 bytes of the key: its compressed Edwards point, the bytes the
+    /// hex form encodes.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.key.to_bytes()
+    }
+
+    #[deprecated(note = "takes a type of the signing dependency; use `from_bytes`")]
     pub fn from_verifying_key(key: VerifyingKey) -> Self {
         Self {
             hex: hex::encode(key.to_bytes()),
@@ -227,7 +259,12 @@ impl Ed25519PublicKeyHex {
         }
     }
 
+    #[deprecated(note = "returns a type of the signing dependency; use `to_bytes`")]
     pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.key
+    }
+
+    pub(crate) fn parsed_key(&self) -> &VerifyingKey {
         &self.key
     }
 
@@ -273,7 +310,7 @@ impl<'de> Deserialize<'de> for Ed25519PublicKeyHex {
 }
 
 /// An Ed25519 signature, stored as validated lowercase hex and backed by a
-/// parsed [`ed25519_dalek::Signature`]. Decoded once at deserialization.
+/// parsed signature. Decoded once at deserialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed25519SignatureHex {
     hex: String,
@@ -281,6 +318,22 @@ pub struct Ed25519SignatureHex {
 }
 
 impl Ed25519SignatureHex {
+    /// The signature with these 64 bytes: an Ed25519 signature as RFC 8032
+    /// encodes it, the 32 bytes of R followed by the 32 bytes of S.
+    pub fn from_bytes(bytes: [u8; 64]) -> Self {
+        Self {
+            hex: hex::encode(bytes),
+            signature: ed25519_dalek::Signature::from_bytes(&bytes),
+        }
+    }
+
+    /// The 64 bytes of the signature (R followed by S), the bytes the hex
+    /// form encodes.
+    pub fn to_bytes(&self) -> [u8; 64] {
+        self.signature.to_bytes()
+    }
+
+    #[deprecated(note = "takes a type of the signing dependency; use `from_bytes`")]
     pub fn from_signature(signature: ed25519_dalek::Signature) -> Self {
         Self {
             hex: hex::encode(signature.to_bytes()),
@@ -288,7 +341,12 @@ impl Ed25519SignatureHex {
         }
     }
 
+    #[deprecated(note = "returns a type of the signing dependency; use `to_bytes`")]
     pub fn signature(&self) -> &ed25519_dalek::Signature {
+        &self.signature
+    }
+
+    pub(crate) fn parsed_signature(&self) -> &ed25519_dalek::Signature {
         &self.signature
     }
 
@@ -628,10 +686,10 @@ mod tests {
     #[test]
     fn test_public_key_hex_roundtrip_and_fail_closed() {
         let key = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
-        let typed = Ed25519PublicKeyHex::from_verifying_key(key);
+        let typed = Ed25519PublicKeyHex::from_bytes(key.to_bytes()).unwrap();
         let reparsed = Ed25519PublicKeyHex::from_str(typed.as_hex()).unwrap();
         assert_eq!(reparsed, typed);
-        assert_eq!(reparsed.verifying_key().to_bytes(), key.to_bytes());
+        assert_eq!(reparsed.to_bytes(), key.to_bytes());
         // Malformed hex is rejected at parse time, not at verify time.
         assert!(Ed25519PublicKeyHex::from_str("zz").is_err());
         assert!(Ed25519PublicKeyHex::from_str("abcd").is_err());
@@ -641,9 +699,10 @@ mod tests {
     fn test_signature_hex_roundtrip_and_fail_closed() {
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let sig = signing_key.sign(b"payload");
-        let typed = Ed25519SignatureHex::from_signature(sig);
+        let typed = Ed25519SignatureHex::from_bytes(sig.to_bytes());
         let reparsed = Ed25519SignatureHex::from_str(typed.as_hex()).unwrap();
         assert_eq!(reparsed, typed);
+        assert_eq!(reparsed.to_bytes(), sig.to_bytes());
         assert!(Ed25519SignatureHex::from_str("zz").is_err());
         assert!(Ed25519SignatureHex::from_str("abcd").is_err());
     }

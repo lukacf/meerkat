@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [dffcda2c9156](https://github.com/lukacf/meerkat/commit/dffcda2c91567d427b544f7d70e55ca1066f4e99) on 2026-12-02; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -938,6 +938,32 @@ question set with `gatingAnswer` or `gatingDismiss`, which read it.
 minted, with no decision: it returns `pendingId`, `actionId`, `actorId`,
 `outcome` (`safe_draft`), `withdrawnAtMs`, `withdrawnBy` and `reason`. A request
 that was already decided, timed out or withdrawn is refused as an unknown id.
+
+`handle.gatingAlerts()` lists the open [alerts](/meta/concepts/gating#alerts)
+agents raised with `alert_user` (they are part of neither `gatingPending()`
+nor `gatingQuestions()`). Each `GatingAlert` carries the `pendingId` the
+acknowledgement takes, the raising agent as `origin`, its `text`,
+`createdAtMs`, `deadlineAtMs` and the `subjectDigest` the acknowledgement
+sends back. An alert takes one decision, and no call rejects or dismisses
+one:
+
+```ts
+for (const alert of await handle.gatingAlerts()) {
+  const result = await handle.gatingAcknowledge(alert.pendingId, {
+    approverId: "on-call",
+    presentedDigest: alert.subjectDigest,
+  });
+  // result.acknowledged === true
+}
+```
+
+`GatingAlertResult` carries `pendingId`, `kind` (`alert`), `outcome`
+(`acknowledged`), `decidedAtMs` and `acknowledged`, which is true only for
+that kind and outcome. The agent that raised the alert is told that it was
+acknowledged and when; the approver the host names stays in the decision's
+evidence and is not told to the agent. A refused acknowledgement rejects
+with `RpcError` (`-32602`); see
+[Acknowledging an alert](/meta/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `handle.gatingQuestions()` lists the open
 [question sets](/meta/concepts/gating#question-sets) agents asked with `ask_user`

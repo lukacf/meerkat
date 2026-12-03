@@ -545,7 +545,7 @@ defined under this definition's `[models.<id>]`, or provider-annotated
 the rule `rkat mob validate` documents and `MobBuilder::create` applies at
 bootstrap. A refused model is `-32602` with the profile named and, when a
 catalog id is close, a `Did you mean one of: ...?` hint (the common cause is a
-dated id such as `claude-sonnet-4-5-20250514` for `claude-sonnet-4-5`). Only
+dated id: a date suffix on a catalog id such as `claude-sonnet-5-5`). Only
 that one diagnostic is adopted at init on purpose: the rest of the set
 (missing skill refs, wiring, flows) is Meerkat's to refuse at create time.
 `meta_gateway` has no pre-check; Meerkat runs the same validation when it

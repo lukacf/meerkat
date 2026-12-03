@@ -497,7 +497,7 @@ pub use admission_close::{
     CloseIfIdleOutcome, MobAccountedWork, MobAdmissionCloseReason, MobBusy, MobFinished,
     MobIdleObservation, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
 };
-pub(crate) use builder::owner_bridge_binding_from_history;
+pub(crate) use builder::owner_bridge_lifecycle_from_history;
 pub(crate) use builder::recovered_lifecycle_quiesce_intent;
 pub use builder::{
     ControllingAcceptorConfig, LocalMemberAcceptorMaterialSource, MemberAcceptorRegistration,
@@ -540,6 +540,9 @@ pub use fork_build::{ForkBuildInheritance, ForkOverlayOrigin};
 pub use forked_participant_routing::{
     AttachedForkedParticipantLease, AttachedForkedParticipantSpawn, ForkedParticipantCreateRequest,
 };
+pub use handle::MemberReleaseDetail;
+pub use handle::OwnerArchiveCleanupClear;
+pub use handle::OwnerBridgeSessionLifecycle;
 pub use handle::OwnerBridgeSessionLifecycleAuthority;
 pub use handle::{
     AdaptiveDriverCapability, AdaptiveLayerAdmission, AdaptiveLayerAdmissionRequest,

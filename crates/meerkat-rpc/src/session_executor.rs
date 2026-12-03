@@ -1100,7 +1100,7 @@ impl CoreExecutor for SessionRuntimeExecutor {
         primitive: RunPrimitive,
     ) -> Result<CoreApplyOutput, CoreExecutorError> {
         // The inputs this apply is the FIRST apply of. Only their record may
-        // later hold the typed provider-auth failure of this apply; an input
+        // later hold the typed build failure of this apply; an input
         // the runtime replays has its record already, whatever way its
         // first apply left (see `SessionRuntime::begin_turn_first_apply`).
         let first_apply_inputs = self
@@ -1212,9 +1212,11 @@ impl CoreExecutor for SessionRuntimeExecutor {
         match result {
             Ok(output) => Ok(output),
             Err(rpc_err) => {
-                // A build that provider authentication prevented (the
-                // session's build, or the client of the reconfiguration
-                // before the turn) fails the apply like any other build
+                // A session build that provider authentication prevented
+                // (the session's build, or the client of the
+                // reconfiguration before the turn), or that was refused
+                // because the account behind the route does not serve the
+                // session's model, fails the apply like any other build
                 // failure: the cause and the turn error the runtime makes
                 // from it keep their released members and carry the
                 // failure's sentence only. Its typed data is known here: it
@@ -1222,12 +1224,10 @@ impl CoreExecutor for SessionRuntimeExecutor {
                 // first apply of, and the request that admitted one of them
                 // answers the typed failure as the session error is
                 // answered (`SessionRuntime::turn_completion_to_rpc_result`).
-                if let Some(failure) = rpc_err
-                    .data
-                    .as_ref()
-                    .and_then(SessionError::detailed_provider_auth_failure_from_data)
+                if let Some(failure) =
+                    crate::session_runtime::TurnFirstApplyFailure::from_apply_error(&rpc_err)
                 {
-                    self.runtime.record_turn_first_apply_provider_auth_failure(
+                    self.runtime.record_turn_first_apply_failure(
                         &self.session_id,
                         &first_apply_inputs,
                         &failure,

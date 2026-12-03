@@ -75,6 +75,9 @@ import {
   type StopRunResult,
   type CompactSessionResult,
   type MobCompactMemberResult,
+  type MobReportingMember,
+  type MobRetireMemberResult,
+  type MobReleaseMemberResult,
   type WireCompactionRequestOutcome,
   type RecallInputResult,
   type WireQueuedInputRecall,
@@ -1642,7 +1645,7 @@ export class MeerkatClient {
    * @example
    * ```ts
    * const session = await client.createSession("Summarise this project", {
-   *   model: "claude-sonnet-4-5",
+   *   model: "claude-sonnet-5-5",
    * });
    * console.log(session.text);
    * ```
@@ -3633,6 +3636,153 @@ export class MeerkatClient {
     await this.request("mob/retire", {
       mob_id: mobId,
       agent_identity: agentIdentity,
+    });
+  }
+
+  /**
+   * Retire a mob member (`mob/retire`) and resolve the answer.
+   * `retireMobMember` makes the same call and resolves nothing.
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the retired member's session (members it seated with
+   * its member tools). Their dispatches are refused until the host releases
+   * each (`releaseMobMember`); the retire released none of them. Only
+   * members of mobs the caller may list are named.
+   */
+  async retireMobMemberWithResult(
+    mobId: string,
+    agentIdentity: string,
+  ): Promise<MobRetireMemberResult> {
+    const result = await this.request("mob/retire", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+    });
+    const context = "Invalid mob/retire response";
+    if (typeof result.retired !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing retired`);
+    }
+    return {
+      retired: result.retired,
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+    };
+  }
+
+  /**
+   * Release an idle member's live session in the host process
+   * (`mob/release_member`). The member stays seated on its session,
+   * generation and fence, and its next delivery wakes it on that session, as
+   * its own operation owner. The member must be idle: one with work in
+   * flight is refused with a retryable error and nothing is interrupted.
+   *
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the released member's session. Their dispatches are
+   * refused until the host releases each of them too, after this member;
+   * this release released none of them. Only members of mobs the caller may
+   * list are named.
+   *
+   * Without `expectedSessionId` the call is the ordinary release of the
+   * member that holds the seat. With it the member is released only while it
+   * is on that session; otherwise the call releases nobody and does nothing
+   * else (`release` is `"stale"`).
+   *
+   * `release` of the answer says what the call did to the member:
+   * `"released"` (its live session was closed, or the release set out to
+   * close it and found it already gone or being closed by another call),
+   * `"nothing_to_release"` (it held nothing live, or the host closes no
+   * member) or `"stale"`.
+   * `session_id` is that member's session, absent for `"stale"` and for a
+   * caller that may not list the mob.
+   *
+   * `mob_kept` is true when this release recorded that the member's mob
+   * stands although the session of the member that created it is archived;
+   * such a mob is otherwise destroyed at the host's next start.
+   * `keep_not_recorded` is present when the call went on to that record and
+   * did not make it, with why (`reason`). It says what this call did not
+   * record, nothing of what a later start does. On a mob that is running
+   * the ordinary release made again records it.
+   *
+   * The words are read as the host sent them: a word this SDK does not know
+   * is passed on, never read as released or as kept.
+   */
+  async releaseMobMember(
+    mobId: string,
+    agentIdentity: string,
+    expectedSessionId?: string,
+  ): Promise<MobReleaseMemberResult> {
+    const result = await this.request("mob/release_member", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+      ...(expectedSessionId !== undefined ? { expected_session_id: expectedSessionId } : {}),
+    });
+    const context = "Invalid mob/release_member response";
+    if (typeof result.mob_id !== "string" || typeof result.agent_identity !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing mob_id or agent_identity`);
+    }
+    if (typeof result.release !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing release`);
+    }
+    if (result.mob_kept !== undefined && typeof result.mob_kept !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: mob_kept is not a boolean`);
+    }
+    if (
+      result.session_id !== undefined &&
+      result.session_id !== null &&
+      typeof result.session_id !== "string"
+    ) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: session_id is not a string`);
+    }
+    const released: MobReleaseMemberResult = {
+      mob_id: result.mob_id,
+      agent_identity: result.agent_identity,
+      release: result.release as MobReleaseMemberResult["release"],
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+      mob_kept: result.mob_kept === true,
+    };
+    if (typeof result.session_id === "string") {
+      released.session_id = result.session_id;
+    }
+    const keep = result.keep_not_recorded as { reason?: unknown } | null | undefined;
+    if (keep !== undefined && keep !== null) {
+      if (typeof keep !== "object" || typeof keep.reason !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: keep_not_recorded carries no reason`,
+        );
+      }
+      released.keep_not_recorded = {
+        reason: keep.reason as NonNullable<
+          MobReleaseMemberResult["keep_not_recorded"]
+        >["reason"],
+      };
+    }
+    return released;
+  }
+
+  /**
+   * The `reporting_members` rows of a retire or a release answer. A host
+   * that does not send the field answers no rows.
+   */
+  private static parseMobReportingMembers(raw: unknown, context: string): MobReportingMember[] {
+    if (raw === undefined) {
+      return [];
+    }
+    if (!Array.isArray(raw)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: reporting_members is not an array`);
+    }
+    return raw.map((row, index) => {
+      const entry = MeerkatClient.requireRecord(row, `reporting_members[${index}]`, context);
+      if (typeof entry.mob_id !== "string" || typeof entry.agent_identity !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: reporting_members[${index}] is missing mob_id or agent_identity`,
+        );
+      }
+      return { mob_id: entry.mob_id, agent_identity: entry.agent_identity };
     });
   }
 

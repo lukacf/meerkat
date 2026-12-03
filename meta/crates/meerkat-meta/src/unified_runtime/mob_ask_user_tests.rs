@@ -684,7 +684,7 @@ mod a_destroy_that_is_abandoned {
 
     /// How long a row waits for a step of the host before it says that the
     /// step did not come.
-    const A_STEP: Duration = Duration::from_secs(60);
+    const A_STEP: Duration = Duration::from_mins(1);
 
     /// What a row reads after the abandoned destroy.
     struct Abandoned {

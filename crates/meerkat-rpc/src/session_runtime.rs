@@ -376,6 +376,14 @@ fn push_session_event_sink(
 /// session's first build (see [`SessionRuntime::first_build_wait`]).
 type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>;
 
+/// A test's hold on one turn's input admission: the sender reports that the
+/// turn reached its admission, the receiver lets the admission go on.
+#[cfg(test)]
+type RuntimeAcceptHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// A `keep_alive` create's wait for its session's first build, held while
 /// the create waits. Dropping it forgets the wait, whether or not the
 /// session was built.
@@ -3417,6 +3425,12 @@ pub struct SessionRuntime {
     /// place of the runtime's own answer.
     #[cfg(test)]
     runtime_accept_fault: Arc<StdMutex<Option<RuntimeDriverError>>>,
+    /// A hold on the next runtime-routed turn's input admission: the first
+    /// half is sent when the turn reaches its admission (its registration
+    /// steps are done), and the admission goes on once the second half is
+    /// sent or dropped.
+    #[cfg(test)]
+    runtime_accept_hold: Arc<StdMutex<Option<RuntimeAcceptHold>>>,
     /// Startup fallback capacity used when no live config runtime is attached.
     max_sessions: usize,
     /// Override LLM client for all sessions (primarily for testing).
@@ -4688,6 +4702,8 @@ impl SessionRuntime {
             create_session_after_prepare_bindings_session_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             runtime_accept_fault: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            runtime_accept_hold: Arc::new(StdMutex::new(None)),
             max_sessions,
             default_llm_client,
             agent_llm_client_decorator: Arc::clone(&builder_agent_llm_client_decorator_slot),
@@ -4875,6 +4891,8 @@ impl SessionRuntime {
             create_session_after_prepare_bindings_session_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             runtime_accept_fault: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            runtime_accept_hold: Arc::new(StdMutex::new(None)),
             max_sessions,
             default_llm_client,
             agent_llm_client_decorator: Arc::clone(&builder_agent_llm_client_decorator_slot),
@@ -9424,6 +9442,41 @@ impl SessionRuntime {
         }
     }
 
+    /// How long a turn start waits for the teardown of a leaving
+    /// registration of its session before it answers the typed teardown
+    /// refusal.
+    const LEAVING_REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Settle a leaving registration of `session_id` before the caller's
+    /// registration step: its unregister is joined if one runs and started
+    /// if it is owed, and its end is waited for at most
+    /// [`Self::LEAVING_REGISTRATION_WAIT`]. `Ok(true)` when a leaving
+    /// registration was settled, `Ok(false)` when none stood. A teardown
+    /// that outlasts the wait is answered as the typed, retryable teardown
+    /// in progress.
+    ///
+    /// The host retires an idle session-owned registration on its own: its
+    /// runtime loop opens the unregister and exits, and the teardown is
+    /// taken up afterwards. A request that lands there belongs to the
+    /// registration the caller builds next, not to a refusal. An unregister
+    /// that failed after its opening leaves the same registration behind.
+    ///
+    /// The caller's registration step would take such a registration up too:
+    /// the runtime joins or starts the teardown inside the executor claim.
+    /// But that step holds the session's turn-finalization boundary by then,
+    /// and the teardown's cleanup after the runtime's stop takes the same
+    /// boundary, so the step and the teardown wait for each other. This call
+    /// is made before the step and holds nothing.
+    async fn wait_out_leaving_registration(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, RpcError> {
+        self.runtime_adapter
+            .settle_leaving_registration(session_id, Self::LEAVING_REGISTRATION_WAIT)
+            .await
+            .map_err(runtime_driver_error_to_rpc)
+    }
+
     pub(crate) async fn ensure_runtime_executor(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -10278,6 +10331,18 @@ impl SessionRuntime {
         RuntimeDriverError,
     > {
         #[cfg(test)]
+        {
+            let hold = self
+                .runtime_accept_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((reached, go_on)) = hold {
+                let _ = reached.send(());
+                let _ = go_on.await;
+            }
+        }
+        #[cfg(test)]
         if let Some(fault) = self
             .runtime_accept_fault
             .lock()
@@ -10528,7 +10593,7 @@ impl SessionRuntime {
                 }
             }
         }
-        let runtime_was_registered = self.runtime_adapter.contains_session(session_id).await;
+        let mut runtime_was_registered = self.runtime_adapter.contains_session(session_id).await;
         let staged_session_existed = self.staged_sessions.contains(session_id).await;
         let staged_keep_alive = if staged_session_existed {
             self.staged_sessions.keep_alive(session_id).await
@@ -10583,77 +10648,51 @@ impl SessionRuntime {
         let _session_events_request = session_events_route
             .map(|route| self.record_turn_session_events_route(session_id, &input_id, route));
 
-        if let Err(primary) = self.ensure_runtime_executor(session_id).await {
-            return Err(self
-                .unregister_new_runtime_registration_after_rpc_error(
-                    &self.runtime_adapter,
-                    session_id,
-                    runtime_was_registered,
-                    staged_session_existed,
-                    false,
-                    primary,
-                )
-                .await);
-        }
+        // The registration steps run on a registration that serves. A
+        // leaving registration of the session (the host retires an idle
+        // session-owned registration on its own, after an empty resume for
+        // one) is settled first: its unregister is joined or started and
+        // waited for, so a prompt that meets its drain window is served by
+        // the registration these steps build next and is not refused. A
+        // registration that begins to leave while the steps run gets the
+        // same once more.
+        //
+        // A wait that runs out, or a teardown that fails, answers at once
+        // and cleans nothing up: the registration is its teardown's to end,
+        // and the cleanup would join that teardown until its end. After a
+        // settlement the registration this call found is gone, so whether
+        // one stood before this call is read again: what the steps build
+        // from here on is this call's to remove if the call fails later.
+        let mut steps_run_again = false;
+        loop {
+            if self.wait_out_leaving_registration(session_id).await? {
+                runtime_was_registered = self.runtime_adapter.contains_session(session_id).await;
+            }
+            if let Err(primary) = self.ensure_runtime_executor(session_id).await {
+                return Err(self
+                    .unregister_new_runtime_registration_after_rpc_error(
+                        &self.runtime_adapter,
+                        session_id,
+                        runtime_was_registered,
+                        staged_session_existed,
+                        false,
+                        primary,
+                    )
+                    .await);
+            }
 
-        // Manage comms drain lifecycle based on keep_alive override.
-        #[cfg(feature = "comms")]
-        {
-            let keep_alive_override = overrides.as_ref().and_then(|ov| ov.keep_alive);
-            let pending_keep_alive_override_applied = if let Some(keep_alive) = keep_alive_override
+            // Manage comms drain lifecycle based on keep_alive override.
+            #[cfg(feature = "comms")]
             {
-                match self
-                    .apply_pending_keep_alive_override(session_id, keep_alive)
-                    .await
-                {
-                    Ok(applied) => applied,
-                    Err(err) => {
-                        return Err(self
-                            .unregister_new_runtime_registration_after_rpc_error(
-                                &self.runtime_adapter,
-                                session_id,
-                                runtime_was_registered,
-                                staged_session_existed,
-                                false,
-                                err,
-                            )
-                            .await);
-                    }
-                }
-            } else {
-                false
-            };
-            let keep_alive = match keep_alive_override {
-                Some(val) => val,
-                None => match staged_keep_alive {
-                    Some(keep_alive) => keep_alive,
-                    None => match self.persisted_keep_alive(session_id).await {
-                        Ok(keep_alive) => keep_alive,
-                        Err(err) => {
-                            return Err(self
-                                .unregister_new_runtime_registration_after_rpc_error(
-                                    &self.runtime_adapter,
-                                    session_id,
-                                    runtime_was_registered,
-                                    staged_session_existed,
-                                    false,
-                                    err,
-                                )
-                                .await);
-                        }
-                    },
-                },
-            };
-            if !pending_keep_alive_override_applied {
-                let comms_rt = self.service.comms_runtime(session_id).await;
-                if keep_alive && comms_rt.is_none() {
-                    // Check if the runtime adapter already has comms configured
-                    // for this session (e.g., via enable_comms_drain). If so,
-                    // the session-service comms check is not authoritative.
-                    let adapter_has_comms =
-                        match self.runtime_adapter.session_has_comms(session_id).await {
-                            Ok(has_comms) => has_comms,
-                            Err(error) => {
+                let keep_alive_override = overrides.as_ref().and_then(|ov| ov.keep_alive);
+                let pending_keep_alive_override_applied =
+                    if let Some(keep_alive) = keep_alive_override {
+                        match self
+                            .apply_pending_keep_alive_override(session_id, keep_alive)
+                            .await
+                        {
+                            Ok(applied) => applied,
+                            Err(err) => {
                                 return Err(self
                                     .unregister_new_runtime_registration_after_rpc_error(
                                         &self.runtime_adapter,
@@ -10661,58 +10700,66 @@ impl SessionRuntime {
                                         runtime_was_registered,
                                         staged_session_existed,
                                         false,
-                                        runtime_driver_error_to_rpc(error),
+                                        err,
                                     )
                                     .await);
                             }
-                        };
-                    let staged_keep_alive_authorized =
-                        staged_session_existed && staged_keep_alive == Some(true);
-                    if !adapter_has_comms && !staged_keep_alive_authorized {
-                        let primary = RpcError {
-                            code: error::INVALID_PARAMS,
-                            message: "keep_alive requires a session created with comms_name"
-                                .to_string(),
-                            data: None,
-                        };
-                        return Err(self
-                            .unregister_new_runtime_registration_after_rpc_error(
-                                &self.runtime_adapter,
-                                session_id,
-                                runtime_was_registered,
-                                staged_session_existed,
-                                false,
-                                primary,
-                            )
-                            .await);
-                    }
-                }
-                // RuntimeTurnMetadata is the only carrier for materialized
-                // keep_alive mutation. The session service applies it after
-                // generated turn-admission feedback; this surface only
-                // refreshes machine-owned peer ingress below.
-                // W2-G: never reconfigure a mob-owned drain from the session-runtime
-                // turn-start path. The mob provisioner owns peer-ingress for its
-                // members; the session runtime has no visibility into the mob's
-                // comms context and must not substitute its own (this is the
-                // s71 silent-downgrade class). The DSL's
-                // `AttachSessionIngress` guard would already reject the swap,
-                // but we short-circuit here so the turn-start path doesn't emit
-                // a spurious WARN for every turn on every mob-owned member.
-                let owner = self.runtime_adapter.peer_ingress_owner(session_id).await;
-                if owner.is_mob_owned() {
-                    tracing::debug!(
-                        %session_id,
-                        ?owner,
-                        "start_turn_via_runtime: mob-owned peer ingress — skipping drain reconfigure"
-                    );
-                } else {
-                    let peer_ingress_enabled = match self
-                        .preserve_existing_peer_ingress(session_id, keep_alive)
-                        .await
-                    {
-                        Ok(enabled) => enabled,
-                        Err(primary) => {
+                        }
+                    } else {
+                        false
+                    };
+                let keep_alive = match keep_alive_override {
+                    Some(val) => val,
+                    None => match staged_keep_alive {
+                        Some(keep_alive) => keep_alive,
+                        None => match self.persisted_keep_alive(session_id).await {
+                            Ok(keep_alive) => keep_alive,
+                            Err(err) => {
+                                return Err(self
+                                    .unregister_new_runtime_registration_after_rpc_error(
+                                        &self.runtime_adapter,
+                                        session_id,
+                                        runtime_was_registered,
+                                        staged_session_existed,
+                                        false,
+                                        err,
+                                    )
+                                    .await);
+                            }
+                        },
+                    },
+                };
+                if !pending_keep_alive_override_applied {
+                    let comms_rt = self.service.comms_runtime(session_id).await;
+                    if keep_alive && comms_rt.is_none() {
+                        // Check if the runtime adapter already has comms configured
+                        // for this session (e.g., via enable_comms_drain). If so,
+                        // the session-service comms check is not authoritative.
+                        let adapter_has_comms =
+                            match self.runtime_adapter.session_has_comms(session_id).await {
+                                Ok(has_comms) => has_comms,
+                                Err(error) => {
+                                    return Err(self
+                                        .unregister_new_runtime_registration_after_rpc_error(
+                                            &self.runtime_adapter,
+                                            session_id,
+                                            runtime_was_registered,
+                                            staged_session_existed,
+                                            false,
+                                            runtime_driver_error_to_rpc(error),
+                                        )
+                                        .await);
+                                }
+                            };
+                        let staged_keep_alive_authorized =
+                            staged_session_existed && staged_keep_alive == Some(true);
+                        if !adapter_has_comms && !staged_keep_alive_authorized {
+                            let primary = RpcError {
+                                code: error::INVALID_PARAMS,
+                                message: "keep_alive requires a session created with comms_name"
+                                    .to_string(),
+                                data: None,
+                            };
                             return Err(self
                                 .unregister_new_runtime_registration_after_rpc_error(
                                     &self.runtime_adapter,
@@ -10724,32 +10771,84 @@ impl SessionRuntime {
                                 )
                                 .await);
                         }
-                    };
-                    // Preserve an already-active peer ingress channel for
-                    // externally-enabled sessions even when the persisted
-                    // keep_alive bit is false. Without this, ordinary turn
-                    // routing can accidentally tear down the persistent comms
-                    // drain that autonomous peers rely on for between-turn
-                    // responses.
-                    if (comms_rt.is_some() || peer_ingress_enabled)
-                        && let Err(error) = self
-                            .runtime_adapter
-                            .update_peer_ingress_context(session_id, peer_ingress_enabled, comms_rt)
+                    }
+                    // RuntimeTurnMetadata is the only carrier for materialized
+                    // keep_alive mutation. The session service applies it after
+                    // generated turn-admission feedback; this surface only
+                    // refreshes machine-owned peer ingress below.
+                    // W2-G: never reconfigure a mob-owned drain from the session-runtime
+                    // turn-start path. The mob provisioner owns peer-ingress for its
+                    // members; the session runtime has no visibility into the mob's
+                    // comms context and must not substitute its own (this is the
+                    // s71 silent-downgrade class). The DSL's
+                    // `AttachSessionIngress` guard would already reject the swap,
+                    // but we short-circuit here so the turn-start path doesn't emit
+                    // a spurious WARN for every turn on every mob-owned member.
+                    let owner = self.runtime_adapter.peer_ingress_owner(session_id).await;
+                    if owner.is_mob_owned() {
+                        tracing::debug!(
+                            %session_id,
+                            ?owner,
+                            "start_turn_via_runtime: mob-owned peer ingress — skipping drain reconfigure"
+                        );
+                    } else {
+                        let peer_ingress_enabled = match self
+                            .preserve_existing_peer_ingress(session_id, keep_alive)
                             .await
-                    {
-                        return Err(self
-                            .unregister_new_runtime_registration_after_rpc_error(
-                                &self.runtime_adapter,
-                                session_id,
-                                runtime_was_registered,
-                                staged_session_existed,
-                                false,
-                                runtime_driver_error_to_rpc(error),
-                            )
-                            .await);
+                        {
+                            Ok(enabled) => enabled,
+                            Err(primary) => {
+                                return Err(self
+                                    .unregister_new_runtime_registration_after_rpc_error(
+                                        &self.runtime_adapter,
+                                        session_id,
+                                        runtime_was_registered,
+                                        staged_session_existed,
+                                        false,
+                                        primary,
+                                    )
+                                    .await);
+                            }
+                        };
+                        // Preserve an already-active peer ingress channel for
+                        // externally-enabled sessions even when the persisted
+                        // keep_alive bit is false. Without this, ordinary turn
+                        // routing can accidentally tear down the persistent comms
+                        // drain that autonomous peers rely on for between-turn
+                        // responses.
+                        if (comms_rt.is_some() || peer_ingress_enabled)
+                            && let Err(error) = self
+                                .runtime_adapter
+                                .update_peer_ingress_context(
+                                    session_id,
+                                    peer_ingress_enabled,
+                                    comms_rt,
+                                )
+                                .await
+                        {
+                            return Err(self
+                                .unregister_new_runtime_registration_after_rpc_error(
+                                    &self.runtime_adapter,
+                                    session_id,
+                                    runtime_was_registered,
+                                    staged_session_existed,
+                                    false,
+                                    runtime_driver_error_to_rpc(error),
+                                )
+                                .await);
+                        }
                     }
                 }
             }
+
+            // The steps saw a registration that serves, or built one. If it
+            // is leaving by now (the host's own retirement opened its drain
+            // window, or an unregister took it up), the steps run once more:
+            // the leaving registration is settled before they do.
+            if steps_run_again || !self.runtime_adapter.registration_leaving(session_id).await {
+                break;
+            }
+            steps_run_again = true;
         }
 
         let pre_admission_guard =
@@ -10793,7 +10892,27 @@ impl SessionRuntime {
         {
             Ok(pair) => pair,
             Err(e) => {
-                // An admission refusal keeps its typed code and data.
+                // An admission refusal keeps its typed code and data. One
+                // refusal is reworded: a registration that began to leave in
+                // the last instant before this admission (after the steps
+                // above saw it serving) refuses the input as not ready. That
+                // is a teardown, which a caller may retry, not a request the
+                // session cannot take: the prompt sent again settles the
+                // leaving registration before its registration steps. It is
+                // answered at once and cleans nothing up: the registration
+                // is its teardown's to end, and one this call built that is
+                // left draining with nothing running is settled by the next
+                // call.
+                if matches!(e, RuntimeDriverError::NotReady { .. })
+                    && (self.runtime_adapter.registration_leaving(session_id).await
+                        || !self.runtime_adapter.contains_session(session_id).await)
+                {
+                    return Err(runtime_driver_error_to_rpc(
+                        RuntimeDriverError::UnregisterInProgress {
+                            runtime_id: meerkat_runtime::LogicalRuntimeId::for_session(session_id),
+                        },
+                    ));
+                }
                 let primary = runtime_driver_error_to_rpc(e);
                 return Err(self
                     .unregister_new_runtime_registration_after_rpc_error(
@@ -30228,6 +30347,453 @@ mod tests {
 
         let info = runtime.session_state(&session_id).await.unwrap();
         assert_eq!(info.map(|i| i.state), Some(SessionState::Idle));
+    }
+
+    /// A prompt that reaches the door while the session's unregistration
+    /// holds its drain window open is served: the door waits for that
+    /// teardown, registers the session again and admits the prompt there.
+    /// The host retires an idle session-owned registration on its own (after
+    /// an empty resume, for one), so a client's next prompt can land in that
+    /// window; it is not to be answered "the session runtime is attached and
+    /// does not admit this request".
+    ///
+    /// The row's margin under load: the door waits at most two seconds for a
+    /// running unregister. The row watches the held prompt for 300 ms and
+    /// then lets the unregister go on, which leaves the unregister the rest
+    /// of the two seconds to end.
+    #[tokio::test]
+    async fn a_prompt_sent_while_the_unregistration_holds_its_drain_window_open_is_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        // The registration the door builds after the teardown is built from
+        // the stored session: its model client is the runtime's default.
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        // A first turn, so the session has a registration that serves.
+        let (event_tx, _event_rx) = mpsc::channel(100);
+        runtime
+            .start_turn_via_runtime(
+                &session_id,
+                "Hello".into(),
+                Vec::new(),
+                event_tx,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the first turn");
+
+        // The registration leaves, and its unregister is held with the drain
+        // window open.
+        let adapter = runtime.runtime_adapter().clone();
+        let (entered, release) = adapter.test_hold_next_unregister_drain_window();
+        let unregistering = {
+            let adapter = adapter.clone();
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                let _ = adapter.unregister_session(&session_id).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), entered)
+            .await
+            .expect("the unregister reached its drain window")
+            .expect("the drain window's hold reports");
+        assert!(
+            adapter.registration_leaving(&session_id).await,
+            "staging: the registration's unregister is running, its drain window open"
+        );
+
+        // The prompt lands inside the window.
+        let mut prompt = {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        "Hello again".into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            })
+        };
+        // While the window is held open the prompt is neither refused nor
+        // served: it waits for the teardown.
+        let answered_while_held =
+            tokio::time::timeout(Duration::from_millis(300), &mut prompt).await;
+        assert!(
+            answered_while_held.is_err(),
+            "the prompt was answered while the drain window was held open: {answered_while_held:?}"
+        );
+
+        // The teardown goes on to its end, and the prompt is served by the
+        // registration the door builds next.
+        let _ = release.send(());
+        let served = tokio::time::timeout(Duration::from_mins(1), prompt)
+            .await
+            .expect("the prompt is answered once the teardown has ended")
+            .expect("the prompt's task");
+        let text = served.expect("the prompt that met the drain window is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+        let _ = unregistering.await;
+    }
+
+    /// A prompt for a session whose registration was left draining with no
+    /// unregister running is served. No wait ends such a registration, so
+    /// the door does not only wait: it starts the teardown the registration
+    /// is owed, waits for its end and registers the session again. Left to
+    /// the registration step, which holds the session's turn-finalization
+    /// boundary, the teardown and the step waited for each other and the
+    /// prompt was never answered; answered the retryable teardown in
+    /// progress after a mere wait, it would be refused the same way at
+    /// every retry.
+    #[tokio::test]
+    async fn a_prompt_for_a_registration_left_draining_with_no_unregister_running_is_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The registration is left draining and no unregister runs for it:
+        // what an unregister that failed after its opening leaves behind.
+        runtime
+            .runtime_adapter()
+            .test_leave_registration_draining_without_unregister(&session_id)
+            .await
+            .expect("staging: the drain is committed with no unregister running");
+
+        let answered = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
+            .await
+            .expect("the prompt for the draining registration is answered");
+        let text = answered.expect(
+            "the prompt for a registration left draining with no unregister running is served",
+        );
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+    }
+
+    /// A prompt whose registration steps saw a registration that serves, and
+    /// whose admission then meets an unregister that took the registration
+    /// up in between, is answered the typed, retryable teardown in progress,
+    /// and the prompt sent again is served. This is the order a live host
+    /// met (a host job's end outside any run retires the idle registration
+    /// while a client's next prompt is already past its registration steps);
+    /// the answer there was "the session runtime is attached and does not
+    /// admit this request", a request the session cannot take.
+    #[tokio::test]
+    async fn a_prompt_whose_admission_meets_a_drain_window_opened_after_its_steps_is_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The next prompt runs its registration steps on the serving
+        // registration and is held at its admission.
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (go_on, go_on_rx) = tokio::sync::oneshot::channel();
+        *runtime
+            .runtime_accept_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached_tx, go_on_rx));
+        let prompt = tokio::spawn(turn("Hello again"));
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .expect("the prompt reached its admission")
+            .expect("the admission's hold reports");
+
+        // An unregister takes the registration up and is held with its drain
+        // window open.
+        let adapter = runtime.runtime_adapter().clone();
+        let (entered, release) = adapter.test_hold_next_unregister_drain_window();
+        let unregistering = {
+            let adapter = adapter.clone();
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                let _ = adapter.unregister_session(&session_id).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), entered)
+            .await
+            .expect("the unregister reached its drain window")
+            .expect("the drain window's hold reports");
+
+        // The admission goes on and meets the drain window.
+        let _ = go_on.send(());
+        let refused = tokio::time::timeout(Duration::from_secs(30), prompt)
+            .await
+            .expect("the prompt that met the drain window at its admission is answered")
+            .expect("the prompt's task")
+            .expect_err("the drain window admits no input");
+        assert_eq!(
+            refused.code,
+            error::SESSION_BUSY,
+            "the refusal is the teardown in progress, not a request the session cannot take: {refused:?}"
+        );
+        let data = refused.data.as_ref().expect("typed retryable data");
+        assert_eq!(
+            data["kind"],
+            SessionError::RUNTIME_TEARDOWN_IN_PROGRESS_KIND,
+            "{refused:?}"
+        );
+        assert_eq!(data["retryable"], true, "{refused:?}");
+
+        // The teardown goes on to its end, and the prompt sent again is
+        // served by the registration the door builds next.
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(30), unregistering)
+            .await
+            .expect("the unregister ends once its drain window is let go")
+            .expect("the unregister's task");
+        let text = tokio::time::timeout(Duration::from_mins(1), turn("Hello again"))
+            .await
+            .expect("the prompt sent again is answered")
+            .expect("the prompt sent again is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+    }
+
+    /// A prompt whose registration steps saw a registration that serves, and
+    /// whose admission then meets a drain window no unregister runs for, is
+    /// answered the typed, retryable teardown in progress, and the prompt
+    /// sent again is served. The host's own retirement of an idle
+    /// registration opens the window so: its runtime loop commits the
+    /// unregister's opening and exits, and only then is the teardown taken
+    /// up. The row stages that span with the registration left draining.
+    #[tokio::test]
+    async fn a_prompt_whose_admission_meets_a_drain_window_no_unregister_runs_for_is_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The next prompt runs its registration steps on the serving
+        // registration and is held at its admission.
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (go_on, go_on_rx) = tokio::sync::oneshot::channel();
+        *runtime
+            .runtime_accept_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached_tx, go_on_rx));
+        let prompt = tokio::spawn(turn("Hello again"));
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .expect("the prompt reached its admission")
+            .expect("the admission's hold reports");
+
+        // The registration's drain window opens and no unregister runs.
+        runtime
+            .runtime_adapter()
+            .test_leave_registration_draining_without_unregister(&session_id)
+            .await
+            .expect("staging: the drain is committed with no unregister running");
+
+        // The admission goes on and meets the drain window.
+        let _ = go_on.send(());
+        let refused = tokio::time::timeout(Duration::from_secs(30), prompt)
+            .await
+            .expect("the prompt that met the drain window at its admission is answered")
+            .expect("the prompt's task")
+            .expect_err("the drain window admits no input");
+        assert_eq!(
+            refused.code,
+            error::SESSION_BUSY,
+            "the refusal is the teardown in progress, not a request the session cannot take: {refused:?}"
+        );
+        let data = refused.data.as_ref().expect("typed retryable data");
+        assert_eq!(
+            data["kind"],
+            SessionError::RUNTIME_TEARDOWN_IN_PROGRESS_KIND,
+            "{refused:?}"
+        );
+        assert_eq!(data["retryable"], true, "{refused:?}");
+
+        // The prompt sent again is served: the door settles the leaving
+        // registration and registers the session again.
+        let text = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
+            .await
+            .expect("the prompt sent again after a drain no unregister runs for is answered")
+            .expect("the prompt sent again after a drain no unregister runs for is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+    }
+
+    /// The case this cure exists for, in its real span. The host retires an
+    /// idle session-owned registration from its own runtime loop: after an
+    /// empty resume the loop commits the unregister's opening and exits, and
+    /// its watcher takes the teardown up afterwards. A prompt that arrives
+    /// in between (the watcher is parked here) is served: the door starts
+    /// the teardown the registration is owed, waits for its end and
+    /// registers the session again. Left to the registration step, the
+    /// prompt was never answered: the step holds the turn-finalization
+    /// boundary that the teardown's cleanup takes.
+    #[tokio::test]
+    async fn a_prompt_sent_after_the_hosts_own_retirement_opened_the_drain_window_is_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The loop's watcher is parked at its wake, and an empty resume (a
+        // job-completion wake with nothing pending) makes the loop retire
+        // its own registration and exit.
+        let adapter = runtime.runtime_adapter().clone();
+        let (watcher_parked, release_watcher) = adapter
+            .test_hold_runtime_loop_watcher_wake(&session_id)
+            .await
+            .expect("staging: the session's runtime loop is attached");
+        let (wake, _wake_completion) = adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Continuation(
+                    meerkat_runtime::ContinuationInput::detached_background_op_completed(),
+                ),
+            )
+            .await
+            .expect("staging: the completion wake is admitted");
+        assert!(
+            wake.is_accepted(),
+            "staging: the completion wake is accepted"
+        );
+        tokio::time::timeout(Duration::from_secs(30), watcher_parked)
+            .await
+            .expect("staging: the loop retired its registration and exited")
+            .expect("the watcher's hold reports");
+        assert!(
+            adapter.registration_leaving(&session_id).await,
+            "staging: the loop's own retirement left the registration draining"
+        );
+
+        // The prompt arrives before anything has taken the teardown up.
+        let text = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
+            .await
+            .expect("the prompt sent after the host's own retirement is answered")
+            .expect("the prompt sent after the host's own retirement is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+        drop(release_watcher);
     }
 
     /// 2. Starting a turn returns a RunResult with expected text.

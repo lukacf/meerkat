@@ -805,6 +805,17 @@ enum BoundaryRecovery {
     Nothing,
 }
 
+/// A manager's [`BoundaryRecovery`] and how often a read was marked owed
+/// from outside a boundary's own read. A boundary computes its answer from
+/// lists it read before any mark that arrives while it works, so it writes
+/// that answer only where no mark arrived since it began: a mark stands for
+/// the next boundary.
+#[derive(Debug)]
+struct BoundaryRecoveryState {
+    next: BoundaryRecovery,
+    owed_marks: u64,
+}
+
 /// Marks a model-call boundary's recovery pass for as long as it lives, so
 /// the mark is taken down when the pass ends, fails or is dropped.
 struct BoundaryPassMark<'a>(&'a std::sync::atomic::AtomicBool);
@@ -891,7 +902,7 @@ pub struct JobManager {
     /// cache of what the store said at this manager's last boundary read: it
     /// decides when a boundary READS, never what is true of a job. A restart
     /// forgets it: a new manager owes the first read again.
-    boundary_recovery: std::sync::Mutex<BoundaryRecovery>,
+    boundary_recovery: std::sync::Mutex<BoundaryRecoveryState>,
     /// Set while a model-call boundary runs the recovery pass, under
     /// `recovery_lock`. A boundary asks no monitor admission; see
     /// `monitor_rerun_answer`.
@@ -953,7 +964,10 @@ impl JobManager {
             admission_lock: Mutex::new(()),
             shared_handle: std::sync::OnceLock::new(),
             queue_waiter: std::sync::Mutex::new(None),
-            boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
+            boundary_recovery: std::sync::Mutex::new(BoundaryRecoveryState {
+                next: BoundaryRecovery::Owed,
+                owed_marks: 0,
+            }),
             boundary_pass: std::sync::atomic::AtomicBool::new(false),
             serves_an_agent: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
@@ -1201,7 +1215,10 @@ impl JobManager {
     /// that the next read is owed only at the first poll after the earliest
     /// lease end among the jobs still running, and with none running no
     /// poll reads again until this manager starts a job, a waiting one the
-    /// queue starts included.
+    /// queue starts included. Two things owe the next poll's read all the
+    /// same: a read marked owed while this poll worked (the mark stands; the
+    /// poll's own answer is not written over it), and an ended job in the
+    /// poll's last list whose end this registry does not hold.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -1217,14 +1234,17 @@ impl JobManager {
             return;
         }
         let now = unix_time_ms();
-        let due = match *self
-            .boundary_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            BoundaryRecovery::Owed => true,
-            BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
-            BoundaryRecovery::Nothing => false,
+        let (due, marks_seen) = {
+            let state = self
+                .boundary_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = match state.next {
+                BoundaryRecovery::Owed => true,
+                BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
+                BoundaryRecovery::Nothing => false,
+            };
+            (due, state.owed_marks)
         };
         if !due {
             return;
@@ -1234,10 +1254,16 @@ impl JobManager {
         };
         match self.recover_what_a_boundary_owes(durable, now).await {
             Ok(next) => {
-                *self
+                let mut state = self
                     .boundary_recovery
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A read marked owed since this boundary began stands: the
+                // answer here comes from lists read before that mark (a job
+                // may have ended since, and its worker asked for the read).
+                if state.owed_marks == marks_seen {
+                    state.next = next;
+                }
             }
             Err(error) => warn!(
                 session_id = %durable.origin_session_id,
@@ -1250,22 +1276,27 @@ impl JobManager {
 
     /// Starting a job through this manager leaves whatever the last boundary
     /// read remembered: the next poll reads again, so a job started after a
-    /// read that found none running is looked at like any other.
+    /// read that found none running is looked at like any other. The same
+    /// mark is what a job's worker asks for when its own registration
+    /// refused the job's end. A boundary that is reading while the mark
+    /// arrives does not write its own answer over it.
     fn owe_boundary_recovery(&self) {
-        *self
+        let mut state = self
             .boundary_recovery
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundaryRecovery::Owed;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next = BoundaryRecovery::Owed;
+        state.owed_marks = state.owed_marks.wrapping_add(1);
     }
 
     /// Whether the next model-call boundary reads this session's jobs. For
     /// the rows on what owes that read.
     #[cfg(test)]
     pub(crate) fn boundary_read_owed(&self) -> bool {
-        *self
-            .boundary_recovery
+        self.boundary_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
             == BoundaryRecovery::Owed
     }
 
@@ -1315,6 +1346,13 @@ impl JobManager {
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
             .await
             .map_err(shell_job_error)?;
+        // A job that ended after the pass read the list its last loop works
+        // through has its end in this list and not in this registry: the
+        // next boundary reads again for it. A job the pass has seen holds
+        // an operation here, so this owes no read twice for one end.
+        if jobs.iter().any(|job| self.end_not_applied_here(job)) {
+            return Ok(BoundaryRecovery::Owed);
+        }
         Ok(next_boundary_recovery(&jobs))
     }
 

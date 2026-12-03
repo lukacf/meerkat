@@ -430,7 +430,12 @@ impl CopilotCli {
             token(MINTED_TOKENS[2]),
         ];
         answers.extend(std::iter::repeat_n(needs_an_account_action, 9));
+        Self::open_scripted(answers).await
+    }
 
+    /// The composition over `answers`: the Copilot runtime's scripted HTTP
+    /// answers (status and JSON body), in the order they are asked for.
+    async fn open_scripted(answers: Vec<(u16, Value)>) -> Self {
         let account =
             meerkat_core::CredentialAccountId::parse(COPILOT_ACCOUNT).expect("valid account");
         let mut section = meerkat_core::RealmConfigSection::default();
@@ -733,6 +738,109 @@ async fn copilot_cli_a_build_without_a_client_prints_the_typed_sign_in_failure()
         typed_provider_auth_failure(&turn).is_none(),
         "a failed turn's document is not typed for the sign-in failure: {turn}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A model the account does not serve
+// ---------------------------------------------------------------------------
+
+/// The one model the account of the next row lists. The command's model
+/// ([`COPILOT_MODEL`]) is a catalog model its list does not hold.
+const COPILOT_OTHER_MODEL: &str = "gpt-5.5";
+
+/// The script of an account whose list holds another model only: one
+/// token and its listing.
+fn an_account_that_lists_another_model() -> Vec<(u16, Value)> {
+    vec![
+        (
+            200,
+            json!({
+                "token": MINTED_TOKENS[0],
+                "expires_at": chrono::Utc::now().timestamp() + 3600,
+                "refresh_in": 1800,
+                "endpoints": {"api": "https://127.0.0.1:9"}
+            }),
+        ),
+        (
+            200,
+            json!({
+                "data": [{
+                    "id": COPILOT_OTHER_MODEL,
+                    "policy": {"state": "enabled"},
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                }]
+            }),
+        ),
+    ]
+}
+
+/// A run that names a catalog model the account's list does not hold is
+/// the caller's choice of model: the command exits 2, and its failure
+/// document says `INVALID_PARAMS` with the typed refusal whole as
+/// `details` (`kind: "account_model_refused"`, not retryable, the reason
+/// `not_offered`, the model, the route's provider and binding, and the ids
+/// the account offers as the list states them). A caller reads it from
+/// typed members, never from the text.
+///
+/// The session is not built: the account was asked for one token and one
+/// listing and nothing else. Neither the line on stderr nor the document
+/// names credential material: the text names the binding.
+#[tokio::test]
+async fn copilot_cli_a_run_for_a_model_the_account_does_not_serve_is_the_callers_input() {
+    let scene = CopilotCli::open_scripted(an_account_that_lists_another_model()).await;
+    let output = CliRun::failure(
+        "run, a model the account does not serve",
+        scene
+            .run
+            .build(
+                COPILOT_MODEL,
+                SessionBuildOptions {
+                    provider: Some(meerkat_core::Provider::OpenAI),
+                    auth_binding: Some(meerkat_core::AuthBindingRef {
+                        realm: meerkat_core::RealmId::parse(COPILOT_REALM).expect("valid realm"),
+                        binding: meerkat_core::BindingId::parse(COPILOT_BINDING)
+                            .expect("valid binding"),
+                        profile: None,
+                        origin: meerkat_core::connection::BindingOrigin::Configured,
+                    }),
+                    ..SessionBuildOptions::default()
+                },
+            )
+            .await,
+    );
+    println!("CLI [run, a model the account does not serve] {output}");
+    assert_eq!(
+        (
+            output["exit_status"].as_i64(),
+            output.pointer("/stdout/error/code").and_then(Value::as_str),
+        ),
+        (Some(2), Some("INVALID_PARAMS")),
+        "{output}"
+    );
+    assert_eq!(
+        output.pointer("/stdout/error/details"),
+        Some(&json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": COPILOT_MODEL,
+                "available": [COPILOT_OTHER_MODEL],
+                "realm_id": COPILOT_REALM,
+                "binding_id": COPILOT_BINDING
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable"
+        })),
+        "{output}"
+    );
+    assert_eq!(
+        (scene.requests)(),
+        2,
+        "one mint and its listing: nothing was built and nothing else was asked"
+    );
+    assert_names_no_credential("run, a model the account does not serve", &output);
 }
 
 // ---------------------------------------------------------------------------

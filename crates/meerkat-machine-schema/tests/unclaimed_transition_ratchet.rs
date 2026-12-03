@@ -42,7 +42,6 @@ const UNCLAIMED_TRANSITIONS: &[(&str, usize)] = &[
     ("WorkAttentionLifecycleMachine", 9),
     ("WorkExecutionLifecycleMachine", 21),
     ("WorkGraphLifecycleMachine", 106),
-    ("WorkWaitLifecycleMachine", 18),
 ];
 
 /// Transitions of each machine that neither an anchor nor a scenario claims.

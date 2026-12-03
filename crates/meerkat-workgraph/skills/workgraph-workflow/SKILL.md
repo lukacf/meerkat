@@ -86,9 +86,38 @@ scratch space and not semantic memory.
   woken once and, if an owner holds the item then, that owner is woken once
   too. The tool is listed only while a schedule host serves the waits of your
   WorkGraph store; where it is absent no wait can be opened.
+- `workgraph_wait` also waits for evidence: `until: "evidence"` wakes you
+  once when the first evidence record is added to the item after the wait
+  was opened. Evidence the item already held does not count; the receipt
+  shows the count the wait started from (`evidence_count_at_open`). If the
+  item closes first with no new evidence, the wait ends too: it reads
+  `item_closed`, not `satisfied`, and the wake says the item closed first
+  (`item_closed_first`).
+- With `on: "checklist"` the wait is judged over the item's direct entries
+  (the items linked to it with a `parent` edge) instead of the item.
+  `until: "closed"` is met when the entries are done as the item's own child
+  policies count them (a failed or cancelled entry keeps a parent that
+  requires success waiting). An entry linked later is part of the checklist.
+  If the item itself closes first, the wake says so. The timeout wakes you
+  and the owner of the item, not the owners of its entries. Refused: an item
+  without entries, and a wait for the close of a checklist that is already
+  complete.
+- Both together: with `on: "checklist"`, `until: "evidence"` is met by the
+  first evidence on any direct entry, whether written after the wait opened
+  or brought by an entry linked after it opened. Evidence on the item itself
+  does not count. The count never falls: nothing unlinks an entry and
+  nothing removes an evidence record. Such a wait goes on when its entries
+  are done, because a done entry still takes evidence, and it can be opened
+  over entries that are all done.
+- When a wait's condition is met and its item is closed at once, the
+  condition counts: the wait is `satisfied` and the wake says the condition
+  was met. A wait that ended stays as it ended.
 - `workgraph_wait_status` reads how your own waits and their wakes stand: for
   each wait its item, what it waits for, its deadline, whether it is waiting,
-  satisfied or timed out, and for each of its two wakes (the waiter's, and
+  satisfied, timed out or `item_closed` (a wait for evidence whose item
+  closed first), for an ended wait for evidence or on a checklist what ended
+  it (`ended_by`: `condition_met`, `item_closed_first`, `deadline_passed`),
+  and for each of its two wakes (the waiter's, and
   after a timeout the item owner's) whether it is not owed, owed, delivered,
   undeliverable or owner-not-found. With no arguments it lists the waits that
   still wait and the waits that owe a wake, newest first; a wait that ended

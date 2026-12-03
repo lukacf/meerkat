@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{GoalAttentionTarget, WorkItemId, WorkNamespace};
 use crate::wait::{
-    WorkWait, WorkWaitCondition, WorkWaitId, WorkWaitStatus, WorkWaitWakeRecipientKind,
-    WorkWaitWakeState,
+    WorkWait, WorkWaitCondition, WorkWaitId, WorkWaitOn, WorkWaitStatus, WorkWaitWakeReason,
+    WorkWaitWakeRecipientKind, WorkWaitWakeState,
 };
 
 /// How many waits a status read answers when its request names no limit.
@@ -32,10 +32,40 @@ pub(crate) const WORK_WAIT_STATUS_SCAN_LIMIT: usize = 2000;
 pub enum WorkWaitState {
     /// The wait goes on.
     Waiting,
-    /// The condition came before the deadline.
+    /// The wait's condition was met. (A wait for a close on a checklist
+    /// that the close of the item itself ended reads so too; its
+    /// `ended_by` says which.)
     Satisfied,
     /// The deadline passed with the condition still open.
     TimedOut,
+    /// Ended, the item closed first: the item of a wait for evidence closed
+    /// with the wait's condition not met.
+    ItemClosed,
+}
+
+/// What ended a wait, as the status read says it: the cause of the wake the
+/// ending owes the waiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkWaitEndedBy {
+    /// The condition the wait waited for was met.
+    ConditionMet,
+    /// The waited item itself closed before the wait's condition was met.
+    ItemClosedFirst,
+    /// The deadline passed before the condition was met.
+    DeadlinePassed,
+}
+
+impl From<WorkWaitWakeReason> for WorkWaitEndedBy {
+    fn from(reason: WorkWaitWakeReason) -> Self {
+        match reason {
+            WorkWaitWakeReason::ConditionMet => Self::ConditionMet,
+            WorkWaitWakeReason::ItemClosedFirst => Self::ItemClosedFirst,
+            WorkWaitWakeReason::DeadlinePassed => Self::DeadlinePassed,
+        }
+    }
 }
 
 /// One wait as the status read shows it: what it waits for and until when,
@@ -59,6 +89,20 @@ pub struct WorkWaitStatusRow {
     pub waiter_wake: WorkWaitWakeState,
     /// The wake of the owner the item had when the wait timed out.
     pub owner_wake: WorkWaitWakeState,
+    /// What `until` is judged over. Absent for a wait on the item itself.
+    #[serde(default, skip_serializing_if = "WorkWaitOn::is_item")]
+    pub on: WorkWaitOn,
+    /// The evidence count a wait for evidence was opened at: the wait is
+    /// met by the first count above it. Absent for a wait for a close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_count_at_open: Option<u64>,
+    /// What ended the wait, on a wait for evidence and on a wait on a
+    /// checklist that has ended: the cause of the wake its ending owes the
+    /// waiter, the same fact the wake's reason carries. Absent while the
+    /// wait is waiting, and absent on a wait for the close of the item
+    /// itself, whose `state` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<WorkWaitEndedBy>,
 }
 
 impl WorkWaitStatusRow {
@@ -75,10 +119,26 @@ impl WorkWaitStatusRow {
                 WorkWaitStatus::Waiting => WorkWaitState::Waiting,
                 WorkWaitStatus::Satisfied { .. } => WorkWaitState::Satisfied,
                 WorkWaitStatus::TimedOut { .. } => WorkWaitState::TimedOut,
+                WorkWaitStatus::ItemClosed { .. } => WorkWaitState::ItemClosed,
             },
             ended_at: wait.ended_at(),
             waiter_wake: wait.wake_state(WorkWaitWakeRecipientKind::Waiter),
             owner_wake: wait.wake_state(WorkWaitWakeRecipientKind::Owner),
+            on: wait.on,
+            // The count is the wait row's own member, stored beside the
+            // lifecycle state in the form `deadline_at` has: a row whose
+            // member and state differ does not read
+            // (`WorkWaitMachine::validate_projection`), and this row copies
+            // the member.
+            evidence_count_at_open: wait.evidence_count_at_open,
+            ended_by: match (wait.until, wait.on) {
+                (WorkWaitCondition::Closed, WorkWaitOn::Item) => None,
+                (WorkWaitCondition::Evidence, _)
+                | (WorkWaitCondition::Closed, WorkWaitOn::Checklist) => wait
+                    .machine_state
+                    .waiter_wake
+                    .map(|cause| WorkWaitEndedBy::from(WorkWaitWakeReason::from(cause))),
+            },
         }
     }
 

@@ -5375,7 +5375,7 @@ async def test_client_workgraph_waits_wrapper_reads_the_typed_page():
 
 @pytest.mark.asyncio
 async def test_client_workgraph_waits_keeps_a_status_word_it_does_not_know():
-    # The three words of a wait row are status words of a read; the server's
+    # The five words of a wait row are status words of a read; the server's
     # vocabularies may grow. A word this SDK does not know is kept as it is
     # and the rest of the list is answered. A value that is no word at all
     # is still refused.
@@ -5390,11 +5390,17 @@ async def test_client_workgraph_waits_keeps_a_status_word_it_does_not_know():
         "state": "held_by_host",
         "waiter_wake": "parked",
         "owner_wake": "not_owed",
+        "on": "subtree",
+        "ended_by": "host_retired",
     }
     known = dict(row, wait_id="wait-2", until="closed", state="waiting", waiter_wake="not_owed")
+    del known["on"]
+    del known["ended_by"]
     answers = [
         {"waits": [row, known], "truncated": False},
         {"waits": [dict(row, state=7)], "truncated": False},
+        {"waits": [dict(row, on=7)], "truncated": False},
+        {"waits": [dict(row, ended_by=7)], "truncated": False},
     ]
     calls = []
 
@@ -5409,12 +5415,64 @@ async def test_client_workgraph_waits_keeps_a_status_word_it_does_not_know():
     assert page.waits[0].state == "held_by_host"
     assert page.waits[0].waiter_wake == "parked"
     assert page.waits[0].owner_wake == "not_owed"
+    assert page.waits[0].on == "subtree"
+    assert page.waits[0].ended_by == "host_retired"
     assert page.waits[1].wait_id == "wait-2"
     assert page.waits[1].state == "waiting"
+    assert page.waits[1].on is None
+    assert page.waits[1].ended_by is None
 
-    with pytest.raises(MeerkatError) as excinfo:
-        await client.list_workgraph_waits()
-    assert excinfo.value.code == "INVALID_RESPONSE"
+    for _ in range(3):
+        with pytest.raises(MeerkatError) as excinfo:
+            await client.list_workgraph_waits()
+        assert excinfo.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_client_workgraph_waits_reads_a_wait_for_evidence_on_a_checklist():
+    # A wait for evidence, and a wait on a checklist, carry what they wait
+    # for and over what, the evidence count they were opened at and, once
+    # ended, what ended them. `item_closed` is the state of a wait for
+    # evidence whose item closed first.
+    client = MeerkatClient()
+    timestamp = "2026-12-01T12:00:00Z"
+    base = {
+        "wait_id": "wait-1",
+        "item_id": "prep-dentist-ride",
+        "until": "evidence",
+        "deadline_at": timestamp,
+        "created_at": timestamp,
+        "state": "item_closed",
+        "ended_at": timestamp,
+        "waiter_wake": "owed",
+        "owner_wake": "not_owed",
+        "evidence_count_at_open": 2,
+        "ended_by": "item_closed_first",
+    }
+    on_checklist = dict(
+        base,
+        wait_id="wait-2",
+        on="checklist",
+        state="satisfied",
+        ended_by="condition_met",
+        evidence_count_at_open=0,
+    )
+
+    async def fake_request(method, params):
+        return {"waits": [base, on_checklist], "truncated": False}
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    page = await client.list_workgraph_waits()
+    assert page.waits[0].until == "evidence"
+    assert page.waits[0].on is None
+    assert page.waits[0].state == "item_closed"
+    assert page.waits[0].evidence_count_at_open == 2
+    assert page.waits[0].ended_by == "item_closed_first"
+    assert page.waits[1].on == "checklist"
+    assert page.waits[1].state == "satisfied"
+    assert page.waits[1].evidence_count_at_open == 0
+    assert page.waits[1].ended_by == "condition_met"
 
 
 @pytest.mark.asyncio

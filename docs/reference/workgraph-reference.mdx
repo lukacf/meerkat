@@ -500,8 +500,10 @@ and machine-derived `ready_item_ids`.
 
 ## Waits
 
-A wait records that somebody wants to be told when an item closes, and until
-when they are willing to wait. An agent opens one with
+A wait records that somebody wants to be told when an item reaches a
+condition, and until when they are willing to wait. The condition is the
+item's close or new evidence, judged over the item or over its checklist
+(see [What a wait waits for](#what-a-wait-waits-for)). An agent opens one with
 [`workgraph_wait`](/reference/builtin-tools#workgraph_wait-wait-for-an-item-with-a-deadline).
 WorkGraph owns the wait: its record, its lifecycle machine
 (`WorkWaitLifecycleMachine`) and which wakes its ending owes. It still owns
@@ -527,38 +529,161 @@ and no schedule exist afterwards.
 | `realm_id`, `namespace` | string | The scope of the item |
 | `item_id` | `WorkItemId` | The item waited for |
 | `waiter` | `GoalAttentionTarget` | Who is told: `{"kind":"session","session_id":...}` or `{"kind":"owner","owner_key":...}` (a mob member's owner key) |
-| `until` | `closed` | The condition: the item reaches a terminal status |
+| `until` | `closed` \| `evidence` | The condition: a terminal status, or an evidence record added after the wait was recorded |
 | `deadline_at` | RFC3339 timestamp | Fixed when the wait is opened; never moved |
-| `status` | object | Projection of the lifecycle: `{"state":"waiting"}`, `{"state":"satisfied","at":...}` or `{"state":"timed_out","at":...,"owner":...}` |
+| `status` | object | Projection of the lifecycle: `{"state":"waiting"}`, `{"state":"satisfied","at":...}`, `{"state":"timed_out","at":...,"owner":...}` or `{"state":"item_closed","at":...}` |
 | `created_at` | RFC3339 timestamp | Store time when the wait was opened |
 | `machine_state` | object | Generated lifecycle authority: the phase, the revision, the deadline and end time in milliseconds, and for each of the two wakes its cause and how it ended |
 | `wake_carrier_schedule_id` | string? | The id of a schedule the host armed to carry this wait's wakes, while it holds one; absent otherwise. An address of a host object, not a lifecycle fact |
+| `on` | `item` \| `checklist` | What the condition is judged over: the item, or its direct entries. Absent on a wait on the item |
+| `evidence_count_at_open` | integer? | For `until: "evidence"`: the evidence count the commit that recorded the wait read (the item's, or its direct entries' together). Absent on a wait for a close |
 
-A wait leaves `waiting` once. It is `satisfied` when the item closes before
-the deadline, and `timed_out` when a host observes the deadline first. In
-`timed_out`, `owner` is the owner who held the item then, or `null` when
-nobody held it. There is no cancel: pausing or deleting the timer schedule
-does not end a wait.
+A wait leaves `waiting` once, for one of three states:
+
+- `satisfied`: its condition was met. A wait for a close on a checklist
+  that the close of the item itself ended reads `satisfied` too; the reason
+  of its wake, `item_closed_first`, tells the two apart.
+- `item_closed`: it waited for evidence (on the item or on a checklist) and
+  the item closed first, with no evidence above the count the wait was
+  opened at. The wait ended, and its condition was not met.
+- `timed_out`: a host observed the deadline first. `owner` is the owner who
+  held the item then, or `null` when nobody held it.
+
+There is no cancel: pausing or deleting the timer schedule does not end a
+wait.
+
+### What a wait waits for
+
+`until` names the condition and `on` what it is judged over. A wait row that
+carries neither `on` nor `evidence_count_at_open` is a wait for the close of
+the item itself, as every wait was before these two existed.
+
+| `until` | `on` | Met when | The item itself closes with the condition not met |
+|---------|------|----------|----------------------------------------------------|
+| `closed` | `item` (default) | The item reaches a terminal status | (its close is the condition) |
+| `evidence` | `item` | The item holds more evidence records than the commit that recorded the wait read | The wait ends as `item_closed`; the wake's reason is `item_closed_first` |
+| `closed` | `checklist` | The item's own child join over its direct entries reads satisfied, the classification readiness uses | The wait ends as `satisfied`; the wake's reason is `item_closed_first` |
+| `evidence` | `checklist` | The item's direct entries together hold more evidence records than the commit that recorded the wait read | The wait ends as `item_closed`; the wake's reason is `item_closed_first` |
+
+**The condition first.** One look at a wait can find both that its
+condition is met and that the item itself is closed. The wait then ends by
+its condition: `satisfied`, reason `condition_met`. That the item closed
+first is said only when the condition is not met and the item itself is
+closed. A wait that ended stays as it ended: evidence added to an item
+after its close changes nothing of a wait that the close ended.
+
+**Evidence** is judged by a count, never by what a record says. The wait
+holds the evidence count the commit that recorded it read
+(`evidence_count_at_open`) and is met by the first count above it. Every
+appended record counts: generic evidence, a goal's confirmation, evidence an
+execution bridge projects, and a record that withdraws earlier ones. Evidence
+the item held when the wait was recorded, a replay that appends nothing and
+evidence on another item do not. For a checklist the count is the direct
+entries' counts together; evidence on the item itself is not in it. So
+with `on: "checklist"`, `until: "evidence"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened. That count never falls: nothing unlinks an entry and nothing removes
+an evidence record.
+
+**A checklist** is the item's direct entries: the items with a `parent` edge
+to it. A wait for its close follows the item's
+[child policies](#workitem): under `require_success` a failed or
+cancelled entry keeps the wait waiting until its deadline, under `accept`
+the checklist is complete once no entry is open, and under `propagate` the
+item itself is closed, which ends the wait with the reason
+`item_closed_first`. An entry linked after the wait was opened is one of
+the entries.
+
+A wait for evidence on a checklist does not end when its entries are done.
+A done entry still takes evidence and a new entry can still be linked, so
+the wait goes on until evidence comes, the item itself closes or the
+deadline passes. It can be opened over entries that are all done, and
+evidence added to a completed entry meets it.
+
+A wait is judged in the commit that could end it: the commit that writes
+its item, the commit that writes one of the item's direct entries, and the
+commit that links an entry to the item. Every commit that writes an
+existing item judges, in both stores: an update, a close, added evidence, a
+claim, a readiness observation and a child join's reconcile; each tells the
+host's timer when it ended a wait. It is judged once more when a host
+observes it, so a write that passed no such commit (one made by a release
+that does not know waits) ends the wait there instead of timing it out.
+
+The step for checklists reads edges and other items only when the namespace
+holds a waiting checklist wait. Whether it does is asked of the waits alone.
+In a SQLite file the question walks the index of the waits that still wait,
+so its cost follows the number of waiting waits in the store's file: a wait
+that has ended is never visited, however many the file holds. A SQLite
+file in which no wait was ever recorded reads nothing for waits.
+
+Refused when the wait is opened, with nothing recorded and no deadline
+armed: a wait on an item that is already closed; a wait on the checklist of
+an item without entries; a wait for the close of a checklist that is already
+complete.
+
+On a store that keeps named audiences, a wait on a checklist is opened by,
+and its status row answered to, a reader of every audience of the namespace
+only; any other caller is refused the open, does not see the row, and can
+still wait on an item it is given. What such a wait says (that it could be
+opened, how much evidence its entries held at the open, how it ended) is a
+fact of every entry, and an audience can hide an entry from a caller that
+is given the item. The refusal of the open is an invalid input that names
+the condition and nothing of any item; it is decided from the caller's
+audience grant and from the kind of store before any item or wait is read,
+so it is the same for an id no item has, for a checklist with an entry the
+caller is not given and for one whose entries it is given. A caller whose
+audience membership could not be read is answered that the membership is
+not available, and a store that could not say whether it keeps audiences
+(a SQLite file that could not be read) answers a caller that does not read
+every audience that the store is not available, at the open and at the
+status read alike. The status read answers such a wait, by its id, as a
+wait that does not exist, and leaves it out of every list; a list's
+`truncated` is made from the waits its reader is answered. A store that
+keeps no audience answers every caller.
+
+A session confined to one work item (an attention-scoped session) cannot
+open a wait of any kind: its tools are the ones its attention authority
+names, and no authority names `workgraph_wait` or `workgraph_wait_status`.
 
 ### Which wakes a wait owes
 
 | The wait ends as | Waiter | Item's owner |
 |------------------|--------|--------------|
-| `satisfied` (the item closed) | one wake, reason `condition_met` | none |
+| `satisfied`, its condition was met | one wake, reason `condition_met` | none |
+| `satisfied`, a wait for a close on a checklist whose item closed first | one wake, reason `item_closed_first` | none |
+| `item_closed`, a wait for evidence whose item closed first | one wake, reason `item_closed_first` | none |
 | `timed_out` while an owner holds the item | one wake, reason `deadline_passed` | one wake, reason `deadline_passed` |
 | `timed_out` while nobody holds the item | one wake, reason `deadline_passed` | none |
 
 The two wakes are separate, each under its own key
 (`workgraph-wait:<wait id>:waiter` and `workgraph-wait:<wait id>:owner`).
-A waiter that also holds the item at the deadline is owed both.
+A waiter that also holds the item at the deadline is owed both. The owner is
+the owner of the item the wait is on: the timeout of a wait on a checklist
+wakes no owner of an entry.
 
 ### What a woken turn receives
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
 `Your wait on work item <id> ended: its deadline passed and the item is
 still open.`, or for the owner `A wait on work item <id>, which you hold,
-ended: <the same ending>.` Beside it the wake carries one line of typed
-facts, the label `Work wait wake: ` and one JSON object:
+ended: <the same ending>.` A wait on a checklist reads `the checklist of
+work item <id>` in place of `work item <id>`. The ending is worded from the
+wake's reason and from what the wait waited for:
+
+| Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
+|------|-----------------|---------------------|-------------------|
+| `closed` on the item | the item closed | (never) | its deadline passed and the item is still open |
+| `evidence` on the item | new evidence was added to the item | no new evidence was added before the item was closed | its deadline passed and the item has no new evidence |
+| `closed` on a checklist | the checklist is complete | the item itself was closed before the checklist was complete | its deadline passed and the checklist is not complete |
+| `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry gained evidence |
+
+`the item closed` is said only to a wait for the close of the item itself.
+The prompt of a wait for evidence, and of a wait on a checklist, ends with
+`Read the item before you act on it.` No prompt states an evidence count, a
+number of entries or which entry it was: it names the wait's item and what
+ended the wait.
+
+Beside it the wake carries one line of typed facts, the label
+`Work wait wake: ` and one JSON object (`reason` is `condition_met`,
+`item_closed_first` or `deadline_passed`):
 
 ```json
 {"wait_id":"wait_0193a1c4-5d2e-7000-8000-000000000001","item_id":"work_prepare_visit_reminder","realm_id":"ops","namespace":"default","reason":"deadline_passed","recipient":"waiter","deadline_at":"2026-12-02T09:00:00Z","ended_at":"2026-12-02T09:00:00.412Z"}
@@ -872,12 +997,15 @@ Each door answers the same rows (`WorkWaitStatusRow`), one per wait:
 | Member | Meaning |
 |--------|---------|
 | `wait_id`, `item_id` | The wait and the item it waits on |
-| `until` | What it waits for: `closed` |
+| `until` | What it waits for: `closed` or `evidence` |
 | `deadline_at`, `created_at` | When it gives up, and when it was opened |
-| `state` | `waiting`, `satisfied` (the item closed first) or `timed_out` (the deadline passed first) |
+| `state` | `waiting`, `satisfied` (the condition was met), `timed_out` (the deadline passed first) or `item_closed` (a wait for evidence whose item closed first) |
 | `ended_at` | When it ended; absent while it is waiting |
 | `waiter_wake` | How the waiter's wake stands |
 | `owner_wake` | How the wake of the owner the item had at the timeout stands |
+| `on` | What `until` is judged over, on a wait on a checklist: `checklist`. Absent on a wait on the item |
+| `evidence_count_at_open` | The evidence count a wait for evidence was opened at. Absent on a wait for a close |
+| `ended_by` | What ended a wait for evidence or a wait on a checklist: `condition_met`, `item_closed_first` or `deadline_passed`, the reason of the waiter's wake. Absent while the wait is waiting, and absent on a wait for the close of the item itself, whose `state` says it |
 
 A wake word is `not_owed` (the wait owes no such wake), `owed` (the wait ended
 and no host has delivered the wake yet), `delivered`, `undeliverable` (the
@@ -885,8 +1013,8 @@ recipient is durably gone, so the wake ended) or `owner_not_found` (no host
 found the owner for the whole age a wake is kept). A row holds nothing else:
 no waiter, no owner, no realm and no text of the item.
 
-`until`, `state` and the two wake words are status words whose vocabularies
-may grow. A reader keeps a word it does not know and does not fail the read
+`until`, `on`, `state`, `ended_by` and the two wake words are status words
+whose vocabularies may grow. A reader keeps a word it does not know and does not fail the read
 for it; the Python and TypeScript SDKs do so.
 
 With no `wait_id` a read lists, newest first, the waits that are still
@@ -1143,7 +1271,7 @@ launched under an older binding digest.
 | `workgraph_add_evidence` | Add an evidence reference |
 | `workgraph_attention_reassign` | Reassign the active attention binding under its exact authority projection |
 | `workgraph_policy_escalate` | Monotonically tighten completion policy under active attention authority |
-| `workgraph_wait` | Wait for an item to close, until a deadline; see [Waits](#waits) |
+| `workgraph_wait` | Wait on an item until a deadline: for its close or for new evidence, over the item or over its checklist; see [Waits](#waits) |
 | `workgraph_wait_status` | Read how the caller's own waits and their wakes stand; see [Reading how waits stand](#reading-how-waits-stand) |
 
 The two tools before the last two are injected only when a turn carries a

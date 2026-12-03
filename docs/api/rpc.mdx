@@ -4107,10 +4107,19 @@ are still waiting and the waits that owe a wake, newest first.
 ```
 
 A row holds the wait's own facts and nothing else: no waiter, no owner and no
-text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
-is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+text of the item. `until` is `closed` or `evidence`. Two members appear only
+on the waits they describe: `on` (`checklist`) on a wait judged over the
+item's direct entries, and `evidence_count_at_open` (an integer) on a wait
+for evidence; the row of a wait for the close of the item itself carries
+neither. `state` is `waiting`, `satisfied`, `timed_out` or `item_closed`
+(a wait for evidence whose item closed first); `ended_at`
+is absent while the wait is waiting. `ended_by` (`condition_met`,
+`item_closed_first` or `deadline_passed`) says what ended a wait for evidence
+or a wait on a checklist; it is absent while the wait is waiting and on a
+wait for the close of the item itself. `waiter_wake` and `owner_wake` are each
 `not_owed`, `owed`, `delivered`, `undeliverable` or `owner_not_found`.
-These three vocabularies, and `until`, may grow: a client keeps a word it
+These vocabularies (`until`, `on`, `state`, `ended_by` and the two wake
+words) may grow: a client keeps a word it
 does not know and does not fail the read for it.
 `truncated` is `true` when there are more waits than the limit, or more waits
 in the namespace than one read looks at (2000 in each of its two lists).

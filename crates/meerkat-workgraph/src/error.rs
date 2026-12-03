@@ -86,9 +86,15 @@ pub enum WorkGraphError {
     /// the ledger's head does not read). Nothing was committed: no item, no
     /// move, no mark. The operation may be asked again later through the
     /// same entry; a write that drops the mark is no way around it.
-    /// `binding_id` names the binding whose record or body does not read,
-    /// and is `None` when the ledger's head is what does not read. `detail`
-    /// is text for a log and decides nothing.
+    ///
+    /// As [`crate::WorkGraphService`] answers it, the error names a binding
+    /// only to its own caller: `binding_id` is the binding whose record or
+    /// body did not read where that binding is the bound caller's own, and
+    /// `None` otherwise (and when the ledger's head is what does not
+    /// read). `detail` is one fixed sentence and decides nothing; what the
+    /// store said is written to the host's log. A store's own answer
+    /// (`AttentionMarkedWriteError`, converted by `From`) carries the
+    /// store's binding and text as they are.
     #[error(
         "the item write was not made: its part in the attention weighing ledger could not be recorded (binding {binding_id:?}): {detail}"
     )]

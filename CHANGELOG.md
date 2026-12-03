@@ -252,7 +252,12 @@ them.
     and whether the write was committed is not known; read the item before
     asking again). A `From<AttentionMarkedWriteError>` maps the answers of
     the store's `_written_by` methods onto them; the methods without the
-    suffix answer as before.
+    suffix answer as before. The answer of a write whose attention mark
+    could not be made names a binding only to its own caller: the service
+    sets `binding_id` where the binding is the bound caller's own (its
+    target is the caller's key, or the session the call was dispatched in)
+    and leaves it `None` otherwise, and `detail` is one fixed sentence;
+    what the store said of the record is written to the host's log.
   - the generated `WorkGraphErrorKind`
     (`meerkat_machine_schema::catalog::dsl::workgraph_lifecycle` and
     `meerkat_machine_kernels::generated::work_graph_lifecycle`) gains

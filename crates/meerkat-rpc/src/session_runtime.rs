@@ -45554,6 +45554,8 @@ mod tests {
     const COPILOT_DOOR_BINDING: &str = "copilot_openai";
     const COPILOT_DOOR_ACCOUNT: &str = "github_copilot_door";
     const COPILOT_DOOR_MODEL: &str = "gpt-5.4";
+    /// A catalog model an account can list in place of the door's.
+    const COPILOT_DOOR_OTHER_MODEL: &str = "gpt-5.5";
 
     /// What the scripted account of a [`CopilotDoor`] answers after the second
     /// sign-in's two failed listings.
@@ -45576,6 +45578,10 @@ mod tests {
         /// No third sign-in: the second sign-in's account, which serves
         /// without a list, answers its next listing with the model list.
         TheListLoadsLater,
+        /// The first sign-in mints a token, and its listing holds one
+        /// other model ([`COPILOT_DOOR_OTHER_MODEL`]) and not the door's.
+        /// Nothing else is scripted.
+        TheListHoldsAnotherModel,
     }
 
     /// A door runtime whose factory resolves a GitHub Copilot device sign-in
@@ -45688,6 +45694,22 @@ mod tests {
                         refused,
                         token("derived-two"),
                         list,
+                    ];
+                }
+                CopilotDoorScript::TheListHoldsAnotherModel => {
+                    answers = vec![
+                        token("derived-one"),
+                        (
+                            200_u16,
+                            serde_json::json!({
+                                "data": [{
+                                    "id": COPILOT_DOOR_OTHER_MODEL,
+                                    "policy": {"state": "enabled"},
+                                    "supported_endpoints": ["/responses"],
+                                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                                }]
+                            }),
+                        ),
                     ];
                 }
             }
@@ -46381,6 +46403,212 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&session_id),
             "the turn's record went with the answer"
+        );
+    }
+
+    /// The data of the answer to a request whose session names the door's
+    /// model on an account that lists another model only
+    /// ([`CopilotDoorScript::TheListHoldsAnotherModel`]): the typed refusal,
+    /// whole.
+    fn the_account_model_refusal_of_the_door() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": COPILOT_DOOR_MODEL,
+                "available": [COPILOT_DOOR_OTHER_MODEL],
+                "realm_id": "global",
+                "binding_id": COPILOT_DOOR_BINDING
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable"
+        })
+    }
+
+    /// The whole answer names no credential material: not the stored
+    /// sign-in's token, not a token the exchange minted, not the credential
+    /// account's identifier.
+    #[track_caller]
+    fn assert_the_answer_names_no_credential(scene: &str, answer: &RpcError) {
+        let text = format!(
+            "{} {}",
+            answer.message,
+            answer
+                .data
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string)
+        );
+        let source_token = format!("{}-{}-{}", "stub", "source", "token");
+        let named: Vec<&str> = [source_token.as_str(), "derived-one", COPILOT_DOOR_ACCOUNT]
+            .into_iter()
+            .filter(|secret| text.contains(secret))
+            .collect();
+        assert_eq!(
+            named,
+            Vec::<&str>::new(),
+            "{scene}: the answer names credential material: {answer:?}"
+        );
+    }
+
+    /// Wait until nothing of `session_id` is active in the door's runtime:
+    /// it lists no active input, or is gone with the session that was not
+    /// built. A wait on that fact; the bound only ends a turn that stays
+    /// active.
+    async fn nothing_of_the_session_stays_active(door: &CopilotDoor, session_id: &SessionId) {
+        let mut active = door
+            .runtime
+            .runtime_adapter
+            .list_active_inputs(session_id)
+            .await;
+        let settled = tokio::time::timeout(Duration::from_mins(1), async {
+            while active.as_ref().is_ok_and(|inputs| !inputs.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                active = door
+                    .runtime
+                    .runtime_adapter
+                    .list_active_inputs(session_id)
+                    .await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "the failed turn does not stay active: {active:?}"
+        );
+        assert!(
+            matches!(active, Ok(_) | Err(RuntimeDriverError::NotReady { .. })),
+            "the session's runtime answers with no active input or as gone: {active:?}"
+        );
+    }
+
+    /// A model the account does not serve, on the path every JSON-RPC
+    /// caller takes: a create stages the session, and its first turn
+    /// builds it.
+    ///
+    /// The account lists another model only. The build of the first turn
+    /// is refused, and the request that admitted the turn is answered as
+    /// the caller's input: the invalid params code, and `data` is the typed
+    /// refusal whole (`kind: "account_model_refused"`, not retryable, the
+    /// reason `not_offered`, the model, the route's provider and binding,
+    /// and the ids the account offers as the list states them). The caller
+    /// reads it from typed members, never from the text.
+    ///
+    /// The session is not built: the account was asked for one token and
+    /// one listing and nothing else. The answer names no credential
+    /// material.
+    #[tokio::test]
+    async fn copilot_door_a_first_turn_for_a_model_the_account_does_not_serve_is_the_callers_input()
+    {
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::TheListHoldsAnotherModel).await;
+        let session_id = door
+            .runtime
+            .create_session(door.build(None), None, None, Vec::new())
+            .await
+            .expect("a create stages the session; its first turn builds it");
+        let answer = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a session whose model the account does not serve is not built");
+        println!(
+            "COPILOT DOOR [first turn, a model the account does not serve] received: code={} \
+             message={:?} data={}",
+            answer.code,
+            answer.message,
+            answer
+                .data
+                .as_ref()
+                .map_or_else(|| "none".to_string(), ToString::to_string)
+        );
+        assert_eq!(
+            (answer.code, answer.data.clone()),
+            (
+                error::INVALID_PARAMS,
+                Some(the_account_model_refusal_of_the_door())
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            (door.requests)(),
+            2,
+            "one mint and its listing: nothing was built and nothing else was asked"
+        );
+        assert_the_answer_names_no_credential(
+            "first turn, a model the account does not serve",
+            &answer,
+        );
+    }
+
+    /// A second request on the same staged session, after its first turn's
+    /// build was refused, is answered with the refusal of its own build:
+    /// the same typed document, not a turn failure as text and not a
+    /// record an earlier build left.
+    ///
+    /// The first answer takes the first turn's record with it, so the
+    /// second answer is made from what the second turn's own build
+    /// recorded. Nothing of the session is active between the two.
+    #[tokio::test]
+    async fn copilot_door_a_second_request_after_a_refused_build_answers_its_own_refusal() {
+        let door = CopilotDoor::open_scripted(CopilotDoorScript::TheListHoldsAnotherModel).await;
+        let session_id = door
+            .runtime
+            .create_session(door.build(None), None, None, Vec::new())
+            .await
+            .expect("a create stages the session; its first turn builds it");
+        let holds_a_record = || {
+            door.runtime
+                .turn_provider_auth_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&session_id)
+        };
+
+        let first = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("a session whose model the account does not serve is not built");
+        assert!(
+            !holds_a_record(),
+            "the first turn's record went with its answer"
+        );
+        nothing_of_the_session_stays_active(&door, &session_id).await;
+
+        let second = door
+            .turn(&session_id, None)
+            .await
+            .expect_err("the same session is refused again by its own build");
+        println!(
+            "COPILOT DOOR [second request after a refused build] received: code={} message={:?} \
+             data={}",
+            second.code,
+            second.message,
+            second
+                .data
+                .as_ref()
+                .map_or_else(|| "none".to_string(), ToString::to_string)
+        );
+        for (scene, answer) in [
+            ("the first request", &first),
+            ("the second request", &second),
+        ] {
+            assert_eq!(
+                (answer.code, answer.data.clone()),
+                (
+                    error::INVALID_PARAMS,
+                    Some(the_account_model_refusal_of_the_door())
+                ),
+                "{scene}: {answer:?}"
+            );
+            assert_the_answer_names_no_credential(scene, answer);
+        }
+        assert!(
+            !holds_a_record(),
+            "the second turn's record went with its answer"
+        );
+        assert_eq!(
+            (door.requests)(),
+            2,
+            "one mint and its listing serve both refusals: nothing else was asked"
         );
     }
 

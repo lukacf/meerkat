@@ -2836,7 +2836,7 @@ mod tests {
             (
                 AccountModelRefusal::UnsupportedEndpoints {
                     credential: copilot_account(),
-                    model: model.clone(),
+                    model,
                 },
                 serde_json::json!({
                     "reason": "unsupported_endpoints",

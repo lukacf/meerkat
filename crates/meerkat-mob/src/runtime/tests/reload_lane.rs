@@ -2279,23 +2279,42 @@ async fn reporter_stays_pending_if_the_owners_attachment_commit_fails() {
         failed_count
     );
 
-    // Explicit recovery on the same handle. An unregister can leave no
-    // registration to reload; resume rebuilds the still-seated session.
-    pair.mob
+    // An attachment commit failure records Broken, not a retryable reload
+    // refusal. A second reload cannot force the machine past that fact.
+    let retry = pair
+        .mob
         .handle
-        .stop()
-        .await
-        .expect("stop after failed reload");
-    pair.mob
+        .reload_member_registration(pair.mob.member(0))
+        .await;
+    assert!(
+        matches!(retry, Err(MobError::MemberRestoreFailed { .. })),
+        "ordinary reload of a Broken member must stay refused: {retry:?}"
+    );
+    // The host explicitly repairs this member on the same session. This is
+    // a new incarnation, not an automatic retry of the failed attachment.
+    let repair = pair
+        .mob
         .handle
-        .resume()
+        .respawn_member(
+            pair.mob.member(0).clone(),
+            crate::runtime::MemberRespawn::new().with_wake(true),
+        )
         .await
-        .expect("resume the still-seated owner");
-    pair.mob
-        .handle
-        .ensure_member_live(pair.mob.member(0))
-        .await
-        .expect("owner serves again");
+        .expect("explicit same-session repair");
+    assert!(
+        repair.wake_error().is_none(),
+        "repaired owner failed to wake: {:?}",
+        repair.wake_error()
+    );
+    assert_eq!(
+        pair.mob
+            .handle
+            .resolve_bridge_session_id(pair.mob.member(0))
+            .await
+            .as_ref(),
+        Some(&pair.owner_session),
+        "the repaired owner keeps its session"
+    );
     let serving = pair
         .mob
         .adapter
@@ -2371,9 +2390,33 @@ async fn nested_reporter_uses_the_reloaded_middle_members_published_registry() {
         .await
         .expect("B registry");
     let initial = reporter_progress(old.as_ref(), &leaf_session);
-    leaf_send("C before B reload")
+    let first = leaf_send("C before B reload")
         .await
         .expect("C reports under B before reload");
+    let input = first.admission.expect("C's first input was admitted");
+    let end = tokio::time::timeout(
+        Duration::from_secs(10),
+        pair.mob
+            .adapter
+            .wait_input_terminal_receipt(&leaf_session, &input.input_id),
+    )
+    .await
+    .expect("C's first turn finishes before the shared start delay is armed")
+    .expect("read C's terminal receipt");
+    assert!(matches!(
+        end,
+        Some(meerkat_runtime::terminal_status::InputTerminalReceiptWait::Resolved(_))
+    ));
+    assert!(
+        pair.mob
+            .service
+            .start_turn_prompts
+            .read()
+            .await
+            .iter()
+            .any(|(s, p)| s == &leaf_session && p == "C before B reload"),
+        "C's first prompt ran"
+    );
     assert!(reporter_progress(old.as_ref(), &leaf_session) > initial);
     strand_registration(&pair.mob, &pair.reporter, &pair.reporter_session).await;
     let outcome = tokio::time::timeout(

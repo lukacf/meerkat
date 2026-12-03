@@ -163,6 +163,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   value of `deferred[].reason` in `meta/status_identity_bootstrap`; both
   SDKs keep a value they do not know as sent.
 
+- `GatewayPeerKeys::sign(message)` (Rust) signs with the gateway's key and
+  answers the 64 bytes of the Ed25519 signature; the key whose bytes
+  `GatewayPeerKeys::pubkey_bytes()` gives verifies it. The gateway signs its
+  control requests and responses through it, with the same bytes as before.
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
@@ -287,6 +292,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `monitors/start` for a session the gateway's session service does not hold is refused as session not found. 0.9.19 started the monitor and kept its results in the gateway's one store.
   - A stored shell, monitor or callback job whose origin session the gateway no longer holds is ended as cancelled (origin session archived) at recovery or when it is next met, and is not run again; 0.9.19 ran or ended such a job as lost. The recovery of stored shell jobs and monitors at the gateway's start logs the session once and goes on to the other sessions. `jobs/cancel` for such a job answers its ended record, and `jobs/retry` for it is refused as session not found with nothing recorded. A job of such a session whose attempt still holds its lease keeps the cancel request until that attempt reads it or its lease runs out. A monitor recorded under a named secret slot is ended the same way once its session is gone: that end reads no slot and runs nothing, and while the session stands the gateway still leaves such a record to the session's own tools.
   - A store that cannot be answered for another reason ends nothing: the recovery pass is run again, and a callback job stays as it is with nothing claimed.
+
+### Deprecated
+
+- `GatewayPeerKeys::verifying_key()` and `GatewayPeerKeys::signing_key()`
+  (Rust), which return types of the signing dependency. Use
+  `GatewayPeerKeys::pubkey_bytes()` and `GatewayPeerKeys::sign(message)`.
+  Both work as before; nothing is removed here.
 
 ### Fixed
 

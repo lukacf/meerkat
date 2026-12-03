@@ -729,12 +729,11 @@ fn sign_control_response(
     request_bytes: &[u8],
     response: &mut ControlResponse,
 ) {
-    use ed25519_dalek::Signer;
     let Some(payload) = control_response_signing_payload(request_bytes, response) else {
         return;
     };
-    let signature = signer.signing_key().sign(payload.as_bytes());
-    let encoded = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+    let signature = signer.sign(payload.as_bytes());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(signature);
     match response {
         ControlResponse::Ok { sig_b64 }
         | ControlResponse::Injected { sig_b64, .. }
@@ -1136,15 +1135,14 @@ pub fn sign_control_request_as_caller(
     audience: Option<&str>,
     request: &mut ControlRequest,
 ) {
-    use ed25519_dalek::Signer;
     request.set_caller(Some(ControlCaller {
         pubkey_b64: keys.pubkey_b64(),
         sig_b64: String::new(),
         audience: audience.map(str::to_string),
     }));
     let payload = control_request_signing_payload(request);
-    let signature = keys.signing_key().sign(payload.as_bytes());
-    let encoded = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+    let signature = keys.sign(payload.as_bytes());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(signature);
     if let Some(caller) = request.caller_mut() {
         caller.sig_b64 = encoded;
     }

@@ -3680,10 +3680,13 @@ mod mob_state_dir_tests {
 
     /// A mob that a member of a host-created mob made keeps its images in
     /// that mob's own store, which lies in that mob's directory and goes with
-    /// it at its destroy. So the destroy of the upper mob ends the lower mob
-    /// too: a lower mob left standing would hold sessions whose images are
-    /// gone. The row prints what such a mob is answered where it still
-    /// stands.
+    /// it at its destroy. So the destroy of the upper mob ends a lower mob
+    /// that goes with its owner's archive too: left standing, it would hold
+    /// sessions whose images are gone. A lower mob its host kept past its
+    /// owner's archive is not ended by the destroy, and no row here drives
+    /// that case. The row asks the stores for the lower mob's id as a
+    /// session of it would and puts no member into the lower mob. It prints
+    /// what a lower mob is answered where it still stands.
     #[tokio::test]
     async fn a_mob_made_under_a_destroyed_host_mob_does_not_stand_without_its_images() {
         use crate::blob_store::{Base64BlobStoreAdapter, BinaryBlobStore, ObjectStoreBlobStore};

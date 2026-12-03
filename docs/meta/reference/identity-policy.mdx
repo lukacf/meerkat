@@ -4,7 +4,7 @@ description: "The host's rules for changes of long-term agents: who may create, 
 icon: "id-card"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [e4d163cffd44](https://github.com/lukacf/meerkat/commit/e4d163cffd4424cb93f97e7a476fd10a591f3a4c) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -80,8 +80,8 @@ and of what this release carries out are not reached.
 The sample lets the host's archive of an assistant through without a
 decision while a removal waits for one. That does not make an archive the
 harmless one: it stops the agent until an unarchive, and it is refused
-`owns_mobs` while the agent still owns mobs it created (see the `archive`
-class below).
+`owns_mobs` while the agent still owns mobs it created, a kept mob aside
+(see the `archive` class below).
 
 | Member | Meaning |
 |--------|---------|
@@ -163,8 +163,8 @@ A rule is `{change, requester, target, outcome}`.
 | `peers` | Peers added or removed |
 | `authority` | An authority field set. A rule that lets it through without a human decision is refused at init |
 | `profile` | A move to another profile: the agent then has that profile's model, tools and skills, on the same conversation |
-| `archive` | An archive, and an unarchive. An archive of an agent that still owns mobs it created is refused `owns_mobs`: have the agent destroy them first (see [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)) |
-| `remove` | A removal: permanent, the name is never available again. Whatever the rule's outcome, a removal of an agent that still owns mobs it created is refused `owns_mobs`: have the agent destroy its mobs first |
+| `archive` | An archive, and an unarchive. An archive of an agent that still owns mobs it created is refused `owns_mobs` (a mob a member release recorded as kept does not count): have the agent destroy them first (see [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)) |
+| `remove` | A removal: permanent, the name is never available again. Whatever the rule's outcome, a removal of an agent that still owns mobs it created is refused `owns_mobs` (a kept mob does not count): have the agent destroy its mobs first |
 | `adopt` | The release of a configured agent from configuration (see [Adopting configured agents](#adopting-configured-agents)) |
 
 **`requester`** selects who asks, as the transport attributed it, never as a

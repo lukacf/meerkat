@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [e4d163cffd44](https://github.com/lukacf/meerkat/commit/e4d163cffd4424cb93f97e7a476fd10a591f3a4c) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -659,7 +659,8 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`: have the agent destroy them first (see
+refused `owns_mobs` (a mob a member release recorded as kept does not
+count): have the agent destroy them first (see
 [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)).
 
 Options and answers are camelCase; the SDK spells the wire's names. A change
@@ -728,10 +729,11 @@ Every refusal of every call rejects with `IdentityRefusedError` (`-32058`);
 its kinds are the closed vocabulary `IDENTITY_REFUSAL_KINDS`
 (`IdentityRefusalKind`). A kind newer than the SDK is the same error with
 `knownKind` false. Only `operation` resolves a refusal as a value. An
-`archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`, and nothing is changed: `details` holds `count` (how
-many mobs) and `mobs` (their ids, given to this host; a caller that is not
-given them reads `may_be_incomplete` in their place), and the remedy is to
+`archive` or a `remove` of an agent that still owns mobs it created (a kept
+mob aside) is refused `owns_mobs`, and nothing is changed: `details` holds
+`count` (how many mobs) and `mobs` (their ids, given to this host; a caller
+that is not given them reads `may_be_incomplete` in their place), and the
+remedy is to
 have the agent destroy its mobs first, or to keep the agent. A
 candidate launch refuses a change with the gateway-wide
 `AnnouncementRefusedError` (`kind` `candidate_launch`). `field` and the keys

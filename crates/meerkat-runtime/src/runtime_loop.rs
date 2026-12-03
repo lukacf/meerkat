@@ -8271,6 +8271,13 @@ async fn admit_resumed_run(
     authority_binding: &RuntimeLoopAuthorityBinding,
     run_id: RunId,
 ) -> ResumedRunAdmissionLap {
+    // The loop read the marked run under an earlier hold of this lock, and
+    // another party may have settled or released the run since (a stop's
+    // terminalization, a host's release). A run that is no longer the marked
+    // one is not this lap's to settle or to ask about, and its empty bound
+    // set would read as a mark with nothing to resume: the lap goes round,
+    // and the next one reads what stands.
+    //
     // A run whose stop was asked (a cancel it accepted before a store fence
     // gap suspended it, a stop or an interrupt of it at the fence, or one of
     // it while it was suspended or marked resumable) never resumes: it is
@@ -8281,10 +8288,13 @@ async fn admit_resumed_run(
     // machine does not begin it (its begin answers that nothing resumes), and
     // while its mark stands no queued input starts a run. It is settled here
     // too, so the mark clears and the queue behind it is served. The machine
-    // owns both facts read here (the mark and the inputs bound to the run)
-    // and the settlement applied.
+    // owns the facts read here (the mark, the stop and the inputs bound to
+    // the run) and the settlement applied.
     let settled_before_asking = {
         let d = driver.lock().await;
+        if d.resumable_run_id().as_ref() != Some(&run_id) {
+            return ResumedRunAdmissionLap::Again;
+        }
         if d.resumable_run_stop_requested() {
             Some(UnresumedRun::Stopped)
         } else if d.resumed_run_bound_input_ids(&run_id).is_empty() {
@@ -8583,6 +8593,25 @@ async fn settle_unresumed_run(
         Ok(guard) => guard,
         Err(_) => return ResumedRunAdmissionLap::Exit(true),
     };
+    // The facts the settlement stands on are read again here, and the
+    // settlement is applied, under one hold of the driver lock: a stop's
+    // terminalization settles a marked run under that lock alone, so a
+    // separate hold for each step would leave the same gap open.
+    let mut settling_driver = driver.lock().await;
+    // Another party settled or released the run since the admission read it
+    // marked. The machine refuses a settlement of a run that is not marked,
+    // and a persistent driver answers that refusal by asking a cold reload
+    // of the registration: nothing is attempted, and the lap goes round.
+    if settling_driver.resumable_run_id().as_ref() != Some(run_id) {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run is no longer the one marked resumable; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
     // A stop of the run is staged under the session mutation gate this
     // guard holds: one recorded since the admission read the run is read
     // here, and the run is settled as stopped, never as a refused resume
@@ -8591,7 +8620,7 @@ async fn settle_unresumed_run(
     let stopped_since = matches!(
         why,
         UnresumedRun::Refused { .. } | UnresumedRun::Expired | UnresumedRun::NothingBound
-    ) && driver.lock().await.resumable_run_stop_requested();
+    ) && settling_driver.resumable_run_stop_requested();
     let why = if stopped_since {
         tracing::info!(
             session_id = %authority_binding.session_id,
@@ -8603,15 +8632,31 @@ async fn settle_unresumed_run(
     } else {
         why
     };
+    // A run settled because nothing was bound to it is settled only while
+    // that still holds: with an input bound since, the run is the
+    // admission's to ask about again, and the lap goes round.
+    if matches!(why, UnresumedRun::NothingBound)
+        && !settling_driver
+            .resumed_run_bound_input_ids(run_id)
+            .is_empty()
+    {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run marked resumable has an input bound to it again; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
     // The kept inputs get the runtime-termination carrier in the same
     // commit; the drain below publishes a directed caller's terminal, and
     // the run's own terminal is published once the queue authority is
     // released.
-    let settled = driver
-        .lock()
-        .await
+    let settled = settling_driver
         .settle_resumable_run_with_terminals(run_id, why.abandon_reason(), why.termination_reason())
         .await;
+    drop(settling_driver);
     let (abandoned, settled_terminal) = match settled {
         Ok(settled) => (settled.abandoned, settled.terminal),
         Err(error) => {
@@ -15398,6 +15443,198 @@ mod tests {
             vec![bound_id],
             "the input stays bound to the marked run"
         );
+    }
+
+    /// Mark `run_id` resumable with nothing bound to it and settle it at
+    /// once, as a stop's terminalization settles a marked run: under the
+    /// driver lock alone, with no queue authority held.
+    async fn mark_a_run_and_settle_it_as_a_stop_does(
+        driver: &crate::meerkat_machine::SharedDriver,
+        run_id: &RunId,
+    ) {
+        let mut guard = driver.lock().await;
+        assert!(
+            guard.shell_driver_mut().mark_run_resumable(run_id),
+            "the machine marks the run"
+        );
+        guard
+            .settle_resumable_run_with_terminals(
+                run_id,
+                crate::input_state::InputAbandonReason::Cancelled,
+                STOPPED_RESUMABLE_RUN_TERMINATION_REASON,
+            )
+            .await
+            .expect("the stop settles the marked run");
+        assert_eq!(
+            guard.resumable_run_id(),
+            None,
+            "the settled run is no longer marked"
+        );
+        assert!(guard.resumed_run_bound_input_ids(run_id).is_empty());
+    }
+
+    /// The loop reads the marked run under one hold of the driver lock, and
+    /// the admission lap locks again. A run another party settled in between
+    /// is no longer marked and has nothing bound, which is also what a mark
+    /// with nothing to resume looks like. The lap settles nothing for it: it
+    /// goes round, and the input queued behind the ended mark is selected
+    /// next.
+    #[tokio::test]
+    async fn admission_goes_round_for_a_run_that_is_no_longer_marked() {
+        let driver = make_shared_ephemeral_driver("marked-run-settled-since");
+        bind_runtime_for_progress_test(&driver, "marked-run-settled-since").await;
+        let queued_id =
+            accept_queued_input_id(&driver, make_prompt("queued behind the ended mark")).await;
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "a run that is no longer marked is not settled again: the lap goes round"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(guard.resumable_run_id(), None);
+        assert_eq!(
+            crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                .expect("the input queued behind the ended mark is selected")
+                .input_ids()
+                .to_vec(),
+            vec![queued_id]
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A persistent driver bound to a session, with the durability health a
+    /// registration reads: a settlement the machine refuses marks it for a
+    /// cold reload.
+    fn make_shared_persistent_driver_with_health(
+        name: &str,
+    ) -> (
+        crate::meerkat_machine::SharedDriver,
+        crate::meerkat_machine::DurabilityHealthHandle,
+    ) {
+        let runtime_id = crate::identifiers::LogicalRuntimeId::new(name);
+        let health = crate::meerkat_machine::driver::ready_durability_health_for_test();
+        let mut persistent =
+            crate::driver::PersistentRuntimeDriver::new_with_control_and_durability_health(
+                runtime_id.clone(),
+                Arc::new(crate::store::InMemoryRuntimeStore::new()),
+                Arc::new(meerkat_store::MemoryBlobStore::new()),
+                Arc::new(std::sync::RwLock::new(
+                    crate::driver::ephemeral::RuntimeControlProjection::default(),
+                )),
+                crate::driver::ephemeral::new_ingress_dsl_authority(),
+                health.clone(),
+            );
+        persistent
+            .inner_mut()
+            .install_registered_authority_for_test(
+                crate::meerkat_machine::dsl::SessionId::from_domain(&SessionId::new()),
+                Some(&runtime_id),
+                Some(1),
+                Some(crate::meerkat_machine::dsl::Generation::from(1)),
+                Some(crate::meerkat_machine::dsl::RuntimeEpochId::from(format!(
+                    "{name}-epoch"
+                ))),
+                crate::store::SupervisorAuthoritySnapshot::UnboundNoReceipt,
+            )
+            .expect("seed session-owned runtime binding");
+        let driver = Arc::new(crate::tokio::sync::Mutex::new(
+            crate::meerkat_machine::DriverEntry::Persistent(persistent),
+        ));
+        (driver, health)
+    }
+
+    /// The same on a persistent driver, where a settlement the machine
+    /// refuses asks a cold reload of the registration: the lap attempts none
+    /// for a run that is no longer marked, so the registration stays ready.
+    #[tokio::test]
+    async fn admission_of_a_run_no_longer_marked_leaves_a_persistent_registration_ready() {
+        let (driver, health) =
+            make_shared_persistent_driver_with_health("marked-run-settled-since-db");
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        assert!(
+            health.require_ready().is_ok(),
+            "the stop's own settlement leaves the registration ready"
+        );
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            health.require_ready().is_ok(),
+            "no settlement is attempted for a run that is no longer marked, so no cold reload \
+             is asked of the registration"
+        );
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap goes round"
+        );
+        assert_eq!(driver.lock().await.resumable_run_id(), None);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The settlement reads the mark again under the queue authority, in the
+    /// hold of the driver lock that applies it. A run another party settled
+    /// after the admission read it marked (while its admission was asked,
+    /// say) is not settled again, whatever the reason the lap carries: the
+    /// lap goes round and the persistent registration stays ready.
+    #[tokio::test]
+    async fn settlement_of_a_run_no_longer_marked_goes_round_and_attempts_nothing() {
+        let (driver, health) =
+            make_shared_persistent_driver_with_health("refused-run-settled-since-db");
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = settle_unresumed_run(
+            &driver,
+            None,
+            &mut executor,
+            &authority_binding,
+            &run_id,
+            UnresumedRun::Refused {
+                detail: "the admission refused the run".to_string(),
+            },
+        )
+        .await;
+
+        assert!(
+            health.require_ready().is_ok(),
+            "the settlement reads that the run is no longer marked and attempts nothing, so no \
+             cold reload is asked of the registration"
+        );
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap goes round"
+        );
+        assert_eq!(driver.lock().await.resumable_run_id(), None);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
     }
 
     async fn accept_queued_input_id(

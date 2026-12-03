@@ -81,6 +81,14 @@ name = "GatewayHostComposition"
 file = "meta/crates/meerkat-meta/src/rpc_gateway.rs"
 min_methods = 24
 
+# The work graph's store. Its three production implementors are stores of
+# their own; the entries are here so that a production wrapper of a store,
+# when one appears, forwards each provided method or gives its reason.
+[[trait]]
+name = "WorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+min_methods = 76
+
 [[impl]]
 trait = "CommsRuntime"
 target = "CommsRuntime"
@@ -405,3 +413,24 @@ trait = "GatewayHostComposition"
 target = "InstalledWorkflowHost"
 file = "connect/crates/meerkat-connect/src/application_acquisition/workflow/installed.rs"
 role = "wrapper"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "DisabledWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the store that stands where the work graph is disabled, a unit type: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "MemoryWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the in-memory store itself, over its own state: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "SqliteWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the SQLite store itself, over its own file: it holds no other implementor of the trait"

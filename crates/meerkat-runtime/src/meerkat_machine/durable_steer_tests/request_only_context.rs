@@ -60,7 +60,7 @@ fn request_only_context_is_not_part_of_the_replay_identity() {
         input
     };
     let identity = |input: &Input| {
-        crate::input_state::PromptReplayIdentity::from_input(input)
+        crate::input_state::PromptReplayIdentity::from_admission(input, None)
             .expect("replay identity")
             .expect("a keyed prompt has a replay identity")
     };

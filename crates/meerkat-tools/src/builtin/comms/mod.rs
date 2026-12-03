@@ -23,4 +23,4 @@
 
 mod surface;
 
-pub use surface::CommsToolSurface;
+pub use surface::{CommsToolSurface, RuntimeArrivalAcknowledger};

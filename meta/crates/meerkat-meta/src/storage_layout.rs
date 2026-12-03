@@ -35,6 +35,12 @@
 //! | peer key | `peer_key.ed25519` (gateway home) | — |
 //! | registry | `tux-runtimes.json` (gateway home) | — |
 //!
+//! A mob the host creates beside its launch mob has one directory of its
+//! own, `hosted-mobs.d/<the mob's name>/` below the state directory
+//! ([`MetaStorageLayout::hosted_mob_dir`]). The stores that are such a
+//! mob's alone lie there under feature-owned relative names, made when the
+//! mob first needs them (see the `hosted_mob_state` module).
+//!
 //! # Canonical-name-first probing
 //!
 //! [`MetaStorageLayout::resolve_database`] resolves the canonical name,
@@ -829,6 +835,29 @@ impl MetaStorageLayout {
     /// from its custody path rather than spelled again here.
     pub fn child_mob_root(&self) -> PathBuf {
         crate::child_mob_storage::child_mob_root(&self.state_dir)
+    }
+
+    /// The directory of what the host keeps on disk for the mob `mob_id`, a
+    /// mob it created beside its launch mob:
+    /// `<state_dir>/hosted-mobs.d/<the mob's name>`, where the name is the
+    /// mob's id with ASCII lowercase letters, digits, `-` and `_` kept and
+    /// every other byte written `%xx`. Each store that is such a mob's
+    /// alone lies there under its own name. `None` for an empty id.
+    ///
+    /// The path is answered and nothing is made: a store makes the
+    /// directory when its mob first needs it. It is not the directory of
+    /// the same name below the agent memory root, which is the memory
+    /// store's own.
+    ///
+    /// Where a launch keeps these directories is one rule, the same for
+    /// every store of such a mob: below the state directory the deployment
+    /// claims, which is this layout's when the launch was composed over a
+    /// layout that is not declared ephemeral; where the launch has no such
+    /// state directory and gave its WorkGraph a directory of its own, below
+    /// that directory; otherwise nowhere, and each such mob's stores are in
+    /// memory like the launch's.
+    pub fn hosted_mob_dir(&self, mob_id: &str) -> Option<PathBuf> {
+        crate::hosted_mob_state::hosted_mob_dir(&self.state_dir, mob_id)
     }
 
     #[cfg(feature = "extension-state")]

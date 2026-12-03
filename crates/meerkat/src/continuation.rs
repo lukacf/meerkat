@@ -137,7 +137,11 @@ pub enum ContinuationHandling {
 /// carries its own mark: its drain asks the member's owner again before
 /// anything is reserved or admitted. A row committed before the mark existed
 /// carries none and is admitted as before; a release that predates the mark
-/// ignores it.
+/// ignores it. An urgent operator notice the member's host committed
+/// ([`ContinuationOwnerService::submit_operator_notice_for_member_incarnation`])
+/// carries the operator's mark: its drain admits the content through the
+/// session's notice entry. A release that predates that mark ignores it and
+/// delivers the content as an ordinary continuation.
 #[derive(Serialize, Deserialize)]
 struct ContinuationRow {
     #[serde(flatten)]
@@ -148,6 +152,8 @@ struct ContinuationRow {
     host_original: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     external_work: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 /// What a commit records of its row besides the delivery and retained work.
@@ -160,6 +166,18 @@ enum CommittedRowKind {
     /// External work a caller committed to a member
     /// ([`ContinuationOwnerService::submit_external_work_for_member_incarnation`]).
     ExternalWork,
+    /// An urgent operator notice the member's host committed
+    /// ([`ContinuationOwnerService::submit_operator_notice_for_member_incarnation`]).
+    OperatorNotice(meerkat_runtime::OperatorNoticeMark),
+}
+
+impl CommittedRowKind {
+    fn operator_notice(self) -> Option<meerkat_runtime::OperatorNoticeMark> {
+        match self {
+            Self::OperatorNotice(mark) => Some(mark),
+            Self::Plain | Self::HostOriginal | Self::ExternalWork => None,
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -573,6 +591,7 @@ impl ContinuationOwnerService {
         delivery: &ContinuationDelivery,
         retained_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
         host_original: bool,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<String, ContinuationSubmitError> {
         let owner = serde_json::to_vec(owner).map_err(unavailable)?;
         let delivery = serde_json::to_vec(delivery).map_err(unavailable)?;
@@ -589,6 +608,16 @@ impl ContinuationOwnerService {
         // a plain continuation of the same delivery under the same key.
         if host_original {
             parts.push(b"host-original");
+        }
+        // Nor is an urgent operator notice: the mark is part of what the
+        // key is bound to.
+        let operator_notice = operator_notice
+            .map(|mark| serde_json::to_vec(&mark))
+            .transpose()
+            .map_err(unavailable)?;
+        if let Some(operator_notice) = operator_notice.as_deref() {
+            parts.push(b"operator-notice");
+            parts.push(operator_notice);
         }
         Ok(delivery_digest_hex(&parts))
     }
@@ -802,6 +831,60 @@ impl ContinuationOwnerService {
         .await
     }
 
+    /// [`Self::submit_for_member_incarnation`] for an urgent operator notice:
+    /// a keyed send the member's host commits with the operator's mark
+    /// ([`meerkat_runtime::OperatorNoticeMark`]). The row carries the mark,
+    /// and the drain that delivers it admits the content as the marked
+    /// prompt: the member's next turn takes it before every other queued
+    /// input and names it by its input id, and its stored input reads
+    /// whether the member was told of it and whether the member
+    /// acknowledged it.
+    ///
+    /// The mark is part of the submission: the same owner, key and delivery
+    /// without the mark, or with it over a first commit without, is a
+    /// conflict, as for other content. Only the member's host calls this:
+    /// the mark is the operator's, never a caller's from outside the mob and
+    /// never an agent's.
+    ///
+    /// # Errors
+    /// As [`Self::submit_for_member_incarnation`], and
+    /// [`ContinuationSubmitError::Invalid`] for a delivery that steers (an
+    /// urgent notice is for the member's next turn) or whose body is not
+    /// content.
+    pub async fn submit_operator_notice_for_member_incarnation(
+        &self,
+        owner: &ContinuationOwner,
+        incarnation: MobIncarnationId,
+        delivery: ContinuationDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        committed_at_ms: u64,
+    ) -> Result<ContinuationReceipt, ContinuationSubmitError> {
+        if matches!(delivery.handling, ContinuationHandling::Steer) {
+            return Err(ContinuationSubmitError::Invalid(
+                "an urgent operator notice is delivered at the member's next turn and cannot \
+                 steer"
+                    .into(),
+            ));
+        }
+        if !matches!(delivery.body, ContinuationBody::Content { .. }) {
+            return Err(ContinuationSubmitError::Invalid(
+                "an urgent operator notice carries content".into(),
+            ));
+        }
+        if self.runtime.has_native_work_authorization_host() {
+            return Err(ContinuationSubmitError::NoAdmissibleWorkBinding);
+        }
+        self.commit(
+            owner,
+            delivery,
+            None,
+            CommittedRowKind::OperatorNotice(mark),
+            committed_at_ms,
+            Self::member_incarnation(owner, incarnation),
+        )
+        .await
+    }
+
     /// The incarnation a member owner's commit is bound to; `None` for a
     /// session owner, which has none.
     fn member_incarnation(
@@ -871,8 +954,9 @@ impl ContinuationOwnerService {
     /// `expected`: the mob incarnation a member owner's commit is bound to
     /// (see [`Self::submit_for_member_incarnation`]); `None` binds whatever
     /// the owner's current address names. `kind` is what the row records
-    /// besides its delivery: a host original is a submission of its own, and
-    /// the mark of external work is not part of the submission.
+    /// besides its delivery: a host original and an urgent operator notice
+    /// are submissions of their own, and the mark of external work is not
+    /// part of the submission.
     async fn commit(
         &self,
         owner: &ContinuationOwner,
@@ -884,8 +968,14 @@ impl ContinuationOwnerService {
     ) -> Result<ContinuationReceipt, ContinuationSubmitError> {
         let ledger_owner = owner.ledger_owner();
         let host_original = kind == CommittedRowKind::HostOriginal;
-        let digest =
-            Self::submission_digest(owner, &delivery, retained_work.as_ref(), host_original)?;
+        let operator_notice = kind.operator_notice();
+        let digest = Self::submission_digest(
+            owner,
+            &delivery,
+            retained_work.as_ref(),
+            host_original,
+            operator_notice,
+        )?;
         if let Some(binding) = self
             .inbox
             .continuation_key_binding(&ledger_owner, delivery.key.as_str())
@@ -921,6 +1011,7 @@ impl ContinuationOwnerService {
             retained_work,
             host_original,
             external_work: kind == CommittedRowKind::ExternalWork,
+            operator_notice,
         })
         .map_err(unavailable)?;
         let submission = RuntimeDeliverySubmission::new(
@@ -1084,9 +1175,14 @@ impl ContinuationOwnerService {
                 "the delivery does not name the job's committed outcome".into(),
             ));
         }
-        let digest =
-            Self::submission_digest(owner, delivery, job.facts.retained_work.as_ref(), false)
-                .map_err(|error| ContinuationObserveError::Unavailable(error.to_string()))?;
+        let digest = Self::submission_digest(
+            owner,
+            delivery,
+            job.facts.retained_work.as_ref(),
+            false,
+            None,
+        )
+        .map_err(|error| ContinuationObserveError::Unavailable(error.to_string()))?;
         let Some(binding) = self
             .inbox
             .continuation_key_binding(&owner.ledger_owner(), delivery.key.as_str())
@@ -2059,6 +2155,23 @@ pub trait ContinuationDeliverySink: Send + Sync {
         input: meerkat_runtime::Input,
     ) -> Result<InputId, String>;
 
+    /// Admit the continuation `input` to `session` as an urgent operator
+    /// notice carrying `mark`, through the session's notice entry
+    /// ([`meerkat_runtime::MeerkatMachine::accept_operator_notice_with_completion`]):
+    /// the member's next turn takes it before every other queued input.
+    /// Idempotent by admission key as [`Self::admit`]. The default admits
+    /// nothing: the row stays pending on a sink that cannot admit a notice,
+    /// never delivered as ordinary work.
+    async fn admit_operator_notice(
+        &self,
+        session: &SessionId,
+        input: meerkat_runtime::Input,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<InputId, String> {
+        let _ = (session, input, mark);
+        Err("this continuation sink does not admit operator notices".into())
+    }
+
     /// The accepted row `session` holds under `admission_key`, if any. The
     /// caller decides whether it is this continuation's admission
     /// ([`meerkat_runtime::verify_exact_replay`]); the key alone never does.
@@ -2215,6 +2328,27 @@ impl ContinuationDeliverySink for MachineContinuationSink {
             meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => Ok(existing_id),
             other => Err(format!(
                 "continuation admission was not accepted: {other:?}"
+            )),
+        }
+    }
+
+    async fn admit_operator_notice(
+        &self,
+        session: &SessionId,
+        input: meerkat_runtime::Input,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<InputId, String> {
+        match self
+            .runtime
+            .accept_operator_notice_with_completion(session, input, mark)
+            .await
+            .map_err(|error| error.to_string())?
+            .0
+        {
+            meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => Ok(input_id),
+            meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => Ok(existing_id),
+            other => Err(format!(
+                "operator notice admission was not accepted: {other:?}"
             )),
         }
     }
@@ -2527,6 +2661,7 @@ pub(crate) async fn admit_continuation_row(
                             &row.delivery,
                             &admission_key,
                             Some(&identity),
+                            row.operator_notice,
                         )
                         .await?
                         .is_some(),
@@ -2536,6 +2671,7 @@ pub(crate) async fn admit_continuation_row(
                             &row.delivery,
                             &admission_key,
                             Some(&identity),
+                            row.operator_notice,
                         )
                         .await?
                         .is_some(),
@@ -2564,7 +2700,14 @@ pub(crate) async fn admit_continuation_row(
                     };
                     // No job owner outside the runtime hears this admission: the
                     // registration's own cursors record that the end was taken.
-                    admit_continuation(&target, record, row.delivery, Some(identity)).await?;
+                    admit_continuation(
+                        &target,
+                        record,
+                        row.delivery,
+                        Some(identity),
+                        row.operator_notice,
+                    )
+                    .await?;
                     Ok::<(), ContinuationAdmitError>(())
                 }
                 .await;
@@ -2606,7 +2749,8 @@ pub(crate) async fn admit_continuation_row(
             observer,
         };
         let (admitted_session, admitted_input) =
-            admit_continuation(&target, record, row.delivery, retained).await?;
+            admit_continuation(&target, record, row.delivery, retained, row.operator_notice)
+                .await?;
         // The session's input ledger and the admission index hold the
         // admission, and the row is not acknowledged yet: the job owner hears
         // it now, from every exit of the admission (a fresh one, an exact
@@ -3020,7 +3164,7 @@ async fn admit_host_original(
     }
     if !sink.governs_work_authority() {
         // Ungoverned: the plain admission it always was.
-        return admit_continuation(target, record, delivery, None)
+        return admit_continuation(target, record, delivery, None, None)
             .await
             .map(|_| ());
     }
@@ -3057,7 +3201,7 @@ async fn admit_host_original(
         }
     };
     let ledger_digest =
-        ContinuationOwnerService::submission_digest(&facts.owner, &delivery, None, true)
+        ContinuationOwnerService::submission_digest(&facts.owner, &delivery, None, true, None)
             .map_err(|error| ContinuationAdmitError::Failed(error.to_string()))?;
     let bound_to_row = inbox
         .continuation_key_binding(&facts.owner.ledger_owner(), delivery.key.as_str())
@@ -3270,12 +3414,16 @@ struct AdmissionTarget<'a> {
 /// index (see [`admit_continuation_row`]), and return the admission the index
 /// then holds as applied: the session and input, from every exit. A row the
 /// index already records as applied returns that entry; an exact replay the
-/// reserved (or serving) session already holds returns that input.
+/// reserved (or serving) session already holds returns that input. A row
+/// that carries the operator's notice mark (`operator_notice`) is admitted
+/// through the session's notice entry, and only an admission made as that
+/// notice is its exact replay.
 async fn admit_continuation(
     target: &AdmissionTarget<'_>,
     record: &meerkat_runtime::RuntimeDeliveryRecord,
     delivery: ContinuationDelivery,
     retained: Option<meerkat_core::retained_work::RetainedWorkIdentity>,
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 ) -> Result<(SessionId, InputId), ContinuationAdmitError> {
     let AdmissionTarget {
         inbox,
@@ -3302,8 +3450,15 @@ async fn admit_continuation(
             session_id: reserved,
             input_id,
         }) => {
-            if let Some(admitted) =
-                exact_admission(sink, &reserved, &delivery, &admission_key, retained_work).await?
+            if let Some(admitted) = exact_admission(
+                sink,
+                &reserved,
+                &delivery,
+                &admission_key,
+                retained_work,
+                operator_notice,
+            )
+            .await?
             {
                 transition_admission(
                     inbox,
@@ -3335,8 +3490,15 @@ async fn admit_continuation(
         None => {
             // A completion delivered live under the same key before it became
             // a continuation stands for it only if it is an exact replay.
-            if let Some(admitted) =
-                exact_admission(sink, session, &delivery, &admission_key, retained_work).await?
+            if let Some(admitted) = exact_admission(
+                sink,
+                session,
+                &delivery,
+                &admission_key,
+                retained_work,
+                operator_notice,
+            )
+            .await?
             {
                 transition_admission(
                     inbox,
@@ -3394,16 +3556,29 @@ async fn admit_continuation(
             }
             sink.admit_retained(session, input, request).await?
         }
-        None => sink
-            .admit(session, input)
-            .await
-            .map_err(ContinuationAdmitError::Failed)?,
+        None => match operator_notice {
+            Some(mark) => sink
+                .admit_operator_notice(session, input, mark)
+                .await
+                .map_err(ContinuationAdmitError::Failed)?,
+            None => sink
+                .admit(session, input)
+                .await
+                .map_err(ContinuationAdmitError::Failed)?,
+        },
     };
     if admitted != input_id {
         // The session deduplicated the admission onto an existing row under
         // the key; it stands for this delivery only as an exact replay.
-        let Some(exact) =
-            exact_admission(sink, session, &delivery, &admission_key, retained_work).await?
+        let Some(exact) = exact_admission(
+            sink,
+            session,
+            &delivery,
+            &admission_key,
+            retained_work,
+            operator_notice,
+        )
+        .await?
         else {
             return Err(ContinuationAdmitError::Failed(format!(
                 "session {session} named input {admitted} for continuation admission key \
@@ -3500,23 +3675,28 @@ async fn transition_admission(
 
 /// The exact admission `session_id` holds under `admission_key` for
 /// `delivery`, if any. Any other row under the key is a conflict, never this
-/// delivery.
+/// delivery. A row that carries the operator's notice mark is this
+/// delivery's admission only when the session admitted it as that notice.
 async fn exact_admission(
     sink: &dyn ContinuationDeliverySink,
     session_id: &SessionId,
     delivery: &ContinuationDelivery,
     admission_key: &str,
     retained_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 ) -> Result<Option<InputId>, String> {
     let expected = continuation_input(delivery, admission_key, InputId::new());
     let Some(row) = sink.admitted_input(session_id, admission_key).await? else {
         return Ok(None);
     };
-    let verify = |expected: &meerkat_runtime::Input| match retained_work {
-        Some(identity) => {
+    let verify = |expected: &meerkat_runtime::Input| match (retained_work, operator_notice) {
+        (Some(identity), _) => {
             meerkat_runtime::verify_exact_resume_replay(&row.state, expected, identity)
         }
-        None => meerkat_runtime::verify_exact_replay(&row.state, expected),
+        (None, Some(mark)) => {
+            meerkat_runtime::verify_exact_operator_notice_replay(&row.state, expected, mark)
+        }
+        (None, None) => meerkat_runtime::verify_exact_replay(&row.state, expected),
     };
     verify(&expected)
         .or_else(|error| {
@@ -3633,7 +3813,15 @@ pub(crate) async fn settle_retired_reservation(
         } else {
             None
         };
-        exact_admission(sink, session, &row.delivery, &admission_key, retained_work).await?
+        exact_admission(
+            sink,
+            session,
+            &row.delivery,
+            &admission_key,
+            retained_work,
+            row.operator_notice,
+        )
+        .await?
     };
     match admitted {
         Some(input_id) => {

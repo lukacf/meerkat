@@ -301,6 +301,106 @@ async fn session_quiescence_is_unavailable_while_the_operations_registry_is_writ
     assert!(registered(machine.session_quiescence(&session_id, &comms)).is_quiet());
 }
 
+/// Hold the write lock of `ops` on a thread of its own until `release`
+/// yields (or its sender is gone), and answer once the lock is held.
+fn hold_registry_for_writing(
+    ops: &Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let ops = Arc::clone(ops);
+    let hold = std::thread::spawn(move || {
+        ops.with_write_lock_held_for_test(|| {
+            let _ = held_tx.send(());
+            let _ = release.recv();
+        });
+    });
+    held_rx
+        .recv_timeout(ROW_BOUND)
+        .expect("the registry's lock is write-held");
+    hold
+}
+
+/// A WRITE HOLD OF THE OPERATIONS REGISTRY THAT OUTLASTS THE WAITING
+/// READ'S WAIT ANSWERS BUSY AT THE BOUND. The registry is held for writing
+/// for the whole read: the read waits its bound out, answers the typed
+/// busy then, and does not wait much longer. The plain read, asked inside
+/// the same hold, answers the busy at once.
+#[tokio::test]
+async fn a_write_hold_of_the_operations_registry_past_the_wait_answers_busy_at_the_bound() {
+    let bound = quiescence_read::OPERATIONS_REGISTRY_READ_WAIT;
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hold = hold_registry_for_writing(&parts.ops, release_rx);
+
+    let started = std::time::Instant::now();
+    let plain = machine.session_quiescence(&session_id, &comms);
+    let plain_took = started.elapsed();
+    let started = std::time::Instant::now();
+    let read = machine
+        .session_quiescence_waiting(&session_id, &comms)
+        .await;
+    let waited = started.elapsed();
+    let _ = release_tx.send(());
+    hold.join().expect("the hold has ended");
+    eprintln!(
+        "ROW under a write hold that outlasts a wait of {bound:?}: the plain read answered after {plain_took:?}, the waiting read after {waited:?}"
+    );
+    let busy =
+        SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::OperationsRegistryBusy);
+    assert_eq!(plain, busy);
+    assert!(plain_took < bound, "the plain read waited {plain_took:?}");
+    assert_eq!(read, busy);
+    assert!(
+        waited >= bound,
+        "the waiting read answered after {waited:?}, before its bound"
+    );
+    assert!(
+        waited < bound * 5,
+        "the waiting read answered after {waited:?}, far past its bound"
+    );
+    assert!(registered(machine.session_quiescence(&session_id, &comms)).is_quiet());
+}
+
+/// A WRITE HOLD OF THE OPERATIONS REGISTRY SHORTER THAN THE WAITING READ'S
+/// WAIT IS WAITED OUT. Another thread holds the registry for writing, as a
+/// terminal transition does across its persist, from before the read
+/// starts until a tenth of the read's wait after it. The read answers the
+/// session's own word, and it answers it after the hold.
+#[tokio::test]
+async fn a_write_hold_of_the_operations_registry_shorter_than_the_wait_is_waited_out() {
+    let bound = quiescence_read::OPERATIONS_REGISTRY_READ_WAIT;
+    let hold_after_the_read_starts = bound / 10;
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hold = hold_registry_for_writing(&parts.ops, release_rx);
+    // The hold ends a tenth of the wait after the read has started.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(hold_after_the_read_starts);
+        let _ = release_tx.send(());
+    });
+
+    let started = std::time::Instant::now();
+    let read = machine
+        .session_quiescence_waiting(&session_id, &comms)
+        .await;
+    let waited = started.elapsed();
+    release.join().expect("the release has run");
+    hold.join().expect("the hold has ended");
+    eprintln!(
+        "ROW a waiting read that starts inside a write hold of {hold_after_the_read_starts:?} more, wait {bound:?}: answered after {waited:?}"
+    );
+    assert!(registered(read).is_quiet());
+    assert!(
+        waited >= hold_after_the_read_starts / 2,
+        "the read answered after {waited:?}: it did not start inside the hold"
+    );
+}
+
 #[tokio::test]
 async fn session_quiescence_is_unavailable_unless_the_drain_slot_holds_the_callers_comms_runtime() {
     let machine = Arc::new(MeerkatMachine::ephemeral());

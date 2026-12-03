@@ -2485,12 +2485,13 @@ pub struct RuntimeOpsLifecycleRegistry {
     job_end_delivery_ledger: InstalledJobEndDeliveryLedger,
 }
 
-/// The ledger of job end delivery installed on a registry: a handle to the
-/// owner of the durable job records, not a fact of this registry. The facts
-/// it writes are typed state of those records' own machine.
+/// The ledgers of job end delivery installed on a registry, one per record
+/// scope, in the order their scopes were first installed: handles to the
+/// owners of the durable job records, not facts of this registry. The facts
+/// they write are typed state of those records' own machine.
 #[derive(Default)]
 struct InstalledJobEndDeliveryLedger(
-    std::sync::Mutex<Option<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>>,
+    std::sync::Mutex<Vec<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>>,
 );
 
 impl std::fmt::Debug for InstalledJobEndDeliveryLedger {
@@ -2499,10 +2500,108 @@ impl std::fmt::Debug for InstalledJobEndDeliveryLedger {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
+            .len();
         f.debug_struct("InstalledJobEndDeliveryLedger")
             .field("installed", &installed)
             .finish()
+    }
+}
+
+/// The ledgers of several record scopes installed on one registry, asked as
+/// one.
+///
+/// Two owners of durable job records can serve one session under different
+/// scopes: a host's own job route under the host's realm, the session's
+/// tools under the realm of the session's build. Each holds only the
+/// records of its scope, so a question is put to each in turn, and the one
+/// that holds a record of an operation answers for it. A ledger that holds
+/// none answers `NoRecord`, which decides nothing while another is still to
+/// be asked.
+struct JobEndDeliveryLedgers(Vec<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>);
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for JobEndDeliveryLedgers {
+    async fn durable_jobs_behind(
+        &self,
+        operations: &[OperationId],
+    ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+        use meerkat_core::ops_lifecycle::DurableJobBehind;
+        let mut answers = vec![DurableJobBehind::NoRecord; operations.len()];
+        for ledger in &self.0 {
+            // A ledger that could not read its records leaves the operation
+            // open: the record may stand in another scope.
+            let open: Vec<usize> = (0..operations.len())
+                .filter(|&index| {
+                    matches!(
+                        answers[index],
+                        DurableJobBehind::NoRecord | DurableJobBehind::Unreadable
+                    )
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let asked: Vec<OperationId> = open
+                .iter()
+                .map(|&index| operations[index].clone())
+                .collect();
+            for (index, answer) in open
+                .into_iter()
+                .zip(ledger.durable_jobs_behind(&asked).await)
+            {
+                if !matches!(answer, DurableJobBehind::NoRecord) {
+                    answers[index] = answer;
+                }
+            }
+        }
+        answers
+    }
+
+    async fn claim_end_host_events(
+        &self,
+        operations: &[OperationId],
+    ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+        use meerkat_core::ops_lifecycle::EndHostEventClaim;
+        let mut claims = vec![EndHostEventClaim::NoRecord; operations.len()];
+        for ledger in &self.0 {
+            // An operation is claimed at the one ledger that holds its
+            // record. `Unknown` of one ledger (it could not read or write)
+            // leaves the operation open for the next, and stands when no
+            // other holds the record: no event is emitted on a guess.
+            let open: Vec<usize> = (0..operations.len())
+                .filter(|&index| {
+                    matches!(
+                        claims[index],
+                        EndHostEventClaim::NoRecord | EndHostEventClaim::Unknown
+                    )
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let asked: Vec<OperationId> = open
+                .iter()
+                .map(|&index| operations[index].clone())
+                .collect();
+            for (index, claim) in open
+                .into_iter()
+                .zip(ledger.claim_end_host_events(&asked).await)
+            {
+                if !matches!(claim, EndHostEventClaim::NoRecord) {
+                    claims[index] = claim;
+                }
+            }
+        }
+        claims
+    }
+
+    async fn record_ends_taken(&self, operations: &[OperationId]) {
+        // Each ledger writes the take to the records it holds and nothing
+        // for an operation it holds no record of.
+        for ledger in &self.0 {
+            ledger.record_ends_taken(operations).await;
+        }
     }
 }
 
@@ -4286,21 +4385,36 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         &self,
         ledger: Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>,
     ) {
-        *self
+        let mut installed = self
             .job_end_delivery_ledger
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One ledger per record scope: a rebuilt owner of a scope replaces
+        // its earlier ledger, and the ledger of another scope stays.
+        match installed
+            .iter_mut()
+            .find(|held| held.record_scope() == ledger.record_scope())
+        {
+            Some(held) => *held = ledger,
+            None => installed.push(ledger),
+        }
     }
 
     fn job_end_delivery_ledger(
         &self,
     ) -> Option<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>> {
-        self.job_end_delivery_ledger
+        let mut installed = self
+            .job_end_delivery_ledger
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        match installed.len() {
+            0 => None,
+            1 => installed.pop(),
+            _ => Some(Arc::new(JobEndDeliveryLedgers(installed))),
+        }
     }
 
     fn completion_feed(&self) -> Option<Arc<dyn CompletionFeed>> {
@@ -6289,6 +6403,114 @@ mod tests {
         );
     }
 
+    /// How long a terminal transition holds the registry's lock, measured:
+    /// the transition's own duration, with a persistence worker on its own
+    /// thread writing every snapshot through `store`, as in production. The
+    /// transition takes the lock, captures the snapshot, hands it to the
+    /// worker and waits for the store's answer before it lets the lock go.
+    /// The snapshot grows with every round (ended operations are kept), so
+    /// the later rounds are the longer ones.
+    ///
+    /// The quiescence read waits for this lock up to a bound
+    /// (`OPERATIONS_REGISTRY_READ_WAIT`); the figures printed here are what
+    /// that bound was chosen from. Nothing is asserted on them: a slow host
+    /// makes a read answer "could not be read", never a wrong word.
+    fn measure_terminal_persist_hold<S>(label: &str, make_store: impl FnOnce() -> S)
+    where
+        S: crate::store::RuntimeStore + 'static,
+    {
+        const ROUNDS: usize = 200;
+        let store = Arc::new(make_store());
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) =
+            crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+        let worker = std::thread::spawn(move || {
+            let worker = crate::tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("worker runtime");
+            worker.block_on(async move {
+                while let Some(request) = rx.recv().await {
+                    let result = crate::store::RuntimeStore::persist_ops_lifecycle(
+                        store.as_ref(),
+                        &runtime_id,
+                        request.snapshot(),
+                    )
+                    .await
+                    .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                    request.complete(result);
+                }
+            });
+        });
+
+        let mut holds = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let spec = background_spec(&format!("measured-{round}"));
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            let started = std::time::Instant::now();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("durable terminal transition");
+            holds.push(started.elapsed());
+        }
+        drop(registry);
+        worker.join().expect("persistence worker");
+
+        // The snapshot holds every operation kept so far, so the first
+        // rounds (a registry with few operations) and the last ones (about
+        // two hundred) are told apart.
+        fn median_and_longest(
+            holds: &[std::time::Duration],
+        ) -> (std::time::Duration, std::time::Duration) {
+            let mut sorted = holds.to_vec();
+            sorted.sort_unstable();
+            (
+                sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+                sorted.last().copied().unwrap_or_default(),
+            )
+        }
+        let (first_median, first_longest) = median_and_longest(holds.get(..20).unwrap_or_default());
+        let (last_median, last_longest) =
+            median_and_longest(holds.get(ROUNDS - 20..).unwrap_or_default());
+        let (median, longest) = median_and_longest(&holds);
+        eprintln!(
+            "ROW the hold of a terminal persist, {label}: transitions 1 to 20: median {first_median:?}, longest {first_longest:?}; transitions {} to {ROUNDS}: median {last_median:?}, longest {last_longest:?}; all {ROUNDS}: median {median:?}, longest {longest:?}",
+            ROUNDS - 19,
+        );
+    }
+
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_in_memory_store() {
+        measure_terminal_persist_hold("in-memory store", crate::store::InMemoryRuntimeStore::new);
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_sqlite_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runtime.sqlite3");
+        measure_terminal_persist_hold("SQLite store", move || {
+            crate::store::SqliteRuntimeStore::new(path).expect("sqlite runtime store")
+        });
+    }
+
     #[tokio::test]
     async fn terminal_transition_rolls_back_publication_when_persistence_fails() {
         let registry = RuntimeOpsLifecycleRegistry::new();
@@ -6818,6 +7040,243 @@ mod tests {
             Some(3)
         );
         assert!(!outstanding(), "the carrying run's commit settles the end");
+    }
+
+    /// A ledger of job end delivery over a table of records under one
+    /// record scope. It keeps what it was asked, claimed and told.
+    struct ScopedJobEndLedger {
+        scope: &'static str,
+        /// The job id it answers for every operation it holds a record of.
+        job: &'static str,
+        records: Vec<OperationId>,
+        asked: std::sync::Mutex<Vec<Vec<OperationId>>>,
+        claimed: std::sync::Mutex<Vec<OperationId>>,
+        taken: std::sync::Mutex<Vec<OperationId>>,
+    }
+
+    impl ScopedJobEndLedger {
+        fn new(scope: &'static str, job: &'static str, records: &[OperationId]) -> Arc<Self> {
+            Arc::new(Self {
+                scope,
+                job,
+                records: records.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+                claimed: std::sync::Mutex::new(Vec::new()),
+                taken: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<Vec<OperationId>> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn taken(&self) -> Vec<OperationId> {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for ScopedJobEndLedger {
+        async fn durable_jobs_behind(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(operations.to_vec());
+            operations
+                .iter()
+                .map(|operation| {
+                    if self.records.contains(operation) {
+                        meerkat_core::ops_lifecycle::DurableJobBehind::Job(self.job.to_string())
+                    } else {
+                        meerkat_core::ops_lifecycle::DurableJobBehind::NoRecord
+                    }
+                })
+                .collect()
+        }
+
+        async fn claim_end_host_events(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+            use meerkat_core::ops_lifecycle::EndHostEventClaim;
+            let mut claimed = self
+                .claimed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            operations
+                .iter()
+                .map(|operation| {
+                    if !self.records.contains(operation) {
+                        EndHostEventClaim::NoRecord
+                    } else if claimed.contains(operation) {
+                        EndHostEventClaim::RecordedBefore
+                    } else {
+                        claimed.push(operation.clone());
+                        EndHostEventClaim::RecordedNow
+                    }
+                })
+                .collect()
+        }
+
+        async fn record_ends_taken(&self, operations: &[OperationId]) {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(
+                    operations
+                        .iter()
+                        .filter(|operation| self.records.contains(operation))
+                        .cloned(),
+                );
+        }
+
+        fn record_scope(&self) -> String {
+            self.scope.to_string()
+        }
+    }
+
+    /// Two owners of durable job records serve one session under different
+    /// record scopes: the session's tools under the realm of the session's
+    /// build, a host's own job route under the host's realm. Both install a
+    /// ledger on the session's registry, the route's after the session's.
+    /// The registry keeps both and asks both. An end is answered by the
+    /// ledger that holds its record, whichever was installed later; its host
+    /// event is claimed there, once; the take of a completed run is written
+    /// there; an operation neither holds has no record.
+    #[tokio::test]
+    async fn ledgers_of_two_record_scopes_are_both_kept_and_the_one_holding_the_record_answers() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let of_session = OperationId::new();
+        let of_route = OperationId::new();
+        let of_neither = OperationId::new();
+        let session = ScopedJobEndLedger::new(
+            "member-realm",
+            "session-job",
+            std::slice::from_ref(&of_session),
+        );
+        let route =
+            ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&of_route));
+        registry.install_job_end_delivery_ledger(session.clone());
+        registry.install_job_end_delivery_ledger(route.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        let operations = [of_session.clone(), of_route.clone(), of_neither];
+
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("session-job".to_string()),
+                DurableJobBehind::Job("route-job".to_string()),
+                DurableJobBehind::NoRecord,
+            ],
+            "each end is answered by the ledger that holds its record, and an operation neither holds by no record"
+        );
+        assert_eq!(
+            ledger.claim_end_host_events(&operations).await,
+            vec![
+                EndHostEventClaim::RecordedNow,
+                EndHostEventClaim::RecordedNow,
+                EndHostEventClaim::NoRecord,
+            ],
+            "each end's host event is claimed at the ledger that holds its record"
+        );
+        assert_eq!(
+            ledger.claim_end_host_events(&operations).await,
+            vec![
+                EndHostEventClaim::RecordedBefore,
+                EndHostEventClaim::RecordedBefore,
+                EndHostEventClaim::NoRecord,
+            ],
+            "a second claim finds each event recorded before"
+        );
+        ledger.record_ends_taken(&operations).await;
+        assert_eq!(
+            session.taken(),
+            vec![of_session],
+            "the take of the session's end is written by the session's ledger"
+        );
+        assert_eq!(
+            route.taken(),
+            vec![of_route],
+            "the take of the route's end is written by the route's ledger"
+        );
+    }
+
+    /// A later build of the session's tools installs its ledger under the
+    /// record scope an earlier build used. The registry keeps one ledger of
+    /// that scope, the last: the earlier one is asked nothing more. The
+    /// ledger of another scope stays installed through it.
+    #[tokio::test]
+    async fn a_ledger_installed_under_a_record_scope_replaces_the_one_installed_under_it_before() {
+        use meerkat_core::ops_lifecycle::DurableJobBehind;
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let of_session = OperationId::new();
+        let of_route = OperationId::new();
+        let earlier = ScopedJobEndLedger::new(
+            "member-realm",
+            "earlier-build",
+            std::slice::from_ref(&of_session),
+        );
+        let later = ScopedJobEndLedger::new(
+            "member-realm",
+            "later-build",
+            std::slice::from_ref(&of_session),
+        );
+        registry.install_job_end_delivery_ledger(earlier.clone());
+        registry.install_job_end_delivery_ledger(later.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds a ledger");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&of_session))
+                .await,
+            vec![DurableJobBehind::Job("later-build".to_string())],
+            "the ledger installed last under the scope answers"
+        );
+        assert!(
+            earlier.asked().is_empty(),
+            "the ledger the later one replaced was asked: {:?}",
+            earlier.asked()
+        );
+
+        let route =
+            ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&of_route));
+        registry.install_job_end_delivery_ledger(route.clone());
+        let rebuilt =
+            ScopedJobEndLedger::new("member-realm", "rebuilt", std::slice::from_ref(&of_session));
+        registry.install_job_end_delivery_ledger(rebuilt.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(&[of_session.clone(), of_route.clone()])
+                .await,
+            vec![
+                DurableJobBehind::Job("rebuilt".to_string()),
+                DurableJobBehind::Job("route-job".to_string()),
+            ],
+            "the scope's last ledger answers its end, and the other scope's ledger still answers its own"
+        );
+        assert_eq!(
+            later.asked().len(),
+            1,
+            "the ledger that was replaced was asked again: {:?}",
+            later.asked()
+        );
+        assert!(earlier.asked().is_empty());
     }
 
     /// A ledger of job end delivery that records what it is told was taken.

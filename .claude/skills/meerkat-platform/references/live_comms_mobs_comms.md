@@ -90,6 +90,7 @@ require_peer_auth = true                     # default true
 | `reply_to_peer` | Reply to a peer message delivered in this turn (it started the turn or joined it); no `peer_id`; `reply_to` (the notice's `Delivery ID`) only when several arrived |
 | `send_request` | Typed request with a correlated reply. Intent is `checksum_token` or `supervisor.bridge` only |
 | `send_response` | Answer a request: `in_reply_to`, `status` (`accepted`, `completed` or `failed`), optional `result` |
+| `acknowledge_arrival` | Record that an arrival was seen when no reply is needed: `delivery_id` (the notice's `Delivery ID`) and nothing else; sends nothing. Offered only where the host attached the session's acknowledgement authority (the runtime-backed surfaces do) |
 
 - `send_request` and `send_response` need runtime command authority and are
   marked unavailable without it.

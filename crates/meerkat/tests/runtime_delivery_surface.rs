@@ -460,3 +460,256 @@ async fn external_work_a_member_resolver_refuses_settles_refused_through_the_hos
         "nothing was admitted into the member's session"
     );
 }
+
+/// A mob member resolver double, as a host's mob runtime binds one: every
+/// member address is served by `session`.
+struct ServesMember {
+    session: meerkat::SessionId,
+}
+
+#[async_trait::async_trait]
+impl meerkat::ContinuationAddressResolver for ServesMember {
+    async fn current_address(
+        &self,
+        owner: &meerkat::ContinuationOwner,
+    ) -> Result<Option<meerkat_runtime::LogicalRuntimeId>, String> {
+        let meerkat::ContinuationOwner::Member { mob_id, identity } = owner else {
+            return Err("a member resolver".into());
+        };
+        meerkat::member_delivery_address(mob_id, team_incarnation(), identity, 1)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn resolve_address(
+        &self,
+        address: &meerkat_runtime::LogicalRuntimeId,
+    ) -> Result<meerkat::AddressResolution, String> {
+        Ok(
+            match address
+                .member_address()
+                .map_err(|error| error.to_string())?
+            {
+                Some(_) => meerkat::AddressResolution::Session(self.session.clone()),
+                None => meerkat::default_address_resolution(address),
+            },
+        )
+    }
+}
+
+fn member_send(key: &meerkat::ContinuationKey, text: &str) -> meerkat::ContinuationDelivery {
+    meerkat::ContinuationDelivery {
+        key: key.clone(),
+        result: meerkat::ContinuationResultRef {
+            producer: meerkat::ContinuationProducer::Host {
+                namespace: "member-send".into(),
+            },
+            producer_id: key.as_str().to_string(),
+            result_digest: format!("sha256:{text}"),
+            summary: None,
+        },
+        body: text.into(),
+        handling: meerkat::ContinuationHandling::Queue,
+    }
+}
+
+/// An urgent operator notice the member's host commits for its member (the
+/// host's keyed send with the operator's mark) is delivered through the
+/// hosted composition as a notice: the member's session admits it through
+/// the runtime's notice entry, its turn is told of it, and its stored row
+/// reads told. The host's plain keyed send beside it is ordinary work. The
+/// mark is part of what the key is bound to: the same key and delivery
+/// without the mark, or with it over a plain first commit, is a conflict,
+/// and a replay answers the first receipt. A notice that steers is refused
+/// and nothing is committed.
+#[tokio::test]
+async fn an_operator_notice_committed_for_a_member_is_delivered_as_a_notice_through_the_hosted_composition()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (service, adapter, observer) = build_service(temp.path()).await;
+    let session = meerkat::Session::new();
+    let session_id = session.id().clone();
+    let service_for_executor = Arc::clone(&service);
+    let adapter_for_executor = Arc::clone(&adapter);
+    Box::pin(meerkat::surface::materialize_session(
+        &service,
+        &adapter,
+        session,
+        create_request(),
+        move |session_id| {
+            default_persistent_executor(service_for_executor, adapter_for_executor, session_id)
+        },
+    ))
+    .await
+    .expect("materialize the member's idle session");
+
+    let resolver = Arc::new(ServesMember {
+        session: session_id.clone(),
+    });
+    let _binding = observer
+        .continuation_bindings()
+        .bind(resolver.clone(), Arc::new(NoRetainedJobs))
+        .expect("the host binds its continuation services");
+    let continuations = meerkat::ContinuationOwnerService::new(
+        observer.runtime_delivery_inbox(),
+        resolver,
+        Arc::clone(&adapter),
+    );
+    let owner = meerkat::ContinuationOwner::Member {
+        mob_id: "team".into(),
+        identity: "worker".into(),
+    };
+    let urgent = meerkat_runtime::OperatorNoticeMark::Urgent;
+
+    let notice_key = meerkat::ContinuationKey::new("notice-1").expect("key");
+    let notice = continuations
+        .submit_operator_notice_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            member_send(&notice_key, "stop the rollout"),
+            urgent,
+            1,
+        )
+        .await
+        .expect("the notice commits");
+    let plain_key = meerkat::ContinuationKey::new("plain-1").expect("key");
+    let plain = continuations
+        .submit_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            member_send(&plain_key, "ordinary work"),
+            2,
+        )
+        .await
+        .expect("the plain send commits");
+
+    let admitted_input = |key: meerkat::ContinuationKey| {
+        let continuations = &continuations;
+        let owner = &owner;
+        async move {
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    match continuations
+                        .continuation_status(owner, &key)
+                        .await
+                        .expect("status")
+                    {
+                        meerkat::ContinuationStatus::Applied { input, .. } => return input,
+                        meerkat::ContinuationStatus::Pending { .. } => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        other => panic!("the send is delivered, got {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("the send is delivered")
+        }
+    };
+    let notice_input = admitted_input(notice_key.clone()).await;
+    let plain_input = admitted_input(plain_key.clone()).await;
+    for input in [&notice_input, &plain_input] {
+        let wait = tokio::time::timeout(
+            Duration::from_secs(20),
+            adapter.wait_input_terminal_receipt(&session_id, input),
+        )
+        .await
+        .expect("the member's session runs the input to a terminal")
+        .expect("terminal receipt wait");
+        assert!(
+            matches!(wait, Some(InputTerminalReceiptWait::Resolved(_))),
+            "the input reached its terminal receipt: {wait:?}"
+        );
+    }
+
+    let stored_notice = adapter
+        .input_state(&session_id, &notice_input)
+        .await
+        .expect("input state read")
+        .expect("the notice's row");
+    assert!(
+        stored_notice
+            .state
+            .operator_notice
+            .is_some_and(|notice| notice.told_at.is_some()),
+        "the member's admitted input is a notice its turn told the member of: {:?}",
+        stored_notice.state.operator_notice
+    );
+    let stored_plain = adapter
+        .input_state(&session_id, &plain_input)
+        .await
+        .expect("input state read")
+        .expect("the plain send's row");
+    assert_eq!(
+        stored_plain.state.operator_notice, None,
+        "the host's plain keyed send is ordinary work"
+    );
+
+    let replay = continuations
+        .submit_operator_notice_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            member_send(&notice_key, "stop the rollout"),
+            urgent,
+            3,
+        )
+        .await
+        .expect("a replay of the notice answers the first receipt");
+    assert_eq!(replay, notice);
+    let without_the_mark = continuations
+        .submit_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            member_send(&notice_key, "stop the rollout"),
+            4,
+        )
+        .await;
+    assert!(
+        matches!(
+            &without_the_mark,
+            Err(meerkat::ContinuationSubmitError::Conflict { existing }) if **existing == notice
+        ),
+        "the notice's key and delivery without the mark is a conflict: {without_the_mark:?}"
+    );
+    let with_the_mark = continuations
+        .submit_operator_notice_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            member_send(&plain_key, "ordinary work"),
+            urgent,
+            5,
+        )
+        .await;
+    assert!(
+        matches!(
+            &with_the_mark,
+            Err(meerkat::ContinuationSubmitError::Conflict { existing }) if **existing == plain
+        ),
+        "a plain send's key and delivery with the mark is a conflict: {with_the_mark:?}"
+    );
+
+    let steer_key = meerkat::ContinuationKey::new("notice-steer").expect("key");
+    let mut steering = member_send(&steer_key, "urgent and now");
+    steering.handling = meerkat::ContinuationHandling::Steer;
+    let steered = continuations
+        .submit_operator_notice_for_member_incarnation(
+            &owner,
+            team_incarnation(),
+            steering,
+            urgent,
+            6,
+        )
+        .await;
+    assert!(
+        matches!(&steered, Err(meerkat::ContinuationSubmitError::Invalid(_))),
+        "a notice that steers is refused: {steered:?}"
+    );
+    assert_eq!(
+        continuations
+            .continuation_status(&owner, &steer_key)
+            .await
+            .expect("status"),
+        meerkat::ContinuationStatus::NotCommitted,
+        "nothing is committed for the refused notice"
+    );
+}

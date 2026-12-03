@@ -3246,6 +3246,7 @@ async fn handle_unified_rpc_json_inner(
                 methods.extend_from_slice(&[
                     "meta/send",
                     "meta/send_status",
+                    "meta/input_facts",
                     "meta/registered_spec",
                     "meta/interact",
                     "meta/dispatch",
@@ -4961,6 +4962,14 @@ async fn handle_unified_rpc_json_inner(
             })
         }
         "meta/send_message" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/send_message",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             // Pass the identity runtime so bare durable identities resolve
@@ -5119,6 +5128,14 @@ async fn handle_unified_rpc_json_inner(
             .await
         }
         "meta/cross_mob/send" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/cross_mob/send",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity_if_any!();
             mob_methods::handle_cross_mob_send(
@@ -5456,6 +5473,29 @@ async fn handle_unified_rpc_json_inner(
                     );
                 }
             };
+            // `notice` ("urgent") makes a keyed send the operator's urgent
+            // notice: committed with the content under the key, and taken
+            // by the member's next turn before every other queued input.
+            // A value that is no notice mark is refused, and so is a
+            // notice that steers: nothing is committed.
+            let operator_notice = match crate::operator_notice::mark_of_param(
+                request.params.get(crate::operator_notice::NOTICE_PARAM),
+            ) {
+                Ok(mark) => mark,
+                Err(message) => {
+                    return maybe_error_response(is_notification, response_id, -32602, message);
+                }
+            };
+            if operator_notice.is_some()
+                && matches!(handling_mode, meerkat_core::types::HandlingMode::Steer)
+            {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    crate::operator_notice::STEER_REFUSAL.to_string(),
+                );
+            }
             match request.params.get("idempotency_key") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(idempotency_key)) => {
@@ -5477,17 +5517,32 @@ async fn handle_unified_rpc_json_inner(
                             format!("idempotency_key does not combine with {field}"),
                         );
                     }
-                    let response = match ctx
-                        .runtime
-                        .send_keyed_with_handling_mode(
-                            &identity,
-                            expected_alias,
-                            &content,
-                            handling_mode,
-                            idempotency_key,
-                        )
-                        .await
-                    {
+                    let asked_notice = operator_notice.is_some();
+                    let sent = match operator_notice {
+                        Some(mark) => {
+                            ctx.runtime
+                                .send_keyed_operator_notice(
+                                    &identity,
+                                    expected_alias,
+                                    &content,
+                                    mark,
+                                    idempotency_key,
+                                )
+                                .await
+                        }
+                        None => {
+                            ctx.runtime
+                                .send_keyed_with_handling_mode(
+                                    &identity,
+                                    expected_alias,
+                                    &content,
+                                    handling_mode,
+                                    idempotency_key,
+                                )
+                                .await
+                        }
+                    };
+                    let response = match sent {
                         Ok(receipt) => match serde_json::to_value(&receipt) {
                             Ok(continuation) => JsonRpcResponse {
                                 jsonrpc: JSONRPC_VERSION.to_string(),
@@ -5504,7 +5559,12 @@ async fn handle_unified_rpc_json_inner(
                                 );
                             }
                         },
-                        Err(error) => identity_error_response(response_id, &error),
+                        Err(error) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(keyed_send_refusal(&error, asked_notice)),
+                        },
                     };
                     return if is_notification {
                         String::new()
@@ -5520,6 +5580,17 @@ async fn handle_unified_rpc_json_inner(
                         "invalid idempotency_key: expected a string".to_string(),
                     );
                 }
+            }
+            // A notice is a keyed send's: an unkeyed send with one is
+            // refused, never delivered as ordinary work.
+            if operator_notice.is_some() {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "notice needs idempotency_key: an urgent notice is a keyed meta/send"
+                        .to_string(),
+                );
             }
             // An unkeyed send queues: a steer without a key is refused, never
             // queued unseen.
@@ -5672,6 +5743,89 @@ async fn handle_unified_rpc_json_inner(
                 Err(error) => identity_error_response(response_id, &error),
             }
         }
+        "meta/input_facts" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            let Some(ctx) = identity_ctx else {
+                return maybe_identity_not_configured(is_notification, response_id);
+            };
+            let identity_rt = ctx.runtime.runtime();
+            let identity_str = request
+                .params
+                .get("identity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // meta/send_status's checks, in its order: the two reads refuse
+            // alike. The identity's addressability and its hold on the
+            // session are the runtime's.
+            let target =
+                match resolve_rpc_identity_control_target(&mob, identity_rt, identity_str).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        return identity_target_error_response(is_notification, response_id, error);
+                    }
+                };
+            let identity = target.identity.clone();
+            if let Some(response) =
+                rpc_stale_live_alias_error_response(identity_rt, &target, response_id.clone()).await
+            {
+                return if is_notification {
+                    String::new()
+                } else {
+                    serialize_response(&response)
+                };
+            }
+            let Some(session_id) = request
+                .params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| meerkat_core::types::SessionId::parse(raw).ok())
+            else {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "invalid session_id: expected a session id".to_string(),
+                );
+            };
+            let Some(input_id) = request
+                .params
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .map(meerkat_core::lifecycle::InputId::from_uuid)
+            else {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "invalid input_id: expected an input id".to_string(),
+                );
+            };
+            match ctx
+                .runtime
+                .input_facts(&identity, &session_id, &input_id)
+                .await
+            {
+                Ok(read) => match serde_json::to_value(&read) {
+                    Ok(result) => JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => {
+                        return maybe_error_response(
+                            is_notification,
+                            response_id,
+                            -32603,
+                            format!("input facts serialization failed: {error}"),
+                        );
+                    }
+                },
+                Err(error) => identity_error_response(response_id, &error),
+            }
+        }
         "meta/registered_spec" => {
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -5718,6 +5872,14 @@ async fn handle_unified_rpc_json_inner(
             }
         }
         "meta/interact" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/interact",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -5914,6 +6076,14 @@ async fn handle_unified_rpc_json_inner(
             }
         }
         "meta/dispatch" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/dispatch",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -8996,6 +9166,84 @@ pub(crate) fn identity_json_rpc_error(
         code: identity_error_code(err),
         message,
         data: err.structured_data(),
+    }
+}
+
+/// The JSON-RPC error a keyed `meta/send` answers a refusal of the identity
+/// runtime with. A notice for an identity whose session this host does not
+/// serve (externally bound, or placed on another host) is a notice the keyed
+/// send cannot carry: invalid params (`-32602`) with the refusal's own
+/// words, as its other notice refusals. That refusal of a send that asked no
+/// notice, and every other refusal, keep the identity runtime's own class.
+fn keyed_send_refusal(
+    err: &crate::identity_first::IdentityRuntimeError,
+    asked_notice: bool,
+) -> JsonRpcError {
+    use crate::identity_first::IdentityRuntimeError;
+    use crate::identity_first::bridge::HostHumanInputError;
+    match err {
+        IdentityRuntimeError::HostHumanInput(HostHumanInputError::Unsupported(detail))
+            if asked_notice =>
+        {
+            JsonRpcError {
+                code: -32602,
+                message: detail.clone(),
+                data: None,
+            }
+        }
+        _ => identity_json_rpc_error(err),
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used)]
+mod keyed_send_refusal_tests {
+    use super::{identity_json_rpc_error, keyed_send_refusal};
+    use crate::identity_first::bridge::HostHumanInputError;
+    use crate::identity_first::{AgentIdentity, IdentityRuntimeError};
+
+    /// The identity runtime's refusal of a notice for an identity whose
+    /// session this host does not serve.
+    fn not_served_here() -> IdentityRuntimeError {
+        IdentityRuntimeError::HostHumanInput(HostHumanInputError::Unsupported(
+            crate::operator_notice::LANE_REFUSAL.to_string(),
+        ))
+    }
+
+    /// A keyed notice for an identity that is externally bound or placed on
+    /// another host is answered invalid params, with the refusal's own words
+    /// and no data. The same refusal of a send that asked no notice keeps
+    /// the identity runtime's class, and so does another refusal of a
+    /// notice.
+    #[test]
+    fn a_notice_the_keyed_send_cannot_carry_is_invalid_params() {
+        let refused = keyed_send_refusal(&not_served_here(), true);
+        assert_eq!(
+            (
+                refused.code,
+                refused.message.as_str(),
+                refused.data.is_none()
+            ),
+            (-32602, crate::operator_notice::LANE_REFUSAL, true),
+            "a notice the keyed send cannot carry is invalid params"
+        );
+
+        let without_a_notice = keyed_send_refusal(&not_served_here(), false);
+        let the_runtimes_own = identity_json_rpc_error(&not_served_here());
+        assert_eq!(
+            (without_a_notice.code, without_a_notice.message),
+            (the_runtimes_own.code, the_runtimes_own.message),
+            "the refusal of a send that asked no notice keeps its class"
+        );
+        assert_eq!(the_runtimes_own.code, -32603);
+
+        let nobody = AgentIdentity::parse("personal:nobody").expect("an identity");
+        assert_eq!(
+            keyed_send_refusal(&IdentityRuntimeError::UnknownIdentity(nobody), true).code,
+            -32001,
+            "another refusal of a notice keeps its class"
+        );
     }
 }
 
@@ -15899,6 +16147,7 @@ shell = true
             "meta/delete_identity",
             "meta/send",
             "meta/send_status",
+            "meta/input_facts",
             "meta/interact",
             "meta/dispatch",
             "meta/recover_delivery",

@@ -36,7 +36,7 @@ Rust-embedder-only APIs. MCP servers and the deferred tool catalog are in
 | Memory | `memory_handover` | every session that can be compacted, unless its host names the native tools the build keeps and does not name this one |
 | Schedule | `meerkat_schedule_*` | `tools.schedule_enabled` (default true); `enable_schedule` |
 | WorkGraph | `workgraph_*` | `--tools full`; `enable_workgraph`; `tools.workgraph_enabled` |
-| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` | The comms runtime (see the comms guide) |
+| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, and `acknowledge_arrival` where the host attached the session's acknowledgement authority (the runtime-backed surfaces do) | The comms runtime (see the comms guide) |
 | Mob | `delegate`, `conclude_objective`, `mob_*` | `--tools full`; `enable_mob`; `tools.mob_enabled` |
 | Skills | `browse_skills`, `load_skill`, `skill_list_resources`, `skill_read_resource`, `skill_invoke_function` | Off; only an explicit host tool policy enables them |
 | Model switch | `brain_swap {target_model}` | Only when the host can switch and more than one model is reachable |

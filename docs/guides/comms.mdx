@@ -27,7 +27,7 @@ Use this guide when you want:
 
 The comms system provides:
 
-- **Five LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, and `peers`
+- **Six LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, and `acknowledge_arrival`
 - **Three transport layers**: Unix Domain Sockets (UDS), TCP, and in-process (`inproc`)
 - **Ed25519 cryptographic identity**: Every agent has a keypair; all messages are signed
 - **Trust-based peer model**: Agents only accept messages from explicitly trusted peers
@@ -874,6 +874,82 @@ versioned extension envelope, while `meta` is supplementary display and
 discovery metadata only.
 </Accordion>
 
+<Accordion title="acknowledge_arrival">
+Record that the agent has seen an arrival, without replying to it. The
+acknowledgement is a fact of the receiving session only: it sends nothing to
+the sender, starts no work and returns none of the arrival's content.
+
+<ParamField path="delivery_id" type="string" required>
+  The id the arrival was shown with: the `Delivery ID` line of its notice. A
+  peer message shows its sender's envelope id; an urgent operator notice shows
+  its own id.
+</ParamField>
+
+**Response**: `{"kind": "...", "delivery_id": "...", "acknowledged_at": "..."}`.
+`acknowledged_at` (RFC 3339, UTC) is present on the first two kinds only.
+
+| `kind` | Meaning |
+|--------|---------|
+| `arrival_acknowledged` | Recorded now. |
+| `arrival_already_acknowledged` | Acknowledged before; `acknowledged_at` is the first time and nothing changed. |
+| `arrival_not_told` | The session holds the arrival, but no run of the session has taken it. Nothing was recorded. |
+| `arrival_closed` | The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended. It can no longer be acknowledged, and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers `no_acknowledgeable_arrival`. |
+| `arrival_ambiguous` | The id names more than one arrival the session holds now. Nothing was recorded. |
+| `no_acknowledgeable_arrival` | The id names no arrival of this session that can be acknowledged. Nothing was recorded. |
+
+How the id is read:
+
+- Only the session that calls the tool is looked at. An id that another
+  session holds, an id nobody holds and a request's id all answer
+  `no_acknowledgeable_arrival`, in the same words.
+- An arrival that is shown under the session's own id for it names itself
+  first. An urgent operator notice is shown so, and a peer can never make an
+  operator's notice ambiguous, or take its place, by sending under the same
+  id. An input of the session that is shown under no `Delivery ID` (an
+  ordinary prompt, a request, a response) is not named by its id.
+- Otherwise the id is matched against the peer messages the session holds now
+  whose notice shows it as their `Delivery ID`. One match is acknowledged.
+  A sender chooses its envelope id, so one id can arrive more than once: two
+  or more matches answer `arrival_ambiguous`, and none of them can be
+  acknowledged by that id while both are held. An arrival counts for as long
+  as the session's live state holds it: once an earlier arrival has left, a
+  later one under the same id is the only match and can be acknowledged.
+- A peer message can be acknowledged from the turn that shows it until the
+  session lets go of its record, which happens after that turn has ended.
+  After that the envelope's id names nothing in the session: a late
+  acknowledgement, and a second one of a message that was acknowledged in
+  time, both answer `no_acknowledgeable_arrival`. While the session still
+  holds the message, a second acknowledgement answers
+  `arrival_already_acknowledged`, as for any arrival. `arrival_closed`, and
+  `arrival_already_acknowledged` after the record has left, are reached only
+  for an arrival shown under the session's own id for it, such as an urgent
+  operator notice, whose stored record the session can still find. A session
+  without a durable store keeps such a notice's record in its live state, so
+  a late acknowledgement of the notice is still taken there.
+- A peer request shows a `Request ID`, never a `Delivery ID`. It is answered
+  with `send_response` and is not acknowledged by this tool.
+
+Two failures speak of the session, never of the arrival:
+`acknowledgement_failed: session_not_ready` (the session cannot take an
+acknowledgement now, for example while it is stopping; nothing was recorded,
+and a later call may succeed) and `acknowledgement_failed: record_failed` (the
+session could not write its record; treat the arrival as not acknowledged).
+
+Under governed work the tool is unavailable in this build. The tool is still
+listed, but a call is refused before the session is asked and nothing is
+recorded; in a stock governed realm the agent reads the tool error
+`operation_authorization_unavailable`.
+
+A deny list names single tools. A member whose five other comms tools
+(`send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`)
+are denied by name is still offered `acknowledge_arrival` where its host
+attaches the session's acknowledgement authority: the tool sends nothing and
+records in the member's own session only. To deny it, add its name to the
+list. A host of the earlier release does not know the name and refuses a deny
+list that holds it, so add it only where every host that reads the
+configuration runs this release.
+</Accordion>
+
 ### Tool availability
 
 Comms tool availability is reported per tool via the catalog
@@ -882,7 +958,10 @@ Comms tool availability is reported per tool via the catalog
 `reply_to_peer` still needs a valid runtime-minted reply capability when it is
 called. `send_request` and `send_response` require runtime command authority;
 without one they are marked unavailable with the typed reason
-`RuntimeCommandAuthorityUnavailable`.
+`RuntimeCommandAuthorityUnavailable`. `acknowledge_arrival` is offered only to
+a session whose host attached that session's acknowledgement authority, which
+the runtime-backed surfaces do; a session composed without one is not offered
+the tool, and a call reports the same typed reason.
 
 ### Request and response across turns
 
@@ -1389,7 +1468,10 @@ let (tools_with_comms, usage_instructions) =
 
 This composes the base tool dispatcher with a `CommsToolSurface` (built from
 `CommsToolMaterial`) via `DynamicToolComposite`, registering `send_message`,
-`reply_to_peer`, `send_request`, `send_response`, and `peers`.
+`reply_to_peer`, `send_request`, `send_response`, and `peers`. It attaches no
+acknowledgement authority, so `acknowledge_arrival` is not offered by a
+surface composed this way: `AgentFactory` attaches one when it builds a
+session over runtime bindings its `MeerkatMachine` prepared.
 </Accordion>
 
 <Accordion title="Using AgentFactory">

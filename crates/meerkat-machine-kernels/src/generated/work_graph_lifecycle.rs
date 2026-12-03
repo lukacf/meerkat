@@ -235,6 +235,34 @@ impl std::fmt::Display for WorkAdmissionKeyRef {
         f.write_str(&self.0)
     }
 }
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct WorkAudienceRef(pub String);
+impl From<String> for WorkAudienceRef {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl From<&str> for WorkAudienceRef {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+impl std::fmt::Display for WorkAudienceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 #[allow(non_camel_case_types)]
 #[derive(
     Debug,
@@ -1260,6 +1288,7 @@ pub struct State {
     pub reviewer_confirmation_owner_keys: std::collections::BTreeSet<WorkOwnerKey>,
     pub failed_child_join_policy: FailedChildJoinPolicy,
     pub cancelled_child_join_policy: CancelledChildJoinPolicy,
+    pub audience: Option<WorkAudienceRef>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1428,6 +1457,11 @@ pub mod inputs {
         pub now_utc_ms: u64,
         pub child_join_satisfied: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SetAudience {
+        pub expected_revision: u64,
+        pub audience: Option<WorkAudienceRef>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1458,6 +1492,7 @@ pub enum Input {
     ClassifyCompletionPolicyMutationAdmission(inputs::ClassifyCompletionPolicyMutationAdmission),
     ClassifyConfirmationAdmission(inputs::ClassifyConfirmationAdmission),
     ClassifyReadiness(inputs::ClassifyReadiness),
+    SetAudience(inputs::SetAudience),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -1494,6 +1529,7 @@ impl Input {
             }
             Self::ClassifyConfirmationAdmission(_) => InputKind::ClassifyConfirmationAdmission,
             Self::ClassifyReadiness(_) => InputKind::ClassifyReadiness,
+            Self::SetAudience(_) => InputKind::SetAudience,
         }
     }
 }
@@ -1525,6 +1561,7 @@ pub enum InputKind {
     ClassifyCompletionPolicyMutationAdmission,
     ClassifyConfirmationAdmission,
     ClassifyReadiness,
+    SetAudience,
 }
 
 pub mod effects {
@@ -2003,6 +2040,12 @@ pub enum TransitionId {
     ClassifyConfirmationAdmissionAdmittedFailed,
     CreateOpenRejectedUnpairedAdmission,
     CreateBlockedRejectedUnpairedAdmission,
+    SetAudienceOpen,
+    SetAudienceInProgress,
+    SetAudienceBlocked,
+    SetAudienceCompleted,
+    SetAudienceCancelled,
+    SetAudienceFailed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2098,5 +2141,6 @@ pub fn initial_state() -> State {
         reviewer_confirmation_owner_keys: Default::default(),
         failed_child_join_policy: FailedChildJoinPolicy::RequireSuccess,
         cancelled_child_join_policy: CancelledChildJoinPolicy::RequireSuccess,
+        audience: None,
     }
 }

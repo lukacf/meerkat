@@ -549,6 +549,10 @@ struct ConsoleHumanSend<'a> {
     /// The sender label the agent's model reads right before the message
     /// (only on the local host-human lane).
     sender_label: Option<&'a meerkat_mob::SenderLabel>,
+    /// The operator's urgent notice mark, carried to the member's
+    /// admission (only on the local host-human lane; every other lane
+    /// refuses the send).
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 enum DeliveryPreparation<'a> {
@@ -11608,6 +11612,7 @@ impl IdentityRuntime {
                     &content,
                     handling_mode,
                     &idempotency_key,
+                    None,
                 )
                 .await?;
             Ok(receipt)
@@ -11615,7 +11620,53 @@ impl IdentityRuntime {
         .await
     }
 
-    /// The commit of [`Self::send_keyed_tracked`].
+    /// [`Self::send_keyed_tracked`] for the operator's urgent notice
+    /// ([`crate::operator_notice`]): the content is committed with `mark`
+    /// through the host's keyed notice door, and the member's session
+    /// admits it as a notice at its next turn. A notice never steers, so
+    /// it has no handling mode. The mark is part of what the key commits:
+    /// the same key and content without it is refused as other content
+    /// is.
+    ///
+    /// # Errors
+    /// As [`Self::send_keyed_tracked`], and
+    /// [`IdentityRuntimeError::HostHumanInput`] for an identity that is
+    /// externally bound or placed on another host: nothing is committed.
+    pub(crate) async fn send_keyed_operator_notice_tracked(
+        self: &Arc<Self>,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        content: &meerkat_core::ContentInput,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let mob = mob.clone();
+        let identity = identity.clone();
+        let expected_alias = expected_alias.map(ToString::to_string);
+        let content = content.clone();
+        let idempotency_key = idempotency_key.to_string();
+        self.run_tracked_foreground(async move {
+            let receipt = runtime
+                .send_keyed_admit(
+                    &mob,
+                    &identity,
+                    expected_alias.as_deref(),
+                    &content,
+                    HandlingMode::Queue,
+                    &idempotency_key,
+                    Some(mark),
+                )
+                .await?;
+            Ok(receipt)
+        })
+        .await
+    }
+
+    /// The commit of [`Self::send_keyed_tracked`], and with
+    /// `operator_notice` of [`Self::send_keyed_operator_notice_tracked`].
+    #[allow(clippy::too_many_arguments)]
     async fn send_keyed_admit(
         &self,
         mob: &crate::mob_handle_runtime::MobRuntime,
@@ -11624,6 +11675,7 @@ impl IdentityRuntime {
         content: &meerkat_core::ContentInput,
         handling_mode: HandlingMode,
         idempotency_key: &str,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
         self.refuse_unless_addressable(identity).await?;
         // A delivery is a use of the agent: one this process has not
@@ -11674,6 +11726,19 @@ impl IdentityRuntime {
                 .get(identity)
                 .ok_or_else(|| IdentityRuntimeError::UnknownIdentity(identity.clone()))?;
             refuse_unless_registered_row(identity, &entry.spec, None)?;
+            // A notice reaches only a member whose session this host
+            // serves: an externally bound or placed identity is refused
+            // before anything is committed.
+            if operator_notice.is_some()
+                && (durable_spec_uses_external_binding(&entry.spec)
+                    || entry.spec.placement.is_some())
+            {
+                return Err(IdentityRuntimeError::HostHumanInput(
+                    super::bridge::HostHumanInputError::Unsupported(
+                        crate::operator_notice::LANE_REFUSAL.to_string(),
+                    ),
+                ));
+            }
         }
         let (live, scope) = self.live_delivery_target(identity, "send").await?;
         let memory_session_key = live.session_id.as_ref().map(ToString::to_string);
@@ -11696,19 +11761,37 @@ impl IdentityRuntime {
         // The host's own keyed door: Core's external keyed send refuses an
         // identity entry, as its unkeyed send does.
         let mob_handle = mob.handle();
-        mob_tools
-            .mob_member_send_keyed_as_host(
-                mob_handle.mob_id(),
-                member.clone(),
-                content_to_deliver,
-                handling_mode,
-                idempotency_key,
-            )
-            .await
-            .map_err(|error| IdentityRuntimeError::KeyedSendRefused {
-                identity: identity.clone(),
-                error: Box::new(error),
-            })
+        let committed = match operator_notice {
+            // The host's keyed notice door: the mark is committed with
+            // the content, and the member's session admits it as a
+            // notice or not at all.
+            Some(mark) => {
+                mob_tools
+                    .mob_member_send_keyed_notice_as_host(
+                        mob_handle.mob_id(),
+                        member.clone(),
+                        content_to_deliver,
+                        mark,
+                        idempotency_key,
+                    )
+                    .await
+            }
+            None => {
+                mob_tools
+                    .mob_member_send_keyed_as_host(
+                        mob_handle.mob_id(),
+                        member.clone(),
+                        content_to_deliver,
+                        handling_mode,
+                        idempotency_key,
+                    )
+                    .await
+            }
+        };
+        committed.map_err(|error| IdentityRuntimeError::KeyedSendRefused {
+            identity: identity.clone(),
+            error: Box::new(error),
+        })
     }
 
     /// The state of an input in a session `identity` has had (its current
@@ -11728,6 +11811,55 @@ impl IdentityRuntime {
         session_id: &SessionId,
         input_id: &meerkat_core::lifecycle::InputId,
     ) -> Result<meerkat_contracts::SessionInputStateResult, IdentityRuntimeError> {
+        let stored = self
+            .held_input_row(mob, identity, session_id, input_id)
+            .await?;
+        let state = stored
+            .map(meerkat::surface::wire_input_state)
+            .transpose()
+            .map_err(|error| {
+                IdentityRuntimeError::Internal(format!("input state projection failed: {error}"))
+            })?;
+        Ok(meerkat_contracts::SessionInputStateResult { state })
+    }
+
+    /// The facts of an input in a session `identity` has had, read as
+    /// [`Self::send_status`] reads its state: whether the input is an
+    /// urgent operator notice and whether the member was told of it (the
+    /// turn that shows it completed, or the member acknowledged it inside
+    /// that turn), and whether the member acknowledged it. `facts` is
+    /// `None` when the session holds no such input. A copy the runtime
+    /// released without those facts reads not known on both. Nothing else
+    /// is answered: no sequence, no position, no count of other inputs.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::send_status`], decided by the same checks
+    /// in the same order.
+    pub(crate) async fn input_facts(
+        &self,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<super::types::InputFactsResult, IdentityRuntimeError> {
+        let stored = self
+            .held_input_row(mob, identity, session_id, input_id)
+            .await?;
+        Ok(super::types::InputFactsResult {
+            facts: stored.map(|stored| super::types::InputFacts::of_stored_row(&stored.state)),
+        })
+    }
+
+    /// The stored row of an input in a session `identity` has had: the one
+    /// read of [`Self::send_status`] and [`Self::input_facts`], so the two
+    /// refuse alike. `None` when the session holds no such input.
+    async fn held_input_row(
+        &self,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<Option<meerkat_runtime::input_state::StoredInputState>, IdentityRuntimeError> {
         use meerkat_runtime::SessionServiceRuntimeExt as _;
 
         self.refuse_unless_addressable(identity).await?;
@@ -11753,19 +11885,12 @@ impl IdentityRuntime {
                     "identity '{identity}': this runtime has no input ledger to read"
                 ))
             })?;
-        let stored = machine
+        machine
             .input_state(session_id, input_id)
             .await
             .map_err(|error| {
                 IdentityRuntimeError::Internal(format!("input state read failed: {error}"))
-            })?;
-        let state = stored
-            .map(meerkat::surface::wire_input_state)
-            .transpose()
-            .map_err(|error| {
-                IdentityRuntimeError::Internal(format!("input state projection failed: {error}"))
-            })?;
-        Ok(meerkat_contracts::SessionInputStateResult { state })
+            })
     }
 
     /// Cancellation-safe send whose admitted turn is tracked by ticket.
@@ -12802,6 +12927,16 @@ impl IdentityRuntime {
         attribution: &crate::console_aggregator::ConsoleHumanAttribution,
         governed: Option<Arc<dyn super::bridge::GovernedInputBinder>>,
     ) -> Result<FencingToken, IdentityRuntimeError> {
+        if governed.is_some() && attribution.operator_notice.is_some() {
+            // The host's binder admits the governed input itself: the
+            // mark cannot ride there, so the send is refused, never
+            // delivered as ordinary work.
+            return Err(IdentityRuntimeError::GovernedInput(
+                super::bridge::GovernedInputError::Unsupported(
+                    crate::operator_notice::GOVERNED_REFUSAL.to_string(),
+                ),
+            ));
+        }
         if let Some(binder) = governed {
             return self
                 .send_console_governed_input(
@@ -12850,6 +12985,7 @@ impl IdentityRuntime {
                             skill_references: &skill_references,
                             requester: attribution.requester.as_ref(),
                             sender_label: attribution.sender_label.as_ref(),
+                            operator_notice: attribution.operator_notice,
                         }),
                         expected_spec_digest: None,
                         sender: None,
@@ -13099,6 +13235,28 @@ impl IdentityRuntime {
                 durable_spec_uses_external_binding(&entry.spec),
             )
         };
+        let operator_notice = console_human
+            .as_ref()
+            .and_then(|human| human.operator_notice);
+        if operator_notice.is_some()
+            && (!local_human
+                || commit_mode != SendCommitMode::Ingress
+                || handling_mode == HandlingMode::Steer)
+        {
+            // An externally bound identity, a lane that is not the local
+            // host-human ingress, or a steer: the mark cannot ride, so
+            // the send is refused before delivery, never delivered as
+            // ordinary work.
+            return Err(IdentityRuntimeError::HostHumanInput(
+                super::bridge::HostHumanInputError::Unsupported(
+                    if handling_mode == HandlingMode::Steer {
+                        crate::operator_notice::STEER_REFUSAL.to_string()
+                    } else {
+                        crate::operator_notice::LANE_REFUSAL.to_string()
+                    },
+                ),
+            ));
+        }
         if !local_human
             && console_human
                 .as_ref()
@@ -13328,9 +13486,20 @@ impl IdentityRuntime {
                             delivery.sender_label = console_human
                                 .as_ref()
                                 .and_then(|human| human.sender_label.cloned());
-                            bridge
-                                .deliver_host_human_input(rid, session, delivery)
-                                .await
+                            match operator_notice {
+                                Some(mark) => {
+                                    bridge
+                                        .deliver_host_human_operator_notice(
+                                            rid, session, delivery, mark,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    bridge
+                                        .deliver_host_human_input(rid, session, delivery)
+                                        .await
+                                }
+                            }
                         } else {
                             // External delivery keeps its established wire semantics.
                             // It is not a claim of local canonical human authorship.
@@ -24535,6 +24704,34 @@ impl super::PublicIdentityRuntime {
             .await
     }
 
+    /// [`Self::send_keyed`] as the operator's urgent notice: `content` is
+    /// committed with `mark` under the caller's `idempotency_key`, and the
+    /// member's next turn takes it before every other queued input and
+    /// names it. A notice never steers. The mark is part of what the key
+    /// commits: a replay with the mark answers the first receipt, and the
+    /// same key and content without it is refused as other content is.
+    /// An identity that is externally bound or placed on another host is
+    /// refused and nothing is committed.
+    pub async fn send_keyed_operator_notice(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        content: &meerkat_core::ContentInput,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
+        self.runtime
+            .send_keyed_operator_notice_tracked(
+                &self.owner,
+                identity,
+                expected_alias,
+                content,
+                mark,
+                idempotency_key,
+            )
+            .await
+    }
+
     /// The state of an input in a session `identity` has had, as Core's
     /// `session/input_status` reports it; any other session is refused.
     pub async fn send_status(
@@ -24545,6 +24742,22 @@ impl super::PublicIdentityRuntime {
     ) -> Result<meerkat_contracts::SessionInputStateResult, IdentityRuntimeError> {
         self.runtime
             .send_status(&self.owner, identity, session_id, input_id)
+            .await
+    }
+
+    /// The facts of an input in a session `identity` has had: whether it
+    /// is an urgent operator notice and whether the member was told of it
+    /// (the turn that shows it completed, or the member acknowledged it
+    /// inside that turn), and whether the member acknowledged it. It is
+    /// refused exactly as [`Self::send_status`] is.
+    pub async fn input_facts(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<super::types::InputFactsResult, IdentityRuntimeError> {
+        self.runtime
+            .input_facts(&self.owner, identity, session_id, input_id)
             .await
     }
 

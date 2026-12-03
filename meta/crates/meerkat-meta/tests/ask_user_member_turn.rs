@@ -576,6 +576,7 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(
         offered,
         vec![
+            "acknowledge_arrival",
             "ask_user",
             meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
             "peers",

@@ -108123,3 +108123,188 @@ async fn test_released_start_admission_custody_hands_cleanup_to_the_retry() {
 #[cfg(feature = "runtime-adapter")]
 #[path = "registration_hook_tests.rs"]
 mod registration_hook_tests;
+
+/// The host's membership source of the row below: one member belongs to
+/// "finance", every other caller to no audience.
+struct MobRealmAudienceMembership;
+
+#[async_trait::async_trait]
+impl meerkat::WorkGraphAudienceMembership for MobRealmAudienceMembership {
+    async fn grant_for(
+        &self,
+        caller: &meerkat::WorkOwnerKey,
+    ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+        let finance = meerkat::WorkAudience::new("finance")?;
+        if caller.id.as_str() == "audience-mob/analyst" {
+            Ok(meerkat::WorkGraphAudienceGrant::member_of([finance]))
+        } else {
+            Ok(meerkat::WorkGraphAudienceGrant::outside_every_audience())
+        }
+    }
+}
+
+/// THE MOB'S OWN WORKGRAPH VALUE CARRIES THE HOST'S MEMBERSHIP SOURCE AND
+/// NEVER A GRANT THE HOST SET FOR ITSELF. The mob runtime rescopes the
+/// host's service to the mob's realm, and the members' tools run on that
+/// value. A host whose service holds the host's own grant (it reads every
+/// audience and may set "finance") hands it to the mob runtime: the mob's
+/// value reads no audience's item and sets none, bound to a member or not.
+/// A host's standing is not a member's. A host with a membership source:
+/// the member the source puts in "finance" is given the mob realm's
+/// confidential item, another member the public one only, and the value
+/// bound to no caller belongs to no audience. A host that said nothing gets
+/// a value that says nothing. The host's own reads of the mob's realm come
+/// from a value the host builds for itself.
+#[tokio::test]
+async fn the_mobs_rescoped_workgraph_service_carries_the_hosts_membership_source_and_no_grant() {
+    let mob_id = MobId::from("audience-mob");
+    let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+    let store: Arc<dyn meerkat::WorkGraphStore> = Arc::new(meerkat::MemoryWorkGraphStore::new());
+    // The row writes an item with an audience: its store takes one only
+    // from its host's opt-in.
+    store
+        .opt_into_named_audiences()
+        .await
+        .expect("the host's opt-in");
+    let namespace = meerkat::WorkNamespace::new("work").expect("namespace");
+    let host =
+        meerkat::WorkGraphService::with_scope(Arc::clone(&store), "host-realm", namespace.clone());
+    let request = |title: &str| meerkat::CreateWorkItemRequest {
+        title: title.to_string(),
+        ..Default::default()
+    };
+    let caller = |id: &str| -> meerkat::WorkOwnerKey {
+        serde_json::from_value(serde_json::json!({ "kind": "agent", "id": id }))
+            .expect("an owner key")
+    };
+    let titles = |items: Vec<meerkat::WorkItem>| {
+        let mut titles = items.into_iter().map(|item| item.title).collect::<Vec<_>>();
+        titles.sort();
+        titles
+    };
+    let own_grant = || meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]);
+
+    // The mob realm's two items, written by a value the host built for
+    // itself over the mob's realm, with its own grant.
+    let realm = meerkat_core::mob_realm_id(mob_id.as_str()).expect("the mob's realm");
+    let own = meerkat::WorkGraphService::with_scope(
+        Arc::clone(&store),
+        realm.as_str(),
+        namespace.clone(),
+    )
+    .with_audience_grant(own_grant());
+    own.create(request("the quarter's plan"))
+        .await
+        .expect("the public item");
+    own.create_with_audience(request("the acquisition's price"), finance.clone())
+        .await
+        .expect("the confidential item");
+    assert_eq!(
+        titles(own.list(Default::default()).await.expect("the host's list")),
+        vec!["the acquisition's price", "the quarter's plan"]
+    );
+
+    // A host whose service holds its own grant hands it to the mob runtime.
+    let granted = crate::mob_scoped_workgraph_service(
+        &host.clone().with_audience_grant(own_grant()),
+        &mob_id,
+    )
+    .expect("mob realm")
+    .expect("mob-scoped WorkGraph service");
+    assert_eq!(
+        titles(
+            granted
+                .list(Default::default())
+                .await
+                .expect("the list of the mob's value")
+        ),
+        vec!["the quarter's plan"],
+        "a grant the host set for its own reads reached the value the members' tools run on"
+    );
+    let member_of_granted = granted
+        .for_caller(caller("audience-mob/analyst"))
+        .await
+        .expect("a member's copy");
+    assert_eq!(
+        titles(
+            member_of_granted
+                .list(Default::default())
+                .await
+                .expect("the member's list")
+        ),
+        vec!["the quarter's plan"],
+        "a member's copy read through the host's own grant"
+    );
+    for value in [&granted, &member_of_granted] {
+        assert!(
+            value
+                .create_with_audience(request("set by a member"), finance.clone())
+                .await
+                .is_err(),
+            "the value the members' tools run on may set an audience"
+        );
+    }
+
+    // A host with a membership source.
+    let with_source = host
+        .clone()
+        .with_audience_membership(Arc::new(MobRealmAudienceMembership));
+    let scoped = crate::mob_scoped_workgraph_service(&with_source, &mob_id)
+        .expect("mob realm")
+        .expect("mob-scoped WorkGraph service");
+    assert!(
+        scoped.audience_membership_installed(),
+        "the mob's value lost the host's membership source"
+    );
+    let analyst = scoped
+        .for_caller(caller("audience-mob/analyst"))
+        .await
+        .expect("the member in the audience");
+    assert_eq!(
+        titles(
+            analyst
+                .list(Default::default())
+                .await
+                .expect("the analyst's list")
+        ),
+        vec!["the acquisition's price", "the quarter's plan"]
+    );
+    let other = scoped
+        .for_caller(caller("audience-mob/builder"))
+        .await
+        .expect("a member outside the audience");
+    assert_eq!(
+        titles(
+            other
+                .list(Default::default())
+                .await
+                .expect("the other member's list")
+        ),
+        vec!["the quarter's plan"]
+    );
+    assert_eq!(
+        titles(
+            scoped
+                .list(Default::default())
+                .await
+                .expect("the list with no caller")
+        ),
+        vec!["the quarter's plan"],
+        "the mob's value bound to no caller belongs to no audience"
+    );
+
+    // A host that said nothing.
+    let plain = crate::mob_scoped_workgraph_service(&host, &mob_id)
+        .expect("mob realm")
+        .expect("mob-scoped WorkGraph service");
+    assert!(!plain.audience_membership_installed());
+    assert_eq!(
+        titles(
+            plain
+                .list(Default::default())
+                .await
+                .expect("the plain list")
+        ),
+        vec!["the quarter's plan"]
+    );
+}

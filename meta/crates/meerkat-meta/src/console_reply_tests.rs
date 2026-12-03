@@ -3148,7 +3148,7 @@ mod alert_rows {
             .iter()
             .map(|alert| alert.decision_id().clone())
             .collect();
-        assert_eq!(open, [of_another.decision_id.clone()]);
+        assert_eq!(open, std::slice::from_ref(&of_another.decision_id));
         // The notice of the withdrawn alert is its own, keyed by its id.
         assert_eq!(
             alert_user_notice_key(alert.decision_id.as_str()),

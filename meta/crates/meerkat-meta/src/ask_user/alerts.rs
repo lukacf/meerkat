@@ -237,7 +237,7 @@ pub(crate) fn hold_alert_for_tests(
             asker: asker.to_owned(),
             requester,
             text: text.to_owned(),
-            timeout: std::time::Duration::from_secs(3600),
+            timeout: std::time::Duration::from_hours(1),
             run_id: meerkat_core::RunId::new(),
             call_id: call_id.to_owned(),
         },

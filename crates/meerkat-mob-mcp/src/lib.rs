@@ -1661,7 +1661,8 @@ pub(crate) enum MobDestroyCaller {
 
 /// A mob this state destroyed: its members never serve again. The record
 /// keeps the canonical report of the native destroy and the caller it was
-/// admitted for, with the storage cleanup the destroy still owes.
+/// admitted for, with what the destroy still owes: the end of the mobs the
+/// mob's members made, and its storage cleanup.
 #[derive(Debug)]
 pub(crate) struct RetiredMob {
     caller: MobDestroyCaller,
@@ -1669,8 +1670,67 @@ pub(crate) struct RetiredMob {
     /// manage scope over exactly this incarnation.
     pub(crate) incarnation: meerkat_core::service::MobIncarnationId,
     report: meerkat_mob::MobDestroyReport,
+    /// The mobs the destroyed mob's members made, which end before anything
+    /// of the destroyed mob is released.
+    member_mobs: OwedMemberMobs,
     /// The destroyed mob's database, when it had one.
     storage: Option<RetiredMobStorage>,
+}
+
+/// The mobs the members of a destroyed mob made, which a destroy still has
+/// to end: a mob a member created with its own tools ends with its
+/// creator's session, and the destroy archived every member's session. A
+/// mob made by a member that was retired before the destroy is found by
+/// its creation record, which names the mob its creator sat in.
+#[derive(Debug)]
+struct OwedMemberMobs {
+    /// The members the mob had when its destroy started, each with its
+    /// bridge session, read from its roster before the native destroy (the
+    /// rows are gone after it).
+    members: Vec<(AgentIdentity, Option<SessionId>)>,
+    /// `None` once a walk found none of their mobs standing. While the walk
+    /// is owed: the mobs an earlier walk found and could not end, which the
+    /// next walk takes up again whether the set still reads them as owned
+    /// or not (a mob whose own destroy still owes its cleanup is no longer
+    /// read as anybody's). Held across a walk, so walks run one at a time.
+    owed: Mutex<Option<Vec<MobId>>>,
+}
+
+impl OwedMemberMobs {
+    /// A walk is owed whatever the roster held: a member retired earlier is
+    /// on no roster, and the mobs it made are found by their creation
+    /// records.
+    fn of(members: Vec<(AgentIdentity, Option<SessionId>)>) -> Self {
+        Self {
+            members,
+            owed: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    /// A record that owes no walk: of a destroy that ends none of the mobs
+    /// its mob's members made ([`MemberMobsAtDestroy`]).
+    fn none() -> Self {
+        Self {
+            members: Vec::new(),
+            owed: Mutex::new(None),
+        }
+    }
+
+    /// The bridge sessions of the members.
+    fn sessions(&self) -> BTreeSet<SessionId> {
+        self.members
+            .iter()
+            .filter_map(|(_, session)| session.clone())
+            .collect()
+    }
+
+    /// Whether a walk is still owed; a walk that is running counts as owed.
+    fn is_owed(&self) -> bool {
+        match self.owed.try_lock() {
+            Ok(owed) => owed.is_some(),
+            Err(_) => true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1703,15 +1763,18 @@ enum StorageFileSeen {
 }
 
 impl RetiredMob {
-    /// Whether storage cleanup is still owed; an attempt that is running
-    /// counts as owed.
+    /// Whether the destroy still owes something before it is complete: the
+    /// end of the mobs the mob's members made, or its storage cleanup. An
+    /// attempt that is running counts as owed.
     fn cleanup_owed(&self) -> bool {
-        self.storage
-            .as_ref()
-            .is_some_and(|storage| match storage.owed.try_lock() {
-                Ok(owed) => owed.is_some(),
-                Err(_) => true,
-            })
+        self.member_mobs.is_owed()
+            || self
+                .storage
+                .as_ref()
+                .is_some_and(|storage| match storage.owed.try_lock() {
+                    Ok(owed) => owed.is_some(),
+                    Err(_) => true,
+                })
     }
 
     /// A copy of the canonical report that names the outstanding cleanup.
@@ -1882,6 +1945,20 @@ pub(crate) enum RetiredDestroyLookup {
     Caller(Arc<RetiredMob>),
 }
 
+/// Whether a destroy ends the mobs its mob's members made
+/// ([`MobMcpState::mob_destroy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberMobsAtDestroy {
+    /// The destroy ends them before anything of its mob is released: a
+    /// destroy a caller asks for, and the cleanup of a session's mobs.
+    EndedByTheDestroy,
+    /// The destroy ends none of them. It is one the restore pass or the
+    /// scavenge runs for a mob whose owner is archived: that pass ends
+    /// every mob whose owner is archived itself, and a walk from inside it
+    /// would wait for the pass it runs in.
+    LeftToTheRestorePass,
+}
+
 /// An admitted destroy with everything it needs to finish without the
 /// caller that started it.
 struct AdmittedDestroy {
@@ -1910,6 +1987,15 @@ struct AdmittedDestroy {
     /// answered, now or when it collects it later, and the refusal of a
     /// destroy refused by the mob name no other member.
     shown_to_caller: DestroyMemberView,
+    /// The mob's members with their bridge sessions, read before the
+    /// destroy starts as `shown_to_caller` is: the mobs those members made
+    /// are ended once the native destroy archived the sessions.
+    members: Vec<(AgentIdentity, Option<SessionId>)>,
+    /// The state the destroy runs for, which reads and ends the mobs the
+    /// members made. `None` for a destroy that ends none of them
+    /// ([`MemberMobsAtDestroy`]). A state that is gone ends none either,
+    /// and the destroy then answers incomplete.
+    state: Option<std::sync::Weak<MobMcpState>>,
     /// Test seam: parks the destroy after its native destroy replied and
     /// before the step that records it.
     #[cfg(test)]
@@ -2619,6 +2705,8 @@ impl AdmittedDestroy {
             hosted,
             after_destroy,
             shown_to_caller,
+            members,
+            state,
             #[cfg(test)]
             record_hold,
         } = self;
@@ -2660,6 +2748,10 @@ impl AdmittedDestroy {
             caller,
             incarnation,
             report,
+            member_mobs: match &state {
+                Some(_) => OwedMemberMobs::of(members),
+                None => OwedMemberMobs::none(),
+            },
             storage,
         });
         #[cfg(test)]
@@ -2715,6 +2807,20 @@ impl AdmittedDestroy {
             if changes.changed().await.is_err() {
                 break;
             }
+        }
+        // Destroyed natively and recorded: the native destroy archived every
+        // member's session, so the mobs those members made are owed their
+        // end now. They are ended before the host is told to release
+        // anything of this mob and before its storage is cleaned up: what
+        // a host keeps for a mob may be read by the mobs its members made.
+        // A mob of theirs that cannot be ended leaves this destroy
+        // incomplete, and the same caller's next destroy tries again.
+        if let Err(outstanding) =
+            MobMcpState::settle_member_made_mobs(&state, &mob_id, &retired).await
+        {
+            return Err(MobMcpDestroyError::Incomplete {
+                report: retired.report_with_outstanding_cleanup(&outstanding),
+            });
         }
         // Destroyed natively, recorded and no longer managed: the host
         // releases what it still holds of the mob before the storage cleanup
@@ -4372,19 +4478,244 @@ impl MobMcpState {
         }
     }
 
-    /// Continue the destroy recorded as `retired` for its own caller: settle
-    /// the storage cleanup it still owes and answer with its report. A retry
-    /// of an outstanding cleanup runs the host's release hook again first.
+    /// Continue the destroy recorded as `retired` for its own caller: end
+    /// the mobs the destroyed mob's members made that it still owes, settle
+    /// the storage cleanup it still owes, and answer with its report. A
+    /// retry of an outstanding cleanup runs the host's release hook again
+    /// first; the hook is not run while a mob the members made still stands.
     pub(crate) async fn continue_retired_destroy(
         &self,
         mob_id: &MobId,
         retired: &RetiredMob,
     ) -> Result<meerkat_mob::MobDestroyReport, MobMcpDestroyError> {
+        if let Err(outstanding) = self.end_member_made_mobs(mob_id, retired).await {
+            return Err(MobMcpDestroyError::Incomplete {
+                report: retired.report_with_outstanding_cleanup(&outstanding),
+            });
+        }
         let after_destroy = self.after_destroy.get();
         if retired.cleanup_owed() {
             run_after_destroy(after_destroy, mob_id);
         }
         Self::settle_retired_destroy(&self.hosted, mob_id, retired, after_destroy).await
+    }
+
+    /// [`Self::end_member_made_mobs`] for a destroy that runs as a task of
+    /// its own and holds the state weakly. A state that is gone can end
+    /// nothing: what is owed stays owed.
+    async fn settle_member_made_mobs(
+        state: &Option<std::sync::Weak<MobMcpState>>,
+        mob_id: &MobId,
+        retired: &RetiredMob,
+    ) -> Result<(), String> {
+        if !retired.member_mobs.is_owed() {
+            return Ok(());
+        }
+        let Some(state) = state.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Err(
+                "the mobs its members made are not ended: the state that manages them is gone"
+                    .to_string(),
+            );
+        };
+        state.end_member_made_mobs(mob_id, retired).await
+    }
+
+    /// End the mobs the members of the destroyed mob `mob_id` made, which
+    /// its destroy recorded as `retired` still owes. A mob is one of them
+    /// when its owner record names the session of a member the mob had at
+    /// its destroy, or when its creation record names this incarnation of
+    /// the destroyed mob (the composed standing's read of the mobs below,
+    /// which finds the mob of a member retired earlier too), whatever its
+    /// load state. It is ended when it ends with its owner's archive and
+    /// the session service reads that owner as archived (the proof the
+    /// start-up scavenge asks for). Each is destroyed as the cleanup of a
+    /// session's mobs destroys it, which ends the mobs its own members
+    /// made first.
+    ///
+    /// `Ok` once none of them stands: nothing is owed any more. `Err` says
+    /// what is outstanding, and the walk is owed again: a mob that was
+    /// found and whose destroy did not complete, an owner whose archive
+    /// could not be observed, or a read of the set that failed.
+    ///
+    /// THE LIMIT. A mob whose owner record or creation record cannot be
+    /// read at that moment is not ended by the destroy, and neither is a
+    /// quarantined mob: a reading that was not made does not say whose the
+    /// mob is. They are logged and do not keep the destroy incomplete; the
+    /// restore sweep ends them once their record reads.
+    ///
+    /// The walk is handed out as a boxed future: the destroy of a mob a
+    /// member made runs this walk again for the mobs its own members made,
+    /// and a destroy's task and the restore's cleanup both end in a
+    /// destroy, so the future's type must not contain itself.
+    fn end_member_made_mobs<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        retired: &'a RetiredMob,
+    ) -> meerkat_runtime::stack_relief::OwnFrameFuture<'a, Result<(), String>> {
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.end_member_made_mobs_now(mob_id, retired)
+        })
+    }
+
+    /// The body of [`Self::end_member_made_mobs`].
+    async fn end_member_made_mobs_now(
+        &self,
+        mob_id: &MobId,
+        retired: &RetiredMob,
+    ) -> Result<(), String> {
+        let mut owed = retired.member_mobs.owed.lock().await;
+        let Some(earlier) = owed.as_mut() else {
+            return Ok(());
+        };
+        let sessions = retired.member_mobs.sessions();
+        let below = self.mobs_made_below(mob_id, retired).await;
+        if sessions.is_empty() && below.is_empty() && earlier.is_empty() {
+            *owed = None;
+            return Ok(());
+        }
+        let read = self
+            .owner_records_of(&sessions, &below)
+            .await
+            .map_err(|error| format!("the mobs its members made could not be read: {error}"))?;
+        for unread in &read.not_known {
+            tracing::warn!(
+                destroyed_mob_id = %mob_id,
+                mob_id = %unread.mob_id,
+                cause = ?unread.cause,
+                "the owner record of a mob could not be read while a destroy ended the mobs \
+                 its mob's members made: the mob is left as it is"
+            );
+        }
+        // The mobs to end: the ones an earlier walk could not end, then the
+        // ones the set reads as the members' now.
+        let mut to_end: Vec<MobId> = std::mem::take(earlier);
+        let mut standing: Vec<MobId> = Vec::new();
+        for made in read.owned {
+            if made.mob_id == *mob_id
+                || !made.owner.destroy_on_owner_archive
+                || to_end.contains(&made.mob_id)
+            {
+                continue;
+            }
+            if let Some(class) = made.quarantined {
+                tracing::warn!(
+                    destroyed_mob_id = %mob_id,
+                    mob_id = %made.mob_id,
+                    class = ?class,
+                    "a quarantined mob a member of a destroyed mob made is left as it is"
+                );
+                continue;
+            }
+            match self
+                .session_service
+                .observe_live_durable_source(&made.owner.bridge_session_id)
+                .await
+            {
+                Ok(meerkat_mob::LiveDurableSourceObservation::Archived) => {
+                    to_end.push(made.mob_id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        destroyed_mob_id = %mob_id,
+                        mob_id = %made.mob_id,
+                        error = %error,
+                        "could not observe the owner of a mob a member of a destroyed mob made"
+                    );
+                    standing.push(made.mob_id);
+                }
+            }
+        }
+        for made in to_end {
+            // Built in its own frame: the destroy of a mob a member made
+            // runs this walk again for the mobs its own members made.
+            let ended =
+                meerkat_runtime::stack_relief::box_in_own_frame(|| self.end_member_made_mob(&made))
+                    .await;
+            if let Err(error) = ended {
+                tracing::warn!(
+                    destroyed_mob_id = %mob_id,
+                    mob_id = %made,
+                    error = %error,
+                    "a mob a member of a destroyed mob made could not be ended"
+                );
+                standing.push(made);
+            }
+        }
+        if standing.is_empty() {
+            *owed = None;
+            return Ok(());
+        }
+        let outstanding = format!(
+            "{} of the mobs its members made still stand",
+            standing.len()
+        );
+        *owed = Some(standing);
+        Err(outstanding)
+    }
+
+    /// The mobs below the destroyed mob `mob_id` by the composed standing's
+    /// read ([`Self::mobs_below`]): a served mob whose owner is the session
+    /// of a member the mob had at its destroy, and a mob, loaded or not,
+    /// whose creation record names such a session or names a member of this
+    /// incarnation of the destroyed mob. A read that is refused or fails
+    /// finds none: the walk then goes by the owner records alone.
+    async fn mobs_made_below(&self, mob_id: &MobId, retired: &RetiredMob) -> BTreeSet<MobId> {
+        let owners: Vec<(MobId, SessionId)> = {
+            let hosted = self.hosted.read().await;
+            hosted
+                .managed_handles()
+                .filter(|(other, _)| *other != mob_id)
+                .filter_map(|(other, handle)| {
+                    handle
+                        .owner_bridge_session_lifecycle_authority()
+                        .map(|owner| (other.clone(), owner.bridge_session_id))
+                })
+                .collect()
+        };
+        match self
+            .mobs_below(
+                mob_id,
+                &retired.incarnation,
+                owners,
+                &retired.member_mobs.members,
+            )
+            .await
+        {
+            Ok(below) => below.into_iter().map(|(made, _)| made).collect(),
+            Err(error) => {
+                tracing::warn!(
+                    destroyed_mob_id = %mob_id,
+                    error = %error,
+                    "the creation records could not be read while a destroy ended the mobs \
+                     its mob's members made: it goes by the owner records alone"
+                );
+                BTreeSet::new()
+            }
+        }
+    }
+
+    /// End one mob a member of a destroyed mob made. A mob this state
+    /// already destroyed for itself and whose destroy still owes something
+    /// is continued; one destroyed for another caller is that caller's to
+    /// finish and stands no longer; any other is destroyed as the cleanup
+    /// of a session's mobs destroys it. A mob that is no mob of the state
+    /// any more is ended.
+    async fn end_member_made_mob(&self, mob_id: &MobId) -> Result<(), MobMcpDestroyError> {
+        match self
+            .retired_destroy_lookup(mob_id, &MobDestroyCaller::Console)
+            .await
+        {
+            RetiredDestroyLookup::Caller(retired) => self
+                .continue_retired_destroy(mob_id, &retired)
+                .await
+                .map(|_| ()),
+            RetiredDestroyLookup::OtherCaller => Ok(()),
+            RetiredDestroyLookup::Ordinary => match self.mob_destroy_unchecked(mob_id).await {
+                Ok(_) | Err(MobMcpDestroyError::Mob(MobError::MobNotFound(_))) => Ok(()),
+                Err(error) => Err(error),
+            },
+        }
     }
 
     /// Settle what the destroy recorded as `retired` still owes its storage
@@ -10260,7 +10591,12 @@ impl MobMcpState {
         // flight; once it is dropped, on any path, the actor's own retry
         // recovers whatever cleanup remains.
         let result = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-            self.mob_destroy_unchecked_loaded(&mob_id, MobDestroyCaller::Console, None)
+            self.mob_destroy_unchecked_loaded(
+                &mob_id,
+                MobDestroyCaller::Console,
+                None,
+                MemberMobsAtDestroy::LeftToTheRestorePass,
+            )
         })
         .await;
         drop(custody);
@@ -13270,6 +13606,25 @@ impl MobMcpState {
     /// [`MobMcpDestroyError::Incomplete`] with the report attached so callers
     /// can retry or inspect the still-retained mob authority.
     ///
+    /// The destroy ends the mobs its mob's members made. A mob a member
+    /// created with its own tools ends with its creator's session, which
+    /// the destroy archives: once the native destroy completed, and before
+    /// the host's after-destroy hook runs and the mob's storage is cleaned
+    /// up, every such mob is destroyed, whatever its load state: a mob
+    /// whose owner is the session of a member the mob had, and a mob whose
+    /// creation record names this incarnation of the mob (so also the mob
+    /// of a member that was retired before). One that was found and cannot
+    /// be ended keeps the destroy `Incomplete`, with the hook not run and
+    /// the storage kept; the same caller's next destroy takes it up again.
+    /// A mob whose owner record or creation record cannot be read at that
+    /// moment, and a quarantined mob, are not ended by the destroy. To find
+    /// those mobs, a destroy of a mob that has members makes one read-only
+    /// open of the store of each mob of the host that is not loaded. A
+    /// state shared without its self-reference (`Arc::new` in place of
+    /// [`Self::into_shared`]) ends none of them in the destroy, and neither
+    /// does a destroy the restore pass runs: they end at the next restore
+    /// pass, which ends every mob whose owner is archived.
+    ///
     /// Once the native destroy completed, this state records its canonical
     /// report, the caller it was admitted for, and the storage cleanup it
     /// owes, on a task the state owns: a caller cancelled at any point loses
@@ -13319,8 +13674,10 @@ impl MobMcpState {
     /// then no mob is created under the id.
     ///
     /// `None` when the console owes no cleanup under the id. This call
-    /// destroys nothing: a mob managed under the id is never touched by it,
-    /// which is what tells it from a destroy by id. It is for a caller that
+    /// destroys nothing under the id: a mob managed under the id is never
+    /// touched by it, which is what tells it from a destroy by id. Of other
+    /// mobs it ends only the ones the destroyed mob's members made that the
+    /// destroy still owes ([`Self::mob_destroy`]). It is for a caller that
     /// judges the mob before it destroys it and finds no mob under the id
     /// any more.
     pub async fn mob_destroy_owed_cleanup(
@@ -13399,8 +13756,13 @@ impl MobMcpState {
         self.ensure_restored()
             .await
             .map_err(|error| destroy_state_refusal_for_caller(mob_id, &caller, error))?;
-        self.mob_destroy_unchecked_loaded(mob_id, caller, admitted_incarnation)
-            .await
+        self.mob_destroy_unchecked_loaded(
+            mob_id,
+            caller,
+            admitted_incarnation,
+            MemberMobsAtDestroy::EndedByTheDestroy,
+        )
+        .await
     }
 
     /// The refusal of a destroy whose mob is not the incarnation it was
@@ -13420,8 +13782,13 @@ impl MobMcpState {
         mob_id: &MobId,
     ) -> Result<meerkat_mob::MobDestroyReport, MobMcpDestroyError> {
         self.ensure_restored().await?;
-        self.mob_destroy_unchecked_loaded(mob_id, MobDestroyCaller::Console, None)
-            .await
+        self.mob_destroy_unchecked_loaded(
+            mob_id,
+            MobDestroyCaller::Console,
+            None,
+            MemberMobsAtDestroy::EndedByTheDestroy,
+        )
+        .await
     }
 
     /// A destroy is refused while WorkGraph still holds an active Flow
@@ -13465,6 +13832,7 @@ impl MobMcpState {
         mob_id: &MobId,
         caller: MobDestroyCaller,
         admitted_incarnation: Option<meerkat_core::service::MobIncarnationId>,
+        member_mobs: MemberMobsAtDestroy,
     ) -> Result<meerkat_mob::MobDestroyReport, MobMcpDestroyError> {
         // No destroy through this state removes the host's default mob:
         // every door (a caller's destroy, the lifecycle verb, an agent's
@@ -13565,12 +13933,25 @@ impl MobMcpState {
         // the roster's members that the mob's host does not hide from that
         // member's tools, and no other. A host's own destroy is shown every
         // member.
+        // The roster, read while it still holds every member's row. The
+        // members and their sessions are kept for the mobs those members
+        // made: the destroy archives each session, and the mobs that end
+        // with it are ended before anything of this mob is released.
+        let roster = managed.handle.roster().await;
+        let members: Vec<(AgentIdentity, Option<SessionId>)> = roster
+            .list()
+            .map(|entry| {
+                (
+                    entry.agent_identity.clone(),
+                    entry.bridge_session_id().cloned(),
+                )
+            })
+            .collect();
         let shown_to_caller = match &caller {
             MobDestroyCaller::Agent {
                 owner_bridge_session_id,
                 ..
             } => {
-                let roster = managed.handle.roster().await;
                 let member = roster
                     .find_by_bridge_session_id(owner_bridge_session_id)
                     .map(|entry| entry.agent_identity.clone());
@@ -13585,6 +13966,16 @@ impl MobMcpState {
                 DestroyMemberView::of_agent(members, hidden)
             }
             MobDestroyCaller::Console => DestroyMemberView::Every,
+        };
+        // The mobs the members made are ended by a destroy that is asked to
+        // and whose state can be reached from its task. A state shared
+        // without its self-reference (`Arc::new` in place of
+        // [`Self::into_shared`]) has no handle of itself to give the task,
+        // and the task must finish without its caller: such a destroy ends
+        // none of them, and they end at the next restore pass, as before.
+        let state_for_task = match member_mobs {
+            MemberMobsAtDestroy::EndedByTheDestroy => self.self_weak.get().cloned(),
+            MemberMobsAtDestroy::LeftToTheRestorePass => None,
         };
         let destroy = AdmittedDestroy {
             mob_id: mob_id.clone(),
@@ -13604,6 +13995,8 @@ impl MobMcpState {
             hosted: Arc::clone(&self.hosted),
             after_destroy: self.after_destroy.get().cloned(),
             shown_to_caller,
+            members,
+            state: state_for_task,
             #[cfg(test)]
             record_hold: self
                 .destroy_record_hold
@@ -16044,20 +16437,44 @@ impl MobMcpState {
         &self,
         bridge_session_id: &SessionId,
     ) -> Result<BridgeSessionOwnedMobs, MobError> {
+        self.owner_records_of(
+            &BTreeSet::from([bridge_session_id.clone()]),
+            &BTreeSet::new(),
+        )
+        .await
+    }
+
+    /// [`Self::mobs_owned_by_bridge_session`] over a selection, in one read
+    /// of the set: the mobs whose owner record names a session of `owners`,
+    /// and the mobs of `mobs` that record an owner at all. Each store file
+    /// that is read is read once, whatever the number of sessions; with no
+    /// session to look for, only the stores of `mobs` are read.
+    async fn owner_records_of(
+        &self,
+        owners: &BTreeSet<SessionId>,
+        mobs: &BTreeSet<MobId>,
+    ) -> Result<BridgeSessionOwnedMobs, MobError> {
         self.ensure_restored().await?;
         // The set is read once, under its lock, and the lock is released
         // before anything is read from a handle or a file.
         let sources = self.hosted.read().await.owner_sources();
         let mut read = BridgeSessionOwnedMobs::default();
         for (mob_id, source) in sources {
+            // A record that is not read yet may name any session: it is
+            // read while a session is looked for, or when the mob is asked
+            // for by its id.
+            let may_be_selected = !owners.is_empty() || mobs.contains(&mob_id);
             match source {
                 hosted_set::OwnerSource::Actor(handle) => {
                     if handle.status_observation_snapshot() == MobState::Destroyed {
                         continue;
                     }
-                    if let Some(owner) = handle
-                        .owner_bridge_session_lifecycle_authority()
-                        .filter(|owner| owner.bridge_session_id == *bridge_session_id)
+                    if let Some(owner) =
+                        handle
+                            .owner_bridge_session_lifecycle_authority()
+                            .filter(|owner| {
+                                owners.contains(&owner.bridge_session_id) || mobs.contains(&mob_id)
+                            })
                     {
                         read.owned.push(OwnedMob {
                             mob_id,
@@ -16067,7 +16484,7 @@ impl MobMcpState {
                     }
                 }
                 hosted_set::OwnerSource::Held(owner) => {
-                    if owner == *bridge_session_id {
+                    if owners.contains(&owner) || mobs.contains(&mob_id) {
                         read.owned.push(OwnedMob {
                             mob_id,
                             owner: meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
@@ -16080,33 +16497,38 @@ impl MobMcpState {
                     }
                 }
                 hosted_set::OwnerSource::Stored { path, quarantined } => {
-                    self.read_stored_owner_into(
-                        &mut read,
-                        mob_id,
-                        &path,
-                        quarantined,
-                        bridge_session_id,
-                    )
-                    .await;
+                    if may_be_selected {
+                        self.read_stored_owner_into(
+                            &mut read,
+                            mob_id,
+                            &path,
+                            quarantined,
+                            owners,
+                            mobs,
+                        )
+                        .await;
+                    }
                 }
                 hosted_set::OwnerSource::Unread { quarantined } => {
-                    read.not_known.push(OwnerNotKnown {
-                        mob_id,
-                        cause: quarantined.map_or(OwnerNotKnownCause::ReadFailed, |class| {
-                            OwnerNotKnownCause::Quarantined { class }
-                        }),
-                    });
+                    if may_be_selected {
+                        read.not_known.push(OwnerNotKnown {
+                            mob_id,
+                            cause: quarantined.map_or(OwnerNotKnownCause::ReadFailed, |class| {
+                                OwnerNotKnownCause::Quarantined { class }
+                            }),
+                        });
+                    }
                 }
             }
         }
         Ok(read)
     }
 
-    /// [`Self::mobs_owned_by_bridge_session`] for one mob no actor runs
-    /// for, known as `mob_id` with its store at `path`: its owner record is
-    /// read from the store file, and the mob is added to `read` when the
-    /// record names `bridge_session_id`, or to its `not_known` when the
-    /// record cannot be read.
+    /// [`Self::owner_records_of`] for one mob no actor runs for, known as
+    /// `mob_id` with its store at `path`: its owner record is read from the
+    /// store file, and the mob is added to `read` when the record names a
+    /// session of `owners` or the mob is one of `mobs`, or to its
+    /// `not_known` when the record cannot be read.
     #[cfg(not(target_arch = "wasm32"))]
     async fn read_stored_owner_into(
         &self,
@@ -16114,15 +16536,15 @@ impl MobMcpState {
         mob_id: MobId,
         path: &Path,
         quarantined: Option<meerkat_mob::MobQuarantineClass>,
-        bridge_session_id: &SessionId,
+        owners: &BTreeSet<SessionId>,
+        mobs: &BTreeSet<MobId>,
     ) {
         let error = match MobStorage::read_stored_owner_bridge_binding(path).await {
             Ok(None) => return,
             Ok(Some(stored)) => {
-                let Some(owner) = stored
-                    .owner
-                    .filter(|owner| owner.bridge_session_id == *bridge_session_id)
-                else {
+                let Some(owner) = stored.owner.filter(|owner| {
+                    owners.contains(&owner.bridge_session_id) || mobs.contains(&mob_id)
+                }) else {
                     return;
                 };
                 // A store filed under another id than its mob's is its
@@ -16177,7 +16599,8 @@ impl MobMcpState {
         mob_id: MobId,
         _path: &Path,
         quarantined: Option<meerkat_mob::MobQuarantineClass>,
-        _bridge_session_id: &SessionId,
+        _owners: &BTreeSet<SessionId>,
+        _mobs: &BTreeSet<MobId>,
     ) {
         read.not_known.push(OwnerNotKnown {
             mob_id,
@@ -16638,7 +17061,12 @@ impl MobMcpState {
             };
             if owner_archived {
                 if let Err(error) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.mob_destroy_unchecked_loaded(&mob_id, MobDestroyCaller::Console, None)
+                    self.mob_destroy_unchecked_loaded(
+                        &mob_id,
+                        MobDestroyCaller::Console,
+                        None,
+                        MemberMobsAtDestroy::LeftToTheRestorePass,
+                    )
                 })
                 .await
                 {
@@ -42520,6 +42948,7 @@ mod tests {
                 caller: MobDestroyCaller::Console,
                 incarnation: handle.incarnation(),
                 report: meerkat_mob::MobDestroyReport::default(),
+                member_mobs: OwedMemberMobs::none(),
                 storage: None,
             });
 

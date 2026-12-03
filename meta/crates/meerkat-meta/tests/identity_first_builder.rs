@@ -6783,8 +6783,15 @@ fn lead_only() -> Option<Vec<String>> {
 /// A candidate launch that knowingly boots the STORED mob definition
 /// (`CandidateDefinition::Stored`) while its supplied definition adds a
 /// profile resolves its roster from the stored definition: the roster
-/// provider is handed the definition the resumed mob runs, so no identity is
-/// resolved for the supplied profile the running mob does not have.
+/// provider is handed the definition the stored mob runs, so no identity is
+/// resolved for the supplied profile the stored mob does not have.
+///
+/// The stored mob reads stopped (the authoritative launch before it shut
+/// down), and a candidate lifts no stopped mob: the mob stays stopped, and
+/// the identity the stored definition names is known to the candidate and
+/// left to the authoritative launch, unweighed (`mob_stopped`), which lifts
+/// the mob and applies the roster. The identity reads active there because
+/// Core holds its stored member: a candidate moves no member's standing.
 #[tokio::test]
 async fn a_candidate_resume_resolves_its_roster_from_the_stored_definition() {
     let temp = tempfile::tempdir().expect("temp directory");
@@ -6825,13 +6832,13 @@ async fn a_candidate_resume_resolves_its_roster_from_the_stored_definition() {
     )
     .await;
     // Judged before the build result: a roster resolved from the supplied
-    // definition names an identity whose profile the resumed mob lacks.
+    // definition names an identity whose profile the stored mob lacks.
     let calls = roster.calls();
     assert_eq!(
         calls.first(),
         Some(&lead_only()),
         "the roster resolved before mob preparation must come from the stored definition \
-         the candidate resumes, not the supplied one: {calls:?}"
+         the candidate boots, not the supplied one: {calls:?}"
     );
     let candidate = candidate.expect("the candidate boots the stored definition");
     assert_eq!(
@@ -6840,19 +6847,42 @@ async fn a_candidate_resume_resolves_its_roster_from_the_stored_definition() {
             .status()
             .await
             .expect("candidate mob state"),
-        meerkat_mob::MobState::Running
+        meerkat_mob::MobState::Stopped,
+        "a candidate lifts no stopped launch mob"
     );
     let identities = candidate.identity_runtime().expect("identity runtime");
     let bootstrap = identities.identity_bootstrap_status();
     assert!(bootstrap.ready, "{bootstrap:?}");
-    let status = identities.status(&lead).await.expect("lead resumes");
-    assert_eq!(status.state, IdentityLifecycleState::Active);
+    assert_eq!(
+        bootstrap
+            .deferred
+            .iter()
+            .map(|deferred| (deferred.identity.clone(), deferred.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [(lead.clone(), "mob_stopped")],
+        "the stored definition's identity, and no other, is left to the authoritative launch, \
+         unweighed: {bootstrap:?}"
+    );
+    assert_eq!(
+        bootstrap.counts.broken, 0,
+        "a candidate reads no identity broken from an apply it never made: {bootstrap:?}"
+    );
+    let status = identities
+        .status(&lead)
+        .await
+        .expect("the candidate knows the stored definition's identity");
+    assert_eq!(
+        status.state,
+        IdentityLifecycleState::Active,
+        "the identity reads as Core holds its stored member, whose standing a candidate does \
+         not move: {status:?}"
+    );
     assert!(
         matches!(
             identities.status(&worker).await,
             Err(meerkat_meta::identity_first::IdentityRuntimeError::UnknownIdentity(_))
         ),
-        "no identity is resolved for the supplied profile the running mob lacks"
+        "no identity is resolved for the supplied profile the stored mob lacks"
     );
     let calls = roster.calls();
     assert!(

@@ -2505,6 +2505,20 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "PeerResponseSenderVerdict",
                 &["UnknownRequest", "Addressee", "NotAddressee"],
             ),
+            NamedTypeBinding::string_enum(
+                "PeerSendState",
+                &[
+                    "Queued",
+                    "Running",
+                    "Finished",
+                    "RunFailed",
+                    "EndedWithoutRun",
+                    "EndedUnfinished",
+                    "Superseded",
+                    "Coalesced",
+                    "OutcomeUnknown",
+                ],
+            ),
             NamedTypeBinding::string_enum("PeerTerminalDisposition", &["Completed", "Failed"]),
             NamedTypeBinding::string_enum(
                 "PostAdmissionSignalKind",
@@ -3748,6 +3762,15 @@ runtime_internal_inputs!(
         AcknowledgeInput,
         RecoverOperatorNotice,
         RecoverInputAcknowledgement,
+        // A sender's record of its own peer sends and of what their
+        // addressees reported, applied by the session's comms runtime
+        // through the peer-interaction handle. No caller can ask for either.
+        PeerSendRecorded,
+        PeerSendStateObserved,
+        // A registration's input recovery records an input of the stored
+        // run cursor that it discarded while the cursor's run was marked
+        // resumable. No caller can ask for it.
+        RecordRecoveryDiscardedCursorInput,
     ]
 );
 

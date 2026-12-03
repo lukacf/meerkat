@@ -2720,3 +2720,7 @@ mod unsettled_restart;
 /// An orderly stop with a run in flight, a restart over the same store,
 /// and the run going on from its last round.
 mod orderly_stop;
+
+/// A run continued after a restart on the input it kept, suspended for a
+/// store fence gap before a round commit of its own, and resumed.
+mod mixed_run_fence_gap;

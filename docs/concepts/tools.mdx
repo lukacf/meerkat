@@ -129,7 +129,7 @@ the CLI defaults to `--tools safe`).
 | Memory | `memory_handover` | every session that can be compacted (`session-compaction`), unless its host names the native tools the build keeps and does not name this one |
 | Scheduler | `meerkat_schedule_*` | `enable_schedule` |
 | WorkGraph | `workgraph_*` | `enable_workgraph` |
-| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` and, in a session whose host attached its acknowledgement authority (the runtime-backed surfaces do), `acknowledge_arrival` | `enable_comms` |
+| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `send_status` and, in a session whose host attached its acknowledgement authority (the runtime-backed surfaces do), `acknowledge_arrival` | `enable_comms` |
 | Mob orchestration | `delegate`, `conclude_objective`, `mob_*` | `enable_mob` |
 
 Shell tools support allow/deny list security policies. Runtime tool visibility can also be shaped with mob overlays and turn-boundary tool-scope updates. See the [built-in tools reference](/reference/builtin-tools) for parameter details.

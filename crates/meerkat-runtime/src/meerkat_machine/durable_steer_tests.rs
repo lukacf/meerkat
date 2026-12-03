@@ -36,6 +36,7 @@ mod recycle_beside_a_steer;
 mod request_only_context;
 mod requester;
 mod resumed_run_not_replayed;
+mod run_continues_on_its_durable_inputs;
 mod untold_end_across_a_registration_end;
 mod waits_across_a_restart;
 

@@ -5897,41 +5897,43 @@ mod member_job_result_tests {
     /// An answer with no cause is the result of `jobs/get`, member for
     /// member: a reader of that result reads it unchanged.
     #[test]
-    fn an_answer_with_no_cause_is_the_result_of_jobs_get() {
+    fn an_answer_with_no_cause_is_the_result_of_jobs_get() -> Result<(), serde_json::Error> {
         let job = a_cancelled_job();
         assert_eq!(
-            serde_json::to_value(MobMemberJobResult::new(job.clone(), None)).expect("encode"),
-            serde_json::to_value(JobsGetResult { job }).expect("encode"),
+            serde_json::to_value(MobMemberJobResult::new(job.clone(), None))?,
+            serde_json::to_value(JobsGetResult { job })?,
         );
+        Ok(())
     }
 
     /// The known cause is written as its word, and a cause this version
     /// does not know is kept as it was sent and written back the same.
     #[test]
-    fn a_cause_is_written_as_its_word_and_an_unknown_one_is_kept() {
+    fn a_cause_is_written_as_its_word_and_an_unknown_one_is_kept() -> Result<(), serde_json::Error>
+    {
         let known = MobMemberJobResult::new(
             a_cancelled_job(),
             Some(WireJobCancelCause::OriginSessionArchived),
         );
-        let encoded = serde_json::to_value(&known).expect("encode");
+        let encoded = serde_json::to_value(&known)?;
         assert_eq!(encoded["cancel_cause"], "origin_session_archived");
         assert_eq!(
-            serde_json::from_value::<MobMemberJobResult>(encoded).expect("decode"),
+            serde_json::from_value::<MobMemberJobResult>(encoded)?,
             known
         );
 
-        let mut later =
-            serde_json::to_value(MobMemberJobResult::new(a_cancelled_job(), None)).expect("encode");
+        let mut later = serde_json::to_value(MobMemberJobResult::new(a_cancelled_job(), None))?;
         later["cancel_cause"] = serde_json::json!("a_later_cause");
-        let decoded: MobMemberJobResult =
-            serde_json::from_value(later.clone()).expect("an unknown cause is read");
+        // An unknown cause is read, not refused.
+        let decoded: MobMemberJobResult = serde_json::from_value(later.clone())?;
         assert_eq!(
             decoded.cancel_cause,
             Some(WireJobCancelCause::Unrecognized(
                 "a_later_cause".to_string()
             ))
         );
-        assert_eq!(serde_json::to_value(&decoded).expect("encode"), later);
+        assert_eq!(serde_json::to_value(&decoded)?, later);
+        Ok(())
     }
 }
 
@@ -8419,8 +8421,8 @@ mod destroy_report_tests {
         // A struct literal and a pattern without `..`: both compile only
         // while `retired` is the struct's one member.
         let released = MobRetireResult { retired: true };
-        let MobRetireResult { retired } = released.clone();
-        assert!(retired);
+        let MobRetireResult { retired } = &released;
+        assert!(*retired);
         let released_text = serde_json::to_string(&released)?;
         assert_eq!(released_text, r#"{"retired":true}"#);
 

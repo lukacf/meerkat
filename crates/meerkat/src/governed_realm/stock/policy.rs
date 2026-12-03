@@ -2087,8 +2087,9 @@ mod tests {
     /// Under a single grant lineage every operation resolves the work's one
     /// lineage, so the stock owner is what keeps peer and memory tool
     /// operations out of a stock realm: their owner-produced targets (each
-    /// comms delivery kind, the peer directory, and the read of the work's
-    /// own session memory through `memory_search`) have no stock mapping
+    /// comms delivery kind, the peer directory, a session reading its own
+    /// send, and the work reading its own session memory through
+    /// `memory_search`) have no stock mapping
     /// and are unavailable, never a stock tuple and never a verdict.
     #[test]
     fn peer_and_memory_tool_targets_are_unmapped_under_a_single_grant_lineage() {
@@ -2125,6 +2126,7 @@ mod tests {
                 "acknowledge_arrival",
                 ToolOperationTarget::PeerArrivalAcknowledge,
             ),
+            ("send_status", ToolOperationTarget::PeerSendRead),
             (
                 "memory_search",
                 ToolOperationTarget::MemoryOperation {

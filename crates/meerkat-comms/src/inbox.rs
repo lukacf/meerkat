@@ -917,7 +917,16 @@ pub struct InboxSender {
     /// Set once this inbox left the in-process registry through its own
     /// runtime ([`InboxSender::mark_left`]). Shared by every clone.
     left: Arc<AtomicBool>,
+    /// The source this inbox's runtime answers peers' send status reads
+    /// from, once its session runtime installed one
+    /// ([`InboxSender::install_send_status_source`]). Shared by every
+    /// clone. It is no part of the queue: a read is never an entry.
+    send_status_source: SendStatusSourceSlot,
 }
+
+/// Where an inbox keeps the source of its send status answers.
+type SendStatusSourceSlot =
+    Arc<RwLock<Option<Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>>>>;
 
 impl Inbox {
     /// Create a raw transport-only inbox, returning both the inbox and a sender.
@@ -942,6 +951,7 @@ impl Inbox {
                 actionable_notify: None,
                 dropped_count: None,
                 left: Arc::new(AtomicBool::new(false)),
+                send_status_source: Arc::new(RwLock::new(None)),
             },
         )
     }
@@ -993,6 +1003,7 @@ impl Inbox {
                 actionable_notify: Some(actionable_notify),
                 dropped_count: Some(dropped_count),
                 left: Arc::new(AtomicBool::new(false)),
+                send_status_source: Arc::new(RwLock::new(None)),
             },
         )
     }
@@ -1149,6 +1160,62 @@ impl InboxSender {
     /// Whether [`Self::mark_left`] ran for this inbox.
     pub(crate) fn has_left(&self) -> bool {
         self.left.load(Ordering::Acquire)
+    }
+
+    /// Install the source this inbox's runtime answers peers' send status
+    /// reads from. A later install replaces an earlier one.
+    pub(crate) fn install_send_status_source(
+        &self,
+        source: Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>,
+    ) {
+        *self.send_status_source.write() = Some(source);
+    }
+
+    /// Answer `asker`'s read of the input it sent this inbox's runtime as
+    /// `envelope_id`.
+    ///
+    /// `asker` is the verified signer of the question (the key the sending
+    /// router asked under, in process). The source looks the input up under
+    /// that peer's id, so a peer reaches only inputs it sent itself. This
+    /// touches no queue state: nothing is admitted, claimed, counted or
+    /// notified.
+    ///
+    /// `None`: the asker is not answered. The inbox has left its registry,
+    /// or peer auth is required (by this inbox or by the caller's
+    /// transport) and the asker is not a trusted peer now, the same rule
+    /// peer ingress applies. To the asker that is an unreachable peer.
+    pub(crate) async fn answer_send_status(
+        &self,
+        asker: &crate::identity::PubKey,
+        envelope_id: uuid::Uuid,
+        require_peer_auth: bool,
+    ) -> Option<crate::types::SendStatusAnswer> {
+        use crate::types::SendStatusAnswer;
+        if self.has_left() {
+            return None;
+        }
+        let Some(ctx) = &self.classification_context else {
+            return Some(SendStatusAnswer::CannotAnswer);
+        };
+        let asker_id = asker.to_peer_id();
+        if (require_peer_auth || ctx.require_peer_auth)
+            && !ctx.trusted_peers.read().contains(&asker_id)
+        {
+            return None;
+        }
+        let source = self.send_status_source.read().clone();
+        let Some(source) = source else {
+            return Some(SendStatusAnswer::CannotAnswer);
+        };
+        Some(
+            match source
+                .received_peer_input_status(asker_id, envelope_id)
+                .await
+            {
+                Some(status) => SendStatusAnswer::Known { status },
+                None => SendStatusAnswer::NotKnown,
+            },
+        )
     }
 
     /// **Test-only seam for C-H3.** Simulate the classify-then-admit
@@ -2806,6 +2873,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         let first = sender.send_classified(InboxItem::External {
@@ -2843,6 +2911,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2895,6 +2964,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2953,6 +3023,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -3022,6 +3093,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -3088,6 +3160,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         for _ in 0..CAPACITY {

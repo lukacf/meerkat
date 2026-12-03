@@ -303,6 +303,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Members' schedule tools: an answer names only a successor the calling
+  member is answered about. With this release a schedule can name another
+  schedule as its `successor`. Where a schedule a member reads names a
+  successor that member's own `meerkat_schedule_get` is not answered
+  about, the member reads it as a schedule that names no successor: in
+  `meerkat_schedule_get`, in the whole answer of a write, in the rows of
+  `meerkat_schedule_list` and in an ended schedule's `ended`. A
+  `meerkat_schedule_create` or `meerkat_schedule_update` that names such a
+  schedule as `successor` is refused as the tools refuse a successor that
+  names no schedule, and writes nothing; one that names a successor the
+  schedule tools cannot read at that moment is refused with
+  `cannot be read now`. The stored schedule keeps the successor it names.
+  (Shown by tests over the schedule tools and an in-memory store.)
+- Members' schedule tools: what a schedule's wakes read (`read_at_wake`,
+  new with this release) is part of the whole schedule only for the member
+  the schedule's own target names: a member target or an identity target
+  that names it, or a session target that names its session. Every other
+  member reads the schedule without `read_at_wake`, the whole list, as it
+  reads a schedule that has none. Limit: a member that wrote the list for
+  another target does not read it back. (Shown by tests: over the schedule
+  tools and an in-memory store for a session target, and over a mob of two
+  members for a member target, an identity target and a session target.)
 - Members' schedule tools: the whole answer of a schedule write
   (`meerkat_schedule_create` or `meerkat_schedule_update` with
   `answer: "full"`) is the calling member's own read of the written
@@ -935,7 +957,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   whose request waits are unchanged, and so is what a request that is
   dropped before the releases begin leaves.
 - **A callback job whose worker is lost after its cancel was requested ends cancelled.** When the SDK gateway observed that the worker of a callback job was lost, in its reconcile pass or at the end of the attempt's lease, it took the job on from the loss whatever had been requested: a job that may run again was scheduled and a new attempt started with the cancel request cleared, and any other was recorded as lost. A cancel request stands until the job ends: such a job now ends cancelled, by that request, before the loss is classified or a retry is considered, and the reconcile pass goes on to the attempts after it.
-- **A callback job that waits for a retry with its cancel request set is ended, not started.** The SDK gateway's start of a callback attempt claimed such a record, and the claim clears the request, so the job ran again; and a lost job whose cancel request still stood, its loss observed by an earlier pass that ended nothing for it, was left lost. Now the start of a callback attempt ends such a waiting record cancelled and claims nothing, and the gateway's reconcile of callback jobs and its pass that starts due jobs first end the gateway's own records that are lost, or that wait for a retry, with the request set: before the host is asked anything and before a job is started. No callback is sent for them, since neither has a live attempt. A retry is refused to a job whose cancel was requested, so only a record written before that refusal existed (a host of 0.9.19 or earlier on the same store still writes it) waits for a retry with its request set. A candidate launch ends nothing, and a job with no cancel request is started, retried or left as before. See Core's changelog, "a cancel request stands until the job ends". (Shown by tests on the gateway's dispatcher over in-memory stores; no gateway process was run.)
+- **A callback job that waits for a retry with its cancel request set is ended, not started.** The SDK gateway's start of a callback attempt claimed such a record, and the claim clears the request, so the job ran again; and a lost job whose cancel request still stood, its loss observed by an earlier pass that ended nothing for it, was left lost. Now the start of a callback attempt ends such a waiting record cancelled and claims nothing, and the gateway's reconcile of callback jobs and its pass that starts due jobs first end the gateway's own records that are lost, or that wait for a retry, with the request set: before the host is asked anything and before a job is started. No callback is sent for them, since neither has a live attempt. A retry is refused to a job whose cancel was requested, so only a record written before that refusal existed (a host of 0.9.19 or earlier on the same store still writes it) waits for a retry with its request set. A candidate launch returns before both passes, as before, and a job with no cancel request is started, retried or left as before. See Core's changelog, "a cancel request stands until the job ends". (Shown by tests on the gateway's dispatcher over in-memory stores; no gateway process was run.)
+
+- **A Console request reads a member's name through the caller's view.** A Console request that names a member reads the name through the caller's view before any rule or handler, and a member the view does not show, or for a read of one member or identity one the Console's records do not hold, is answered as a name no member holds, in the caller's own spelling. WorkGraph reads leave out what names such a member, and a write that names a binding or an item the caller's reads withhold answers the service's own not-found and writes nothing. The agent mob tools take a reserved member spelling only when the member list shows it to the caller and refuse every other in one fixed wording.
+
+- **The schedules of an ended private member follow who held its name.** A schedule aimed at an ephemeral member that is private to a person ends with that member, and a schedule made after its retirement began is the member's when the record of who held each name says so. The end is handed to its followers when the retirement begins and again when it ends, and an end a follower still owes is handed over again on growing waits. A schedule fire addressed to a name is read against that record first: it reaches no later holder of the name, and while the record cannot say, the fire is kept and asked again. A fire the read lets through reaches the lane that delivers it with its wake.
 
 ### Security
 

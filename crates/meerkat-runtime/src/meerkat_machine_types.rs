@@ -1796,6 +1796,19 @@ meerkat_machine_later_runtime_internal_inputs!(
     OperationLifecycle => [
         ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
     ],
+    // A sender's record of its own peer sends and of what their addressees
+    // reported, applied by the session's comms runtime through the
+    // peer-interaction handle.
+    PeerRequestLifecycle => [
+        PeerSendRecorded,
+        PeerSendStateObserved,
+    ],
+    // A registration's input recovery records, on its live authority, an
+    // input of the stored run cursor that it discarded while the cursor's
+    // run was marked resumable (`recover_inputs_after_runtime_authority`).
+    RunExecutionLifecycle => [
+        RecordRecoveryDiscardedCursorInput,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

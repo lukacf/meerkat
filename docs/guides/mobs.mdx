@@ -166,6 +166,25 @@ created ends when it is destroyed by name: a turn that fails, is cancelled
 or is abandoned, a request that is cancelled, and a stop of the host end
 none of them, and the session keeps its mobs for its next turn.
 
+The destroy of a mob through the host's mob set ends the mobs its members
+made in the same step. That destroy archives every member's session, so a
+mob a member created with its own tools is owed its end then: it is
+destroyed once the mob's own destroy has completed and before the host is
+told to release what it keeps for the destroyed mob and before the mob's
+storage is removed, whether the member's mob is loaded or not. A mob made
+by a member that was retired earlier is ended too: it is found by its
+creation record, which names the mob its creator sat in. A mob a member
+made that cannot be ended keeps the destroy incomplete
+(`mob_destroy_incomplete`), with nothing of the destroyed mob released;
+ask the destroy again. Three limits: a mob whose owner record or creation
+record cannot be read at that moment, and a quarantined mob, are not ended
+by the destroy (the host's next restore pass ends them once their record
+reads); a mob its host kept past its owner's archive is not ended by the
+destroy, as it is not ended by that archive; and the retire of a member
+alone ends none of its mobs at once, they end at the next restore pass or
+load. To find those mobs, a destroy of a mob that has members makes one
+read-only open of the store of each mob of the host that is not loaded.
+
 <Warning>
 Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)

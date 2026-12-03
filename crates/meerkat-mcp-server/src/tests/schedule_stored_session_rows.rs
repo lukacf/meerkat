@@ -888,3 +888,180 @@ async fn a_rebuild_refused_the_claim_after_its_retire_leaves_the_session_stored_
         "a later fire makes the stored session live again and delivers: {observed}"
     );
 }
+
+/// The prompt of the wake the stored-session rows deliver.
+const WAKE_PROMPT: &str = "the wake prompt of the stored session row";
+
+/// The key the stored-session rows deliver a wake under.
+const WAKE_KEY: &str = "workgraph-wait:stored-session-row:waiter";
+
+/// How many messages of the saved transcript of `session_id` carry `text`,
+/// once it is `wanted` or as last read at the deadline.
+async fn saved_messages_carrying_once(
+    state: &MeerkatMcpState,
+    session_id: &meerkat::SessionId,
+    text: &str,
+    wanted: usize,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let carrying = saved_messages_carrying(state, session_id, text).await;
+        if carrying == wanted || tokio::time::Instant::now() >= deadline {
+            return carrying;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// A wake's prompt reaches a session the server only stores, as a scheduled
+/// prompt does: the session is made live once, by the same ready step, and
+/// the wake's input is admitted. The saved transcript then holds the wake's
+/// prompt once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_reaches_a_session_the_server_only_stores() {
+    let realm = RealmStores::new();
+    let (_help, session_id) = realm.sessions_of_an_earlier_server().await;
+    let llm = Arc::new(ToolCallScriptLlmClient::default());
+    let second = realm.server(&llm).await;
+    assert_stored_only(&second, &session_id).await;
+
+    let (answer, detail) =
+        crate::schedule_host::deliver_wake_prompt_once(&second, &session_id, WAKE_KEY, WAKE_PROMPT)
+            .await;
+    let live = second
+        .service
+        .has_live_session(&session_id)
+        .await
+        .expect("read the session's liveness");
+    assert_eq!(
+        (
+            answer,
+            crate::schedule_host::stored_session_builds(&session_id),
+            live,
+            saved_messages_carrying_once(&second, &session_id, WAKE_PROMPT, 1).await,
+        ),
+        ("admitted", 1, true, 1),
+        "what the delivery answered, how often the stored session was built, the session live \
+         afterwards, the saved messages that carry the wake's prompt: {detail}"
+    );
+}
+
+/// A wake whose rebuild meets a held claim stays owed as a deferral, and the
+/// next ask delivers: another materialization of the session holds the
+/// runtime's claim of it. Nothing is built and no model is asked while it
+/// is held; once the claim is released the same wake, asked again, builds
+/// the session once and is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_meets_a_held_claim_stays_owed_and_the_next_ask_delivers() {
+    let realm = RealmStores::new();
+    let (_help, session_id) = realm.sessions_of_an_earlier_server().await;
+    let llm = Arc::new(ToolCallScriptLlmClient::default());
+    let second = realm.server(&llm).await;
+    assert_stored_only(&second, &session_id).await;
+
+    let mut held = Some(
+        prepare_mcp_actor_materialization(&second.service, &second.runtime_adapter, &session_id)
+            .await
+            .expect("another materialization takes the session's claim"),
+    );
+    let (while_held, held_detail) =
+        crate::schedule_host::deliver_wake_prompt_once(&second, &session_id, WAKE_KEY, WAKE_PROMPT)
+            .await;
+    let built_while_held = crate::schedule_host::stored_session_builds(&session_id);
+    let asked_while_held = llm.requests().len();
+
+    release_mcp_actor_materialization(&mut held, &session_id, "the row's held claim")
+        .await
+        .expect("the held claim is released");
+    let (once_released, released_detail) =
+        crate::schedule_host::deliver_wake_prompt_once(&second, &session_id, WAKE_KEY, WAKE_PROMPT)
+            .await;
+    assert_eq!(
+        (
+            while_held,
+            built_while_held,
+            asked_while_held,
+            once_released,
+            crate::schedule_host::stored_session_builds(&session_id),
+        ),
+        ("deferred", 0, 0, "admitted", 1),
+        "what the delivery answered while the claim was held, builds and model calls by then, \
+         what it answered once the claim was released, builds at the end: {held_detail}; \
+         {released_detail}"
+    );
+}
+
+/// A wake for a stored record with no session metadata is answered as one
+/// this server does not deliver, with the reason: `meerkat_resume` does not
+/// build from such a record, and no later ask changes the record. Nothing is
+/// built and no model is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_for_a_record_with_no_session_metadata_is_never_delivered_here() {
+    let realm = RealmStores::new();
+    let record = Session::new();
+    let session_id = record.id().clone();
+    seed_runtime_authority_session(&realm.runtime_store, &record).await;
+    let llm = Arc::new(ToolCallScriptLlmClient::default());
+    let second = realm.server(&llm).await;
+    assert_stored_only(&second, &session_id).await;
+
+    let (answer, detail) =
+        crate::schedule_host::deliver_wake_prompt_once(&second, &session_id, WAKE_KEY, WAKE_PROMPT)
+            .await;
+    assert_eq!(
+        (
+            answer,
+            detail.contains("no session metadata"),
+            crate::schedule_host::stored_session_builds(&session_id),
+            llm.requests().len(),
+        ),
+        ("never delivered here", true, 0, 0),
+        "what the delivery answered, its detail naming the reason, builds, model calls: {detail}"
+    );
+}
+
+/// The server's standing states the same of a record with no session
+/// metadata before any delivery is asked, from the committed record alone:
+/// nothing is loaded for a resume, woken or built for it. An ordinary stored
+/// session is present.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_standing_states_a_record_with_no_session_metadata_is_never_delivered_here() {
+    let realm = RealmStores::new();
+    let (_help, ordinary) = realm.sessions_of_an_earlier_server().await;
+    let record = Session::new();
+    let session_id = record.id().clone();
+    seed_runtime_authority_session(&realm.runtime_store, &record).await;
+    let llm = Arc::new(ToolCallScriptLlmClient::default());
+    let second = realm.server(&llm).await;
+    assert_stored_only(&second, &session_id).await;
+
+    let stated = crate::schedule_host::wake_session_standing_once(&second, &session_id).await;
+    let of_the_ordinary =
+        crate::schedule_host::wake_session_standing_once(&second, &ordinary).await;
+    let said = |standing: &Result<meerkat::surface::WakeSessionStanding, String>| match standing {
+        Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere { detail }) => {
+            format!(
+                "never delivered here, naming the metadata: {}",
+                detail.contains("no session metadata")
+            )
+        }
+        Ok(other) => format!("{other:?}"),
+        Err(error) => format!("unread: {error}"),
+    };
+    assert_eq!(
+        (
+            said(&stated),
+            said(&of_the_ordinary),
+            crate::schedule_host::stored_session_builds(&session_id),
+            llm.requests().len(),
+        ),
+        (
+            "never delivered here, naming the metadata: true".to_string(),
+            "Present".to_string(),
+            0,
+            0,
+        ),
+        "the standing of the record with no session metadata, of an ordinary stored session, \
+         builds, model calls"
+    );
+}

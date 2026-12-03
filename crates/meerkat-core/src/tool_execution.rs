@@ -1025,6 +1025,12 @@ pub enum ToolOperationTarget {
     /// [`Self::PeerSend`] nor a [`Self::PeerDirectoryRead`]. Only the comms
     /// tools' owner produces it.
     PeerArrivalAcknowledge,
+    /// A read of what became of one of the session's own peer sends (the
+    /// comms `send_status` tool): the session's record of the send and what
+    /// its addressee reports for the input. It delivers nothing to an agent
+    /// and stands for no later delivery. No grant lineage names it, so
+    /// governed work that selects a lineage for it is refused.
+    PeerSendRead,
 }
 
 /// A builtin tool operation that its registration owner states as a typed
@@ -1123,7 +1129,8 @@ impl ToolOperationTarget {
             | Self::BuiltinOperation { .. }
             | Self::DecisionHold { .. }
             | Self::RequesterReply
-            | Self::PeerArrivalAcknowledge => None,
+            | Self::PeerArrivalAcknowledge
+            | Self::PeerSendRead => None,
         }
     }
 }

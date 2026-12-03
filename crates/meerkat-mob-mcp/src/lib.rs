@@ -6975,12 +6975,12 @@ impl MobMcpState {
     /// created again under the same id lies at the same file: it is asked
     /// as the store from before would be.
     ///
-    /// The list can be missing when the sweep runs: the call that ran the
-    /// set's pass was dropped after the pass had finished and before the
-    /// list was taken, while it loaded the mobs whose members hold work.
-    /// The set then reads as finished and no later call takes the list.
-    /// Such a set is swept as before: over every store that is dormant
-    /// when the sweep first runs.
+    /// The list is taken by the call that ran the set's start loads to
+    /// their end. A call dropped while they ran leaves it untaken, and the
+    /// next call runs them and takes it; the sweep is started only by a
+    /// call that came through that step, so an on-demand set has its list
+    /// when the sweep runs. A set that has none is swept over every store
+    /// that is dormant when the sweep first runs.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_stores_from_before(&self, reask_unit: Duration) -> DormantSweep {
         self.sweep_stores(SweepList::StoresFromBefore, reask_unit)
@@ -10916,37 +10916,65 @@ impl MobMcpState {
         self.persistent_storage_setup()?;
         {
             let _one_pass = self.restore_lock.lock().await;
-            if !self.hosted.pass_finished() {
+            // An on-demand set owes its start loads until it has taken the
+            // list of stores from before, which it takes once, right after
+            // those loads. A verb dropped while they ran (its caller went
+            // away) leaves the list untaken, so the next verb runs them:
+            // they are the start's work, not one caller's.
+            #[cfg(not(target_arch = "wasm32"))]
+            let start_loads_owed = self.mob_restore_policy == MobRestorePolicy::OnDemand
+                && self.stores_from_before.get().is_none();
+            #[cfg(target_arch = "wasm32")]
+            let start_loads_owed = false;
+            let pass_finished = self.hosted.pass_finished();
+            if !pass_finished || start_loads_owed {
                 // A restore registers mobs: held until it is done.
                 let _admission = self.admit("restore")?;
-                // The set begins the pass and says whether it is the
-                // first. The host's one forked-participant table is
-                // settled before the first pass binds any mob to a table,
-                // and only then: a pass that failed midway and runs again
-                // has bound mobs to this state's own table already, and a
-                // table adopted now would be a second one.
-                let first = self.hosted.begin_pass();
+                // When only the start loads are owed, the stores are not
+                // listed again: a listing finds a quarantined store afresh,
+                // and a quarantine is not lifted here. One record is this
+                // step's to settle: a start load whose caller was dropped
+                // in the middle of it (a state without its self-reference
+                // runs a load inside its caller) ended without an outcome,
+                // and its store is dormant again for the loads below.
                 #[cfg(not(target_arch = "wasm32"))]
-                if first == Some(true) {
-                    self.reopen_declared_custody_table();
+                if pass_finished {
+                    self.hosted.write().await.find_abandoned_loads_afresh();
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = first;
-                // Built in its own frame: every caller of `ensure_restored`
-                // (each mob verb) would otherwise reserve the restore
-                // future's debug frame even on the already-restored path.
-                meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.restore_from_persistent_storage()
-                })
-                .await?;
-                // Every store file of the root has its record now, loaded
-                // or not: the pass ran to its end and the census is
-                // complete.
-                self.hosted.finish_pass();
+                if !pass_finished {
+                    // The set begins the pass and says whether it is the
+                    // first. The host's one forked-participant table is
+                    // settled before the first pass binds any mob to a
+                    // table, and only then: a pass that failed midway and
+                    // runs again has bound mobs to this state's own table
+                    // already, and a table adopted now would be a second
+                    // one.
+                    let first = self.hosted.begin_pass();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if first == Some(true) {
+                        self.reopen_declared_custody_table();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = first;
+                    // Built in its own frame: every caller of
+                    // `ensure_restored` (each mob verb) would otherwise
+                    // reserve the restore future's debug frame even on the
+                    // already-restored path.
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.restore_from_persistent_storage()
+                    })
+                    .await?;
+                    // Every store file of the root has its record now,
+                    // loaded or not: the pass ran to its end and the census
+                    // is complete. A wake that arrives from here on waits
+                    // for the verb that holds the set; it is answered as
+                    // retryable only while the stores are being listed.
+                    self.hosted.finish_pass();
+                }
                 // An on-demand set loads, before it is ready, exactly the
                 // mobs whose members hold work.
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.mob_restore_policy == MobRestorePolicy::OnDemand {
+                if start_loads_owed {
                     meerkat_runtime::stack_relief::box_in_own_frame(|| {
                         self.load_mobs_with_start_obligations()
                     })
@@ -10955,12 +10983,14 @@ impl MobMcpState {
                     // loaded now are the stores from before, and only they
                     // are the launch's sweep's to ask: the list is taken
                     // here, once, not when that sweep's task first runs.
+                    // Taking it ends what the start owes.
                     let _ = self
                         .stores_from_before
                         .set(self.hosted.stores_a_pass_may_load().await);
                 }
             }
         }
+
         // The restore lock is released BEFORE scheduling, and the sweep runs
         // on its own task, so recovery can use the ordinary mob verbs (which
         // call back into `ensure_restored`) without recursion or deadlock.
@@ -56350,6 +56380,405 @@ mod tests {
                 "a scan that cannot tell loads every dormant mob"
             );
             assert!(inventory.dormant.is_empty(), "{:?}", inventory.dormant);
+        }
+
+        /// Poll the first verb of `lazy` until the start scan was read and
+        /// the verb is still pending, then drop it: its caller went away
+        /// while the start was loading the mobs the scan names.
+        async fn drop_the_first_verb_after_the_start_scan(lazy: &MobMcpState) {
+            let first = lazy.mob_inventory();
+            tokio::pin!(first);
+            let mut polls = 0_u32;
+            loop {
+                polls += 1;
+                let step = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx))
+                })
+                .await;
+                assert!(
+                    step.is_pending(),
+                    "the first verb ended at poll {polls} before it could be dropped"
+                );
+                let scan_read = lazy
+                    .start_obligations_script
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none();
+                if scan_read {
+                    break;
+                }
+                assert!(polls < 1_000_000, "the start scan was never read");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// A start scan that cannot tell: every dormant mob is owed a load.
+        fn a_start_scan_that_cannot_tell() -> meerkat_runtime::RuntimeBootObligations {
+            meerkat_runtime::RuntimeBootObligations {
+                recovery_work: meerkat_runtime::RuntimeRecoveryWork::Unobserved(
+                    meerkat_runtime::RuntimeRecoveryWorkUnobserved::RecoveryScanUnsupported,
+                ),
+                pending_deliveries: std::iter::empty().collect(),
+            }
+        }
+
+        /// [`lazy_state`] as a host shares it (`into_shared`): the state holds
+        /// its self-reference, so a load runs to its end as the state's own
+        /// task and a dropped caller does not cancel it.
+        fn lazy_shared_state(
+            svc: &Arc<MockSessionSvc>,
+            root: &std::path::Path,
+        ) -> Arc<MobMcpState> {
+            MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
+                .expect("runtime custody")
+                .with_persistent_storage_root(Some(root.to_path_buf()))
+                .with_mob_restore_policy(MobRestorePolicy::OnDemand)
+                .into_shared()
+        }
+
+        /// How a row's state is built: owned by one `Arc` with no
+        /// self-reference (every load runs inline in its caller), or shared
+        /// as a host shares it (a load is the state's own task).
+        #[derive(Clone, Copy, Debug)]
+        enum StateShape {
+            Inline,
+            Shared,
+        }
+
+        fn lazy_state_of(
+            shape: StateShape,
+            svc: &Arc<MockSessionSvc>,
+            root: &std::path::Path,
+        ) -> Arc<MobMcpState> {
+            match shape {
+                StateShape::Inline => lazy_state(svc, root),
+                StateShape::Shared => lazy_shared_state(svc, root),
+            }
+        }
+
+        /// Read the set until it manages exactly `expected` (a load left to
+        /// run as the state's own task may still be in flight when a verb
+        /// answers), and answer the inventory then.
+        async fn inventory_once_managing(state: &MobMcpState, expected: &[MobId]) -> MobInventory {
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    let read = inventory(state).await;
+                    if managed_ids(&read) == expected {
+                        break read;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the set never managed exactly {expected:?}"))
+        }
+
+        /// The first verb of an on-demand set is dropped while the start
+        /// loads the mobs its scan names. The loads are the start's, not
+        /// that caller's: the next verb takes them up, every mob the scan
+        /// names is loaded, and the list of stores from before is taken.
+        async fn dropped_first_verb_leaves_the_start_loads_to_the_next(shape: StateShape) {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = sorted(
+                mobs_of_an_earlier_process(&svc, root.path(), &["owed-load-a", "owed-load-b"])
+                    .await,
+            );
+            let lazy = lazy_state_of(shape, &svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            drop_the_first_verb_after_the_start_scan(&lazy).await;
+            assert_eq!(
+                lazy.hosted.stores_a_pass_may_load().await.len() + 1,
+                mobs.len(),
+                "one start load was in flight when the first verb was dropped"
+            );
+
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let after_the_next_verb = inventory(&lazy).await;
+            let after = inventory_once_managing(&lazy, &mobs).await;
+            eprintln!(
+                "{shape:?}: after the next verb: managed {:?}, dormant {:?}; store opens: {}",
+                managed_ids(&after_the_next_verb),
+                after_the_next_verb.dormant,
+                lazy.store_opens_for_test()
+            );
+            assert!(after.dormant.is_empty(), "{:?}", after.dormant);
+            assert_eq!(
+                lazy.stores_from_before.get().map(Vec::len),
+                Some(0),
+                "the list of stores from before is taken once the start loads were run"
+            );
+            if matches!(shape, StateShape::Shared) {
+                assert_eq!(
+                    lazy.store_opens_for_test(),
+                    mobs.len(),
+                    "a load left to run as the state's own task is not cancelled and not run again"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_first_verb_dropped_during_the_start_loads_leaves_them_to_the_next_verb() {
+            dropped_first_verb_leaves_the_start_loads_to_the_next(StateShape::Inline).await;
+        }
+
+        #[tokio::test]
+        async fn a_first_verb_dropped_during_the_start_loads_of_a_shared_state_leaves_them_to_the_next_verb()
+         {
+            dropped_first_verb_leaves_the_start_loads_to_the_next(StateShape::Shared).await;
+        }
+
+        /// The same drop with a start scan that names one mob of two: the
+        /// next verb loads exactly the named mob, leaves the other dormant,
+        /// and takes the list of stores from before, which holds the dormant
+        /// one.
+        async fn the_next_verb_loads_the_named_mobs_and_lists_the_rest(shape: StateShape) {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["named-by-the-scan", "not-named"],
+            )
+            .await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let (named, incarnation, _) = staffed[0].clone();
+            let (not_named, _, _) = staffed[1].clone();
+            let scan = || {
+                let address = meerkat_runtime::LogicalRuntimeId::for_member(
+                    &meerkat_runtime::MemberDeliveryAddress {
+                        mob_id: named.to_string(),
+                        incarnation: Some(incarnation.clone()),
+                        identity: "worker-1".to_string(),
+                        generation: 0,
+                    },
+                )
+                .expect("a member delivery address");
+                meerkat_runtime::RuntimeBootObligations {
+                    recovery_work: meerkat_runtime::RuntimeRecoveryWork::Observed(
+                        std::iter::empty().collect(),
+                    ),
+                    pending_deliveries: [address].into_iter().collect(),
+                }
+            };
+            let lazy = lazy_state_of(shape, &svc, root.path());
+            lazy.script_start_obligations_for_test(scan());
+            drop_the_first_verb_after_the_start_scan(&lazy).await;
+            assert_eq!(
+                lazy.hosted
+                    .stores_a_pass_may_load()
+                    .await
+                    .into_iter()
+                    .map(|(mob_id, _)| mob_id)
+                    .collect::<Vec<_>>(),
+                vec![not_named.clone()],
+                "the named mob's start load was in flight when the first verb was dropped"
+            );
+
+            // A state that owns tasks sweeps the stores from before once
+            // their list is taken, and the sweep's read of a dormant store
+            // opens it. That sweep is parked after it has listed them, so
+            // the opens counted below are the loads' own.
+            let _parked_sweep = park_next_sweep(&lazy);
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(scan());
+            let after_the_next_verb = inventory(&lazy).await;
+            let after = inventory_once_managing(&lazy, std::slice::from_ref(&named)).await;
+            eprintln!(
+                "{shape:?}: after the next verb: managed {:?}, dormant {:?}; store opens: {}",
+                managed_ids(&after_the_next_verb),
+                after_the_next_verb.dormant,
+                lazy.store_opens_for_test()
+            );
+            assert_eq!(
+                after.dormant,
+                vec![not_named.clone()],
+                "a mob the scan does not name stays dormant"
+            );
+            assert_eq!(
+                lazy.stores_from_before.get().map(|stores| {
+                    stores
+                        .iter()
+                        .map(|(mob_id, _)| mob_id.clone())
+                        .collect::<Vec<_>>()
+                }),
+                Some(vec![not_named]),
+                "the list of stores from before holds the mob left dormant"
+            );
+            if matches!(shape, StateShape::Shared) {
+                assert_eq!(
+                    lazy.store_opens_for_test(),
+                    1,
+                    "a load left to run as the state's own task is not cancelled and not run again"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_verb_after_a_dropped_first_verb_loads_the_named_mobs_and_lists_the_rest() {
+            the_next_verb_loads_the_named_mobs_and_lists_the_rest(StateShape::Inline).await;
+        }
+
+        #[tokio::test]
+        async fn the_verb_after_a_dropped_first_verb_of_a_shared_state_loads_the_named_mobs_and_lists_the_rest()
+         {
+            the_next_verb_loads_the_named_mobs_and_lists_the_rest(StateShape::Shared).await;
+        }
+
+        /// A store the start's own load quarantined keeps its quarantine
+        /// when the next verb takes up the start loads of a dropped first
+        /// verb: it is not listed afresh and not loaded a second time. The
+        /// first verb here is dropped once the unreadable store's load has
+        /// failed; the next verb loads the healthy mob and leaves the
+        /// quarantined store as it is.
+        #[tokio::test]
+        async fn a_store_the_start_quarantined_stays_quarantined_when_the_next_verb_takes_up_the_loads()
+         {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            // The ids order the start loads: the unreadable store is first.
+            let healthy = mobs_of_an_earlier_process(&svc, root.path(), &["z-healthy"]).await;
+            let broken = MobId::from("a-unreadable");
+            let mob_root = MobMcpState::persistent_mob_root(root.path());
+            let broken_store = MobMcpState::persistent_storage_path(&mob_root, &broken);
+            std::fs::write(&broken_store, b"not a sqlite database")
+                .expect("write the unreadable store");
+            let lazy = lazy_state(&svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+
+            // The first verb, one poll at a time, dropped at its first
+            // pending poll after the unreadable store's load has failed.
+            let quarantine = |lazy: Arc<MobMcpState>, broken: MobId| async move {
+                lazy.hosted.read().await.quarantined(&broken).map(|store| {
+                    let row = store.quarantine_row();
+                    (row.class, row.retrying, row.attempts)
+                })
+            };
+            {
+                let first = lazy.mob_inventory();
+                tokio::pin!(first);
+                let mut polls = 0_u32;
+                loop {
+                    polls += 1;
+                    let step = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx))
+                    })
+                    .await;
+                    assert!(
+                        step.is_pending(),
+                        "the first verb ended at poll {polls} before it could be dropped"
+                    );
+                    // A bounded read: the verb is not polled meanwhile, so a
+                    // read that would wait on it is given up and asked
+                    // again after the next poll.
+                    let quarantined = tokio::time::timeout(
+                        Duration::from_millis(20),
+                        quarantine(Arc::clone(&lazy), broken.clone()),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    if quarantined.is_some() {
+                        break;
+                    }
+                    assert!(
+                        polls < 1_000_000,
+                        "the unreadable store was never quarantined"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+            let quarantined_at_the_drop = quarantine(Arc::clone(&lazy), broken.clone()).await;
+            let opens_at_the_drop = lazy.store_opens_for_test();
+            assert_eq!(
+                quarantined_at_the_drop,
+                Some((meerkat_mob::MobQuarantineClass::StoreUnreadable, false, 0)),
+                "the start's own load quarantined the unreadable store"
+            );
+
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let after = inventory_once_managing(&lazy, &healthy).await;
+            eprintln!(
+                "store opens at the drop: {opens_at_the_drop}, after the next verb: {}; quarantined: {:?}",
+                lazy.store_opens_for_test(),
+                quarantine(Arc::clone(&lazy), broken.clone()).await
+            );
+            assert!(after.dormant.is_empty(), "{:?}", after.dormant);
+            assert_eq!(
+                after
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class, row.retrying, row.attempts))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    broken.clone(),
+                    meerkat_mob::MobQuarantineClass::StoreUnreadable,
+                    false,
+                    0
+                )],
+                "the quarantined store keeps its quarantine"
+            );
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens_at_the_drop + 1,
+                "the next verb opened the healthy mob's store and not the quarantined one"
+            );
+        }
+
+        /// A wake of a member's session that arrives while the start loads
+        /// run waits for the start, as it waits for any verb that holds the
+        /// set, and goes on when the loads have ended. It is answered as
+        /// retryable only while the stores are still being listed.
+        #[tokio::test]
+        async fn a_wake_that_arrives_during_the_start_loads_waits_for_them() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &["woken-at-start"]).await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let (mob_id, _incarnation, session) = staffed[0].clone();
+            let lazy = lazy_shared_state(&svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let hold = Arc::new(InsertHold::default());
+            park_resumes(&lazy, Some(&hold));
+
+            // The first verb, driven here until its start load is parked.
+            let first = inventory(&lazy);
+            tokio::pin!(first);
+            tokio::select! {
+                biased;
+                () = reached(&hold) => {}
+                _ = &mut first => panic!("the first verb ended before its start load parked"),
+            }
+
+            let wake = lazy.wake_unserved_member_session(&session);
+            tokio::pin!(wake);
+            tokio::select! {
+                biased;
+                answered = &mut wake => panic!(
+                    "a wake that arrives while the start loads run was answered {answered:?}; it waits for them"
+                ),
+                _ = &mut first => panic!("the first verb ended while its start load was parked"),
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+
+            park_resumes(&lazy, None);
+            hold.release.notify_one();
+            let (after, answer) =
+                tokio::time::timeout(Duration::from_mins(1), async { tokio::join!(first, wake) })
+                    .await
+                    .expect("the start and the wake end");
+            assert_eq!(
+                managed_ids(&after),
+                vec![mob_id],
+                "the start loaded the mob the scan names"
+            );
+            assert!(
+                answer.is_ok(),
+                "the wake goes on when the start loads have ended: {answer:?}"
+            );
         }
 
         /// A start scan that names a session with work whose stored member

@@ -9,16 +9,26 @@ use std::sync::atomic::AtomicUsize;
 use super::*;
 
 /// The schedule store of these tests: the memory store, with a count of the
-/// times the schedules were listed. Every call goes on to the memory store.
+/// times the schedules were listed. Every call goes on to the memory store,
+/// but a schedule mutation (a delete is one) while a row told it to refuse
+/// them.
 #[derive(Default)]
-struct ListCountingScheduleStore {
+pub(super) struct ListCountingScheduleStore {
     inner: MemoryScheduleStore,
     lists: AtomicUsize,
+    refuses_schedule_mutations: AtomicBool,
 }
 
 impl ListCountingScheduleStore {
     fn lists(&self) -> usize {
         self.lists.load(Ordering::SeqCst)
+    }
+
+    /// Refuse every schedule mutation from now on (`true`), or take them
+    /// again (`false`).
+    pub(super) fn refuse_schedule_mutations(&self, refuse: bool) {
+        self.refuses_schedule_mutations
+            .store(refuse, Ordering::SeqCst);
     }
 }
 
@@ -153,6 +163,11 @@ impl ScheduleStore for ListCountingScheduleStore {
         occurrences: Vec<meerkat_schedule::AuthorizedOccurrenceWrite>,
     ) -> Result<meerkat_schedule::ScheduleMutationCommit, meerkat_schedule::ScheduleStoreError>
     {
+        if self.refuses_schedule_mutations.load(Ordering::SeqCst) {
+            return Err(meerkat_schedule::ScheduleStoreError::Io(
+                "the store refuses this schedule mutation".to_string(),
+            ));
+        }
         self.inner
             .commit_schedule_mutation(schedule, occurrences)
             .await

@@ -355,11 +355,11 @@ last line of the prompt, and it stays in the member's history. Read the
 facts to decide what to do next; a wake is a notice that the wait ended,
 not a result of the work. Read the item with `workgraph_get` before acting.
 
-What you see in your schedule list: one schedule named `workgraph wait
-<wait id>`, a one-off due at the deadline. It is the wait's timer. You can
-pause or delete it, but that does not cancel the wait and there is no
-cancel: the host still times the wait out when it next looks, only later.
-Leave it alone.
+What you see in your schedule list: nothing of the wait. The host arms the
+wait's deadline as a schedule of its own, and the schedule tools do not list
+it or read it by id. The host deletes that schedule when the wait's last
+wake has ended. There is no cancel: a wait ends when its item closes or
+its deadline passes. Read how it stands with `workgraph_wait_status`.
 
 Three things to know:
 

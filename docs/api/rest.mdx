@@ -1117,10 +1117,9 @@ for the host by every server, whether or not it serves waits, and the
   retargets a schedule to one of them, is `400` with `host runnable '<name>'
   is reserved by the host: a caller cannot create a schedule on it or retarget
   one to it`;
-- a wait's timer is an ordinary schedule: it is listed and readable, and may
-  be paused or deleted;
-- a wait's carrier is a schedule of the host's own. `GET /schedules` leaves it
-  out. Its id reads as an id that names nothing: `GET`, `PATCH` and `DELETE
+- a wait's timer and a wait's carrier are schedules of the host's own. `GET
+  /schedules` leaves them out. The id of one reads as an id that names
+  nothing: `GET`, `PATCH` and `DELETE
   /schedules/{id}` and the `pause` and `resume` routes answer the `404` and
   the body they answer for such an id, and change nothing; `GET
   /schedules/{id}/occurrences` answers the empty list it answers for such an

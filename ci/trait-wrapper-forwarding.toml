@@ -434,3 +434,70 @@ target = "SqliteWorkGraphStore"
 file = "crates/meerkat-workgraph/src/store.rs"
 role = "base"
 reason = "the SQLite store itself, over its own file: it holds no other implementor of the trait"
+
+[[trait]]
+name = "CoreExecutor"
+file = "crates/meerkat-core/src/lifecycle/core_executor.rs"
+min_methods = 21
+
+[[impl]]
+trait = "CoreExecutor"
+target = "CliRuntimeExecutor"
+file = "crates/meerkat-cli/src/main.rs"
+role = "base"
+reason = "the CLI's executor over its session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "McpSessionRuntimeExecutor"
+file = "crates/meerkat-mcp-server/src/runtime_ingress.rs"
+role = "base"
+reason = "the MCP server's executor over its ingress context and attachment state: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MobSessionRuntimeExecutor"
+file = "crates/meerkat-mob/src/runtime/provisioner.rs"
+role = "base"
+reason = "a mob member's executor over the mob session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "RestSessionRuntimeExecutor"
+file = "crates/meerkat-rest/src/lib.rs"
+role = "base"
+reason = "the REST server's executor over its executor context: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "SessionRuntimeExecutor"
+file = "crates/meerkat-rpc/src/session_executor.rs"
+role = "base"
+reason = "the RPC server's executor over its session runtime: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MobRpcRuntimeExecutor"
+file = "crates/meerkat-rpc/src/session_executor.rs"
+role = "base"
+reason = "the RPC server's executor of a mob member's session, over the mob session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "EphemeralRuntimeExecutor<B>"
+file = "crates/meerkat/src/surface/ephemeral_runtime.rs"
+role = "base"
+reason = "the facade's executor over the ephemeral session service's handles: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "PersistentRuntimeExecutor<B>"
+file = "crates/meerkat/src/surface/runtime_backed.rs"
+role = "base"
+reason = "the facade's executor over the persistent session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MachineManagedPostStopExecutor"
+file = "crates/meerkat-runtime/src/meerkat_machine/session_management.rs"
+role = "wrapper"

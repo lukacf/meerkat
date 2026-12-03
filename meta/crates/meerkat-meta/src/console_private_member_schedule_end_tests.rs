@@ -4390,7 +4390,9 @@ mod spawn_registry_entries_not_told {
                 .spawn_registry_labels_for_identities(&records)
                 .await
                 .expect("the label read");
-            read.push(labels.first().is_some_and(Option::is_some));
+            read.push(labels.first().is_some_and(|told| {
+                matches!(told, crate::console_spawn::SpawnEvidence::Told(Some(_)))
+            }));
         }
         println!(
             "ROW: the aggregator's label read gives the record an entry, told then not told: \

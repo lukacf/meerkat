@@ -11425,6 +11425,7 @@ impl MobBuilder {
             default_llm_client: default_llm_client.as_ref(),
             tool_consequence_policy_registry,
             member_build_preparer: member_residency.build_preparer.as_ref(),
+            host_build_preparation_bound: member_residency.wake_timeout,
             host_read_handle: &host_read_handle,
             unreadable_view_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
@@ -13129,6 +13130,12 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     /// The host's build preparation, asked once per member restore before
     /// its provision (every boot-set restore and every wake).
     pub(super) member_build_preparer: Option<&'a Arc<dyn super::MemberBuildPreparer>>,
+    /// How long one call of the host's build preparer is awaited: the mob's
+    /// wake bound ([`super::MobBuilder::with_member_wake_timeout`]). A call
+    /// the host has not answered by then is dropped, and the member's
+    /// restore ends retryable with nothing built
+    /// ([`RetryableRestoreCause::RestoreUnavailable`]).
+    pub(super) host_build_preparation_bound: std::time::Duration,
     /// The read-only view the host's build preparer receives: the mob's own
     /// handle as its launch minted it (the owner's authority), on a boot
     /// restore and on a wake alike. Never `tool_handle` on a wake, whose
@@ -13328,6 +13335,12 @@ pub(super) struct SeatedMemberRestore {
     /// that cannot serve the member now, before its host is asked and
     /// before anything is built.
     pub(super) row_unavailable: Option<String>,
+    /// The host did not answer the composition of a store-owned identity's
+    /// seat within the mob's wake bound: the call was dropped with the
+    /// request left as it was, and the member's provision ends retryable
+    /// with this reason, before its host is asked to prepare the build and
+    /// before anything is built.
+    pub(super) host_unanswered: Option<String>,
 }
 
 /// What a member's restore writes once its request is settled, whatever
@@ -14410,18 +14423,36 @@ pub(super) async fn restore_resumed_member(
     if owed_row_labels.is_some() {
         restore_request.labels = Some(seat_labels.clone());
     }
+    // The host's answer is awaited for the mob's wake bound and no longer: a
+    // composition it has not answered by then is dropped (it changes the
+    // request only once the host answered), and this build ends for a retry
+    // that asks it again.
+    let mut host_unanswered = None;
     if store_owned_seat
         && row_unavailable.is_none()
         && let Some(preparer) = ctx.member_build_preparer
-        && let Err(refusal) = Box::pin(super::member_build_preparer::compose_store_owned_seat(
-            preparer.as_ref(),
-            ctx.host_read_handle.clone(),
-            &mut restore_request,
-            seat_session_unborn,
-        ))
-        .await
     {
-        seat_refusal = Some(refusal);
+        match tokio::time::timeout(
+            ctx.host_build_preparation_bound,
+            Box::pin(super::member_build_preparer::compose_store_owned_seat(
+                preparer.as_ref(),
+                ctx.host_read_handle.clone(),
+                &mut restore_request,
+                seat_session_unborn,
+            )),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => seat_refusal = Some(refusal),
+            Err(_elapsed) => {
+                host_unanswered = Some(super::member_build_preparer::host_unanswered_reason(
+                    &entry.agent_identity,
+                    "the composition of its seat",
+                    ctx.host_build_preparation_bound,
+                ));
+            }
+        }
     }
     // A customizer refusal (a host policy that is not configured, say) fails
     // this member's restore with the refusal as its diagnostic; the rest of
@@ -14638,6 +14669,7 @@ pub(super) async fn restore_resumed_member(
         restore_overlay,
         seat_refusal,
         row_unavailable,
+        host_unanswered,
     };
 
     let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
@@ -14768,6 +14800,13 @@ async fn unstage_member_build_hold(ctx: &ResumeMemberRestoreContext<'_>, session
 /// restore retryable first, as a store that cannot serve the member now
 /// ([`RetryableRestoreCause::RestoreUnavailable`]): the host was asked
 /// nothing and is asked nothing.
+///
+/// The host's answer is awaited for the mob's wake bound
+/// (`ctx.host_build_preparation_bound`) and no longer. A preparation it has
+/// not answered by then is dropped, and so is `host_unanswered`, a
+/// composition of the seat it did not answer: the restore ends retryable the
+/// same way, with nothing provisioned, and the host's own retry is not
+/// recorded, since it asked for none. The member's next wake asks it again.
 #[cfg(feature = "runtime-adapter")]
 async fn prepare_member_build_before_provision(
     ctx: &ResumeMemberRestoreContext<'_>,
@@ -14776,7 +14815,11 @@ async fn prepare_member_build_before_provision(
     authority: &crate::machines::mob_machine::MobMachineAuthority,
     seated: &SeatedMemberRestore,
 ) -> Result<Option<MemberRestoreProvisionOutcome>, MobError> {
-    if let Some(reason) = &seated.row_unavailable {
+    if let Some(reason) = seated
+        .row_unavailable
+        .as_ref()
+        .or(seated.host_unanswered.as_ref())
+    {
         return Ok(Some(MemberRestoreProvisionOutcome::Retryable {
             reason: reason.clone(),
             cause: RetryableRestoreCause::RestoreUnavailable,
@@ -14812,7 +14855,22 @@ async fn prepare_member_build_before_provision(
             &entry.agent_identity,
         ),
     };
-    match preparer.prepare_member_build(request).await {
+    let Ok(answer) = tokio::time::timeout(
+        ctx.host_build_preparation_bound,
+        preparer.prepare_member_build(request),
+    )
+    .await
+    else {
+        return Ok(Some(MemberRestoreProvisionOutcome::Retryable {
+            reason: super::member_build_preparer::host_unanswered_reason(
+                &entry.agent_identity,
+                "the preparation of its build",
+                ctx.host_build_preparation_bound,
+            ),
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }));
+    };
+    match answer {
         Ok(super::MemberBuildPrepared::Prepared) => Ok(None),
         Ok(super::MemberBuildPrepared::HoldUntilReleased) => {
             ctx.provisioner

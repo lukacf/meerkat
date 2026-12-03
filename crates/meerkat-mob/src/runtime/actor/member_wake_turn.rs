@@ -245,6 +245,9 @@ struct WakeRestoreInput {
     default_llm_client: Option<Arc<dyn LlmClient>>,
     tool_consequence_policy_registry: Option<Arc<meerkat_core::ToolConsequencePolicyRegistry>>,
     member_build_preparer: Option<Arc<dyn super::super::MemberBuildPreparer>>,
+    /// How long one call of the host's build preparer is awaited: the mob's
+    /// wake bound.
+    host_build_preparation_bound: std::time::Duration,
     /// The read-only view the host's build preparer receives: the launch's
     /// own (the owner's authority), never `tool_handle`'s agent lane.
     host_read_handle: super::super::MobReadHandle,
@@ -635,6 +638,7 @@ impl MobActor {
             default_llm_client: self.default_llm_client.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             member_build_preparer: self.member_residency.build_preparer.clone(),
+            host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: self.member_wakes.host_read_handle.clone(),
             candidate: ResumeRestoreCandidate {
                 entry: entry.clone(),
@@ -1079,6 +1083,7 @@ impl MobActor {
             default_llm_client: self.default_llm_client.as_ref(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.as_ref(),
             member_build_preparer: None,
+            host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: &self.member_wakes.host_read_handle,
             unreadable_view_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
@@ -2160,6 +2165,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         default_llm_client,
         tool_consequence_policy_registry,
         member_build_preparer,
+        host_build_preparation_bound,
         host_read_handle,
         candidate,
         base,
@@ -2203,6 +2209,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         default_llm_client: default_llm_client.as_ref(),
         tool_consequence_policy_registry: tool_consequence_policy_registry.as_ref(),
         member_build_preparer: member_build_preparer.as_ref(),
+        host_build_preparation_bound,
         host_read_handle: &host_read_handle,
         // A view the store cannot serve now ends this wake retryable.
         unreadable_view_is_retryable: true,

@@ -1166,8 +1166,8 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
             // through this same gate, and answered in the call's own words.
             if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name)
                 && let Some(stand_in) = self
-                    .stands_in_for_a_successor_it_does_not_answer(&mut args, context)
-                    .await
+                    .stands_in_for_a_successor_it_does_not_answer(call.name, &mut args, context)
+                    .await?
             {
                 let asked = serde_json::value::RawValue::from_string(args.to_string()).map_err(
                     |error| {
@@ -1748,31 +1748,75 @@ impl ConsoleScheduleToolGate {
     /// its place in `args` and answer the pair. The tools then answer the
     /// call as they answer a successor that names no schedule, and the
     /// calling agent cannot tell a schedule it is not answered about from an
-    /// id that names nothing. An id that does not parse, names no schedule
-    /// or cannot be read now is the tools' own to answer, and so is one the
-    /// gate answers to the agent.
+    /// id that names nothing.
+    ///
+    /// Where the call's own `schedule_id` is the id it names as successor
+    /// and the audience hides that schedule, the same fresh id stands in at
+    /// both places: the tools then compare the two ids as the call wrote
+    /// them, and answer as they answer a call that names one absent id
+    /// twice. A console, steward or source runner schedule named as the
+    /// call's own schedule is left to the verdict, which refuses it by name
+    /// whatever successor the call names.
+    ///
+    /// An id that does not parse or names no schedule is the tools' own to
+    /// answer, and so is one the gate answers to the agent.
+    ///
+    /// # Errors
+    /// A successor this gate cannot read now is refused, as the verdict
+    /// refuses a schedule it cannot read: it may be one the agent is not
+    /// answered about, and letting the call through could say so.
     async fn stands_in_for_a_successor_it_does_not_answer(
         &self,
+        name: &str,
         args: &mut Value,
         context: &meerkat_core::ToolDispatchContext,
-    ) -> Option<SuccessorStandIn> {
-        let named = args
+    ) -> Result<Option<SuccessorStandIn>, meerkat_core::ToolError> {
+        let Some(named) = args
             .get(SUCCESSOR_MEMBER)
             .and_then(Value::as_str)
-            .and_then(|raw| ScheduleId::parse(raw).ok())?;
-        let schedule = self.service.get(&named).await.ok()?;
-        if !self.keeps_from_the_caller(&schedule, context).await {
-            return None;
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return Ok(None);
+        };
+        let schedule = match self.service.get(&named).await {
+            Ok(schedule) => schedule,
+            // No schedule has the id: the tools refuse it themselves.
+            Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(meerkat_core::ToolError::execution_failed(format!(
+                    "{name} refused: the successor {named} cannot be read now ({error}); try \
+                     again"
+                )));
+            }
+        };
+        let kept_by_its_kind = is_console_schedule(&schedule)
+            || is_steward_schedule(&schedule)
+            || is_source_runner_schedule(&schedule);
+        if !kept_by_its_kind && !self.hides(&schedule, context).await {
+            return Ok(None);
         }
         let stand_in = ScheduleId::new().to_string();
-        args.as_object_mut()?.insert(
+        let Some(written) = args.as_object_mut() else {
+            return Ok(None);
+        };
+        let names_itself = written
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+            .is_some_and(|own| own == named);
+        if names_itself && !kept_by_its_kind {
+            written.insert("schedule_id".to_string(), Value::String(stand_in.clone()));
+        }
+        written.insert(
             SUCCESSOR_MEMBER.to_string(),
             Value::String(stand_in.clone()),
         );
-        Some(SuccessorStandIn {
+        Ok(Some(SuccessorStandIn {
             named: named.to_string(),
             stand_in,
-        })
+        }))
     }
 }
 
@@ -3470,6 +3514,22 @@ mod named_schedule_rows {
              refused as an update of an id no schedule holds naming an id no schedule holds"
         );
 
+        // An update that names its own schedule as its successor: the tools
+        // compare the two ids before they read either.
+        let of_withheld = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&withheld, &withheld),
+        )
+        .await;
+        let of_absent = refused(&gate, "meerkat_schedule_update", update(&absent, &absent)).await;
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "an update of a schedule the agent is not answered about that names itself is \
+             refused as an update of an id no schedule holds that names itself"
+        );
+
         // A successor the agent is answered about is taken.
         let taken = answered(
             &gate,
@@ -3482,6 +3542,40 @@ mod named_schedule_rows {
             shown,
             "a successor the agent is answered about is named: {taken}"
         );
+    }
+
+    /// A WRITE THAT NAMES A SUCCESSOR THE GATE CANNOT READ NOW IS REFUSED AND
+    /// NEVER REACHES THE TOOLS. Over a store whose reads fail, a create and an
+    /// update that name a successor are refused by the gate, as it refuses a
+    /// schedule it cannot read; the tools under the gate here would answer
+    /// every call as a success, and are not asked.
+    #[tokio::test]
+    async fn a_write_naming_a_successor_the_gate_cannot_read_now_is_refused() {
+        let service = ScheduleService::new(Arc::new(meerkat::DisabledScheduleStore));
+        let gate =
+            ConsoleScheduleToolGate::new(Arc::new(Answers("{}".to_string())), service.clone())
+                .with_audience(Arc::new(HidesWithheld));
+        let successor = ScheduleId::new().to_string();
+        for (name, args) in [
+            (
+                "meerkat_schedule_create",
+                json!({
+                    "trigger": every_hour(),
+                    "target": aimed_at(SHOWN),
+                    "successor": successor
+                }),
+            ),
+            (
+                "meerkat_schedule_update",
+                json!({ "schedule_id": ScheduleId::new().to_string(), "successor": successor }),
+            ),
+        ] {
+            let refusal = refused(&gate, name, args).await;
+            assert!(
+                refusal.contains("cannot be read now"),
+                "{name}: a successor that cannot be read now is refused: {refusal}"
+            );
+        }
     }
 
     /// The text of a `meerkat_schedule_get` of `schedule_id` through `gate`,

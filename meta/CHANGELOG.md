@@ -306,25 +306,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Members' schedule tools: an answer names only a successor the calling
   member is answered about. With this release a schedule can name another
   schedule as its `successor`. Where a schedule a member reads names a
-  successor the schedule tools keep off that member's own
-  `meerkat_schedule_get` (a console schedule, a schedule the host keeps
-  itself, or one aimed at a member whose person is not known), the member
-  reads it as a schedule that names no successor: in
+  successor that member's own `meerkat_schedule_get` is not answered
+  about, the member reads it as a schedule that names no successor: in
   `meerkat_schedule_get`, in the whole answer of a write, in the rows of
   `meerkat_schedule_list` and in an ended schedule's `ended`. A
   `meerkat_schedule_create` or `meerkat_schedule_update` that names such a
   schedule as `successor` is refused as the tools refuse a successor that
-  names no schedule, and writes nothing. The stored schedule keeps the
-  successor it names. (Shown by tests over the schedule tools and an
-  in-memory store.)
+  names no schedule, and writes nothing; one that names a successor the
+  schedule tools cannot read at that moment is refused with
+  `cannot be read now`. The stored schedule keeps the successor it names.
+  (Shown by tests over the schedule tools and an in-memory store.)
 - Members' schedule tools: what a schedule's wakes read (`read_at_wake`,
   new with this release) is part of the whole schedule only for the member
   the schedule's own target names: a member target or an identity target
   that names it, or a session target that names its session. Every other
   member reads the schedule without `read_at_wake`, the whole list, as it
   reads a schedule that has none. Limit: a member that wrote the list for
-  another target does not read it back. (Shown by a test over the schedule
-  tools and an in-memory store, for a session target.)
+  another target does not read it back. (Shown by tests: over the schedule
+  tools and an in-memory store for a session target, and over a mob of two
+  members for a member target, an identity target and a session target.)
 - Members' schedule tools: the whole answer of a schedule write
   (`meerkat_schedule_create` or `meerkat_schedule_update` with
   `answer: "full"`) is the calling member's own read of the written

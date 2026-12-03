@@ -2163,6 +2163,30 @@ fn console_read_timeout_response(
     }
 }
 
+/// The methods of this dispatch that take `member_mob_id`, the mob a member
+/// sits in when that is a mob a member of the served mob made: the member
+/// release and the host's dispatch to a member. Sorted.
+const STDIO_METHODS_TAKING_MEMBER_MOB_ID: &[&str] = &["meta/release_member", "meta/send_message"];
+
+/// The refusal of a request that carries `member_mob_id` on a method that
+/// does not take it: invalid params, naming the field and the method, with
+/// no kind. Such a request is never read for the served mob's member of
+/// the name it carries, which is another member than the one it names.
+/// `null`, or no such member of params: not given.
+fn member_mob_id_not_taken(method: &str, params: &Value) -> Option<JsonRpcError> {
+    if STDIO_METHODS_TAKING_MEMBER_MOB_ID.contains(&method) {
+        return None;
+    }
+    match params.get("member_mob_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(JsonRpcError {
+            code: -32602,
+            message: format!("Invalid params: {method} does not take member_mob_id"),
+            data: None,
+        }),
+    }
+}
+
 /// The methods a candidate launch
 /// (`runtime_options.mob_composition.authority = "candidate"`) refuses with
 /// `-32047` `candidate_launch`, on every RPC surface that serves them. Each
@@ -2188,6 +2212,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/retire",
     "meta/identity/warm",
     "meta/retire_member",
+    "meta/release_member",
     "meta/respawn",
     "meta/respawn_member",
     "meta/reset",
@@ -2754,6 +2779,20 @@ async fn handle_unified_rpc_json_inner(
     // the mob: the id was judged above, and that judgement loads nothing.
     let stored_mob = (!for_the_launch_mob).then(|| served_mob.clone());
 
+    // The refusal of a `member_mob_id` that names a mob no member of the
+    // mob the request is served for made: the typed refusal of a mob id,
+    // with the mob the field named and the launch mob, and a sentence that
+    // names the field (the named mob can be the launch mob itself, on the
+    // door of another mob this host serves).
+    let member_mob_not_served = |member_mob: &str| {
+        let mut error = mob_addressing::foreign_mob_target(member_mob, launch_mob.as_str());
+        error.message = format!(
+            "member_mob_id names mob '{member_mob}', which no member of the mob this request \
+             is served for made"
+        );
+        error
+    };
+
     // The refusal of a request for another mob this host serves that the
     // dispatch does not serve for that mob. It is the typed refusal of a
     // mob id with both ids, and it says that the host has the mob: `hosted`
@@ -2850,6 +2889,18 @@ async fn handle_unified_rpc_json_inner(
             String::new()
         } else {
             serialize_response(&response)
+        };
+    }
+    if let Some(error) = member_mob_id_not_taken(request.method.as_str(), &request.params) {
+        return if is_notification {
+            String::new()
+        } else {
+            serialize_response(&JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id.clone(),
+                result: None,
+                error: Some(error),
+            })
         };
     }
 
@@ -3143,6 +3194,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/get_member",
                 "meta/member_health",
                 "meta/retire_member",
+                "meta/release_member",
                 "meta/respawn_member",
                 "meta/reload_member",
                 "meta/reconcile_edges",
@@ -5009,11 +5061,15 @@ async fn handle_unified_rpc_json_inner(
             // that same path, whatever its status view, so Meta's admission
             // guards and delivery preparation are not bypassed; raw roster
             // rows preserve mob-plane semantics.
-            Box::pin(mob_methods::handle_send_message(
+            // A `member_mob_id` that names a mob the launch's members did
+            // not make is refused as a mob this gateway does not serve, in
+            // the form this dispatch answers its host.
+            Box::pin(mob_methods::handle_host_send_message(
                 &mob,
                 identity_ctx.map(|ctx| ctx.runtime.runtime()),
                 response_id,
                 &request.params,
+                &member_mob_not_served,
             ))
             .await
         }
@@ -5084,6 +5140,18 @@ async fn handle_unified_rpc_json_inner(
                 response_id,
                 &request.params,
             )
+            .await
+        }
+        "meta/release_member" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            Box::pin(mob_methods::handle_release_member(
+                &mob,
+                identity_ctx.map(|ctx| ctx.runtime.runtime()),
+                response_id,
+                &request.params,
+                &member_mob_not_served,
+            ))
             .await
         }
         "meta/respawn_member" => {

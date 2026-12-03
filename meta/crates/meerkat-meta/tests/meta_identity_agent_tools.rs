@@ -4379,6 +4379,181 @@ comms = true
     rig.shutdown().await;
 }
 
+/// A Rust host can keep a mob while the mob's owner sits on a live
+/// session: it asks the mob's own handle (`clear_owner_archive_cleanup`).
+/// No gateway door does that: a member release records a keep only while
+/// the mob's creator is archived. The kept mob does not end with its
+/// owner's archive, the family lists none for the agent, and an agent's
+/// `identity_archive` of the owner answers done.
+///
+/// The mob's handle still resolves right after the archive, in the same
+/// process. That read shows that the archive removed nothing at once. It
+/// does not show that the mob stands past a start: a mob that was not kept
+/// resolves there too until the host's next start (the gateway rows read a
+/// kept mob after a restart). The row sends no dispatch into the mob: the
+/// gateway rows where the host asks send one right after the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_hosts_keep_of_a_live_owners_mob_lets_an_agents_identity_archive_through() {
+    let state = tempfile::tempdir().unwrap();
+    let rig = boot(state.path(), &fresh_mob_id()).await;
+    assert!(
+        rig.runtime
+            .attach_identity_policy(policy(), IdentityFamilyOptions::new()),
+        "the launch attaches its identity policy"
+    );
+    let created = rig
+        .tool(
+            LEAD,
+            "owner-create",
+            IDENTITY_CREATE,
+            json!({"request_id": "scout-1", "agents": [{"name": "scout", "profile": WORKER}]}),
+        )
+        .await;
+    assert_eq!(created.content["outcome"], "done", "{}", created.content);
+    let digest = created.content["agents"][0]["spec_digest"].clone();
+
+    // The agent's session owns a mob that ends with its archive, as its
+    // own `mob_create` records one.
+    let child = format!("{}-child", rig.runtime.mob_handle().mob_id());
+    let child_id = meerkat_mob::MobId::from(child.as_str());
+    let mobs = rig
+        .runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    mobs.mob_create_definition_with_owner_bridge_session(
+        MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "{child}"
+
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.worker.tools]
+comms = true
+"#
+        ))
+        .expect("parse the child definition"),
+        rig.session_of("scout").await,
+        true,
+        false,
+    )
+    .await
+    .expect("the mob is created for its owner");
+
+    // The Rust host keeps the mob, by the mob's own handle, while its
+    // owner sits on a live session.
+    let kept = mobs
+        .handle_for(&child_id)
+        .await
+        .expect("the child mob's handle")
+        .clear_owner_archive_cleanup()
+        .await
+        .expect("the keep is asked of the mob");
+    assert_eq!(
+        kept,
+        meerkat_mob::OwnerArchiveCleanupClear::Cleared,
+        "setup: the mob did not record the keep"
+    );
+
+    let archive = json!({"request_id": "scout-2", "name": "scout", "expected_spec_digest": digest});
+    let archived = rig
+        .tool(LEAD, "owner-archive", IDENTITY_ARCHIVE, archive)
+        .await;
+    assert_eq!(
+        archived.content["outcome"], "done",
+        "the archive of an agent whose only mob is kept: {}",
+        archived.content
+    );
+    assert!(
+        mobs.handle_for(&child_id).await.is_ok(),
+        "the kept mob is gone after its owner's archive"
+    );
+    rig.shutdown().await;
+}
+
+/// The same keep by a Rust host, and the agent's `identity_remove` of the
+/// owner answers done; the mob's handle still resolves right after it, in
+/// the same process. No dispatch is sent into the mob here either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_hosts_keep_of_a_live_owners_mob_lets_an_agents_identity_remove_through() {
+    let state = tempfile::tempdir().unwrap();
+    let rig = boot(state.path(), &fresh_mob_id()).await;
+    assert!(
+        rig.runtime
+            .attach_identity_policy(policy(), IdentityFamilyOptions::new()),
+        "the launch attaches its identity policy"
+    );
+    let created = rig
+        .tool(
+            LEAD,
+            "owner-create",
+            IDENTITY_CREATE,
+            json!({"request_id": "scout-1", "agents": [{"name": "scout", "profile": WORKER}]}),
+        )
+        .await;
+    assert_eq!(created.content["outcome"], "done", "{}", created.content);
+    let digest = created.content["agents"][0]["spec_digest"].clone();
+
+    let child = format!("{}-child", rig.runtime.mob_handle().mob_id());
+    let child_id = meerkat_mob::MobId::from(child.as_str());
+    let mobs = rig
+        .runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    mobs.mob_create_definition_with_owner_bridge_session(
+        MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "{child}"
+
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.worker.tools]
+comms = true
+"#
+        ))
+        .expect("parse the child definition"),
+        rig.session_of("scout").await,
+        true,
+        false,
+    )
+    .await
+    .expect("the mob is created for its owner");
+    let kept = mobs
+        .handle_for(&child_id)
+        .await
+        .expect("the child mob's handle")
+        .clear_owner_archive_cleanup()
+        .await
+        .expect("the keep is asked of the mob");
+    assert_eq!(
+        kept,
+        meerkat_mob::OwnerArchiveCleanupClear::Cleared,
+        "setup: the mob did not record the keep"
+    );
+
+    let removal = json!({"request_id": "scout-2", "name": "scout", "expected_spec_digest": digest});
+    let removed = rig
+        .tool(LEAD, "owner-remove", IDENTITY_REMOVE, removal)
+        .await;
+    assert_eq!(
+        removed.content["outcome"], "done",
+        "the removal of an agent whose only mob is kept: {}",
+        removed.content
+    );
+    assert!(
+        mobs.handle_for(&child_id).await.is_ok(),
+        "the kept mob is gone after its owner's removal"
+    );
+    rig.shutdown().await;
+}
+
 /// An agent's `identity_remove` of an agent whose session still owns a mob
 /// answers the same refusal as its archive: `refused`, `owns_mobs`, about
 /// `name`, with how many mobs there are and no list of them. Nothing is

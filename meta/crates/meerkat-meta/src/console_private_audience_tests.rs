@@ -93,6 +93,7 @@ fn member_requests(name: &str) -> Vec<(&'static str, Value)> {
         ),
         ("meta/retire", json!({ "identity": name })),
         ("meta/retire_member", json!({ "member_id": name })),
+        ("meta/release_member", json!({ "member_id": name })),
         ("meta/respawn", json!({ "identity": name })),
         ("meta/respawn_member", json!({ "member_id": name })),
         ("meta/reload_member", json!({ "member_id": name })),

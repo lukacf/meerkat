@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::machines::detached_job::{
-    DetachedJobCancelCause, DetachedJobCapacityWait, DetachedJobMachineState, DetachedJobPhase,
-    DetachedJobRestartClass, DetachedJobTerminalKind,
+    DetachedJobCancelCause, DetachedJobCapacityWait, DetachedJobEndHostEvent,
+    DetachedJobMachineState, DetachedJobPhase, DetachedJobRestartClass, DetachedJobTerminalKind,
 };
 use crate::store::{
     PredicateDeliveryCommitOutcome, ensure_same_predicate_delivery_identity, next_revision,
@@ -121,6 +121,38 @@ enum PersistedTerminalKind {
     NeedsAttention,
 }
 
+/// Whether the host event of the job's end was emitted. A record written
+/// before the fact existed has no such member and reads as `Untracked`:
+/// nothing is known of its event.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedEndHostEvent {
+    #[default]
+    Untracked,
+    NotEmitted,
+    Emitted,
+}
+
+impl From<DetachedJobEndHostEvent> for PersistedEndHostEvent {
+    fn from(value: DetachedJobEndHostEvent) -> Self {
+        match value {
+            DetachedJobEndHostEvent::Untracked => Self::Untracked,
+            DetachedJobEndHostEvent::NotEmitted => Self::NotEmitted,
+            DetachedJobEndHostEvent::Emitted => Self::Emitted,
+        }
+    }
+}
+
+impl From<PersistedEndHostEvent> for DetachedJobEndHostEvent {
+    fn from(value: PersistedEndHostEvent) -> Self {
+        match value {
+            PersistedEndHostEvent::Untracked => Self::Untracked,
+            PersistedEndHostEvent::NotEmitted => Self::NotEmitted,
+            PersistedEndHostEvent::Emitted => Self::Emitted,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedMachineState {
     lifecycle_phase: PersistedPhase,
@@ -164,6 +196,12 @@ struct PersistedMachineState {
     /// the fact existed: both read as no cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cancel_cause: Option<PersistedCancelCause>,
+    #[serde(default)]
+    end_host_event: PersistedEndHostEvent,
+    /// Missing in a record written before the fact existed: such an end
+    /// reads as taken by no completed run, so its telling is still owed.
+    #[serde(default)]
+    end_taken_by_completed_run: bool,
 }
 
 /// Why the job's cancel was requested, where the request named a cause.
@@ -1483,6 +1521,8 @@ impl From<&DetachedJobMachineState> for PersistedMachineState {
             terminal_delivery_applied: state.terminal_delivery_applied,
             capacity_wait: PersistedCapacityWait::from(state.capacity_wait),
             cancel_cause: state.cancel_cause.map(PersistedCancelCause::from),
+            end_host_event: PersistedEndHostEvent::from(state.end_host_event),
+            end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
     }
 }
@@ -1520,6 +1560,8 @@ impl From<PersistedMachineState> for DetachedJobMachineState {
             terminal_delivery_applied: state.terminal_delivery_applied,
             capacity_wait: DetachedJobCapacityWait::from(state.capacity_wait),
             cancel_cause: state.cancel_cause.map(DetachedJobCancelCause::from),
+            end_host_event: DetachedJobEndHostEvent::from(state.end_host_event),
+            end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
     }
 }
@@ -1657,6 +1699,45 @@ mod tests {
         assert_eq!(
             DetachedJobMachineState::from(kept).cancel_cause,
             Some(DetachedJobCancelCause::OriginSessionArchived)
+        );
+    }
+
+    /// A document written before the two end facts existed has neither
+    /// member. It reads as untracked (nothing is known of its host event)
+    /// and as taken by no completed run (its telling is still owed). A
+    /// document that holds them reads them back.
+    #[test]
+    fn a_machine_state_without_the_end_facts_reads_untracked_and_not_taken() {
+        use super::PersistedMachineState;
+        use crate::machines::detached_job::{
+            DetachedJobEndHostEvent, DetachedJobMachineAuthority, DetachedJobMachineState,
+        };
+
+        let mut state = DetachedJobMachineAuthority::new().state().clone();
+        state.end_host_event = DetachedJobEndHostEvent::Emitted;
+        state.end_taken_by_completed_run = true;
+        let mut document = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        let kept: PersistedMachineState =
+            serde_json::from_value(document.clone()).expect("the mirror reads its own document");
+        let kept = DetachedJobMachineState::from(kept);
+        assert_eq!(kept.end_host_event, DetachedJobEndHostEvent::Emitted);
+        assert!(kept.end_taken_by_completed_run);
+
+        let members = document.as_object_mut().expect("the mirror is an object");
+        assert!(members.remove("end_host_event").is_some());
+        assert!(members.remove("end_taken_by_completed_run").is_some());
+        let earlier: PersistedMachineState =
+            serde_json::from_value(document).expect("an earlier document still reads");
+        let earlier = DetachedJobMachineState::from(earlier);
+        assert_eq!(
+            earlier.end_host_event,
+            DetachedJobEndHostEvent::Untracked,
+            "an earlier record's host event was read as known"
+        );
+        assert!(
+            !earlier.end_taken_by_completed_run,
+            "an earlier record's end was read as taken"
         );
     }
 

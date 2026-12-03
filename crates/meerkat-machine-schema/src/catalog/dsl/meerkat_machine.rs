@@ -5136,6 +5136,24 @@ macro_rules! meerkat_catalog_machine_dsl {
             // exactly while the resume classifier would answer yes for it and
             // it is not in this set. Recovery never writes it.
             op_starter_delivery_refused: Set<String>,
+            // Operations slice, beside `completion_agent_applied_cursor`:
+            // the job ends a model boundary placed in a request and no
+            // completed run has taken yet. The applied cursor is what
+            // completed runs have taken; these two members say how far a
+            // request has been told and which run's requests hold it.
+            //
+            // The highest completion-feed sequence a boundary of this
+            // registration placed in a request (`CarryAgentCompletionCursor`).
+            // It only rises. An end above it has been placed in no request.
+            completion_agent_carried_cursor: u64,
+            // The run whose requests hold the ends above the applied cursor:
+            // set by that run's carry, cleared when that run commits as
+            // completed (`CommitAgentCarriedCompletions`), which is the one
+            // thing that takes them. A run that fails, is cancelled or never
+            // commits leaves it, and the next run's carry takes it over, so
+            // its ends stay above the applied cursor for that run. A fact of
+            // this process: never persisted, none after a restart.
+            completion_agent_carried_run: Option<RunId>,
         }
 
         init(Initializing) {
@@ -5653,6 +5671,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             staged_rollback_ended_run = None,
             staged_rollback_ended_inputs = EmptySet,
             turn_no_action_reason = None,
+            completion_agent_carried_cursor = 0,
+            completion_agent_carried_run = None,
         }
 
         terminal [Destroyed]
@@ -8040,6 +8060,33 @@ macro_rules! meerkat_catalog_machine_dsl {
             // owed its end's turn (the operations registry's own
             // classification): the registration keeps serving.
             KeepEmptyResumeForStarterJob,
+            // A model boundary of `run_id` asks from which completion-feed
+            // sequence it lists job ends, asked by the operations registry of
+            // its own instance: the machine answers where this run has been
+            // told through, and above which sequence an end has been placed
+            // in no request yet.
+            ClassifyAgentCompletionToldThrough { run_id: RunId },
+            // A model boundary of `run_id` placed the job ends through
+            // `cursor` in a request: they are carried by that run, and taken
+            // by nothing yet.
+            CarryAgentCompletionCursor { run_id: RunId, cursor: u64 },
+            // The run `run_id` committed as completed: the ends it carried
+            // are taken. Applied by whoever commits the run. A failed, a
+            // cancelled and a rolled-back run apply nothing.
+            CommitAgentCarriedCompletions { run_id: RunId },
+            // The session's empty-resume verdict asks, through the operations
+            // registry of its own instance, whether a run of the agent
+            // carried a job end that no completed run has taken. A
+            // registration that holds such an end is not retired: its
+            // unregister deletes this state, and a session built again would
+            // be told the end by no carry.
+            ClassifyAgentCompletionCarryOutstanding,
+            // An empty resume while a job end that a run of the agent
+            // carried is still taken by no completed run (the operations
+            // registry's own classification,
+            // `ClassifyAgentCompletionCarryOutstanding`): the registration
+            // keeps serving.
+            KeepEmptyResumeForCarriedJobEnd,
         }
 
         surface_only [
@@ -9485,6 +9532,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             // retention does not take yet: the resume of its starting run's
             // retained work is still owed for its end.
             CompletedOpEvictionHeld { operation_id: String },
+            // The answer to `ClassifyAgentCompletionToldThrough`: the asking
+            // run lists job ends above `cursor`, and an end above
+            // `first_told_after` has been placed in no request before.
+            AgentCompletionToldThrough { cursor: u64, first_told_after: u64 },
+            // The answer to `CarryAgentCompletionCursor`: the carried cursor
+            // after the carry.
+            AgentCompletionCursorCarried { cursor: u64 },
+            // The answer to `ClassifyAgentCompletionCarryOutstanding`.
+            AgentCompletionCarryOutstandingClassified { outstanding: bool },
         }
 
         // =====================================================================
@@ -9790,10 +9846,25 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
         disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
         disposition CompletedOpEvictionHeld => local seam SurfaceResultAlignment,
+        disposition AgentCompletionToldThrough => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCursorCarried => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCarryOutstandingClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
         // =====================================================================
+
+        // How far the agent's requests have been told job ends: the larger of
+        // what completed runs have taken (`applied`) and what a boundary has
+        // placed in a request (`carried`). Recovery and the direct advance
+        // raise the applied cursor alone, so either can be the larger.
+        helper agent_completion_told_reach(applied: u64, carried: u64) -> u64 {
+            if applied >= carried {
+                applied
+            } else {
+                carried
+            }
+        }
 
         // One total, pure classifier over a freshly observed runtime-authority
         // row. Observed lifecycle is realization evidence, never authority to
@@ -16309,6 +16380,22 @@ macro_rules! meerkat_catalog_machine_dsl {
         transition KeepEmptyResumeForStarterJob {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input KeepEmptyResumeForStarterJob
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job end that a run of
+        // the agent carried is still taken by no completed run. The runtime
+        // sends this input, not `ResolveEmptyResumeRetirement`, when the
+        // operations registry's own classification answers that such an end
+        // is outstanding: the end is owed to the session's next run, and an
+        // unregister would delete the carry, so a session built again would
+        // be told the end by no carry. Whatever is queued and whoever owns
+        // the residency, the registration keeps serving.
+        transition KeepEmptyResumeForCarriedJobEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForCarriedJobEnd
             update {}
             to Idle
             emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
@@ -30878,6 +30965,165 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit AgentCompletionCursorAdvanced {
                 cursor: self.completion_agent_applied_cursor
             }
+        }
+
+        // A job end is carried by a run when a model boundary of that run
+        // places it in a request, and taken only when that run commits as
+        // completed. The applied cursor is what completed runs have taken;
+        // the carried cursor is how far any request was told; the carried
+        // run is whose requests hold the ends between the two.
+        //
+        // Where a boundary of `run_id` lists from. The run that carries has
+        // been told through the carry, so it lists each end once. Every
+        // other run lists from the applied cursor: it is told each end no
+        // completed run has taken, whichever run was told it before. Two
+        // arms, so the answer is which arm is enabled. `first_told_after` is
+        // the same in both: an end above it has been placed in no request.
+        //
+        // The order the answer rests on. A model boundary asks this, lists
+        // the feed from `cursor`, and carries what it listed, as three steps
+        // of one boundary of one run, with no other boundary of the session
+        // between them: so `first_told_after`, answered before that
+        // boundary's own carry raises the carried cursor, still names what
+        // earlier requests held when the boundary chooses which ends are
+        // told for the first time. And the commit of the run before
+        // (`CommitAgentCarriedCompletions`) is applied before the next run's
+        // first boundary asks: an end that run took is at or below `cursor`
+        // for every later run.
+        transition ClassifyAgentCompletionToldThroughCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                ),
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        transition ClassifyAgentCompletionToldThroughNotCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: self.completion_agent_applied_cursor,
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        // The carry. Both arms raise the carried cursor to at least `cursor`
+        // and never lower it, and both leave the applied cursor alone: a
+        // carry takes nothing. The arms differ only in whose carry it was
+        // before, kept apart so that the take-over of a carry no run
+        // committed has a name of its own. The completion feed's watermark
+        // never falls, so a later run's carry reaches at least the earlier
+        // one's.
+        transition CarryAgentCompletionCursorSameRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        transition CarryAgentCompletionCursorNewRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+                self.completion_agent_carried_run = Some(run_id);
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        // The take. Only the run that carries takes: the applied cursor
+        // rises to the carried cursor and the carry is closed. A commit of
+        // any other run, and a commit with nothing carried, moves no cursor.
+        // There is no input for a run that failed, was cancelled or was
+        // rolled back: such a run never raises the applied cursor, so its
+        // ends stay above it for the next run.
+        transition CommitAgentCarriedCompletionsCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_applied_cursor < self.completion_agent_carried_cursor {
+                    self.completion_agent_applied_cursor = self.completion_agent_carried_cursor;
+                }
+                self.completion_agent_carried_run = None;
+            }
+            to Idle
+            emit AgentCompletionCursorAdvanced {
+                cursor: self.completion_agent_applied_cursor
+            }
+        }
+
+        transition CommitAgentCarriedCompletionsNothingCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+        }
+
+        // Whether an end is carried and not taken. The carried cursor is
+        // above the applied cursor exactly while a boundary has placed an
+        // end in a request and no completed run has taken it: the take
+        // raises the applied cursor to the carried one, and recovery and the
+        // direct advance raise the applied cursor alone. Read-only. When
+        // the answer is that an end is outstanding, the session's empty
+        // resume applies `KeepEmptyResumeForCarriedJobEnd` in place of
+        // `ResolveEmptyResumeRetirement`, so a notice-only wake does not
+        // retire a registration whose next run is owed the end: an
+        // unregister deletes this state, and with it the only record that
+        // the end was told and not taken. Two arms, so the answer is which
+        // arm is enabled; the second guard is the single negation of the
+        // first.
+        transition ClassifyAgentCompletionCarryOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_above_applied" {
+                self.completion_agent_carried_cursor > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: true }
+        }
+
+        transition ClassifyAgentCompletionCarryOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_not_above_applied" {
+                !(self.completion_agent_carried_cursor > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: false }
         }
 
         transition AdvanceRuntimeObservedCompletionCursor {

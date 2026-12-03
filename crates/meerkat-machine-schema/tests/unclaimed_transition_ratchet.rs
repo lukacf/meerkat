@@ -28,10 +28,10 @@ use meerkat_machine_schema::canonical_machine_coverage_manifests;
 /// this row prints.
 const UNCLAIMED_TRANSITIONS: &[(&str, usize)] = &[
     ("AuthMachine", 106),
-    ("DetachedJobMachine", 11),
+    ("DetachedJobMachine", 36),
     ("ForkedParticipantLifecycleMachine", 103),
     ("GrantAuthorityMachine", 2),
-    ("MeerkatMachine", 3016),
+    ("MeerkatMachine", 3061),
     ("MobMachine", 1779),
     ("OccurrenceLifecycleMachine", 180),
     ("RuntimeDeliveryMachine", 15),

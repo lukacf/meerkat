@@ -772,17 +772,29 @@ named schedule. A successor that is deleted, that the store does not hold,
 or that is the schedule itself is refused. On update, leaving `successor`
 out keeps it and `null` removes it.
 
-A schedule that expires naming no successor owes its host one telling, where
-the host takes one. A Rust host attaches a `ScheduleExpiryHost`
-(`ScheduleService::attach_expiry_host`), or names one of its own sessions
-with `SharedScheduleTargetAdapter::with_expiry_fallback`: that session is
-then woken once, with a short prompt and one line of the expired schedule's
+A schedule that expires naming no successor owes one telling. With no
+configuration of the host, the schedule's own target is told: where the
+schedule targets a session (an exact or a resumable session), that session
+is woken once, with a short prompt and one line of the expired schedule's
 typed facts (its id, revision and name, its expiry and when the end was
-recorded). The session is the host's own configuration; no schedule, tool
-argument or agent names it. The telling is recorded with the schedule, so it
-is made once, also across a restart; a host that does not take it is asked
-again thirty seconds later. No stock host attaches an expiry host on main:
-there the expiry is recorded and nobody is told.
+recorded). The wake says that a schedule targeting this session expired. It
+says nothing about who made the schedule: the schedule's record holds no
+maker, so the target is told whether it made the schedule or another party
+did. A target that has ended is not told: the session host states that as a
+typed fact, asked before any wake, and the expiry then stays recorded with
+nobody told. A schedule whose target names no session to wake (a session each
+occurrence makes for itself, a mob or an identity target, a host runnable)
+also has nobody to tell.
+
+A host's own choice wins over that default. A Rust host attaches a
+`ScheduleExpiryHost` (`ScheduleService::attach_expiry_host`), or names one of
+its own sessions with `SharedScheduleTargetAdapter::with_expiry_fallback`:
+that session is then woken in the target's place. It is the host's own
+configuration; no schedule, tool argument or agent names it. Either way the
+telling is recorded with the schedule, so it is made once, also across a
+restart; a host that does not take it now is asked again thirty seconds
+later. Every stock host (`rkat`, `rkat-rpc`, `rkat-rest`, the MCP server)
+composes the default and attaches no expiry host of its own.
 
 The RPC methods `schedule/create` and `schedule/update` and the REST create
 and update take `read_at_wake`, `condition` and `successor` as optional

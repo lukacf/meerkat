@@ -8319,8 +8319,8 @@ mod destroy_report_tests {
         // A struct literal and a pattern without `..`: both compile only
         // while `retired` is the struct's one member.
         let released = MobRetireResult { retired: true };
-        let MobRetireResult { retired } = released.clone();
-        assert!(retired);
+        let MobRetireResult { retired } = &released;
+        assert!(*retired);
         let released_text = serde_json::to_string(&released)?;
         assert_eq!(released_text, r#"{"retired":true}"#);
 

@@ -12164,3 +12164,220 @@ fn every_seat_and_spawn_hands_the_durable_rule_its_requests_custody() {
         "the call sites of the durable seat rule, with what each hands it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// An owed ending is finished by an authoritative composition only
+// ---------------------------------------------------------------------------
+
+/// The work guard a re-driven owed ending's retirement holds.
+const OWED_ENDING_RETIRE: &str = "owed_entry_ending_retire";
+
+/// The store transaction of an archive of `name`, and nothing after it: the
+/// row reads archived on `archived_session`, the receipt is written, and no
+/// retirement of the member was started. A mob that stopped between an
+/// archive's commit and its member's retirement holds exactly this.
+async fn commit_archive_transaction_of(
+    handle: &MobHandle,
+    operation_id: &str,
+    name: &str,
+    archived_session: SessionId,
+) {
+    let store = handle
+        .identity_member
+        .clone()
+        .expect("the built-in identity store");
+    let identity = id(name);
+    let before = match crate::store::MobIdentityMemberStore::observe_created_identity(
+        store.as_ref(),
+        handle.mob_id(),
+        &identity,
+    )
+    .await
+    .expect("the row reads")
+    {
+        Some(CreatedIdentityObservation::Created(row)) => row,
+        other => panic!("{name} has no readable row: {other:?}"),
+    };
+    let after = before
+        .clone()
+        .with_label_restamp_owed(false)
+        .and_then(|row| {
+            row.with_presence(CreatedIdentityPresence::Archived {
+                archived_session: Some(archived_session),
+            })
+        })
+        .expect("the archived row");
+    let receipt = crate::IdentityChangeReceipt::sealed(
+        handle.mob_id().clone(),
+        operation_id,
+        digest(operation_id),
+        IdentityChangeKind::Archive,
+        vec![crate::identity::IdentityChangeReceiptEntry::new(
+            identity,
+            IdentityChangeEntryOutcome::Archiving,
+        )],
+        1,
+    )
+    .expect("the archive's receipt");
+    let written = crate::store::MobIdentityMemberStore::commit_identity_change(
+        store.as_ref(),
+        &crate::store::IdentityChangeWrite {
+            receipt,
+            rows: vec![crate::store::CreatedIdentityRowWrite {
+                record: after,
+                expected: crate::store::CreatedIdentityRowExpectation::Current {
+                    authority_digest: before.authority_digest.clone(),
+                },
+            }],
+            events: Vec::new(),
+        },
+    )
+    .await
+    .expect("the archive's transaction");
+    assert!(matches!(
+        written,
+        crate::store::IdentityChangeCommit::Committed { .. }
+    ));
+}
+
+/// A mob with one seated store-owned identity whose archive committed and
+/// whose member's retirement never started, and the identity's name.
+async fn mob_with_an_archive_owed_its_retirement(label: &str) -> (StoreOwnedMob, String) {
+    let mob = StoreOwnedMob::new(label).await;
+    let name = unique("ending-owed");
+    committed(
+        mob.create(host_create("create-ending-owed", &[&name]), ALLOW)
+            .await,
+    );
+    let session = mob.session(&name).await;
+    commit_archive_transaction_of(&mob.handle, "archive-ending-owed", &name, session).await;
+    (mob, name)
+}
+
+/// The kinds of the mob's journal rows, in order.
+async fn journal_kinds(mob: &StoreOwnedMob) -> Vec<std::mem::Discriminant<MobEventKind>> {
+    mob.journal()
+        .await
+        .iter()
+        .map(|event| std::mem::discriminant(&event.kind))
+        .collect()
+}
+
+/// What both candidate rows assert. Over a mob whose store holds an archived
+/// identity with its member still bound (the archive committed, the
+/// retirement never started), a non-authoritative composition starts no
+/// retirement at its start and none when it is asked to seat what is owed:
+/// the ending stays owed, the journal's kinds are the same before and
+/// after, and the member stays on the roster. `stopped` stops the mob
+/// before the candidate resumes its store.
+async fn a_candidate_finishes_no_owed_ending(label: &str, stopped: bool) {
+    let (mut mob, name) = mob_with_an_archive_owed_its_retirement(label).await;
+    let member = id(&name);
+    if stopped {
+        mob.handle.stop().await.expect("stop the mob");
+    }
+    let stored = journal_kinds(&mob).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    let phase = mob.handle.status().await.expect("the mob's phase");
+    assert_eq!(
+        phase == MobState::Stopped,
+        stopped,
+        "the candidate reads the stored mob's phase: {phase:?}"
+    );
+    assert!(
+        super::identity_entry::entry_ending_owed(
+            &mob.handle.machine_state_watch_rx.borrow(),
+            &member
+        ),
+        "the candidate reads the ending as owed"
+    );
+    // What a host asks while it does not wait for the next start.
+    let _ = mob.handle.seat_owed_store_owned_identities().await;
+    assert!(
+        !mob.handle
+            .work_guards
+            .taken_labels()
+            .contains(&OWED_ENDING_RETIRE),
+        "the candidate started a retirement: {:?}",
+        mob.handle.work_guards.taken_labels()
+    );
+    assert!(
+        mob.handle.retirement_settlement(&member).is_none(),
+        "the candidate holds a retirement of the member"
+    );
+    assert_eq!(
+        journal_kinds(&mob).await,
+        stored,
+        "the journal's kinds moved under the candidate"
+    );
+    assert!(mob.is_member(&name).await, "the member stays on the roster");
+    assert!(
+        super::identity_entry::entry_ending_owed(
+            &mob.handle.machine_state_watch_rx.borrow(),
+            &member
+        ),
+        "the ending stays owed for the authoritative launch"
+    );
+}
+
+/// Row: a non-authoritative composition over a running mob finishes no owed
+/// ending (see [`a_candidate_finishes_no_owed_ending`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_finishes_no_owed_ending_on_a_running_mob() {
+    a_candidate_finishes_no_owed_ending("ending-candidate-running", false).await;
+}
+
+/// Row: a non-authoritative composition over a stopped mob finishes no owed
+/// ending (see [`a_candidate_finishes_no_owed_ending`]): the mob machine
+/// admits a retirement in a stopped mob, so the phase does not hold it
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_finishes_no_owed_ending_on_a_stopped_mob() {
+    a_candidate_finishes_no_owed_ending("ending-candidate-stopped", true).await;
+}
+
+/// Row: an authoritative composition finishes the same owed ending at its
+/// start, as before: the member's retirement runs to its end and the
+/// identity reads archived with no member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authoritative_start_finishes_an_owed_ending() {
+    let (mut mob, name) = mob_with_an_archive_owed_its_retirement("ending-authoritative").await;
+    let member = id(&name);
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    assert!(
+        mob.handle
+            .work_guards
+            .taken_labels()
+            .contains(&OWED_ENDING_RETIRE),
+        "the start re-drives the owed ending: {:?}",
+        mob.handle.work_guards.taken_labels()
+    );
+    let mut changes = mob.handle.machine_state_changes();
+    let settled = tokio::time::timeout(STEP, async {
+        loop {
+            if let Some(mut watch) = mob.handle.retirement_settlement(&member) {
+                break watch.settled().await;
+            }
+            changes.changed().await.expect("the resumed actor is alive");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{name}'s retirement did not settle after the restart: {:?}",
+            mob.handle
+                .retirement_settlement(&member)
+                .map(|watch| watch.current())
+        )
+    });
+    assert!(
+        matches!(settled, Some(crate::runtime::RetirementSettlement::Retired)),
+        "{name}'s retirement settles retired after the restart: {settled:?}"
+    );
+    assert!(!mob.is_member(&name).await);
+    assert!(matches!(
+        mob.row(&name).await.presence,
+        CreatedIdentityPresence::Archived { .. }
+    ));
+}

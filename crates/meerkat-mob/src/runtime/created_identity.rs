@@ -448,7 +448,8 @@ impl super::MobHandle {
     /// also carries out what the rows keep owed besides a seat, as a start
     /// does: the retirement of a removed or archived identity whose member
     /// is not retiring yet. A mob that is not running, and a candidate
-    /// composition, seat nothing.
+    /// composition, seat nothing; a candidate composition retires no member
+    /// either, on a running mob or a stopped one.
     ///
     /// Answers the identities still owed their seat afterwards, in identity
     /// order: empty when every one was seated. It never fails its caller;
@@ -618,8 +619,19 @@ impl super::MobHandle {
     /// cause, off the caller's path, each retirement in its own task to its
     /// end. A retirement that fails leaves the mark, and the next start, or
     /// a retry of the change, retires the member again.
+    ///
+    /// Only an authoritative composition finishes them. A non-authoritative
+    /// composition (a host's candidate launch over the shared mob store) may
+    /// not act on that store: it retires no member, whatever the mob's
+    /// phase, and the endings stay owed for the authoritative launch.
     pub(super) fn redrive_owed_entry_endings(&self) {
-        let owed = super::identity_entry::owed_entry_endings(&self.machine_state_watch_rx.borrow());
+        let owed = {
+            let state = self.machine_state_watch_rx.borrow();
+            if state.composition_authority != mob_dsl::CompositionAuthorityKind::Authoritative {
+                return;
+            }
+            super::identity_entry::owed_entry_endings(&state)
+        };
         for identity in owed {
             // The mob's own obligation, whoever started it.
             let owner = self.non_owning().with_command_authority(

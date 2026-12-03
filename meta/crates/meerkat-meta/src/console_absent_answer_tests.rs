@@ -913,56 +913,203 @@ fn rules_that_name(names: &[&str]) -> AccessController {
     .expect("access controller")
 }
 
-/// A stated behaviour of the send gate, pinned as it is: the gate asks the
-/// access rules about the name a hidden member is answered under, not about
-/// the member's own name. Under a rule that allows exactly the member's
-/// name, the REST send, its recovery and the host's precheck therefore
-/// refuse a send to a member hidden from the caller by the rules, where the
-/// same send to another name the rule names is answered as a send to a name
-/// no member holds.
+/// The send gate asks the access rules about the name as the caller spelled
+/// it, not about the name a hidden member is answered under. Under a rule
+/// that allows exactly the member's name, the REST send, its recovery and
+/// the host's precheck answer a send to a member hidden from the caller as
+/// they answer the same send to another name the rule names: as a send to
+/// a name no member holds, the same bytes with the name as the caller
+/// spelled it. The member's owner, under a rule that also names the member
+/// it was forked from, passes the precheck and is answered by the recovery
+/// itself, as before.
 #[tokio::test]
-async fn a_rule_naming_a_hidden_member_is_asked_about_another_name_on_the_send_gate() -> TestResult
-{
+async fn a_rule_naming_a_hidden_member_is_asked_about_the_name_as_spelled_on_the_send_gate()
+-> TestResult {
     let console = PrivateSideChat::new("absent-answer-rules-by-name").await?;
     let mut state = console.state.clone();
     state.access = Some(rules_that_name(&[HIDDEN, ABSENT]));
     let hidden = rest_answers(&console, &state, HIDDEN).await?;
     let absent = rest_answers(&console, &state, ABSENT).await?;
-    let refused = format!(
-        "{} {}",
-        StatusCode::FORBIDDEN,
-        json!({
-            "error": "access_denied",
-            "message": "you are not allowed to send to this agent",
-        })
-    );
-    let refusals = [refused.clone(), refused, "Err(AccessDenied)".to_string()];
-    for ((((door, hidden), (_, absent)), refusal), pinned) in hidden
+    for (((door, hidden), (_, absent)), pinned) in hidden
         .into_iter()
         .zip(absent)
-        .zip(refusals)
         .zip(rest_answers_for_an_absent_name())
     {
         assert_eq!(
-            hidden, refusal,
-            "{door}: the hidden member, which the rule names"
-        );
-        assert_eq!(
             absent, pinned,
             "{door}: a name no member holds, which the rule names"
+        );
+        assert_eq!(
+            masked(&hidden, HIDDEN),
+            masked(&absent, ABSENT),
+            "{door}: the hidden member, which the rule names, against the name no member holds"
+        );
+    }
+    // The member's owner, under a rule that also names the member it was
+    // forked from (a side chat is decided as its source, so a rule that
+    // names the side chat alone grants its owner nothing): the gate lets
+    // the owner send, and the recovery answers for the owner's own sends.
+    state.access = Some(rules_that_name(&[HIDDEN, ABSENT, SHARED]));
+    let precheck = ConsoleSendPrecheck::new(
+        state.decisions.clone(),
+        Some(console.runtime.clone()),
+        state.access.clone(),
+    )
+    .with_identity_runtime(
+        state
+            .identity_runtime
+            .as_ref()
+            .map(|identity_runtime| Arc::clone(identity_runtime.runtime())),
+    );
+    let owners = precheck
+        .check(&viewer(&state, alice_claims())?, HIDDEN)
+        .await;
+    assert!(
+        owners.is_ok(),
+        "the host's send precheck: the member's owner is answered {owners:?}"
+    );
+    let app = console_json_router_with_state(state.clone());
+    let (status, owners) = recover_on_console(&app, &bearer(alice_claims()), HIDDEN).await;
+    assert_eq!(
+        (status, &owners["error"]),
+        (StatusCode::NOT_FOUND, &json!("send_not_found")),
+        "POST /console/send/recover: the member's owner is answered {status} {owners}"
+    );
+    Ok(())
+}
+
+/// `meta/console/send` to `name` through `POST /console/rpc/multipart`, with
+/// no upload, as the holder of `bearer`: its JSON answer.
+async fn multipart_send(app: &Router, bearer: &str, name: &str) -> Value {
+    use tower::ServiceExt;
+    let boundary = "absent-answer-multipart";
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": "send-1",
+        "method": "meta/console/send",
+        "params": send_to(name),
+    });
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"payload\"\r\n");
+    body.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
+    body.extend_from_slice(payload.to_string().as_bytes());
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/console/rpc/multipart")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(axum::body::Body::from(body))
+                .expect("multipart request"),
+        )
+        .await
+        .expect("multipart response");
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("multipart body");
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
+}
+
+/// The send with uploads asks the access rules about the name as the
+/// caller spelled it. Under a rule that allows exactly the member's name, a
+/// multipart send to a member hidden from the caller and the same send to
+/// another name the rule names are answered the same bytes, and neither by
+/// the rules' refusal.
+#[tokio::test]
+async fn a_rule_naming_a_hidden_member_is_asked_about_the_name_as_spelled_on_the_multipart_send()
+-> TestResult {
+    let console = PrivateSideChat::new("absent-answer-multipart-by-name").await?;
+    let mut state = console.state.clone();
+    state.access = Some(rules_that_name(&[HIDDEN, ABSENT]));
+    let app = console_json_router_with_state(state);
+    let bob = bearer(bob_claims());
+    let hidden = multipart_send(&app, &bob, HIDDEN).await;
+    let absent = multipart_send(&app, &bob, ABSENT).await;
+    println!("ROW: multipart send: hidden {hidden}");
+    println!("ROW: multipart send: absent {absent}");
+    assert!(
+        !absent["error"].is_null() && absent["error"]["code"] != json!(-32030),
+        "a name no member holds, which the rule names, is answered by the send, not refused by \
+         the rules: {absent}"
+    );
+    assert_eq!(
+        masked(&hidden.to_string(), HIDDEN),
+        masked(&absent.to_string(), ABSENT),
+        "the hidden member, which the rule names, against the name no member holds"
+    );
+    Ok(())
+}
+
+/// A name the console swaps because it does not know it. A read of a
+/// member's console schedules and a read of an identity's memory are asked
+/// under a name no member holds for a member hidden from the caller and
+/// for a name the console does not know alike, and the access rules judge
+/// both as the caller spelled them. Under a rule that allows exactly the
+/// two names, each read answers the two the same bytes, the method's own
+/// answer and not the rules' refusal.
+#[tokio::test]
+async fn a_rule_naming_a_name_the_console_does_not_know_is_asked_about_it_as_spelled() -> TestResult
+{
+    let console = PrivateSideChat::new("absent-answer-unknown-by-name").await?;
+    let mut state = console.state.clone();
+    state.access = Some(rules_that_name(&[HIDDEN, ABSENT]));
+    let app = console_json_router_with_state(state.clone());
+    let bob = bearer(bob_claims());
+    // The console withholds the name it does not know from this caller, so
+    // its member resolution swaps it as it swaps the hidden member's.
+    let caller = authenticate(&state, bob_claims()).ok_or("the caller authenticates")?;
+    let view = caller.access_view.ok_or("the caller's view")?;
+    for name in [HIDDEN, ABSENT] {
+        let mut params = json!({ "identity": name });
+        console_rpc_resolve_members(Some(&view), "meta/schedule/list", &mut params)
+            .map_err(|refusal| refusal.message)?;
+        assert_ne!(
+            params["identity"],
+            json!(name),
+            "control: the member resolution swaps {name}"
+        );
+    }
+    for method in [
+        "meta/schedule/list",
+        "meta/agent_memory/recall",
+        "meta/agent_memory/manifest",
+    ] {
+        let hidden = console_rpc_as(&app, Some(&bob), method, json!({ "identity": HIDDEN })).await;
+        let absent = console_rpc_as(&app, Some(&bob), method, json!({ "identity": ABSENT })).await;
+        println!("ROW: {method}: hidden {hidden}");
+        println!("ROW: {method}: absent {absent}");
+        assert_ne!(
+            absent["error"]["code"],
+            json!(-32030),
+            "{method}: a name the console does not know, which the rule names, is not refused \
+             by the rules: {absent}"
+        );
+        assert_eq!(
+            masked(&hidden.to_string(), HIDDEN),
+            masked(&absent.to_string(), ABSENT),
+            "{method}: the hidden member against the name the console does not know"
         );
     }
     Ok(())
 }
 
-/// A stated behaviour of the two RPC methods, pinned as it is: on these
-/// methods the access rules are asked about the name a hidden member is
-/// answered under, not about the member's own name. Under a rule that
-/// allows exactly the member's name, a fact or a console schedule for a
-/// member hidden from the caller is therefore refused by the rules, where
-/// the same request for another name the rule names goes on to its handler.
+/// On the two RPC methods the access rules are asked about the name as the
+/// caller spelled it, not about the name a hidden member is answered
+/// under. Under a rule that allows exactly the member's name, a fact or a
+/// console schedule for a member hidden from the caller goes on to its
+/// handler, as the same request for another name the rule names does, and
+/// the two are answered the same bytes: the method's answer for a name no
+/// member holds, each with the name as the caller spelled it.
 #[tokio::test]
-async fn a_rule_naming_a_hidden_member_is_asked_about_another_name_on_the_two_rpc_methods()
+async fn a_rule_naming_a_hidden_member_is_asked_about_the_name_as_spelled_on_the_two_rpc_methods()
 -> TestResult {
     let console = PrivateSideChat::new("absent-answer-rpc-rules-by-name").await?;
     let mut state = console.state.clone();
@@ -973,27 +1120,19 @@ async fn a_rule_naming_a_hidden_member_is_asked_about_another_name_on_the_two_rp
         if request.short.is_some() {
             continue;
         }
-        let action = match request.method {
-            "meta/agent_memory/remember" => "agent.memory.write",
-            _ => "agent.send",
-        };
         let hidden =
             console_rpc_as(&app, Some(&bob), request.method, (request.whole)(HIDDEN)).await;
         let absent =
             console_rpc_as(&app, Some(&bob), request.method, (request.whole)(ABSENT)).await;
         assert_eq!(
-            hidden["error"],
-            json!({
-                "code": -32030,
-                "message": format!("access denied: {action}"),
-                "data": { "action": action, "kind": "access_denied", "resource": HIDDEN },
-            }),
-            "{}: the hidden member, which the rule names",
+            absent["error"], request.pinned,
+            "{}: a name no member holds, which the rule names",
             request.method
         );
         assert_eq!(
-            absent["error"], request.pinned,
-            "{}: a name no member holds, which the rule names",
+            hidden.to_string().replace(HIDDEN, "<member>"),
+            absent.to_string().replace(ABSENT, "<member>"),
+            "{}: the hidden member, which the rule names, against the name no member holds",
             request.method
         );
     }

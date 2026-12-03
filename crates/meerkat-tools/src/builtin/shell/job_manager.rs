@@ -1583,13 +1583,25 @@ impl JobManager {
     }
 
     fn job_operation_spec(&self, job_id: &JobId, operation_id: &OperationId) -> OperationSpec {
+        // A job of the durable job store has a record of its own, and that
+        // record tells the job's end to its session. The operation says so
+        // by its typed source: a background tool operation whose source is
+        // a detached job is one whose end the job's record tells, so the
+        // registry does not hold that end as untold and does not keep the
+        // operation for a later registration.
+        let operation_source = self.durable.as_ref().map(|durable| {
+            meerkat_core::ops_lifecycle::OperationSource::DetachedJob {
+                realm_id: durable.realm_id.clone(),
+                job_id: job_id.to_string(),
+            }
+        });
         OperationSpec {
             id: operation_id.clone(),
             kind: OperationKind::BackgroundToolOp,
             owner_session_id: self.owner_bridge_session_id.clone(),
             display_name: format!("shell background job {job_id}"),
             source_label: JOB_OPERATION_SOURCE.to_string(),
-            operation_source: None,
+            operation_source,
             child_session_id: None,
             expect_peer_channel: false,
         }
@@ -9321,8 +9333,12 @@ mod durable_tests {
         let own_end = ended(&registry, &own).await;
         assert_eq!(own_end.status, OperationStatus::Completed);
         assert_eq!(
-            own_end.operation_source, None,
-            "the operation's source is untouched"
+            own_end.operation_source,
+            Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
+                "test-realm",
+                own.to_string(),
+            )),
+            "the operation's source names the job of the durable store and nothing of its starter"
         );
         assert_eq!(
             starter(&registry, &own),

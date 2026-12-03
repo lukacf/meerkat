@@ -1890,7 +1890,10 @@ another member seated with its own tools reports its work to the session that
 seated it. When that member is retired, or released by the host, work sent to
 the seated member is refused with `data.kind =
 "member_operation_owner_ended"` (`retryable: false`) until the seated member
-is released too. To recover it: `meta/release_member` for it while it is
+is released too. After a release of the seating member this refusal is held
+by the running gateway: once the gateway has been started again, work sent
+to the seated member is admitted without its release. To recover it:
+`meta/release_member` for it while it is
 idle, then send its work again. The send is admitted on the same session at
 the same generation, with the member's earlier work in its history, and from
 then on the member reports its work to its own session. Nothing is replayed:

@@ -1642,7 +1642,7 @@ export class MeerkatClient {
    * @example
    * ```ts
    * const session = await client.createSession("Summarise this project", {
-   *   model: "claude-sonnet-4-5",
+   *   model: "claude-sonnet-5-5",
    * });
    * console.log(session.text);
    * ```

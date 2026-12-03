@@ -1577,8 +1577,8 @@ impl OccurrenceDispatcher {
                 );
                 return;
             }
-            let store_now_utc = match self.store.next_action_time_utc().await {
-                Ok(action) => action.store_now_utc,
+            let store_now_utc = match self.store.get_store_time_utc().await {
+                Ok(store_now_utc) => store_now_utc,
                 Err(error) => {
                     tracing::warn!(
                         %occurrence_id,

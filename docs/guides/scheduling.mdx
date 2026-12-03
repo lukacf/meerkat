@@ -1008,7 +1008,15 @@ occurrence waits like any other of a paused schedule, and the claim that
 follows the resume asks the late question. When the target takes the
 delivery, the admission is recorded and waited for as after a first ask. The
 tick that met the deferral succeeds, and the wait belongs to that occurrence
-alone: no other schedule's occurrence waits for it. The window is not
+alone: no other schedule's occurrence waits for it. The repeats have no cap
+of their own: each tick can claim up to its claim limit of further
+occurrences, and each one a target defers is asked again until its window
+closes, so a host with a long `catch_up_within` window and a target that is
+down asks at lease pace for every such occurrence. A driver that loses the
+executor lease keeps asking for the claims it holds, as a delivery in flight
+goes on; no other executor can take them while their leases are live. An
+occurrence a repeat ends (the target answers a failure) is counted in no
+tick report. The window is not
 widened: past the misfire deadline, which the driver reads against the
 store's time before each repeat, it asks no more, the claim lapses with its
 lease, and the rules below decide as before: the late claim asks the target

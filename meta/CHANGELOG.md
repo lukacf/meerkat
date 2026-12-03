@@ -258,6 +258,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - While the launch's record has not decided whose a mob's members are (a creation on the way to it is not read yet), they use the launch's store, as before; from the decision on their reads and writes go to the store it names. A session's runtime driver has the launch's store until the session is built and given its own.
   - Where the launch's blob store was given by the embedder, a mob the host creates uses the store the embedder's answers for it (`BlobStore::store_of_mob`), and where it answers none, the embedder's store itself, as before.
   - Peer attachments read the same store: a member attaches from, and is shown, what its mob's store reads. A reference to a blob only a host-created mob's own store holds reads `not readable here` for a member of another mob.
+- **A mob the host creates beside its launch mob has one directory on disk, and it is released with the mob.** Each such mob has one directory, `<state_dir>/hosted-mobs.d/<the mob's name>/` (for a launch that keeps no state directory, below the directory of the launch's own WorkGraph store file), where a store that is that mob's alone lies under its own name. Today that is the mob's blob store (`blobs`). This is not the directory of the same name below the agent memory root, which stays the memory store's own.
+  - Before a mob is created under an id, the whole directory an earlier mob of that id left is released, whatever it holds: one rename takes it out of the mob's name, so a mob created under the id opens nothing of it, and it is then removed. A release that cannot be made refuses the create with the directory whole and with nothing the host keeps in memory under the id forgotten.
+  - When a mob is destroyed, the stores that go with a mob are removed from its directory (the blob store), and the directory with them when nothing else lies there. Anything else there stays until a mob is created under the id.
+  - What a release took out of a mob's name and could not remove at once is removed before the next create of a mob under any id; no mob opens it meanwhile. A SQLite database in such a directory is released with what lies beside it under its name (its write-ahead log and index, its rollback journal and the two lock files a store keeps beside its database).
 
 ### Fixed
 
@@ -779,6 +783,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch that is not answered goes on to its own start; where it keeps its
   state in the directory the running gateway holds, that start is refused
   (`-32014`). Stop the running gateway first.
+- A candidate launch no longer resumes a stopped launch mob. A launch that
+  does not speak for the composition (a candidate), started over a state
+  directory whose launch mob reads Stopped, which is what a graceful
+  shutdown of the authoritative launch leaves, lifted that mob as one of
+  its own launch steps: the mob's journal gained a resume, and because a
+  candidate's shutdown stops nothing, the store was handed back running. A
+  candidate now stages no lift and carries none out. It serves the stopped
+  mob as stopped: its reads answer, its writes are refused as every
+  candidate's are, and after its shutdown the mob's journal holds what it
+  held before. The authoritative launch lifts the mob as before. A
+  candidate beside a running authoritative launch is unchanged (the mob
+  reads Running there and no lift is staged). 0.9.19 has the lift. Shown
+  by two rows over a persistent store an authoritative launch created and
+  shut down: a candidate's activation without an identity context, and a
+  candidate's identity bootstrap over a stored roster of two members; the
+  first also shows the authoritative launch that follows lifting the mob
+  and journaling one resume.
+- A delivery a gateway holds back for a mob member is tried again when an
+  input its runtime had accepted ends without a run. `meta_gateway`, and an
+  `rpc_gateway` whose host composes no operation review that routes consent
+  to an approval owner, were told nothing at such an end (a queued input
+  cancelled, superseded or coalesced, a stop, a retirement with no run in
+  flight). A delivery waiting for an address no session served yet, or one
+  the runtime was not ready to admit, then waited for the next unrelated
+  run, attachment or commit, and on an idle host nothing bounded that wait.
+  The delivery owner now hears those ends on every gateway and asks again
+  for what it holds back at each of them; a delivery that still cannot be
+  admitted stays where it is. No request, answer or SDK type changes.
 
 ### Security
 

@@ -16616,6 +16616,16 @@ pub(crate) async fn send_console_human_on_mob(
     )
     .await?;
     if status.external_member.is_some() {
+        // Remote work cannot carry the operator's urgent notice to the
+        // member's admission: refuse it instead of delivering the content as
+        // ordinary work.
+        if attribution.operator_notice.is_some() {
+            return Err(MobRuntimeError::HostHumanInput(
+                crate::identity_first::bridge::HostHumanInputError::Unsupported(
+                    crate::operator_notice::LANE_REFUSAL.to_string(),
+                ),
+            ));
+        }
         // Remote work has no native member-turn skill carrier: refuse a
         // selection instead of running the turn without it.
         if !skill_references.is_empty() {
@@ -16657,6 +16667,11 @@ pub(crate) async fn send_console_human_on_mob(
     }
     if let Some(label) = attribution.sender_label.as_ref() {
         spec = spec.with_sender_label(label.clone());
+    }
+    // The operator's urgent notice rides the host human input alone, to the
+    // member's admission.
+    if let Some(mark) = attribution.operator_notice {
+        spec = spec.with_operator_notice(mark);
     }
     let options = if skill_references.is_empty() {
         meerkat_mob::MemberTurnOptions::new()

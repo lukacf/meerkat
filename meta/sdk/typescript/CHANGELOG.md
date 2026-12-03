@@ -63,6 +63,23 @@
   mob is not loaded. A word this SDK does not list is kept as it was sent
   and is never idle. New name: `MobMembersStanding`.
 
+- Urgent notices. `MetaRuntime.send(identity, content, { idempotencyKey,
+  notice: "urgent" })` makes a keyed send the operator's urgent notice: the
+  member's next turn takes it before every other queued input.
+  `MobHandle.sendIdentity` takes the same option. A notice needs a key and
+  does not combine with `handlingMode: "steer"`; both are refused with
+  `TypeError` before any call. `inputFacts(identity, sessionId, inputId)` on
+  the runtime and the mob handle reads `meta/input_facts`: an
+  `InputFactsResult` whose `facts` is `null` when the session holds no such
+  input, and otherwise an `InputFacts` with the two facts `notice` and
+  `acknowledged`, each an `InputFact` (`state`, `at`, `raw`). A state this SDK
+  does not know is kept as sent, a fact the answer does not carry reads
+  `not_known`, and an added member never fails the read. New exports:
+  `InputFact`, `InputFacts`, `InputFactsResult`, `parseInputFact` and
+  `parseInputFactsResult`. A gateway that does not advertise
+  `meta/input_facts` would send a notice as ordinary work, so the notice is
+  refused there with `CapabilityUnavailableError` before anything is sent.
+
 ### Changed
 
 - `MetaRuntime.onDecisionNotice(handler)`: with a stdio gateway of this

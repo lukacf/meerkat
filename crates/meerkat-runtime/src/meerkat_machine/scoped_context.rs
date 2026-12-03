@@ -269,16 +269,14 @@ impl MeerkatMachine {
     /// row is decided against the session's current registration, under one
     /// driver lock taken after the read's last await, immediately before
     /// release. A session that is not registered (or was unregistered
-    /// meanwhile) has no current destination.
+    /// meanwhile) has no current destination. Every row the read may not
+    /// disclose is marked, whatever it holds.
     pub(crate) async fn release_public_rows(
         &self,
         session_id: &meerkat_core::types::SessionId,
         mut rows: Vec<crate::input_state::StoredInputState>,
     ) -> Vec<crate::input_state::StoredInputState> {
-        if !rows
-            .iter()
-            .any(crate::input_state::StoredInputState::carries_withholdable_facts)
-        {
+        if rows.is_empty() {
             return rows;
         }
         let posture = scoped_host_posture(&self.native_work_authorization_host);
@@ -292,9 +290,7 @@ impl MeerkatMachine {
             |rows: &mut Vec<crate::input_state::StoredInputState>,
              authority: Option<&crate::driver::ephemeral::SharedIngressDslAuthority>| {
                 for row in rows.iter_mut() {
-                    if row.carries_withholdable_facts()
-                        && !disclosure_permitted_with(authority, &row.state, posture)
-                    {
+                    if !disclosure_permitted_with(authority, &row.state, posture) {
                         row.withhold_result_payload();
                     }
                 }
@@ -315,16 +311,22 @@ impl MeerkatMachine {
     /// on any row of a batch, a peer recipient's included. The stored row is
     /// unchanged; the returned copy keeps every body-free lifecycle fact
     /// (phase, terminal, receipt identity, witness).
+    ///
+    /// The copy is withheld, and marked, whenever the read may not
+    /// disclose, also when the row holds nothing to withhold yet: the
+    /// answer follows who may read, never what the row holds, so a later
+    /// read of the same row by the same reader cannot differ by a fact
+    /// that reader is not shown (the member's acknowledgement, a notice
+    /// that was told).
     pub(crate) async fn release_public_row(
         &self,
         session_id: &meerkat_core::types::SessionId,
         row: Option<crate::input_state::StoredInputState>,
     ) -> Option<crate::input_state::StoredInputState> {
         let mut row = row?;
-        if row.carries_withholdable_facts()
-            && !self
-                .stored_result_disclosure_permitted(session_id, &row.state)
-                .await
+        if !self
+            .stored_result_disclosure_permitted(session_id, &row.state)
+            .await
         {
             row.withhold_result_payload();
         }

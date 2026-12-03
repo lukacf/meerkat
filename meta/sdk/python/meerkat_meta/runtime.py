@@ -2248,6 +2248,7 @@ class MetaRuntime:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
         """Send conversational content to an addressable identity.
 
@@ -2286,8 +2287,28 @@ class MetaRuntime:
         ``keyed_send_handling_mode`` feature capability would ignore the mode
         and queue, so a keyed steer is refused there with
         :class:`CapabilityUnavailableError` before anything is sent.
+
+        ``notice="urgent"`` makes a keyed send the operator's urgent
+        notice: the member's next turn takes it before every other queued
+        input and names it, and :meth:`input_facts` reads whether the
+        member was told of it and whether the member acknowledged it. A
+        notice needs a key and never steers; both are refused before any
+        call. The gateway refuses a notice for an identity that is
+        externally bound or placed on another host, and commits nothing.
+        A gateway that does not advertise ``meta/input_facts`` would
+        ignore the notice and send ordinary work, so the notice is
+        refused there with :class:`CapabilityUnavailableError` before
+        anything is sent.
         """
         from .identity_first_models import KeyedSendResult, SendResult
+        if notice is not None:
+            if idempotency_key is None:
+                raise ValueError("notice needs idempotency_key: an urgent notice is a keyed send")
+            if handling_mode == "steer":
+                raise ValueError(
+                    'notice does not combine with handling_mode "steer": an urgent '
+                    "notice is delivered at the member's next turn"
+                )
         if idempotency_key is not None and (track_turn or expected_spec_digest is not None):
             combined = "track_turn" if track_turn else "expected_spec_digest"
             raise ValueError(f"idempotency_key does not combine with {combined}")
@@ -2304,10 +2325,14 @@ class MetaRuntime:
             wire_content = [b.to_dict() for b in content]
         params: dict[str, Any] = {"identity": identity, "content": wire_content}
         if idempotency_key is not None:
-            await self._require_keyed_send(steer=handling_mode == "steer")
+            await self._require_keyed_send(
+                steer=handling_mode == "steer", notice=notice is not None
+            )
             params["idempotency_key"] = idempotency_key
             if handling_mode is not None:
                 params["handling_mode"] = handling_mode
+            if notice is not None:
+                params["notice"] = notice
             raw = await self._rpc("meta/send", params)
             if not isinstance(raw, dict):
                 raise ValueError("meta/send returned a non-object keyed result")
@@ -2319,13 +2344,15 @@ class MetaRuntime:
         raw = await self._rpc("meta/send", params)
         return SendResult.from_dict(raw) if isinstance(raw, dict) else raw
 
-    async def _require_keyed_send(self, *, steer: bool = False) -> None:
+    async def _require_keyed_send(self, *, steer: bool = False, notice: bool = False) -> None:
         """Refuse a keyed send, typed, on a gateway that does not serve it:
         such a gateway ignores ``idempotency_key`` and would send unkeyed.
         Keyed sends ship with ``meta/send_status``, so its advertisement is
         the gate. A keyed steer also needs the ``keyed_send_handling_mode``
         feature capability: a gateway without it ignores the mode and
-        queues."""
+        queues. A keyed notice needs ``meta/input_facts``, which ships with
+        it: a gateway without it ignores the notice and sends ordinary
+        work."""
         raw = await self._rpc("meta/capabilities")
         methods = raw.get("methods") if isinstance(raw, dict) else None
         if not isinstance(methods, list) or "meta/send_status" not in methods:
@@ -2334,6 +2361,13 @@ class MetaRuntime:
                 "idempotency_key and send unkeyed",
                 method="meta/send",
                 data={"requires": "meta/send_status"},
+            )
+        if notice and "meta/input_facts" not in methods:
+            raise CapabilityUnavailableError(
+                "this gateway does not serve urgent notices: it would ignore "
+                "notice and send ordinary work",
+                method="meta/send",
+                data={"requires": "meta/input_facts"},
             )
         if steer:
             features = raw.get("feature_capabilities") if isinstance(raw, dict) else None
@@ -2364,6 +2398,28 @@ class MetaRuntime:
         if not isinstance(raw, dict):
             raise ValueError("meta/send_status returned a non-object result")
         return SendStatusResult.from_dict(raw)
+
+    async def input_facts(self, identity: str, session_id: str, input_id: str) -> Any:
+        """The facts of an input in a session ``identity`` has had
+        (``meta/input_facts``): whether it is an urgent operator notice and
+        whether the member was told of it, and whether the member
+        acknowledged it. Name the input as for :meth:`send_status`: a keyed
+        send's ``admitted`` status carries its ``session_id`` and
+        ``input_id``.
+
+        Returns an :class:`InputFactsResult` whose ``facts`` is ``None``
+        when the session holds no such input. It is refused exactly as
+        :meth:`send_status` is. A fact reads ``not_known`` when the runtime
+        withheld it from the read.
+        """
+        from .identity_first_models import InputFactsResult
+        raw = await self._rpc(
+            "meta/input_facts",
+            {"identity": identity, "session_id": session_id, "input_id": input_id},
+        )
+        if not isinstance(raw, dict):
+            raise ValueError("meta/input_facts returned a non-object result")
+        return InputFactsResult.from_dict(raw)
 
     async def dispatch(
         self,
@@ -3503,9 +3559,19 @@ class IdentityAgentHandle:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
-        """Send conversational content (Addressable only; ``idempotency_key``
-        and ``handling_mode`` as for :meth:`MetaRuntime.send`)."""
+        """Send conversational content (Addressable only; ``idempotency_key``,
+        ``handling_mode`` and ``notice`` as for :meth:`MetaRuntime.send`)."""
+        if notice is None:
+            return await self._runtime.send(
+                self._identity,
+                content,
+                track_turn=track_turn,
+                expected_spec_digest=expected_spec_digest,
+                idempotency_key=idempotency_key,
+                handling_mode=handling_mode,
+            )
         return await self._runtime.send(
             self._identity,
             content,
@@ -3513,12 +3579,18 @@ class IdentityAgentHandle:
             expected_spec_digest=expected_spec_digest,
             idempotency_key=idempotency_key,
             handling_mode=handling_mode,
+            notice=notice,
         )
 
     async def send_status(self, session_id: str, input_id: str) -> Any:
         """An input's state in a session this identity has had (see
         :meth:`MetaRuntime.send_status`)."""
         return await self._runtime.send_status(self._identity, session_id, input_id)
+
+    async def input_facts(self, session_id: str, input_id: str) -> Any:
+        """The facts of an input in a session this identity has had (see
+        :meth:`MetaRuntime.input_facts`)."""
+        return await self._runtime.input_facts(self._identity, session_id, input_id)
 
     async def registered_spec(self) -> RegisteredSpec:
         """This identity's registered row (see :meth:`MetaRuntime.registered_spec`)."""
@@ -8011,6 +8083,10 @@ class MobHandle:
         """:meth:`MetaRuntime.send_status` for this handle's mob."""
         return await self._runtime.send_status(identity, session_id, input_id)
 
+    async def input_facts(self, identity: str, session_id: str, input_id: str) -> Any:
+        """:meth:`MetaRuntime.input_facts` for this handle's mob."""
+        return await self._runtime.input_facts(identity, session_id, input_id)
+
     async def dispatch(
         self,
         identity: str,
@@ -8298,6 +8374,7 @@ class MobHandle:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
         """Send to an identity of this handle's mob: :meth:`MetaRuntime.send`
         (``meta/send``).
@@ -8305,6 +8382,15 @@ class MobHandle:
         The handle's own :meth:`send` is the mob-member send
         (``meta/send_message``), so the runtime's call has this name here.
         """
+        if notice is None:
+            return await self._runtime.send(
+                identity,
+                content,
+                track_turn=track_turn,
+                expected_spec_digest=expected_spec_digest,
+                idempotency_key=idempotency_key,
+                handling_mode=handling_mode,
+            )
         return await self._runtime.send(
             identity,
             content,
@@ -8312,6 +8398,7 @@ class MobHandle:
             expected_spec_digest=expected_spec_digest,
             idempotency_key=idempotency_key,
             handling_mode=handling_mode,
+            notice=notice,
         )
 
     async def status_identity(self, identity: str) -> Any:

@@ -162,6 +162,7 @@ pub(super) async fn decide(
     access_view: Option<&AccessView>,
     governance: &ConsoleSendGovernance,
     authenticated_principal: Option<&str>,
+    absent: &super::ConsoleAbsentNames,
 ) -> Option<Value> {
     // The asking member is judged by the read's own rule: a set the read
     // does not list to the caller is not one it decides by its id. (A
@@ -171,7 +172,7 @@ pub(super) async fn decide(
         return None;
     }
     let Some(decider) =
-        ConsoleApprovalDecider::of(governance, authenticated_principal, access_view)
+        ConsoleApprovalDecider::of(governance, authenticated_principal, access_view, absent)
     else {
         return Some(approver_unauthenticated_rpc_error(response_id));
     };

@@ -2725,6 +2725,67 @@ impl AccessView {
         self.allows_name(ACTION_AGENT_VIEW, identity)
     }
 
+    /// The decision on the spelling `identity` as a name no entry
+    /// describes: what [`Self::decide_agent`] answers for it where no
+    /// member holds the name. A console asks this of a name its member
+    /// resolution swapped for a name no member holds: because the member
+    /// is one this caller may not know of ([`Self::hides_agent`]), or, on
+    /// the reads and changes that withhold it, because the console does
+    /// not know the name ([`Self::withholds_unknown_member`]). The rules
+    /// judge the name as the caller spelled it, so a rule that names
+    /// exactly that name decides the request as it decides it where no
+    /// member holds the name. Nothing of the member's entry is read. A
+    /// runtime alias is refused as one that names no current incarnation
+    /// of a known member, and any other spelling is decided by the rule
+    /// for an agent the records do not know
+    /// ([`Self::decide_unrecorded_agent`]).
+    pub(crate) fn decide_name_no_entry_describes(
+        &self,
+        action: &str,
+        identity: &str,
+    ) -> AccessDecision {
+        self.decide_no_entry_describes(action, identity, self.unknown_agents)
+    }
+
+    /// [`Self::decide_name_no_entry_describes`] for a name that need not be
+    /// an agent of this console ([`Self::allows_name`]: a topology
+    /// endpoint): the spelling is judged by the bare name, as that check
+    /// judges a name the attribute cache does not know.
+    pub(crate) fn allows_name_no_entry_describes(&self, action: &str, identity: &str) -> bool {
+        self.decide_no_entry_describes(action, identity, UnknownAgent::ByName)
+            .is_allow()
+    }
+
+    /// The decision on the spelling `identity` as a name no entry
+    /// describes, with a spelling that is no runtime alias decided by
+    /// `unknown`, the rule for an agent the records do not know.
+    fn decide_no_entry_describes(
+        &self,
+        action: &str,
+        identity: &str,
+        unknown: UnknownAgent,
+    ) -> AccessDecision {
+        if !self.config.enabled {
+            return AccessDecision::Allow;
+        }
+        match self.runtime_alias_member(identity) {
+            RuntimeAliasMember::NotAnAlias(member_key) => {
+                self.decide_unrecorded_agent(action, &member_key, unknown)
+            }
+            RuntimeAliasMember::Current(_) | RuntimeAliasMember::NotCurrent(_) => {
+                if self.is_admin {
+                    AccessDecision::Allow
+                } else {
+                    AccessDecision::Deny {
+                        reason: format!(
+                            "{identity} does not name the current incarnation of a known member"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     /// [`Self::decide_agent`] for an agent whose spelling is classified as
     /// `alias` and whose lineage, read from the attribute cache, is
     /// `lineage`. Takes no lock on the cache.
@@ -3763,7 +3824,9 @@ impl AccessView {
     /// not know it: a member that ended before this process read who it was
     /// private to may have been private, so a caller who is not an admin,
     /// signed in or not, is shown no memory scope of it, attaches no
-    /// session of it, and reads and changes no console schedule of it. The
+    /// session of it, reads and changes no console schedule of it, and
+    /// is answered as for a name no member holds by the console's reads of
+    /// one member or one identity by its name. The
     /// one operator of a console that identifies nobody, and an admin, are
     /// withheld nothing for it.
     pub(crate) fn withholds_unknown_member(&self, identity: &str) -> bool {

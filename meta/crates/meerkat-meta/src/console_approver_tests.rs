@@ -1462,6 +1462,83 @@ async fn quarantine_grant_removed_while_waiting_is_refused() {
     assert_eq!(record.status.kind_str(), "quarantined", "{answer}");
 }
 
+/// The re-read of the reviewer's grants right before a quarantine review is
+/// handed to the store asks the access rules about the member the review
+/// names as the request's own check did: as the caller spelled it. Under
+/// rules that allow the review by exact names, a review naming a member
+/// private to another person is answered the same bytes as the same review
+/// naming a name no member holds, and neither with the rules' refusal.
+#[tokio::test]
+async fn a_quarantine_review_allowed_by_exact_names_answers_a_hidden_member_as_a_name_no_member_holds()
+ {
+    use crate::access::{
+        ACTION_AGENT_MEMORY_READ, ACTION_AGENT_MEMORY_WRITE, ACTION_AGENT_VIEW,
+        ACTION_MEMORY_QUARANTINE_REVIEW,
+    };
+    const PRIVATE: &str = "review-private";
+    const FREE: &str = "review-nobody";
+    let access = AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![ROOT.to_string()],
+        rules: vec![
+            crate::access::AccessRule {
+                id: "reviewer".to_string(),
+                actions: vec![ACTION_MEMORY_QUARANTINE_REVIEW.to_string()],
+                ..crate::access::AccessRule::default()
+            },
+            crate::access::AccessRule {
+                id: "two-exact-names".to_string(),
+                actions: vec![
+                    ACTION_AGENT_VIEW.to_string(),
+                    ACTION_AGENT_MEMORY_READ.to_string(),
+                    ACTION_AGENT_MEMORY_WRITE.to_string(),
+                ],
+                agents: vec![PRIVATE.to_string(), FREE.to_string()],
+                ..crate::access::AccessRule::default()
+            },
+        ],
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("access controller");
+    let memory = tempfile::tempdir().expect("memory directory");
+    let (store, memory_id, hash) = quarantined_record(memory.path()).await;
+    let console = ApprovalConsole::start_with_memory(
+        "approvers-quarantine-exact-names",
+        enforced(),
+        detached(),
+        Some(access),
+        Some(store),
+    )
+    .await;
+    seat_member(&console, PRIVATE, true).await;
+    let mut answers = Vec::new();
+    for name in [PRIVATE, FREE] {
+        let mut review = quarantine_release(&memory_id, &hash);
+        review["identity"] = json!(name);
+        let answer = console_rpc_as(
+            &console.app,
+            Some(&person_token()),
+            QUARANTINE_DECIDE,
+            review,
+        )
+        .await;
+        answers.push(answer.to_string().replace(name, "<member>"));
+    }
+    console.stop().await;
+
+    let (hidden, free) = (&answers[0], &answers[1]);
+    println!("ROW: quarantine review: hidden {hidden}");
+    println!("ROW: quarantine review: free {free}");
+    assert!(
+        !free.contains("\"code\":-32030"),
+        "the rules allow the review of the name no member holds: {free}"
+    );
+    assert_eq!(
+        hidden, free,
+        "the member private to another person against the name no member holds"
+    );
+}
+
 /// An access admin releases someone else's claim from
 /// the Console: the item returns to the pool (open, unclaimed), and the work
 /// graph's Released event records the admin and the claim it released.

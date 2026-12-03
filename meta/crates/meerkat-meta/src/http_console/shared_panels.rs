@@ -69,6 +69,7 @@ pub(super) async fn dispatch(
     aggregator: &MetaConsoleAggregator,
     request: &JsonRpcRequest,
     access_view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     operator: Option<&str>,
 ) -> Value {
     let id = request.id.clone().unwrap_or(Value::Null);
@@ -107,13 +108,37 @@ pub(super) async fn dispatch(
     let stale_id = id.clone();
     let response = match request.method.as_str() {
         "meta/memory/panel/records" => match identity_listing(&request.method, &params) {
-            // A listing of an identity hidden from the caller takes the path
-            // of an identity that holds nothing: it is asked for a name no
-            // identity holds, and its answer spelled with the caller's.
-            Some(identity) if caller.hides_identity(&identity) => {
-                let absent = ConsoleAbsentNames::fresh();
-                params["identity"] = Value::String(absent.absent_spelling(&identity));
-                absent.restore(handle_memory_panel_records(store, caller, &params, id).await)
+            // A listing of an identity hidden from the caller is answered as
+            // a listing of a name no identity holds. The identity is hidden
+            // where the request's member resolution swapped its name
+            // (`absent` holds what it swapped: the store's bare name is a
+            // member hidden from the caller) or where the name this Console
+            // gives it is hidden from the caller. The access rules judge
+            // the name as the caller spelled it, as a name no entry
+            // describes ([`memory_panel_unheld_identity_allowed`]), and
+            // where they refuse it the caller reads their refusal, as for
+            // any name the rules refuse. Otherwise the listing takes the
+            // path of an identity that holds nothing: it is asked for a
+            // name no identity holds, and its answer spelled with the
+            // caller's.
+            Some(identity)
+                if absent.spelled_by_the_caller(&identity).is_some()
+                    || caller.hides_identity(&identity) =>
+            {
+                let spelled = absent
+                    .spelled_by_the_caller(&identity)
+                    .unwrap_or_else(|| identity.clone());
+                if !memory_panel_unheld_identity_allowed(caller, &spelled) {
+                    memory_panel_identity_denied(id, caller, &spelled)
+                } else if spelled == identity {
+                    let absent = ConsoleAbsentNames::fresh();
+                    params["identity"] = Value::String(absent.absent_spelling(&identity));
+                    absent.restore(handle_memory_panel_records(store, caller, &params, id).await)
+                } else {
+                    // The request's member resolution swapped the name, and
+                    // its caller spells the answer back.
+                    handle_memory_panel_records(store, caller, &params, id).await
+                }
             }
             Some(identity) if !memory_panel_identity_visible(caller, &identity) => {
                 memory_panel_identity_denied(id, caller, &identity)
@@ -146,7 +171,7 @@ pub(super) async fn dispatch(
         method => {
             let admission = selected.runtime.workgraph_admission();
             let service = selected.runtime.workgraph_service();
-            match crate::rpc::workgraph_methods::handle_workgraph_method(
+            let answer = crate::rpc::workgraph_methods::handle_workgraph_method(
                 service.as_ref(),
                 &admission,
                 crate::rpc::workgraph_methods::WorkgraphSurface::Console {
@@ -157,8 +182,27 @@ pub(super) async fn dispatch(
                 method,
                 &params,
             )
-            .await
-            {
+            .await;
+            // The caller reads what they may see, judged under the names
+            // this Console gives the runtime's members.
+            let answer = match (answer, access_view, service.as_ref()) {
+                (Ok(result), Some(view), Some(service)) => {
+                    crate::rpc::workgraph_methods::read_answer_for_audience(
+                        service,
+                        &admission,
+                        crate::rpc::workgraph_methods::WorkgraphReadAudience {
+                            view,
+                            namespace: &selected.namespace,
+                        },
+                        method,
+                        &params,
+                        result,
+                    )
+                    .await
+                }
+                (answer, _, _) => answer,
+            };
+            match answer {
                 Ok(result) => response_value(id, Some(result), None),
                 Err(error) => response_value(id, None, Some(error)),
             }

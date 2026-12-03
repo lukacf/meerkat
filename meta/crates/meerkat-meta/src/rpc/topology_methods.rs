@@ -8,8 +8,8 @@ use crate::access::{
 };
 use crate::topology_control::{
     TopologyApplyRequest, TopologyApplyScope, TopologyAuditPage, TopologyControlError,
-    TopologyControlMode, TopologyMutation, TopologyNodeAffordances, TopologyOperationRecordStatus,
-    TopologyPlanRequest, TopologyRuntimeHandle,
+    TopologyControlMode, TopologyMutation, TopologyNodeAffordances, TopologyPlanRequest,
+    TopologyRuntimeHandle,
 };
 
 use super::{JSONRPC_VERSION, JsonRpcError, JsonRpcResponse};
@@ -136,11 +136,34 @@ fn project_node_affordances(
     }
 }
 
+/// [`handle_plan_as_spelled`] for a request in which no surface stood a
+/// name in for an end.
 pub(crate) async fn handle_plan(
     topology: &TopologyRuntimeHandle,
     response_id: Value,
     params: &Value,
     view: Option<&AccessView>,
+) -> JsonRpcResponse {
+    handle_plan_as_spelled(
+        topology,
+        response_id,
+        params,
+        view,
+        &crate::http_console::ConsoleAbsentNames::default(),
+    )
+    .await
+}
+
+/// `meta/topology/plan`. `absent` holds the names the caller's surface
+/// stood in for ends (the console's, for a member hidden from its caller):
+/// the access rules judge such an end as the caller spelled it
+/// ([`authorize_operations`]).
+pub(crate) async fn handle_plan_as_spelled(
+    topology: &TopologyRuntimeHandle,
+    response_id: Value,
+    params: &Value,
+    view: Option<&AccessView>,
+    absent: &crate::http_console::ConsoleAbsentNames,
 ) -> JsonRpcResponse {
     let mut request: TopologyPlanRequest = match serde_json::from_value(params.clone()) {
         Ok(request) => request,
@@ -152,7 +175,7 @@ pub(crate) async fn handle_plan(
         Ok(operations) => operations,
         Err(error) => return failure(response_id, error),
     };
-    if let Some(error) = authorize_operations(topology, view, &request.operations, true) {
+    if let Some(error) = authorize_operations(topology, view, absent, &request.operations, true) {
         return access_denied(response_id, error);
     }
     match topology.plan(request).await {
@@ -192,17 +215,8 @@ fn denied_record_request(
 
 /// `meta/topology/apply` for a caller of `scope`: its idempotency keys are
 /// its own, so the same key from another caller names another operation.
-///
-/// `owed` is a refusal the caller's surface owes the request whatever the
-/// topology would answer: the console's, for a request in which it stood a
-/// name no member holds in for an end
-/// ([`crate::http_console::ConsoleAbsentNames::recorded_refusal`]). It is
-/// the answer once the request parsed and the access rules allowed every
-/// operation, so the rules' refusal comes first, as it does for any other
-/// name, and such a request is never applied. A refusal of it by the rules
-/// writes its denied operation record like that of any request with an end
-/// that is a name the caller's audience knows no agent under, or an agent
-/// hidden from the caller ([`denied_record_request`]).
+/// No surface stood a name in for an end of the request
+/// ([`handle_apply_as_spelled`]).
 pub(crate) async fn handle_apply(
     topology: &TopologyRuntimeHandle,
     response_id: Value,
@@ -210,7 +224,42 @@ pub(crate) async fn handle_apply(
     view: Option<&AccessView>,
     actor: Option<&str>,
     scope: &TopologyApplyScope,
-    owed: Option<JsonRpcError>,
+) -> JsonRpcResponse {
+    let absent = crate::http_console::ConsoleAbsentNames::default();
+    handle_apply_as_spelled(topology, response_id, params, view, actor, scope, &absent).await
+}
+
+/// [`handle_apply`] for a request in which the caller's surface stood names
+/// in for ends: `absent` holds them (the console's, for a member hidden
+/// from its caller), and the access rules judge such an end as the caller
+/// spelled it ([`authorize_operations`]).
+///
+/// A name a surface stood in for an end is a name no member holds, and the
+/// request is applied with it: the topology answers such an end itself, at
+/// the step it answers any end no member holds, after its own refusals (a
+/// control that is off or read-only, the batch rules, the idempotency key,
+/// the revision), and before anything is written to its intent, so nothing
+/// is ever applied for it. The surface spells the answer back with its
+/// caller's name.
+///
+/// The operation record of a request by a caller with a view is written
+/// from the request as it is where the topology knows every end, and with
+/// its operations left out where it does not
+/// ([`TopologyRuntimeHandle::apply_recorded_in_scope`]): an apply that
+/// fails on an end no member holds leaves the same record whether the
+/// surface stood that end in or its caller sent it. A refusal by the rules
+/// writes its denied operation record like that of any request with an end
+/// that is a name the caller's audience knows no agent under, or an agent
+/// hidden from the caller ([`denied_record_request`]). [`handle_audit`]
+/// shows a record that holds no operation to access administrators only.
+pub(crate) async fn handle_apply_as_spelled(
+    topology: &TopologyRuntimeHandle,
+    response_id: Value,
+    params: &Value,
+    view: Option<&AccessView>,
+    actor: Option<&str>,
+    scope: &TopologyApplyScope,
+    absent: &crate::http_console::ConsoleAbsentNames,
 ) -> JsonRpcResponse {
     let mut request: TopologyApplyRequest = match serde_json::from_value(params.clone()) {
         Ok(request) => request,
@@ -222,7 +271,8 @@ pub(crate) async fn handle_apply(
         Ok(operations) => operations,
         Err(error) => return failure(response_id, error),
     };
-    if let Some(violation) = authorize_operations(topology, view, &request.operations, true) {
+    if let Some(violation) = authorize_operations(topology, view, absent, &request.operations, true)
+    {
         let denied = TopologyControlError::AccessDenied {
             authority: topology.authority(),
             action: violation.action.to_string(),
@@ -249,17 +299,26 @@ pub(crate) async fn handle_apply(
         }
         return access_denied(response_id, violation);
     }
-    if let Some(refusal) = owed {
-        return JsonRpcResponse {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id: response_id,
-            result: None,
-            error: Some(refusal),
-        };
-    }
-    let expose_attribution = attribution_allowed_for_operations(view, &request.operations);
+    // The form the operation record is written from, for a caller with a
+    // view: without its operations where an end is no endpoint the topology
+    // knows.
+    let recorded = if view.is_some() && !topology.knows_every_end(&request.operations).await {
+        Some(TopologyApplyRequest {
+            operations: Vec::new(),
+            ..request.clone()
+        })
+    } else {
+        None
+    };
+    let expose_attribution = attribution_allowed_for_operations(view, absent, &request.operations);
     match topology
-        .apply_in_scope(request, scope, actor, actor.unwrap_or("local-host"))
+        .apply_recorded_in_scope(
+            request,
+            recorded.as_ref(),
+            scope,
+            actor,
+            actor.unwrap_or("local-host"),
+        )
         .await
     {
         Ok(mut receipt) => {
@@ -366,14 +425,13 @@ pub(crate) async fn handle_audit(
     for record in page.records {
         next_after_seq = record.seq;
         let visible = view.is_none_or(|view| {
-            // A denied record that holds no operation is of a request with
-            // an end that was a name its caller's audience knew no agent
-            // under, or an agent hidden from its caller
-            // ([`denied_record_request`]): no end decides who reads it;
-            // access administrators do.
-            if record.status == TopologyOperationRecordStatus::Denied
-                && record.operations.is_empty()
-            {
+            // A record that holds no operation is of a request with an end
+            // that was a name its caller's audience knew no agent under, an
+            // agent hidden from its caller, or a name no member held: a
+            // request the rules refused ([`denied_record_request`]) or one
+            // the topology answered itself ([`handle_apply_as_spelled`]).
+            // No end decides who reads it; access administrators do.
+            if record.operations.is_empty() {
                 return view.can_administer();
             }
             record.operations.iter().all(|operation| {
@@ -417,9 +475,16 @@ pub(crate) struct AccessViolation {
     resource: Option<String>,
 }
 
+/// The first operation the access rules refuse, if any. An end a surface
+/// stood a name in for (`absent`: the console's, for a member hidden from
+/// its caller) is judged as the caller spelled it, as a name no entry
+/// describes ([`crate::http_console::ConsoleAbsentNames::allows_name`]): a
+/// rule that names exactly that name decides the request as it decides it
+/// where no member holds the name.
 fn authorize_operations(
     topology: &TopologyRuntimeHandle,
     view: Option<&AccessView>,
+    absent: &crate::http_console::ConsoleAbsentNames,
     operations: &[TopologyMutation],
     mutation: bool,
 ) -> Option<AccessViolation> {
@@ -439,11 +504,12 @@ fn authorize_operations(
     if !view.enforced() {
         return None;
     }
+    let allows = |action: &str, identity: &str| absent.allows_name(view, action, identity);
     let local_authority = topology.authority();
     if operations.len() > 1 {
         for operation in operations {
             for endpoint in [&operation.edge.a, &operation.edge.b] {
-                if !view.allows_name(ACTION_TOPOLOGY_BULK, endpoint.identity.as_str()) {
+                if !allows(ACTION_TOPOLOGY_BULK, endpoint.identity.as_str()) {
                     return Some(AccessViolation {
                         action: ACTION_TOPOLOGY_BULK,
                         resource: Some(endpoint.identity.clone()),
@@ -461,24 +527,22 @@ fn authorize_operations(
         .flatten()
         .any(|authority| !authority.is_empty() && authority != local_authority);
         for endpoint in [&operation.edge.a, &operation.edge.b] {
-            if !view.can_view_name(endpoint.identity.as_str())
-                || !view.allows_name(ACTION_TOPOLOGY_VIEW, endpoint.identity.as_str())
+            if !allows(crate::access::ACTION_AGENT_VIEW, endpoint.identity.as_str())
+                || !allows(ACTION_TOPOLOGY_VIEW, endpoint.identity.as_str())
             {
                 return Some(AccessViolation {
                     action: ACTION_TOPOLOGY_VIEW,
                     resource: Some(endpoint.identity.clone()),
                 });
             }
-            if mutation
-                && !view.allows_name(operation.action.access_action(), endpoint.identity.as_str())
-            {
+            if mutation && !allows(operation.action.access_action(), endpoint.identity.as_str()) {
                 return Some(AccessViolation {
                     action: operation.action.access_action(),
                     resource: Some(endpoint.identity.clone()),
                 });
             }
             if cross_authority
-                && !view.allows_name(ACTION_TOPOLOGY_CROSS_AUTHORITY, endpoint.identity.as_str())
+                && !allows(ACTION_TOPOLOGY_CROSS_AUTHORITY, endpoint.identity.as_str())
             {
                 return Some(AccessViolation {
                     action: ACTION_TOPOLOGY_CROSS_AUTHORITY,
@@ -492,6 +556,7 @@ fn authorize_operations(
 
 fn attribution_allowed_for_operations(
     view: Option<&AccessView>,
+    absent: &crate::http_console::ConsoleAbsentNames,
     operations: &[TopologyMutation],
 ) -> bool {
     view.is_none_or(|view| {
@@ -499,8 +564,9 @@ fn attribution_allowed_for_operations(
             [&operation.edge.a, &operation.edge.b]
                 .into_iter()
                 .all(|endpoint| {
-                    view.can_view_name(endpoint.identity.as_str())
-                        && view.allows_name(ACTION_TOPOLOGY_AUDIT, endpoint.identity.as_str())
+                    let identity = endpoint.identity.as_str();
+                    absent.allows_name(view, crate::access::ACTION_AGENT_VIEW, identity)
+                        && absent.allows_name(view, ACTION_TOPOLOGY_AUDIT, identity)
                 })
         })
     })
@@ -707,9 +773,12 @@ mod tests {
             .expect("edge"),
         };
         let view_only = view(&["agent.view", "topology.view"], &["a", "b"]);
+        // No surface stood a name in for an end.
+        let as_named = crate::http_console::ConsoleAbsentNames::default();
         assert!(!audit_method_allowed(Some(&view_only)));
         assert!(!attribution_allowed_for_operations(
             Some(&view_only),
+            &as_named,
             std::slice::from_ref(&operation)
         ));
 
@@ -720,6 +789,7 @@ mod tests {
         assert!(audit_method_allowed(Some(&auditor)));
         assert!(attribution_allowed_for_operations(
             Some(&auditor),
+            &as_named,
             std::slice::from_ref(&operation)
         ));
 

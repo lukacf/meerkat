@@ -256,17 +256,26 @@ pub(crate) trait ConsoleVoiceHost: Send + Sync {
     /// credential using the same authority as open, without opening a provider.
     /// The caller owns the agents private to `private_owner_key`
     /// ([`crate::access::PRIVATE_TO_LABEL`]).
+    ///
+    /// `identity` is the name the host is asked under. `spelled` is the
+    /// caller's own spelling of the member where the console asks under
+    /// another name (it resolved a member hidden from the caller to a name
+    /// no member holds): the host's access rules judge that spelling, as a
+    /// name no entry describes, and never the name the console made.
     async fn ready(
         &self,
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<bool, VoiceError>;
+    /// Open a call on `identity`, with `spelled` as for [`Self::ready`].
     async fn open(
         &self,
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError>;
 }
 
@@ -763,7 +772,7 @@ impl ConsoleVoiceController {
         identity: &str,
     ) -> Result<bool, VoiceError> {
         validate_identity(identity)?;
-        self.ready_resolved(principal, private_owner_key, identity)
+        self.ready_resolved(principal, private_owner_key, identity, None)
             .await
     }
 
@@ -772,28 +781,36 @@ impl ConsoleVoiceController {
     /// The caller owns the agents private to `private_owner_key`. The host
     /// is asked under `identity`, the name the console resolved a member to
     /// for its caller; the rules for a member's name were read on the
-    /// caller's own spelling, where the request came in.
+    /// caller's own spelling, where the request came in. `spelled` is that
+    /// spelling where it is another name than `identity`: the host's access
+    /// rules judge it ([`ConsoleVoiceHost::ready`]).
     async fn ready_resolved(
         &self,
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<bool, VoiceError> {
         if principal.trim().is_empty() {
             return Err(VoiceError::Unauthorized);
         }
+        // A diagnostic names the member as the caller spelled it.
+        let named = spelled.unwrap_or(identity);
         if self.stopped.load(Ordering::SeqCst) {
             tracing::warn!(
-                identity,
+                identity = named,
                 "console voice readiness refused: controller stopped"
             );
             return Ok(false);
         }
         match &self.host {
-            Some(host) => host.ready(principal, private_owner_key, identity).await,
+            Some(host) => {
+                host.ready(principal, private_owner_key, identity, spelled)
+                    .await
+            }
             None => {
                 tracing::warn!(
-                    identity,
+                    identity = named,
                     "console voice readiness refused: no live host composed"
                 );
                 Ok(false)
@@ -835,7 +852,8 @@ impl ConsoleVoiceController {
     /// for a member's name read; `resolved` is the name the console resolved
     /// the member to for that caller where it is another (a member hidden
     /// from the caller is asked for under a name no member holds): the check
-    /// asks the voice host under it.
+    /// asks the voice host under it, and tells the host the caller's
+    /// spelling beside it, which the host's access rules judge.
     pub(crate) fn readiness_flight_resolved(
         &self,
         principal: &str,
@@ -852,6 +870,8 @@ impl ConsoleVoiceController {
             private_owner_key.map(str::to_string),
             resolved.unwrap_or(identity).to_string(),
         );
+        // The caller's spelling, where the host is asked under another name.
+        let spelled = resolved.map(|_| identity.to_string());
         let mut flights = self
             .readiness_flights
             .lock()
@@ -874,7 +894,12 @@ impl ConsoleVoiceController {
         let check: futures::future::BoxFuture<'static, ReadinessResult> =
             Box::pin(readiness_trace::scope(Arc::clone(&trace), async move {
                 let result = controller
-                    .check_readiness(&flight_key.0, flight_key.1.as_deref(), &flight_key.2)
+                    .check_readiness(
+                        &flight_key.0,
+                        flight_key.1.as_deref(),
+                        &flight_key.2,
+                        spelled.as_deref(),
+                    )
                     .await;
                 flight_trace.finish();
                 // A finished check is never joined: the next caller starts
@@ -912,6 +937,7 @@ impl ConsoleVoiceController {
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<VoiceReadinessReport, VoiceError> {
         readiness_trace::enter(readiness_trace::VoiceReadinessStage::Arbiter);
         let holder = match self.arbiter.as_ref() {
@@ -920,7 +946,7 @@ impl ConsoleVoiceController {
         };
         if let Some(holder @ LiveOwner::ExternalLive { .. }) = holder {
             tracing::info!(
-                identity,
+                identity = spelled.unwrap_or(identity),
                 holder = ?holder,
                 "console voice readiness refused: external live channel holds the voice path"
             );
@@ -932,7 +958,7 @@ impl ConsoleVoiceController {
         }
         Ok(VoiceReadinessReport {
             available: self
-                .ready_resolved(principal, private_owner_key, identity)
+                .ready_resolved(principal, private_owner_key, identity, spelled)
                 .await?,
             reason: None,
             holder: None,
@@ -1167,7 +1193,12 @@ impl ConsoleVoiceController {
             let owner = principal.to_string();
             let owner_key = private_owner_key.map(str::to_string);
             let pending = Arc::clone(&slot);
+            // The caller's spelling, where the host is asked under another
+            // name: the host's access rules judge it.
+            let spelled = resolved.as_ref().map(|_| request.identity.clone());
             let target = resolved.unwrap_or_else(|| request.identity.clone());
+            // A diagnostic names the member as the caller spelled it.
+            let named = request.identity.clone();
             tokio::spawn(async move {
                 let arbiter_started = tokio::time::Instant::now();
                 // Take the gateway's live voice path first ("latest engaged
@@ -1189,7 +1220,7 @@ impl ConsoleVoiceController {
                         Ok((lease, preempted)) => {
                             if let Some(previous) = preempted {
                                 tracing::info!(
-                                    identity = %target,
+                                    identity = %named,
                                     superseded = ?previous,
                                     "console voice took the live voice path"
                                 );
@@ -1211,10 +1242,12 @@ impl ConsoleVoiceController {
                 };
                 let arbiter_ms = elapsed_ms(arbiter_started);
                 let host_open_started = tokio::time::Instant::now();
-                let result = host.open(&owner, owner_key.as_deref(), &target).await;
+                let result = host
+                    .open(&owner, owner_key.as_deref(), &target, spelled.as_deref())
+                    .await;
                 tracing::info!(
                     target: "meerkat_meta::console_voice::timing",
-                    identity = %target,
+                    identity = %named,
                     arbiter_ms,
                     host_open_ms = elapsed_ms(host_open_started),
                     ok = result.is_ok(),
@@ -1389,6 +1422,7 @@ pub(crate) mod closing_test_support {
             _principal: &str,
             _private_owner_key: Option<&str>,
             _identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<bool, VoiceError> {
             Ok(true)
         }
@@ -1398,6 +1432,7 @@ pub(crate) mod closing_test_support {
             _principal: &str,
             _private_owner_key: Option<&str>,
             _identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
             Ok(Arc::clone(&self.session) as Arc<dyn ConsoleVoiceSession>)
         }
@@ -1459,6 +1494,7 @@ pub(crate) mod readiness_test_support {
             _principal: &str,
             _private_owner_key: Option<&str>,
             _identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<bool, VoiceError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut guard = CancelGuard {
@@ -1478,6 +1514,7 @@ pub(crate) mod readiness_test_support {
             _principal: &str,
             _private_owner_key: Option<&str>,
             _identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
             Err(VoiceError::Unavailable)
         }
@@ -1605,6 +1642,7 @@ mod tests {
             _principal: &str,
             _private_owner_key: Option<&str>,
             identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<bool, VoiceError> {
             self.checked_identities
                 .lock()
@@ -1618,6 +1656,7 @@ mod tests {
             _principal: &str,
             _private_owner_key: Option<&str>,
             _identity: &str,
+            _spelled: Option<&str>,
         ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             // Like the live host, open resolves the target itself and
@@ -1661,6 +1700,90 @@ mod tests {
 
     fn noop_closer() -> LiveOwnerCloser {
         Arc::new(|_, _| Box::pin(async { Ok(()) }))
+    }
+
+    /// The lines a call's open writes name the member as its caller spelled
+    /// it: an open the console resolved to another name (a name no member
+    /// holds) writes the lines of an open whose caller spelled that name and
+    /// that was resolved to no other.
+    #[tokio::test]
+    async fn an_open_resolved_to_another_name_writes_the_lines_of_an_open_under_the_spelled_name() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        /// The console voice lines of one open and its close, with every
+        /// digit left out (the stage timings).
+        async fn lines(resolved: Option<&str>) -> String {
+            let written = Lines::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(written.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .without_time()
+                .finish();
+            // A second registered dispatch keeps callsite interest from
+            // being cached `never` by threads without a subscriber.
+            let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+            let logged = tracing::subscriber::set_default(subscriber);
+            let controller = ConsoleVoiceController::new(Host::new(true, false));
+            controller
+                .open_resolved_while_authenticated(
+                    "alice",
+                    None,
+                    request(),
+                    resolved.map(str::to_string),
+                    None,
+                )
+                .await
+                .expect("open");
+            controller.close("alice", request()).await.expect("close");
+            drop(logged);
+            let text = String::from_utf8_lossy(
+                &written
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned();
+            text.lines()
+                .filter(|line| line.contains("console voice"))
+                .map(|line| {
+                    line.chars()
+                        .filter(|character| !character.is_ascii_digit())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let spelled = lines(None).await;
+        let resolved = lines(Some("agent-a-0123456789abcdef")).await;
+        println!("ROW: spelled {spelled}");
+        println!("ROW: resolved {resolved}");
+        assert!(
+            spelled.contains("agent-a"),
+            "control: an open writes a line that names the member: {spelled}"
+        );
+        assert_eq!(
+            resolved, spelled,
+            "an open resolved to another name writes the lines of an open under the spelled name"
+        );
     }
 
     #[tokio::test]

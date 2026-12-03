@@ -5602,9 +5602,12 @@ async fn handle_console_voice_rpc_inner(
         {
             return console_read_only_rpc_error(id);
         }
-        if let Some(denial) =
-            console_rpc_access_violation(Some(&auth.audience), &request.method, &request.params)
-        {
+        if let Some(denial) = console_rpc_access_violation_as_spelled(
+            Some(&auth.audience),
+            absent,
+            &request.method,
+            &request.params,
+        ) {
             return response_value(id, None, Some(denial));
         }
     }
@@ -6886,9 +6889,15 @@ async fn console_send_gate_of(
     if let Some(view) = access_view.filter(|view| view.hides_agent(identity)) {
         // A member the caller may not know of is answered as a name no
         // member holds is: by the access rules where they refuse the caller
-        // a send to such a name, and as an unknown member otherwise.
-        let absent = absent_member_spelling(identity, &absent_name_nonce());
-        if view.enforced() && !view.allows_agent(ACTION_AGENT_SEND, &absent) {
+        // a send to such a name, and as an unknown member otherwise. The
+        // rules judge the name as the caller spelled it, as a name no entry
+        // describes, so a rule that names exactly that name decides the
+        // send as it decides one to a name no member holds.
+        if view.enforced()
+            && !view
+                .decide_name_no_entry_describes(ACTION_AGENT_SEND, identity)
+                .is_allow()
+        {
             return Err(ConsoleSendGateRefusal::AccessDenied);
         }
         return Err(ConsoleSendGateRefusal::UnknownIdentity(
@@ -10557,10 +10566,14 @@ pub(crate) enum ConsoleMemberFieldKind {
     /// (a subscription, a goal, an edge). A name a member hidden from the
     /// caller holds is refused as an unknown member's: the name is taken,
     /// and nothing may be recorded for the hidden member. The refusal is
-    /// given once the access rules allowed the request (its access check,
-    /// or for a topology apply the handler's own), which judge the name
-    /// swapped for one no member holds: a caller the rules refuse reads
-    /// their refusal, as for a name no member holds.
+    /// given once the access rules allowed the request (its access check),
+    /// which judge the name as the caller spelled it, as a name no entry
+    /// describes ([`ConsoleAbsentNames::allows_agent`]): a caller the rules
+    /// refuse reads their refusal, as for a name no member holds. A
+    /// topology apply is given no refusal by the console: its handler asks
+    /// the rules, and the topology answers the swapped end itself, as it
+    /// answers any end no member holds
+    /// ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     Recorded,
 }
 
@@ -10960,7 +10973,7 @@ fn absent_member_spelling(spelling: &str, nonce: &str) -> String {
 
 /// The names [`console_rpc_resolve_members`] swapped in a request for the
 /// members hidden from its caller, and the refusal it owes for one of them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ConsoleAbsentNames {
     nonce: Option<String>,
     /// The caller's spelling of the first name a hidden member holds in a
@@ -10996,13 +11009,16 @@ impl ConsoleAbsentNames {
     /// answers a name no member holds in
     /// ([`hidden_recorded_member_refusal`]), with the name as the caller
     /// spelled it. It is given once the access rules allowed the request,
-    /// which judged the swapped name as they judge a name no member holds:
-    /// right after the request's access check and before any handler, so
-    /// that no handler receives a request with such a name swapped. A
-    /// topology apply is the one exception: that check asks nothing of it
-    /// and its handler asks the rules itself, so the refusal is handed to
-    /// the handler, which gives it once the rules allowed the request and
-    /// applies nothing ([`crate::rpc::topology_methods::handle_apply`]).
+    /// which judged the name as the caller spelled it, as they judge a name
+    /// no member holds ([`Self::allows_agent`]): right after the request's
+    /// access check and before any handler, so that no handler receives a
+    /// request with such a name swapped. A
+    /// topology apply is the one exception: that check asks nothing of it,
+    /// its handler asks the rules itself, and the request is applied with
+    /// the swapped end, which the topology answers as it answers any end no
+    /// member holds, at its own step and after its own refusals: the
+    /// console gives it no refusal of its own
+    /// ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     pub(crate) fn recorded_refusal(&self, method: &str) -> Option<JsonRpcError> {
         self.refused
             .as_deref()
@@ -11017,6 +11033,57 @@ impl ConsoleAbsentNames {
         }
     }
 
+    /// The caller's spelling of `subject` where the request's member
+    /// resolution swapped it for a name no member holds: because a member
+    /// hidden from the caller holds it, or, in a read of an identity's
+    /// memory scope, in a read or a change of a member's console
+    /// schedules and in a read of one member or one identity by its name,
+    /// because the console does not know the name and withholds
+    /// it from the caller ([`AccessView::withholds_unknown_member`]). None
+    /// for any other name, the one swapped for two values that reached no
+    /// member included. The access rules judge such a name as the caller
+    /// spelled it ([`Self::allows_agent`]), so a name the console does not
+    /// know is judged by the rules as a name no member holds is, and each
+    /// of those methods then gives it its own answer for such a name.
+    fn spelled_by_the_caller(&self, subject: &str) -> Option<String> {
+        let suffix = format!("-{}", self.nonce.as_deref()?);
+        subject
+            .contains(&suffix)
+            .then(|| subject.replace(&suffix, ""))
+    }
+
+    /// Whether the access rules of `view` allow `action` on `subject`, a
+    /// member a request names after its member resolution. A name the
+    /// resolution swapped is judged as the caller spelled it, as a name no
+    /// entry describes ([`AccessView::decide_name_no_entry_describes`]): a
+    /// rule that names exactly that name decides the request as it decides
+    /// it where no member holds the name, and nothing of the hidden
+    /// member's entry is read. Any other name is judged by its entry
+    /// ([`AccessView::allows_agent`]). Every place that asks the rules
+    /// about a member of a resolved request asks here.
+    pub(crate) fn allows_agent(&self, view: &AccessView, action: &str, subject: &str) -> bool {
+        match self.spelled_by_the_caller(subject) {
+            Some(spelled) => view
+                .decide_name_no_entry_describes(action, &spelled)
+                .is_allow(),
+            None => view.allows_agent(action, subject),
+        }
+    }
+
+    /// Whether the access rules of `view` allow `action` on `subject`, a
+    /// name that need not be an agent of this console
+    /// ([`AccessView::allows_name`]: a topology endpoint), in a request
+    /// after its member resolution. A name the resolution swapped is judged
+    /// as the caller spelled it, as a name no entry describes
+    /// ([`AccessView::allows_name_no_entry_describes`]); any other name is
+    /// judged by [`AccessView::allows_name`].
+    pub(crate) fn allows_name(&self, view: &AccessView, action: &str, subject: &str) -> bool {
+        match self.spelled_by_the_caller(subject) {
+            Some(spelled) => view.allows_name_no_entry_describes(action, &spelled),
+            None => view.allows_name(action, subject),
+        }
+    }
+
     /// `response` with every swapped name restored to the caller's
     /// spelling, in every form the method spelled it: the answer names the
     /// member exactly as it names one that does not exist.
@@ -11026,6 +11093,17 @@ impl ConsoleAbsentNames {
             .flatten()
             .fold(response, |response, nonce| {
                 restore_absent_names(response, &format!("-{nonce}"))
+            })
+    }
+
+    /// `text` with every swapped name restored to the caller's spelling
+    /// ([`Self::restore`]).
+    fn spelled_back(&self, text: &str) -> String {
+        [self.nonce.as_deref(), self.unreached.as_deref()]
+            .into_iter()
+            .flatten()
+            .fold(text.to_string(), |text, nonce| {
+                text.replace(&format!("-{nonce}"), "")
             })
     }
 
@@ -11417,16 +11495,51 @@ fn hidden_recorded_member_refusal(method: &str, spelling: &str) -> JsonRpcError 
     }
 }
 
+/// Whether `method` reads the member or the identity its request names by
+/// name: a read of one member's status, row, health, send status,
+/// completion cursor, next completion, inbox, tool declaration or peer
+/// info; a read of one identity's status, inspection, registered
+/// specification, resolved tools, routing status, tool grants or their
+/// audit; the console's own inspection of an identity; and a mob status read
+/// (which names members or lists them; a listed row is decided by the row
+/// itself). Such a read names a member under the console's rule for a
+/// member its records do not hold
+/// ([`AccessView::withholds_unknown_member`]).
+fn reads_named_member(method: &str) -> bool {
+    matches!(
+        method,
+        "meta/member_status"
+            | "meta/mob_status"
+            | "meta/get_member"
+            | "meta/member_health"
+            | "meta/member_inbox"
+            | "meta/send_status"
+            | "meta/completion_cursor"
+            | "meta/wait_for_completion"
+            | "meta/status_identity"
+            | "meta/inspect_identity"
+            | "meta/registered_spec"
+            | "meta/identity/resolved_tools"
+            | "meta/identity/routing_status"
+            | "meta/console/inspect_identity"
+            | "meta/cross_mob/peer_info"
+            | crate::rpc::tool_grant_methods::TOOL_GRANTS_LIST
+            | crate::rpc::tool_grant_methods::TOOL_GRANTS_AUDIT
+            | crate::rpc::mob_methods::MEMBER_TOOL_DECLARATION
+    )
+}
+
 /// Resolve every member a console request names through `view`, the
 /// caller's audience, in one place, before any rule or handler reads it
 /// (the table of the member fields of each method is
 /// [`console_method_member_fields`]; a method it does not list is read for
 /// the four subject spellings). A member hidden from the caller
 /// ([`AccessView::hides_agent`], which judges every spelling of a member as
-/// the member it names), and, for a read of an identity's memory scope and
+/// the member it names), and, for a read of an identity's memory scope,
 /// for a read or a change of a member's console schedules
-/// ([`schedules::acts_on_member_schedules`]), a member the console withholds
-/// from the caller because it does not know it
+/// ([`schedules::acts_on_member_schedules`]) and for a read of one member
+/// or one identity by its name ([`reads_named_member`]), a member the console
+/// withholds from the caller because it does not know it
 /// ([`AccessView::withholds_unknown_member`]), is answered as a member that
 /// does not exist: in a field naming a member the method reads or acts on,
 /// it is swapped for a name no member holds, so the method takes its own
@@ -11450,8 +11563,8 @@ pub(crate) fn console_rpc_resolve_members(
 /// the store's bare identities when `withhold_unknown_scopes` is false (a
 /// shared console): those reads leave a member the console does not know to
 /// the panel, which judges each identity under the name the console gives
-/// it. The schedule methods name a member as the console names it on every
-/// console.
+/// it. The schedule methods and the reads of one member or one identity by
+/// its name name a member as the console names it on every console.
 fn console_rpc_resolve_members_with(
     view: Option<&AccessView>,
     method: &str,
@@ -11466,7 +11579,9 @@ fn console_rpc_resolve_members_with(
             method,
             "meta/agent_memory/recall" | "meta/agent_memory/manifest" | "meta/memory/panel/records"
         );
-    let withholds_unknown = reads_memory_scope || schedules::acts_on_member_schedules(method);
+    let withholds_unknown = reads_memory_scope
+        || schedules::acts_on_member_schedules(method)
+        || reads_named_member(method);
     let mut nonce: Option<String> = None;
     let mut refused: Option<String> = None;
     let fields = console_method_member_fields_or_subject(method);
@@ -11483,8 +11598,8 @@ fn console_rpc_resolve_members_with(
             }
             // A name in a field the method creates or records under is
             // noted for the refusal the request is owed after its access
-            // check; it is swapped like any other, so that check judges a
-            // name no member holds.
+            // check; it is swapped like any other, and that check judges it
+            // as the caller spelled it, as a name no entry describes.
             if field.kind == ConsoleMemberFieldKind::Recorded && refused.is_none() {
                 refused = Some(spelling.to_string());
             }
@@ -11498,8 +11613,9 @@ fn console_rpc_resolve_members_with(
     // ([`console_rpc_member_targets`]), one its method's entry does not
     // list included. For a method that names a member in any field, a
     // hidden member named under such a spelling is swapped too, under the
-    // same suffix, so the rules judge a name no member holds there as
-    // well. A value that is no string stays as it is.
+    // same suffix, so the rules judge it as the caller spelled it, as a
+    // name no entry describes, there as well. A value that is no string
+    // stays as it is.
     if !fields.is_empty() {
         for spelling in SUBJECT_MEMBER {
             let [key] = spelling.path else { continue };
@@ -11699,21 +11815,37 @@ fn console_announcement_member_refusal(method: &str, params: &Value) -> Option<J
 /// re-read.
 pub(crate) fn live_access_violation(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     method: &str,
     params: &Value,
 ) -> Option<JsonRpcError> {
     let live = view.map(AccessView::refreshed)?;
-    console_rpc_access_violation(Some(&live), method, params)
+    console_rpc_access_violation_as_spelled(Some(&live), absent, method, params)
+}
+
+/// [`console_rpc_access_violation_as_spelled`] for a request whose member
+/// resolution swapped no name: one that was not resolved, or one that
+/// names no member hidden from its caller.
+pub(crate) fn console_rpc_access_violation(
+    view: Option<&AccessView>,
+    method: &str,
+    params: &Value,
+) -> Option<JsonRpcError> {
+    console_rpc_access_violation_as_spelled(view, &ConsoleAbsentNames::default(), method, params)
 }
 
 /// Returns the denial error when the caller's view forbids the method.
 /// Every mapped requirement must pass; the first failing one is reported.
 ///
 /// A member the caller may not know of ([`AccessView::hides_agent`]: it is
-/// private to another person) never reaches this check under its own name:
-/// the request's member resolution ([`console_rpc_resolve_members`])
-/// swapped it for a name no member holds before, in every field, so the
-/// check judges that name as it judges any name no member holds.
+/// private to another person) reaches the handlers under a name no member
+/// holds: the request's member resolution ([`console_rpc_resolve_members`])
+/// swapped it before, in every field, and `absent` holds what it swapped.
+/// This check judges such a name as the caller spelled it, as a name no
+/// entry describes ([`AccessView::decide_name_no_entry_describes`]): a rule
+/// that names exactly that name decides the request as it decides it where
+/// no member holds the name, and nothing of the hidden member's entry is
+/// read. The refusal names the member as the caller spelled it.
 ///
 /// A read, a plan or a change of one long-term agent that names an agent
 /// the caller may not view is not judged here either
@@ -11721,8 +11853,9 @@ pub(crate) fn live_access_violation(
 /// the family is handed the caller's view and answers such an agent
 /// exactly as a name no agent holds, at the same step of the same checks,
 /// where a denial here would tell the two apart.
-pub(crate) fn console_rpc_access_violation(
+pub(crate) fn console_rpc_access_violation_as_spelled(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     method: &str,
     params: &Value,
 ) -> Option<JsonRpcError> {
@@ -11733,10 +11866,14 @@ pub(crate) fn console_rpc_access_violation(
     {
         return Some(malformed_params_error());
     }
+    // Whether the rules allow `action` on `subject`: a name the member
+    // resolution swapped is judged under the caller's spelling, as a name
+    // no entry describes.
+    let allows = |action: &str, subject: &str| absent.allows_agent(view, action, subject);
     if crate::rpc::identity_methods::answers_an_unviewed_agent_itself(method)
         && console_method_members(method, params)
             .first()
-            .is_some_and(|agent| !view.can_view_agent(agent))
+            .is_some_and(|agent| !allows(crate::access::ACTION_AGENT_VIEW, agent))
     {
         return None;
     }
@@ -11748,8 +11885,11 @@ pub(crate) fn console_rpc_access_violation(
         let (allowed, target) = match target {
             Some(target) => std::iter::once(target)
                 .chain(subjects.iter().map(|(_, subject)| subject.clone()))
-                .find(|subject| !view.allows_agent(action, subject))
-                .map_or((true, None), |denied| (false, Some(denied))),
+                .find(|subject| !allows(action, subject))
+                .map_or((true, None), |denied| {
+                    let spelled = absent.spelled_by_the_caller(&denied);
+                    (false, Some(spelled.unwrap_or(denied)))
+                }),
             None => (view.allows(action), None),
         };
         if !allowed {
@@ -12242,6 +12382,28 @@ fn memory_panel_identity_allowed(caller: MemoryPanelCaller<'_>, identity: &str) 
     actions
         .iter()
         .all(|action| view.allows_agent(action, &identity))
+}
+
+/// [`memory_panel_identity_allowed`] for an identity the caller may not
+/// know of, and for one the console withholds from the caller because it
+/// does not know it: the access rules judge its name, as the console names
+/// it, as a name no entry describes
+/// ([`AccessView::decide_name_no_entry_describes`]). The listing of such an
+/// identity is then refused by the rules where, and only where, the listing
+/// of a name no member holds is.
+fn memory_panel_unheld_identity_allowed(caller: MemoryPanelCaller<'_>, identity: &str) -> bool {
+    let Some(view) = caller.enforced() else {
+        return true;
+    };
+    let identity = namespace_console_identity(identity, caller.namespace);
+    [ACTION_AGENT_MEMORY_READ, ACTION_AGENT_VIEW]
+        .iter()
+        .all(|action| {
+            !view.has_deny_undecidable_by_identity(action, &identity)
+                && view
+                    .decide_name_no_entry_describes(action, &identity)
+                    .is_allow()
+        })
 }
 
 /// Keep the rows whose record the caller may read
@@ -14862,8 +15024,9 @@ async fn console_rpc_multipart_answer(
                     invalid_params(response_id, "identity required"),
                 );
             };
-            if let Some(violation) = console_rpc_access_violation(
+            if let Some(violation) = console_rpc_access_violation_as_spelled(
                 Some(audience),
+                &absent,
                 "meta/console/send",
                 &parsed_request.params,
             ) {
@@ -15985,11 +16148,27 @@ async fn member_entry_to_console_json(
     value
 }
 
+tokio::task_local! {
+    /// The names the request being answered swapped
+    /// ([`console_rpc_resolve_members`]), while its handler runs: a line the
+    /// handler writes spells them as the caller did
+    /// ([`ConsoleAbsentNames::spelled_back`]).
+    static NAMES_SWAPPED_IN_THE_REQUEST: ConsoleAbsentNames;
+}
+
+/// An internal-error answer (-32000) carrying `message`, and its warning
+/// line. The line spells every name the request swapped as the caller
+/// spelled it, as the answer does once it is restored
+/// ([`ConsoleAbsentNames::restore`]): it is the line a request naming no
+/// member writes.
 fn internal_error(id: Value, message: impl Into<String>) -> Value {
     let message = message.into();
+    let logged = NAMES_SWAPPED_IN_THE_REQUEST
+        .try_with(|absent| absent.spelled_back(&message))
+        .unwrap_or_else(|_| message.clone());
     tracing::warn!(
         target: "meta::console",
-        error = %message,
+        error = %logged,
         "console JSON-RPC internal error"
     );
     // The real failure reason goes on the wire. It used to be logged here
@@ -16264,14 +16443,22 @@ pub(crate) fn member_access_denied(action: &str, resource: Option<String>) -> Js
 /// member. Judged here rather than in the requirements map, which would
 /// also judge read access to the new helper's id. A source the caller may
 /// not know of ([`AccessView::hides_agent`]) is answered as an unknown
-/// member, enforced or not.
-fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Option<JsonRpcError> {
+/// member, enforced or not. The request's member resolution swapped such a
+/// source before (`absent` holds what it swapped), and the rules judge it
+/// as the caller spelled it ([`ConsoleAbsentNames::allows_agent`]): a
+/// source they allow goes on to the fork, which answers it as a source no
+/// member holds.
+fn fork_source_access_violation(
+    view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
+    source: &str,
+) -> Option<JsonRpcError> {
     let view = view?;
     if view.hides_agent(source) {
         return Some(unknown_identity_rpc_error(source));
     }
     let view = Some(view).filter(|view| view.enforced())?;
-    (!view.allows_agent(ACTION_AGENT_VIEW, source))
+    (!absent.allows_agent(view, ACTION_AGENT_VIEW, source))
         .then(|| member_access_denied(ACTION_AGENT_VIEW, Some(source.to_string())))
 }
 
@@ -16282,7 +16469,9 @@ fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Opti
 /// drive its tools through a side chat. Judged here rather than in the
 /// requirements map, which judges `agent.spawn` on the side chat's own name.
 /// A source the caller may not know of ([`AccessView::hides_agent`]) is
-/// answered as an unknown member, enforced or not.
+/// answered as an unknown member, enforced or not, and one the request's
+/// member resolution swapped is judged as the caller spelled it, as
+/// [`fork_source_access_violation`] judges it.
 ///
 /// A side chat's lineage is its source's and one link more, so a source whose
 /// lineage already fills the access rules' walk (the agent and seven
@@ -16291,6 +16480,7 @@ fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Opti
 /// an admin included: no fork makes a side chat past the walk.
 fn side_chat_source_access_violation(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     source: &str,
 ) -> Option<JsonRpcError> {
     let view = view?;
@@ -16300,7 +16490,7 @@ fn side_chat_source_access_violation(
     let view = Some(view).filter(|view| view.enforced())?;
     if let Some(action) = [ACTION_AGENT_VIEW, ACTION_AGENT_SEND]
         .into_iter()
-        .find(|action| !view.allows_agent(action, source))
+        .find(|action| !absent.allows_agent(view, action, source))
     {
         return Some(member_access_denied(action, Some(source.to_string())));
     }
@@ -17973,8 +18163,12 @@ async fn handle_console_aggregator_rpc(
     // after its runtimes' access attributes are recorded; this check would
     // judge the store's bare name, before either.
     if shared_panels::identity_listing(request.method.as_str(), &request.params).is_none()
-        && let Some(error) =
-            console_rpc_access_violation(access_view, request.method.as_str(), &request.params)
+        && let Some(error) = console_rpc_access_violation_as_spelled(
+            access_view,
+            &absent,
+            request.method.as_str(),
+            &request.params,
+        )
     {
         // The refusal names the member as the caller spelled it.
         return absent.restore(response_value(response_id, None, Some(error)));
@@ -17990,7 +18184,7 @@ async fn handle_console_aggregator_rpc(
     {
         return response_value(response_id, None, Some(refusal));
     }
-    let response = Box::pin(async {
+    let response = Box::pin(NAMES_SWAPPED_IN_THE_REQUEST.scope(absent.clone(), async {
     // Each awaiting arm runs as its own boxed future, built in
     // `box_in_own_frame`'s frame. At opt-level 0 LLVM gives every local of
     // every arm its own stack slot, so with the arms inline this poll frame
@@ -18016,6 +18210,7 @@ async fn handle_console_aggregator_rpc(
                 aggregator,
                 request,
                 access_view,
+                &absent,
                 operator.as_deref(),
             ))
             .await
@@ -18256,7 +18451,7 @@ async fn handle_console_aggregator_rpc(
             }),
         ),
     }
-    })
+    }))
     .await;
     console_answer_for_audience(access_view, &absent, response)
 }
@@ -18283,6 +18478,9 @@ pub(crate) struct ConsoleApprovalDecider {
     /// The request's access view: its configuration is the one the request
     /// started under, re-read when the decision is handed to its owner.
     access: Option<AccessView>,
+    /// The names the request's member resolution swapped: the re-read
+    /// judges them as the request's own access check did.
+    absent: ConsoleAbsentNames,
 }
 
 impl std::fmt::Debug for ConsoleApprovalDecider {
@@ -18299,6 +18497,7 @@ impl ConsoleApprovalDecider {
         governance: &ConsoleSendGovernance,
         authenticated_principal: Option<&str>,
         access: Option<&AccessView>,
+        absent: &ConsoleAbsentNames,
     ) -> Option<Self> {
         let human = governance.human.clone()?;
         let principal = authenticated_principal
@@ -18308,6 +18507,7 @@ impl ConsoleApprovalDecider {
             human,
             principal: principal.to_string(),
             access: access.cloned(),
+            absent: absent.clone(),
         })
     }
 
@@ -18334,7 +18534,7 @@ impl ConsoleApprovalDecider {
         if !self.still_current() {
             return Err(approver_unauthenticated_error());
         }
-        match live_access_violation(self.access.as_ref(), method, params) {
+        match live_access_violation(self.access.as_ref(), &self.absent, method, params) {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -18691,9 +18891,12 @@ async fn handle_console_runtime_rpc_with_visibility(
         Ok(absent) => absent.with_unreached(unreached),
         Err(refusal) => return response_value(response_id, None, Some(refusal)),
     };
-    if let Some(error) =
-        console_rpc_access_violation(access_view, request.method.as_str(), &request.params)
-    {
+    if let Some(error) = console_rpc_access_violation_as_spelled(
+        access_view,
+        &absent,
+        request.method.as_str(),
+        &request.params,
+    ) {
         // The refusal names the member as the caller spelled it.
         return absent.restore(response_value(response_id, None, Some(error)));
     }
@@ -18701,19 +18904,21 @@ async fn handle_console_runtime_rpc_with_visibility(
     // creates or records under a name is refused here, as naming an unknown
     // member, before any handler ([`ConsoleAbsentNames::recorded_refusal`]).
     // A topology apply is not: the check above asks nothing of it and its
-    // handler asks the rules itself, so the refusal goes to its arm, which
-    // answers a console without topology control as for any other name and
-    // hands the refusal to the handler to give once the rules allowed the
-    // request.
-    let mut owed = absent.recorded_refusal(request.method.as_str());
+    // handler asks the rules itself. Its arm answers a console without
+    // topology control as for any other name, and the topology answers the
+    // end no member holds itself, at its own step and after its own
+    // refusals ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     if request.method != crate::rpc::topology_methods::TOPOLOGY_APPLY_METHOD
-        && let Some(refusal) = owed.take()
+        && let Some(refusal) = absent.recorded_refusal(request.method.as_str())
     {
         return response_value(response_id, None, Some(refusal));
     }
     // The method arms answer in one boxed future, so the answer is spelled
     // back with the caller's names whichever arm answers.
-    let response = Box::pin(async {
+    let response = Box::pin(NAMES_SWAPPED_IN_THE_REQUEST.scope(absent.clone(), async {
+    // The names the member resolution swapped, by reference: an arm that
+    // decides as a person hands them to the re-read of its caller's grants.
+    let absent = &absent;
     // The member-declaration family, served by the SAME canonical handlers as the
     // stdin surface. After auth, read_only and ABAC gating so this plane adds no
     // privilege, and one family arm reading the registry rather than three
@@ -19251,11 +19456,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             serde_json::to_value(
-                crate::rpc::topology_methods::handle_plan(
+                crate::rpc::topology_methods::handle_plan_as_spelled(
                     topology,
                     response_id,
                     &request.params,
                     access_view,
+                    absent,
                 )
                 .await,
             )
@@ -19275,14 +19481,14 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             serde_json::to_value(
-                crate::rpc::topology_methods::handle_apply(
+                crate::rpc::topology_methods::handle_apply_as_spelled(
                     topology,
                     response_id,
                     &request.params,
                     access_view,
                     authenticated_principal,
                     topology_apply_scope,
-                    owed,
+                    absent,
                 )
                 .await,
             )
@@ -19646,7 +19852,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             handle_memory_quarantine_decide(
                 memory_panel,
                 MemoryPanelCaller::own(access_view),
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view),
+                ConsoleApprovalDecider::of(
+                    governance,
+                    authenticated_principal,
+                    access_view,
+                    absent,
+                ),
                 &request.params,
                 response_id,
             )
@@ -21765,6 +21976,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     access_view,
                     governance,
                     authenticated_principal,
+                    absent,
                 )
                 .await
             {
@@ -21779,9 +21991,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // held: every step up to there is the same for any id, and the
             // owner answers a withheld request as an id that is not pending,
             // so the caller cannot tell the two apart.
-            let Some(decider) =
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view)
-            else {
+            let Some(decider) = ConsoleApprovalDecider::of(
+                governance,
+                authenticated_principal,
+                access_view,
+                absent,
+            ) else {
                 return approver_unauthenticated_rpc_error(response_id);
             };
             let Some(raw_decision) = request.params.get("decision").and_then(Value::as_str) else {
@@ -23626,7 +23841,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                 return invalid_params(response_id, "source_member_id required");
             };
             let source = crate::member_comms_id::runtime_alias_str(source).into_owned();
-            if let Some(error) = fork_source_access_violation(access_view, &source) {
+            if let Some(error) = fork_source_access_violation(access_view, absent, &source) {
                 return response_value(response_id, None, Some(error));
             }
             if let Some(error) =
@@ -23806,7 +24021,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             };
             let source =
                 crate::member_comms_id::runtime_alias_str(&params.source_member_id).into_owned();
-            if let Some(error) = side_chat_source_access_violation(access_view, &source) {
+            if let Some(error) = side_chat_source_access_violation(access_view, absent, &source) {
                 return response_value(response_id, None, Some(error));
             }
             if let Some(error) =
@@ -24090,8 +24305,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // acquires the runtime's admission, so the console must acquire
             // that same one.
             let admission = runtime.workgraph_admission();
-            let person =
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view);
+            let person = ConsoleApprovalDecider::of(
+                governance,
+                authenticated_principal,
+                access_view,
+                absent,
+            );
             match crate::rpc::workgraph_methods::handle_workgraph_method(
                 workgraph,
                 &admission,
@@ -24152,7 +24371,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             }),
         ),
     }
-    })
+    }))
     .await;
     console_answer_for_audience(access_view, &absent, response)
 }
@@ -26353,7 +26572,9 @@ async fn unseated_agent_access_attributes(
     attributes
 }
 
-fn namespace_console_identity(identity: &str, namespace: &str) -> String {
+/// The name a console gives `identity`, an identity of a runtime it names
+/// under `namespace`: bare where the namespace is empty.
+pub(crate) fn namespace_console_identity(identity: &str, namespace: &str) -> String {
     let namespace = namespace.trim().trim_matches('/');
     if namespace.is_empty() || identity.starts_with(&format!("{namespace}/")) {
         identity.to_string()
@@ -30157,6 +30378,428 @@ comms = true
             "a deny on repo/delivery refuses the listing filtered by delivery: {refused}"
         );
         shared.runtime.mob_handle().stop().await?;
+        Ok(())
+    }
+
+    /// A shared Console's record listing answers an identity hidden from its
+    /// caller as it answers a name no member holds, for a caller the Console
+    /// keeps apart from nobody too: the caller with no subject of a Console
+    /// that identifies nobody, with the access rules on. Where the rules
+    /// refuse the name both read their refusal, and where they allow exactly
+    /// the two names both read the listing of an identity that holds
+    /// nothing, whether the Console names the runtime's identities under a
+    /// namespace or without one.
+    #[tokio::test]
+    async fn aggregator_identity_listing_answers_a_hidden_identity_as_a_name_no_member_holds()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        let shared = shared_memory_console("panel-hidden-listing").await?;
+        shared
+            .runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        // The same runtime, registered with a second Console that names its
+        // identities without a namespace.
+        let bare = MetaConsoleAggregator::in_memory();
+        bare.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+            runtime_key: "repo".into(),
+            identity_namespace: String::new(),
+            runtime: shared.runtime.clone(),
+            visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+        });
+        // The caller with no subject of a Console that identifies nobody.
+        let operator =
+            |controller: &AccessController| controller.view_for_subject(None).on_console(false);
+        let listing = async |aggregator: &MetaConsoleAggregator,
+                             controller: &AccessController,
+                             name: &str| {
+            let view = operator(controller);
+            handle_console_aggregator_rpc(
+                Some(aggregator.clone()),
+                rpc_request_with_params(
+                    "meta/memory/panel/records",
+                    json!({ "runtime_key": "repo", "identity": name }),
+                ),
+                true,
+                true,
+                Some(controller),
+                Some(&view),
+                &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await
+            .to_string()
+            .replace(name, "<identity>")
+        };
+        let mut wrong = Vec::new();
+        for (form, aggregator, prefix) in [
+            ("names under a namespace", &shared.aggregator, "repo/"),
+            ("names without a namespace", &bare, ""),
+        ] {
+            for (shape, agents, refused) in [
+                (
+                    "rules that name another identity",
+                    vec![format!("{prefix}router")],
+                    true,
+                ),
+                (
+                    "rules that name exactly the two",
+                    vec![format!("{prefix}{PRIVATE}"), format!("{prefix}{FREE}")],
+                    false,
+                ),
+            ] {
+                let controller = AccessController::new(crate::access::AccessControlConfig {
+                    enabled: true,
+                    admins: vec!["admin@example.test".into()],
+                    rules: vec![crate::access::AccessRule {
+                        id: "reads-named-memory".into(),
+                        actions: vec![ACTION_AGENT_VIEW.into(), ACTION_AGENT_MEMORY_READ.into()],
+                        agents,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })?;
+                // One read first: the Console records its runtime's members
+                // and who they are private to.
+                let _ = listing(aggregator, &controller, "router").await;
+                let view = operator(&controller);
+                if !view.hides_agent(&format!("{prefix}{PRIVATE}"))
+                    || view.withholds_unknown_member(&format!("{prefix}{FREE}"))
+                    || view.kept_apart_from_other_people()
+                {
+                    wrong.push(format!(
+                        "{form}, {shape}: control: the member is hidden from the caller ({}), \
+                         and the caller is kept apart from nobody ({})",
+                        view.hides_agent(&format!("{prefix}{PRIVATE}")),
+                        !view.kept_apart_from_other_people()
+                    ));
+                }
+                let hidden = listing(aggregator, &controller, PRIVATE).await;
+                let free = listing(aggregator, &controller, FREE).await;
+                println!("ROW: {form}, {shape}: hidden {hidden}");
+                println!("ROW: {form}, {shape}: free {free}");
+                if hidden != free {
+                    wrong.push(format!("{form}, {shape}:\n  {hidden}\n  {free}"));
+                }
+                if free.contains("access denied") != refused {
+                    wrong.push(format!(
+                        "{form}, {shape}: refused by the rules {}, expected {refused}: {free}",
+                        !refused
+                    ));
+                }
+            }
+        }
+        shared.runtime.mob_handle().stop().await?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    /// A shared Console's WorkGraph read answers its caller what that caller
+    /// may see: the lists of a runtime it reads are answered without the
+    /// entries that name an identity of that runtime hidden from the caller,
+    /// whether the Console names the runtime's identities under a namespace
+    /// or without one. What names a name no member holds is still read, and
+    /// a caller with no access view reads the entries that name the
+    /// identity.
+    #[tokio::test]
+    async fn aggregator_workgraph_reads_leave_out_what_names_an_identity_hidden_from_the_caller()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MOB: &str = "panel-hidden-workgraph";
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        let runtime = Arc::new(
+            crate::UnifiedRuntime::builder()
+                .definition(MobDefinition::from_toml(&format!(
+                    "[mob]\nid = '{MOB}'\n\
+                     [profiles.worker]\nmodel = 'gpt-5.5'\n\
+                     [profiles.worker.tools]\ncomms = true\n"
+                ))?)
+                .default_llm_client(Arc::new(TestClient::for_provider(
+                    meerkat_core::Provider::OpenAI,
+                )))
+                .build()
+                .await?,
+        );
+        runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        // The WorkGraph itself knows no private member: a binding written to
+        // it directly names one, as a store of an earlier release may. A
+        // second names a name no member holds.
+        let service = runtime.workgraph_service().ok_or("missing work graph")?;
+        for name in [PRIVATE, FREE] {
+            service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods",
+                    "target": {
+                        "kind": "owner",
+                        "owner_key": { "kind": "agent", "id": format!("mob/{MOB}/agent/{name}") },
+                    },
+                }))?)
+                .await?;
+        }
+        let names_private = format!("mob/{MOB}/agent/{PRIVATE}");
+        let names_free = format!("mob/{MOB}/agent/{FREE}");
+        let lists = [
+            "meta/workgraph/attention/list",
+            "meta/workgraph/snapshot",
+            "meta/workgraph/events",
+        ];
+        let mut wrong = Vec::new();
+        let mut compared = 0usize;
+        for (form, namespace, prefix) in [
+            ("names under a namespace", "repo", "repo/"),
+            ("names without a namespace", "", ""),
+        ] {
+            let aggregator = MetaConsoleAggregator::in_memory();
+            aggregator.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+                runtime_key: "repo".into(),
+                identity_namespace: namespace.into(),
+                runtime: runtime.clone(),
+                visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+            });
+            let controller = AccessController::audience_only();
+            // The caller with no subject of a Console that identifies nobody.
+            let view = controller.view_for_subject(None).on_console(false);
+            let read = async |access: Option<(&AccessController, &crate::access::AccessView)>,
+                              method: &str| {
+                handle_console_aggregator_rpc(
+                    Some(aggregator.clone()),
+                    rpc_request_with_params(method, json!({ "runtime_key": "repo" })),
+                    true,
+                    true,
+                    access.map(|(controller, _)| controller),
+                    access.map(|(_, view)| view),
+                    &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                    None,
+                )
+                .await
+            };
+            // One read first: the Console records its runtime's members and
+            // who they are private to.
+            let _ = read(Some((&controller, &view)), "meta/workgraph/list").await;
+            if !view.hides_agent(&format!("{prefix}{PRIVATE}")) {
+                wrong.push(format!(
+                    "{form}: control: the member is not hidden from the caller"
+                ));
+                continue;
+            }
+            for method in lists {
+                let unviewed = read(None, method).await;
+                if !unviewed["error"].is_null()
+                    || !unviewed.to_string().contains(&names_private)
+                    || !unviewed.to_string().contains(&names_free)
+                {
+                    wrong.push(format!(
+                        "{form}, {method}: control: a caller with no access view does not read \
+                         both bindings: {unviewed}"
+                    ));
+                    continue;
+                }
+                let answer = read(Some((&controller, &view)), method).await;
+                compared += 1;
+                if !answer["error"].is_null() || !answer.to_string().contains(&names_free) {
+                    wrong.push(format!(
+                        "{form}, {method}: control: the caller does not read the binding onto a \
+                         name no member holds: {answer}"
+                    ));
+                    continue;
+                }
+                println!(
+                    "ROW: {form}, {method}: names the identity: {}",
+                    answer.to_string().contains(&names_private)
+                );
+                if answer.to_string().contains(&names_private) {
+                    wrong.push(format!(
+                        "{form}, {method}: the caller reads what names the identity"
+                    ));
+                }
+            }
+        }
+        runtime.mob_handle().stop().await?;
+        println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    /// A shared Console's attention list filtered by a target reads, for a
+    /// target that names an identity of the runtime hidden from the caller,
+    /// what it reads for a target no binding names, whether the Console
+    /// names the runtime's identities under a namespace or without one. A
+    /// caller with no access view reads the hidden identity's binding by
+    /// that filter, and the caller reads by its filter the binding onto a
+    /// name no member holds.
+    #[tokio::test]
+    async fn aggregator_attention_list_filtered_by_a_hidden_identity_reads_as_for_a_target_no_binding_names()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MOB: &str = "panel-hidden-attention-filter";
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        const UNBOUND: &str = "never-bound";
+        let runtime = Arc::new(
+            crate::UnifiedRuntime::builder()
+                .definition(MobDefinition::from_toml(&format!(
+                    "[mob]\nid = '{MOB}'\n\
+                     [profiles.worker]\nmodel = 'gpt-5.5'\n\
+                     [profiles.worker.tools]\ncomms = true\n"
+                ))?)
+                .default_llm_client(Arc::new(TestClient::for_provider(
+                    meerkat_core::Provider::OpenAI,
+                )))
+                .build()
+                .await?,
+        );
+        runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        let owner_key = |name: &str| format!("mob/{MOB}/agent/{name}");
+        // Bindings written to the WorkGraph directly, as a store of an
+        // earlier release may hold them: one names the private member, one a
+        // name no member holds.
+        let service = runtime.workgraph_service().ok_or("missing work graph")?;
+        for name in [PRIVATE, FREE] {
+            service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods",
+                    "target": {
+                        "kind": "owner",
+                        "owner_key": { "kind": "agent", "id": owner_key(name) },
+                    },
+                }))?)
+                .await?;
+        }
+        let filtered = |name: &str| {
+            json!({
+                "runtime_key": "repo",
+                "target": {
+                    "kind": "lowered_owner",
+                    "owner_key": { "kind": "agent", "id": owner_key(name) },
+                },
+            })
+        };
+        let mut wrong = Vec::new();
+        let mut compared = 0usize;
+        for (form, namespace, prefix) in [
+            ("names under a namespace", "repo", "repo/"),
+            ("names without a namespace", "", ""),
+        ] {
+            let aggregator = MetaConsoleAggregator::in_memory();
+            aggregator.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+                runtime_key: "repo".into(),
+                identity_namespace: namespace.into(),
+                runtime: runtime.clone(),
+                visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+            });
+            let controller = AccessController::audience_only();
+            // The caller with no subject of a Console that identifies nobody.
+            let view = controller.view_for_subject(None).on_console(false);
+            let read = async |access: Option<(&AccessController, &crate::access::AccessView)>,
+                              method: &str,
+                              params: Value| {
+                handle_console_aggregator_rpc(
+                    Some(aggregator.clone()),
+                    rpc_request_with_params(method, params),
+                    true,
+                    true,
+                    access.map(|(controller, _)| controller),
+                    access.map(|(_, view)| view),
+                    &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                    None,
+                )
+                .await
+            };
+            // One read first: the Console records its runtime's members and
+            // who they are private to.
+            let _ = read(
+                Some((&controller, &view)),
+                "meta/workgraph/list",
+                json!({ "runtime_key": "repo" }),
+            )
+            .await;
+            if !view.hides_agent(&format!("{prefix}{PRIVATE}")) {
+                wrong.push(format!(
+                    "{form}: control: the member is not hidden from the caller"
+                ));
+                continue;
+            }
+            let list = "meta/workgraph/attention/list";
+            let unviewed = read(None, list, filtered(PRIVATE)).await;
+            if !unviewed["error"].is_null() || !unviewed.to_string().contains(&owner_key(PRIVATE)) {
+                wrong.push(format!(
+                    "{form}: control: a caller with no access view does not read the hidden \
+                     identity's binding by its filter: {unviewed}"
+                ));
+                continue;
+            }
+            let free = read(Some((&controller, &view)), list, filtered(FREE)).await;
+            if !free["error"].is_null() || !free.to_string().contains(&owner_key(FREE)) {
+                wrong.push(format!(
+                    "{form}: control: the caller does not read by its filter the binding onto a \
+                     name no member holds: {free}"
+                ));
+                continue;
+            }
+            let hidden = read(Some((&controller, &view)), list, filtered(PRIVATE)).await;
+            let unbound = read(Some((&controller, &view)), list, filtered(UNBOUND)).await;
+            compared += 1;
+            let same = hidden["error"].is_null() && hidden["result"] == unbound["result"];
+            println!(
+                "ROW: {form}: a list filtered by the hidden identity reads as one filtered by a \
+                 target no binding names: {same}"
+            );
+            if !same || hidden.to_string().contains(&owner_key(PRIVATE)) {
+                wrong.push(format!(
+                    "{form}: a list filtered by the hidden identity reads {hidden} where one \
+                     filtered by a target no binding names reads {unbound}"
+                ));
+            }
+        }
+        runtime.mob_handle().stop().await?;
+        println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 

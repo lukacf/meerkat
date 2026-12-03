@@ -2301,6 +2301,42 @@ impl TopologyRuntimeHandle {
         principal: Option<&str>,
         actor: impl Into<String>,
     ) -> Result<TopologyOperationReceipt, TopologyControlError> {
+        self.apply_recorded_in_scope(request, None, scope, principal, actor)
+            .await
+    }
+
+    /// Whether every end of `operations` is an endpoint the topology knows
+    /// now. A surface asks before an apply, to choose the form of the
+    /// request the apply's operation record is written from
+    /// ([`Self::apply_recorded_in_scope`]). A topology that cannot be read
+    /// knows no end.
+    pub(crate) async fn knows_every_end(&self, operations: &[TopologyMutation]) -> bool {
+        match self.query().await {
+            Ok(snapshot) => validate_known_endpoints(&snapshot, operations).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// [`Self::apply_in_scope`], with the form of the request its operation
+    /// record is written from: `recorded`, when one is given, in place of
+    /// the request. The request is applied as it is; the record is written
+    /// at admission, before any end is looked up, and holds only what
+    /// `recorded` holds until the apply answers a filed operation or its own
+    /// endpoint check passes: from then on it holds the request's operations
+    /// and the operation id of its receipt. A surface whose request has an
+    /// end no member holds
+    /// (a name it stood in for a member hidden from its caller, or a name
+    /// its caller sent) hands the request with its operations left out, so
+    /// the record of an apply that fails on such an end holds no name,
+    /// whichever of the two the end is.
+    pub(crate) async fn apply_recorded_in_scope(
+        &self,
+        request: TopologyApplyRequest,
+        recorded: Option<&TopologyApplyRequest>,
+        scope: &TopologyApplyScope,
+        principal: Option<&str>,
+        actor: impl Into<String>,
+    ) -> Result<TopologyOperationReceipt, TopologyControlError> {
         self.controller.available()?;
         let actor = actor.into();
         let mut normalized = request.clone();
@@ -2315,7 +2351,7 @@ impl TopologyRuntimeHandle {
             .and_then(|()| scope.validate_key(&normalized.idempotency_key));
         let mut record = operation_record_for_local_request(
             &self.authority(),
-            &normalized,
+            recorded.unwrap_or(&normalized),
             &scoped_key,
             &actor,
             principal,
@@ -2438,6 +2474,12 @@ impl TopologyRuntimeHandle {
         });
         match pending_answer {
             Some(Ok(receipt)) => {
+                restore_operation_record(
+                    &mut current,
+                    &audit_record_id,
+                    &request.operations,
+                    receipt.operation_id.clone(),
+                );
                 self.controller
                     .persist_operation_record_outcome_candidate(
                         current,
@@ -2468,6 +2510,12 @@ impl TopologyRuntimeHandle {
                 });
             match receipt {
                 Ok(receipt) => {
+                    restore_operation_record(
+                        &mut current,
+                        &audit_record_id,
+                        &request.operations,
+                        receipt.operation_id.clone(),
+                    );
                     self.controller
                         .persist_operation_record_outcome_candidate(
                             current,
@@ -2503,6 +2551,16 @@ impl TopologyRuntimeHandle {
         if let Err(error) = validate_known_endpoints(&snapshot, &request.operations) {
             audited_error!(error);
         }
+        // Every end of the request is one the topology knows: from here the
+        // record holds the request's operations and its operation id,
+        // whatever form it was written from at admission
+        // ([`Self::apply_recorded_in_scope`]).
+        restore_operation_record(
+            &mut current,
+            &audit_record_id,
+            &request.operations,
+            operation_id(&scoped_key, &fingerprint),
+        );
         if let Err(error) =
             validate_connect_does_not_clear_suppression(&snapshot, &request.operations)
         {
@@ -3414,6 +3472,28 @@ fn operation_record_status_is_terminal(status: TopologyOperationRecordStatus) ->
             | TopologyOperationRecordStatus::RolledBack
             | TopologyOperationRecordStatus::Interrupted
     )
+}
+
+/// Write `operations` and `operation_id` into the operation record
+/// `record_id` of `state`: the operations of the request an apply took and
+/// the operation id its receipt carries. An apply writes its record at
+/// admission from the form its surface handed, which may leave the
+/// operations out; once the apply has answered a filed operation, or its own
+/// endpoint check has passed, the record holds the request itself.
+fn restore_operation_record(
+    state: &mut TopologyIntentState,
+    record_id: &str,
+    operations: &[TopologyMutation],
+    operation_id: String,
+) {
+    if let Some(record) = state
+        .operation_records
+        .iter_mut()
+        .find(|record| record.record_id == record_id)
+    {
+        record.operations = operations.to_vec();
+        record.operation_id = operation_id;
+    }
 }
 
 fn set_operation_record_status(

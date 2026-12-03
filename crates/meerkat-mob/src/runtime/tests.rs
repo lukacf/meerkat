@@ -14702,22 +14702,31 @@ fn placed_turn_intent(
     }
 }
 
-// The scan gate reopens with a placement. A reconciler over a mob without a
-// placed member lists no runs per event; once the published machine state
-// places a member on a host, the next event's scan lists the runs again and
-// reads their private rows, so a remote turn recorded after the placement is
-// reconciled.
+/// A remote-turn reconciler that a row drives over a mob: it reads the row's
+/// own run store and the machine state the row publishes, and its work guard
+/// counts into the mob's own counter.
 #[cfg(feature = "runtime-adapter")]
-#[tokio::test]
-async fn a_placement_reopens_the_remote_turn_scan() {
-    let (handle, service) = create_test_mob(sample_definition()).await;
+struct DrivenRemoteTurnReconciler {
+    run_store: Arc<RecordingRunStore>,
+    machine_state_tx: tokio::sync::watch::Sender<crate::machines::mob_machine::MobMachineState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Start a [`DrivenRemoteTurnReconciler`] over `handle`'s mob.
+#[cfg(feature = "runtime-adapter")]
+async fn start_driven_remote_turn_reconciler(
+    handle: &MobHandle,
+    service: &Arc<MockSessionService>,
+) -> DrivenRemoteTurnReconciler {
     let run_store = Arc::new(RecordingRunStore::new());
     let (machine_state_tx, machine_state_rx) =
         tokio::sync::watch::channel(handle.machine_state_watch_rx.borrow().clone());
+    // A handle that owns nothing, as the mob's own reconciler holds: the
+    // row's handle stays the mob's one public owner.
     let reconciled = MobHandle {
         machine_state_watch_rx: machine_state_rx,
         run_store: crate::store::authority_validating_mob_run_store(run_store.clone()),
-        ..handle.clone()
+        ..handle.non_owning()
     };
     let provisioner: Arc<dyn super::provisioner::MobProvisioner> = Arc::new(
         super::provisioner::SessionBackend::new(service.clone(), None, None),
@@ -14735,7 +14744,7 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             .expect("read the latest cursor"),
         epoch_events: Vec::new(),
     };
-    let reconciler = tokio::spawn(
+    let task = tokio::spawn(
         super::remote_turn_reconciler::RemoteTurnIntentReconciler::run_owned(
             handle.mob_id().clone(),
             reconciled,
@@ -14743,23 +14752,28 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             tickets,
             BTreeSet::new(),
             event_seed,
-            handle.work_guards.take("remote_turn_intent_reconciler"),
+            Some(handle.work_guards.take("remote_turn_intent_reconciler")),
             Arc::default(),
         ),
     );
-    let after_first_scan = wait_for_run_listings(&run_store, 1).await;
-    for _ in 0..2 {
-        append_quiet_event(&handle).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    DrivenRemoteTurnReconciler {
+        run_store,
+        machine_state_tx,
+        task,
     }
-    assert_eq!(
-        run_store.list_runs_calls(),
-        after_first_scan,
-        "an event of a mob without a placed member lists no runs"
-    );
+}
 
+/// Place `remote-worker` on a host in the machine state `driven` reads, and
+/// record a remote turn after it: its run, its private intent row and its
+/// dispatch. Answers the run.
+#[cfg(feature = "runtime-adapter")]
+async fn place_a_member_and_record_a_remote_turn(
+    handle: &MobHandle,
+    driven: &DrivenRemoteTurnReconciler,
+) -> RunId {
+    let run_store = &driven.run_store;
     // A member is placed on a host ...
-    machine_state_tx.send_modify(|state| {
+    driven.machine_state_tx.send_modify(|state| {
         state.member_placement.insert(
             crate::machines::mob_machine::AgentIdentity("remote-worker".to_string()),
             crate::machines::mob_machine::HostId("host-b".to_string()),
@@ -14808,16 +14822,102 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             .await
             .expect("append the dispatch");
     }
+    run_id
+}
+
+/// Wait until a scan of `driven` has read the private rows of `run_id`.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_scanned_intents(driven: &DrivenRemoteTurnReconciler, run_id: &RunId) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !run_store.listed_intent_runs().contains(&run_id) {
+    while !driven.run_store.listed_intent_runs().contains(run_id) {
         assert!(
             Instant::now() < deadline,
             "the scan after the placement never read the run's private rows"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// The scan gate reopens with a placement. A reconciler over a mob without a
+// placed member lists no runs per event; once the published machine state
+// places a member on a host, the next event's scan lists the runs again and
+// reads their private rows, so a remote turn recorded after the placement is
+// reconciled.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn a_placement_reopens_the_remote_turn_scan() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+    let run_store = &driven.run_store;
+    let after_first_scan = wait_for_run_listings(run_store, 1).await;
+    for _ in 0..2 {
+        append_quiet_event(&handle).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        run_store.list_runs_calls(),
+        after_first_scan,
+        "an event of a mob without a placed member lists no runs"
+    );
+
+    let run_id = place_a_member_and_record_a_remote_turn(&handle, &driven).await;
+    wait_for_scanned_intents(&driven, &run_id).await;
     assert!(run_store.list_runs_calls() > after_first_scan);
-    reconciler.abort();
+    driven.task.abort();
+}
+
+/// THE REMOTE TURN RECONCILER'S HOLD KEEPS AN IDLE CLOSE FROM CLOSING. The
+/// reconciler settles its work guard after a scan that proves it quiescent
+/// and takes one again after a scan that does not. A remote turn recorded
+/// for a placed member is such work: while a reconciler holds its guard
+/// for it, an idle close answers busy by the open guards and closes
+/// nothing.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn an_idle_close_does_not_close_under_the_remote_turn_reconcilers_hold() {
+    const RECONCILER: &str = "remote_turn_intent_reconciler";
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let driven = start_driven_remote_turn_reconciler(&handle, &service).await;
+    wait_for_run_listings(&driven.run_store, 1).await;
+    // At rest: the first scans found nothing owed and every guard settled.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.work_guards.open() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first scans left guards open: {:?}",
+            handle.work_guards.open_labels()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let run_id = place_a_member_and_record_a_remote_turn(&handle, &driven).await;
+    wait_for_scanned_intents(&driven, &run_id).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.work_guards.open_labels().contains(&RECONCILER) {
+        assert!(
+            Instant::now() < deadline,
+            "the scan that read the remote turn took no guard"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let refused = handle.close_if_idle().await.expect("close if idle");
+    let held = handle.work_guards.open_labels();
+    eprintln!("ROW an idle close under the reconciler's hold: {refused:?}, guards open: {held:?}");
+    let crate::CloseIfIdleOutcome::Busy(busy) = refused else {
+        panic!("the reconciler's hold keeps an idle close from closing, got {refused:?}");
+    };
+    assert!(busy.runs >= 1, "{busy:?}");
+    assert_eq!(
+        crate::MobBusy { runs: 0, ..busy },
+        crate::MobBusy::default(),
+        "only guarded work kept the close: {busy:?}"
+    );
+    assert!(
+        handle.admission_closed().borrow().is_none(),
+        "a refused idle close closes nothing"
+    );
+    driven.task.abort();
 }
 
 struct UnusedFlowTurnExecutor;
@@ -108123,3 +108223,188 @@ async fn test_released_start_admission_custody_hands_cleanup_to_the_retry() {
 #[cfg(feature = "runtime-adapter")]
 #[path = "registration_hook_tests.rs"]
 mod registration_hook_tests;
+
+/// The host's membership source of the row below: one member belongs to
+/// "finance", every other caller to no audience.
+struct MobRealmAudienceMembership;
+
+#[async_trait::async_trait]
+impl meerkat::WorkGraphAudienceMembership for MobRealmAudienceMembership {
+    async fn grant_for(
+        &self,
+        caller: &meerkat::WorkOwnerKey,
+    ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+        let finance = meerkat::WorkAudience::new("finance")?;
+        if caller.id.as_str() == "audience-mob/analyst" {
+            Ok(meerkat::WorkGraphAudienceGrant::member_of([finance]))
+        } else {
+            Ok(meerkat::WorkGraphAudienceGrant::outside_every_audience())
+        }
+    }
+}
+
+/// THE MOB'S OWN WORKGRAPH VALUE CARRIES THE HOST'S MEMBERSHIP SOURCE AND
+/// NEVER A GRANT THE HOST SET FOR ITSELF. The mob runtime rescopes the
+/// host's service to the mob's realm, and the members' tools run on that
+/// value. A host whose service holds the host's own grant (it reads every
+/// audience and may set "finance") hands it to the mob runtime: the mob's
+/// value reads no audience's item and sets none, bound to a member or not.
+/// A host's standing is not a member's. A host with a membership source:
+/// the member the source puts in "finance" is given the mob realm's
+/// confidential item, another member the public one only, and the value
+/// bound to no caller belongs to no audience. A host that said nothing gets
+/// a value that says nothing. The host's own reads of the mob's realm come
+/// from a value the host builds for itself.
+#[tokio::test]
+async fn the_mobs_rescoped_workgraph_service_carries_the_hosts_membership_source_and_no_grant() {
+    let mob_id = MobId::from("audience-mob");
+    let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+    let store: Arc<dyn meerkat::WorkGraphStore> = Arc::new(meerkat::MemoryWorkGraphStore::new());
+    // The row writes an item with an audience: its store takes one only
+    // from its host's opt-in.
+    store
+        .opt_into_named_audiences()
+        .await
+        .expect("the host's opt-in");
+    let namespace = meerkat::WorkNamespace::new("work").expect("namespace");
+    let host =
+        meerkat::WorkGraphService::with_scope(Arc::clone(&store), "host-realm", namespace.clone());
+    let request = |title: &str| meerkat::CreateWorkItemRequest {
+        title: title.to_string(),
+        ..Default::default()
+    };
+    let caller = |id: &str| -> meerkat::WorkOwnerKey {
+        serde_json::from_value(serde_json::json!({ "kind": "agent", "id": id }))
+            .expect("an owner key")
+    };
+    let titles = |items: Vec<meerkat::WorkItem>| {
+        let mut titles = items.into_iter().map(|item| item.title).collect::<Vec<_>>();
+        titles.sort();
+        titles
+    };
+    let own_grant = || meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]);
+
+    // The mob realm's two items, written by a value the host built for
+    // itself over the mob's realm, with its own grant.
+    let realm = meerkat_core::mob_realm_id(mob_id.as_str()).expect("the mob's realm");
+    let own = meerkat::WorkGraphService::with_scope(
+        Arc::clone(&store),
+        realm.as_str(),
+        namespace.clone(),
+    )
+    .with_audience_grant(own_grant());
+    own.create(request("the quarter's plan"))
+        .await
+        .expect("the public item");
+    own.create_with_audience(request("the acquisition's price"), finance.clone())
+        .await
+        .expect("the confidential item");
+    assert_eq!(
+        titles(own.list(Default::default()).await.expect("the host's list")),
+        vec!["the acquisition's price", "the quarter's plan"]
+    );
+
+    // A host whose service holds its own grant hands it to the mob runtime.
+    let granted = crate::mob_scoped_workgraph_service(
+        &host.clone().with_audience_grant(own_grant()),
+        &mob_id,
+    )
+    .expect("mob realm")
+    .expect("mob-scoped WorkGraph service");
+    assert_eq!(
+        titles(
+            granted
+                .list(Default::default())
+                .await
+                .expect("the list of the mob's value")
+        ),
+        vec!["the quarter's plan"],
+        "a grant the host set for its own reads reached the value the members' tools run on"
+    );
+    let member_of_granted = granted
+        .for_caller(caller("audience-mob/analyst"))
+        .await
+        .expect("a member's copy");
+    assert_eq!(
+        titles(
+            member_of_granted
+                .list(Default::default())
+                .await
+                .expect("the member's list")
+        ),
+        vec!["the quarter's plan"],
+        "a member's copy read through the host's own grant"
+    );
+    for value in [&granted, &member_of_granted] {
+        assert!(
+            value
+                .create_with_audience(request("set by a member"), finance.clone())
+                .await
+                .is_err(),
+            "the value the members' tools run on may set an audience"
+        );
+    }
+
+    // A host with a membership source.
+    let with_source = host
+        .clone()
+        .with_audience_membership(Arc::new(MobRealmAudienceMembership));
+    let scoped = crate::mob_scoped_workgraph_service(&with_source, &mob_id)
+        .expect("mob realm")
+        .expect("mob-scoped WorkGraph service");
+    assert!(
+        scoped.audience_membership_installed(),
+        "the mob's value lost the host's membership source"
+    );
+    let analyst = scoped
+        .for_caller(caller("audience-mob/analyst"))
+        .await
+        .expect("the member in the audience");
+    assert_eq!(
+        titles(
+            analyst
+                .list(Default::default())
+                .await
+                .expect("the analyst's list")
+        ),
+        vec!["the acquisition's price", "the quarter's plan"]
+    );
+    let other = scoped
+        .for_caller(caller("audience-mob/builder"))
+        .await
+        .expect("a member outside the audience");
+    assert_eq!(
+        titles(
+            other
+                .list(Default::default())
+                .await
+                .expect("the other member's list")
+        ),
+        vec!["the quarter's plan"]
+    );
+    assert_eq!(
+        titles(
+            scoped
+                .list(Default::default())
+                .await
+                .expect("the list with no caller")
+        ),
+        vec!["the quarter's plan"],
+        "the mob's value bound to no caller belongs to no audience"
+    );
+
+    // A host that said nothing.
+    let plain = crate::mob_scoped_workgraph_service(&host, &mob_id)
+        .expect("mob realm")
+        .expect("mob-scoped WorkGraph service");
+    assert!(!plain.audience_membership_installed());
+    assert_eq!(
+        titles(
+            plain
+                .list(Default::default())
+                .await
+                .expect("the plain list")
+        ),
+        vec!["the quarter's plan"]
+    );
+}

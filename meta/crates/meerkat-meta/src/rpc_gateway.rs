@@ -4146,6 +4146,106 @@ default_binding = "local"
         Ok(())
     }
 
+    /// A gateway start recovers every session's recorded monitors through a
+    /// monitor manager of its own, built from the shell configuration alone:
+    /// it holds no secret slot and cannot know what a session is granted. A
+    /// recorded monitor whose stored specification names a secret slot is
+    /// therefore not the gateway's to run or to end: the start's recovery
+    /// claims no attempt for it, its script does not run, and its record is
+    /// left exactly as stored (no end, no attention state, nothing in the
+    /// runtime inbox), for the session's own tools.
+    #[tokio::test]
+    async fn a_gateway_start_leaves_a_monitor_recorded_under_a_secret_slot_as_it_is()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use base64::Engine as _;
+
+        let temp = tempfile::tempdir()?;
+        let (runtime, _none, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+
+        // The record as a session's own monitor tool stores it when the
+        // session's shell commands receive the slot `ROW_SLOT`.
+        let ran = temp.path().join("monitor-ran");
+        let specification = json!({
+            "command": format!(
+                "printf ran > '{}'; printf '%s\\n' '{{\"type\":\"complete\"}}'",
+                ran.display()
+            ),
+            "working_dir": ".",
+            "placement": meerkat_core::ExecutionPlacement::new(
+                None::<String>,
+                None::<std::path::PathBuf>,
+                std::iter::empty::<std::path::PathBuf>(),
+                None::<String>,
+            )?,
+            "timeout_secs": 5,
+            "monitor": {
+                "protocol": meerkat_tools::builtin::shell::MonitorOutputProtocol::FramedJsonl,
+                "limits": meerkat_tools::builtin::shell::MonitorProtocolLimits::default(),
+                "delivery": meerkat::JobDeliveryKind::Record,
+            },
+            "secret_slots": ["ROW_SLOT"],
+        });
+        let blob = runtime
+            .blob_store
+            .put_artifact(
+                "application/vnd.meerkat.shell-runner+json",
+                &base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&specification)?),
+            )
+            .await?;
+        let job_id = runtime
+            .service
+            .submit(
+                meerkat::JobSpec::new(
+                    crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                    meerkat_core::SessionId::new(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("monitor_start", "v2")?,
+                    meerkat::RunnerIdentity::new("meerkat.monitor_script", "v1")?,
+                    meerkat::RestartClass::Replayable,
+                    meerkat::CanonicalArgumentsHash::new(blob.blob_id.to_string())?,
+                    meerkat::JobSubmissionKey::new("recorded-under-a-slot")?,
+                )
+                .with_runner_specification_ref(
+                    meerkat::RunnerSpecificationRef::new(blob.blob_id.to_string())?,
+                ),
+            )
+            .await?
+            .job_id;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+
+        runtime.recover_monitor_jobs().await?;
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "the start's recovery ran"
+        );
+        assert_eq!(
+            runtime.monitor_managers.lock().await.len(),
+            1,
+            "through the gateway's own manager for the monitor's session"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert!(
+            after.attempt_count == before.attempt_count && !ran.exists(),
+            "the gateway's manager started the recorded monitor: attempts {}, {:?}",
+            after.attempt_count,
+            std::fs::read_to_string(&ran)
+        );
+        assert_eq!(
+            after, before,
+            "the gateway's start leaves the record as it is, for the session's own tools"
+        );
+        assert_eq!(runtime.runtime_inbox_backlog_count().await, Ok(0));
+        Ok(())
+    }
+
     /// Executor startup recovery starts no shell job that waits for a slot of
     /// its session. The gateway recovers through a monitor manager of its own
     /// for every session with jobs. That manager serves no shell tool and

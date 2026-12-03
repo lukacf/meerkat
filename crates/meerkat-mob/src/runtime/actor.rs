@@ -3466,6 +3466,10 @@ struct AutonomousDispatchMaterial {
     /// runtime turn. The inbox event carries none, so inbox delivery refuses
     /// one.
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The host operator's notice mark on host human input: stamped onto
+    /// the admitted runtime prompt. The inbox event carries none, so inbox
+    /// delivery refuses one.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 /// One member turn admission owned by that member's admission lane.
@@ -4209,7 +4213,18 @@ impl DetachedMemberReadinessContext {
             ack_mode,
             content_attribution,
             requester,
+            operator_notice,
         } = material;
+        // Only host human input carries the operator's notice mark; the
+        // admission refused it on any other work, so none reaches a
+        // dispatch that would deliver the work without it.
+        if operator_notice.is_some()
+            && content_attribution != crate::mob_machine::WorkContentAttribution::HostHuman
+        {
+            return Err(MobError::Internal(format!(
+                "work for '{agent_identity}' that is not host human input cannot carry an operator notice"
+            )));
+        }
         let render_metadata = turn_metadata
             .as_ref()
             .and_then(|metadata| metadata.render_metadata.clone());
@@ -4239,7 +4254,7 @@ impl DetachedMemberReadinessContext {
             if content_attribution == crate::mob_machine::WorkContentAttribution::HostHuman {
                 return self
                     .provisioner
-                    .admit_host_human_turn(&member_ref, req, completion_tx)
+                    .admit_host_human_turn(&member_ref, req, completion_tx, operator_notice)
                     .await
                     .map(|()| None);
             }
@@ -4595,6 +4610,10 @@ struct SubmitWorkDispatchRequest {
     /// The original requester of host human input (validated before
     /// admission), stamped onto the member runtime's admitted input.
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The host operator's notice mark on host human input (validated
+    /// before admission), stamped onto the member runtime's admitted
+    /// prompt.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     operation_id: Option<meerkat_core::ops::OperationId>,
     /// Present only for a placed TurnCompleted dispatch. Its durable Record
     /// already exists; dispatch may realize but must never mint custody.
@@ -22625,6 +22644,26 @@ impl MobActor {
     /// only enters through this actor, so nothing is admitted between the
     /// native observation and the decision; owner acquisition and the close
     /// are decided under the ownership lock.
+    ///
+    /// Guarded work (`work_guard`: work that left its caller and that no
+    /// table of this actor holds) does not enter through this actor: a
+    /// guard is taken on any thread, with no command. So the counter's open
+    /// guards are read inside the decision, under the ownership lock, and
+    /// counted with the runs: an idle close and a last-owner close do not
+    /// close a mob with a guard open. A holder that takes its guard first
+    /// and then reads, under that lock, whether admission is closed sees
+    /// either its guard counted here or this close (the peer wake ask does
+    /// so before it claims its id). The lost guards are not read: that
+    /// count never falls, and a mob that lost work would never close. The
+    /// observation's counts ([`Self::admission_busy`]) do not hold the
+    /// guards; its scan reads them as accounted work. An unconditional
+    /// close (`close_admission`) decides on nothing, and what it answers
+    /// was in flight stays the four counts without the guards.
+    ///
+    /// No command tells this actor that a guard has settled. While a
+    /// last-owner release is latched, the end of a guard is a wake of the
+    /// actor's loop (`WorkGuardCounter::a_guard_ended`), and the release
+    /// is decided again on a new reading.
     async fn decide_admission_close(
         &mut self,
         request: super::admission_close::CloseRequest,
@@ -22632,7 +22671,22 @@ impl MobActor {
     ) -> super::admission_close::CloseDecision {
         let busy = self.admission_in_flight(deferred_commands).await;
         let ownership = Arc::clone(&self.ownership);
-        let decision = ownership.decide(request, || busy);
+        let work_guards = self.work_guards.clone();
+        let counts_guards = matches!(
+            request,
+            super::admission_close::CloseRequest::IfIdle
+                | super::admission_close::CloseRequest::LastOwnerReleased
+        );
+        let decision = ownership.decide(request, || {
+            if !counts_guards {
+                return busy;
+            }
+            let open = usize::try_from(work_guards.reading().open).unwrap_or(usize::MAX);
+            MobBusy {
+                runs: busy.runs.saturating_add(open),
+                ..busy
+            }
+        });
         if let super::admission_close::CloseDecision::Closed { reason, .. } = decision {
             self.enter_admission_closed(reason);
         }
@@ -22651,7 +22705,8 @@ impl MobActor {
     /// idle. Every other observation carries no accounted work and only
     /// what it knows without asking a member: the placed members and a
     /// missing runtime adapter. `command_rx` is the actor's own queue, whose
-    /// length the scan reads last. The idle close reads none of this.
+    /// length the scan reads last. Of all this the idle close reads only
+    /// the open work guards ([`Self::decide_admission_close`]).
     ///
     /// What a read may write: nothing of the mob, its machine or its
     /// members. The scan does keep its own bookkeeping: it ends the marks
@@ -34641,6 +34696,7 @@ impl MobActor {
             IdentityBackoffDeadline,
             IdentitySafetyScan,
             PublicOwnerReleased,
+            WorkGuardEnded,
         }
 
         let actor_io_pending = !self.actor_tasks.is_empty();
@@ -34674,12 +34730,21 @@ impl MobActor {
         // The last owner's release is signalled with a stored permit, so it
         // is observed even when it happened while the actor was busy.
         let public_owner_pending = self.admission_closed.is_none() && !self.public_owner_released;
+        // A latched release that was decided busy may wait on nothing but
+        // open work guards, whose ends come with no command: while it is
+        // latched, the end of a guard is a wake, and the loop decides the
+        // release again at its top. Not waited for otherwise.
+        let latched_release_waits = self.admission_closed.is_none() && self.public_owner_released;
+        let work_guards = self.work_guards.clone();
         let ownership = Arc::clone(&self.ownership);
         let regular_wake = async {
             tokio::select! {
                 routed = command_rx.recv() => RegularActorWake::Routed(routed),
                 _released = ownership.released().notified(), if public_owner_pending => {
                     RegularActorWake::PublicOwnerReleased
+                }
+                () = work_guards.a_guard_ended(), if latched_release_waits => {
+                    RegularActorWake::WorkGuardEnded
                 }
                 _tick = host_status_poll.tick() => RegularActorWake::HostStatusPoll,
                 _ready = std::future::ready(()), if identity_reconcile_pending => {
@@ -34806,6 +34871,9 @@ impl MobActor {
                     RegularActorWake::PublicOwnerReleased => {
                         self.public_owner_released = true;
                         self.public_owner_release_backlog = command_rx.len();
+                        return ActorLoopWakeSelection::Continue;
+                    }
+                    RegularActorWake::WorkGuardEnded => {
                         return ActorLoopWakeSelection::Continue;
                     }
                 }
@@ -64461,6 +64529,7 @@ impl MobActor {
             content_attribution,
             requester,
             sender_label,
+            operator_notice,
             governed_input,
         } = *payload;
         let dsl_expected_session_id = expected_session_id
@@ -64607,6 +64676,7 @@ impl MobActor {
                             content_attribution,
                             requester,
                             sender_label,
+                            operator_notice,
                             governed_input,
                         }),
                     });
@@ -64782,6 +64852,29 @@ impl MobActor {
                 mode: entry.runtime_mode,
                 reason: "a sender label rides only host human input".to_string(),
             });
+        }
+        // The operator's notice mark is the host's: only host human input
+        // carries one. Any other work (an agent's, a schedule's, a flow's)
+        // that carries one is refused here, before MobMachine emits an
+        // ingress effect, rather than delivered without it. A member placed
+        // on another host is refused too: the delivery to that host carries
+        // no member for the mark, and a notice is never delivered as
+        // ordinary work.
+        if operator_notice.is_some() {
+            if content_attribution != crate::mob_machine::WorkContentAttribution::HostHuman {
+                return Err(MobError::UnsupportedForMode {
+                    mode: entry.runtime_mode,
+                    reason: "an operator notice rides only host human input".to_string(),
+                });
+            }
+            if remotely_hosted {
+                return Err(MobError::UnsupportedForMode {
+                    mode: entry.runtime_mode,
+                    reason:
+                        "an operator notice is not delivered to a member placed on another host"
+                            .to_string(),
+                });
+            }
         }
         validate_member_turn_carriers(
             &entry,
@@ -65090,6 +65183,7 @@ impl MobActor {
                     ack_mode,
                     content_attribution,
                     requester,
+                    operator_notice,
                     operation_id: None,
                     placed_completion_obligation: placed_completion_obligation.clone(),
                     placed_completion_context,
@@ -65691,6 +65785,7 @@ impl MobActor {
             ack_mode,
             content_attribution,
             requester,
+            operator_notice,
             operation_id,
             placed_completion_obligation,
             placed_completion_context,
@@ -65964,6 +66059,7 @@ impl MobActor {
                     ack_mode,
                     content_attribution,
                     requester,
+                    operator_notice,
                 }),
             })
         } else {
@@ -71862,6 +71958,7 @@ mod routed_effect_containment_tests {
                 content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
                 requester: None,
                 sender_label: None,
+                operator_notice: None,
                 governed_input: None,
                 expected_session_id: None,
             })

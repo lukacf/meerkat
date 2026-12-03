@@ -1577,6 +1577,74 @@ class SendStatusResult:
 
 
 @dataclass(frozen=True)
+class InputFact:
+    """One fact of an input, as ``meta/input_facts`` reports it: its
+    ``state`` and, for a state that carries one, the time ``at`` (RFC 3339).
+
+    A fact the answer does not carry reads ``not_known``. Tolerate other
+    states: the vocabulary may grow, and a state this SDK does not know is
+    kept as sent. ``raw`` is the whole wire object.
+    """
+
+    state: str = "not_known"
+    at: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> InputFact:
+        if not isinstance(data, dict):
+            return cls()
+        state = data.get("state")
+        return cls(
+            state=state if isinstance(state, str) else "not_known",
+            at=_optional_text(data, "at"),
+            raw=copy.deepcopy(data),
+        )
+
+
+@dataclass(frozen=True)
+class InputFacts:
+    """The facts of one input that its sender may know.
+
+    ``notice.state`` is ``none`` (the input is no urgent operator notice),
+    ``waiting`` (the member has not been told of the notice), ``told``
+    (first at ``notice.at``: the turn that shows the notice completed, or
+    the member acknowledged it inside that turn) or ``not_known``. A turn
+    that is showing the notice now reads ``waiting`` until it completes or
+    the member acknowledges.
+    ``acknowledged.state`` is ``not_acknowledged``, ``acknowledged`` (by
+    the member, at ``acknowledged.at``) or ``not_known``. ``not_known``
+    is what a read answers whose facts the runtime withheld. ``raw`` is
+    the whole wire object, with any member this SDK does not know.
+    """
+
+    notice: InputFact = field(default_factory=InputFact)
+    acknowledged: InputFact = field(default_factory=InputFact)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> InputFacts:
+        return cls(
+            notice=InputFact.from_dict(data.get("notice")),
+            acknowledged=InputFact.from_dict(data.get("acknowledged")),
+            raw=copy.deepcopy(data),
+        )
+
+
+@dataclass(frozen=True)
+class InputFactsResult:
+    """Typed result of :meth:`MetaRuntime.input_facts`: ``facts`` is
+    ``None`` when the session holds no such input."""
+
+    facts: InputFacts | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> InputFactsResult:
+        facts = data.get("facts")
+        return cls(facts=InputFacts.from_dict(facts) if isinstance(facts, dict) else None)
+
+
+@dataclass(frozen=True)
 class DispatchResult:
     """Typed result from identity-first dispatch()."""
 

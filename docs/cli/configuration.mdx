@@ -679,7 +679,12 @@ session another runtime owner hosts, one whose hosting claim is unavailable
 and one whose runtime teardown is still running carry their `kind`
 (`session_served_elsewhere`, `session_hosting_unavailable`,
 `runtime_teardown_in_progress`), and a help session that cannot be resumed
-carries `kind` `help_session_not_resumable`.
+carries `kind` `help_session_not_resumable`. A model the account behind the
+route does not serve (a GitHub Copilot account that does not list the model,
+for one) is the caller's choice of model: `INVALID_PARAMS`, exit status 2,
+with `kind` `account_model_refused`, `retryable` `false` and the account's
+statement in `account_model_refusal` (see
+[Choosing a model](/guides/auth#an-account-that-does-not-serve-the-model)).
 
 The exit status of a failed turn stays 1 and is not the exit status of the
 document's code. One turn's code differs from JSON-RPC: a turn abandoned

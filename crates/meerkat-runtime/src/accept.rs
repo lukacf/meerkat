@@ -275,6 +275,10 @@ pub struct ResolvedAdmission {
     requires_active_pre_admission: bool,
     authority: MachineAdmissionAuthority,
     execution_capability: Option<RuntimeIngressExecutionCapability>,
+    /// The host operator's mark, when the input came in through an urgent
+    /// operator notice entry. It rides the resolution to the driver, which
+    /// admits the notice; no input carries it.
+    operator_notice: Option<crate::input::OperatorNoticeMark>,
     /// Request-only context the admission handed the runtime beside the
     /// input, for the row the admission writes. No part of the resolution:
     /// [`Self::semantically_equivalent_to`] does not read it.
@@ -311,8 +315,28 @@ impl ResolvedAdmission {
                     input_id, lane, plan,
                 )
             }),
+            operator_notice: None,
             admitted_turn_context: None,
         }
+    }
+
+    /// Admit `input` as an urgent operator notice carrying `mark`. Only the
+    /// host's notice entries call this, so it is where the notice is refused
+    /// on an input that cannot be one
+    /// ([`crate::operator_notice::validate_notice_input`]).
+    pub(crate) fn with_operator_notice(
+        mut self,
+        input: &crate::input::Input,
+        mark: crate::input::OperatorNoticeMark,
+    ) -> Result<Self, crate::RuntimeDriverError> {
+        crate::operator_notice::validate_notice_input(input)
+            .map_err(|reason| crate::RuntimeDriverError::ValidationFailed { reason })?;
+        self.operator_notice = Some(mark);
+        Ok(self)
+    }
+
+    pub(crate) fn operator_notice(&self) -> Option<crate::input::OperatorNoticeMark> {
+        self.operator_notice
     }
 
     /// Carry the request-only context an admission handed the runtime

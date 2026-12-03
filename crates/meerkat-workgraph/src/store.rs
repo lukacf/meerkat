@@ -86,6 +86,21 @@ impl std::fmt::Display for WorkGraphStoreKind {
     }
 }
 
+/// Whether an item with an audience has ever been written in one realm and
+/// namespace of a store: the answer of [`WorkGraphStore::audience_history`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkGraphAudienceHistory {
+    /// No item of this realm and namespace has ever had an audience:
+    /// nothing in it is hidden from any of its readers.
+    NeverHeld,
+    /// An item with an audience has been written in this realm and
+    /// namespace. It stays the answer when every audience is cleared again.
+    Held,
+    /// The store cannot say for this realm and namespace.
+    NotKnown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkGraphEventFilter {
@@ -535,6 +550,14 @@ pub trait WorkGraphStore: Send + Sync {
     /// recently updated (`updated_at`, then id, descending). A store ignores
     /// `filter.cursor`: `WorkGraphService::list_page` passes no limit and no
     /// cursor, and orders, places the cursor and cuts itself.
+    ///
+    /// The list of a reader an audience could hide something from does not
+    /// come from this method: the service selects that reader's rows from
+    /// the namespace read it is judged over ([`Self::read_namespace_graph`],
+    /// else this method with every item and [`Self::list_edges`]), by the
+    /// rule the filter's members state. A store whose own list selects by
+    /// anything else serves that rule to such a reader and its own list to
+    /// a reader no audience hides anything from.
     async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError>;
 
     /// Read one namespace's items, edges, and observation time from one store
@@ -958,6 +981,253 @@ pub trait WorkGraphStore: Send + Sync {
             .max())
     }
 
+    /// [`Self::list_public_events`] for one reader: the public events the
+    /// reader is given, in sequence order, cut at the filter's `limit`.
+    ///
+    /// The reader is part of the read, not a filter over a page: the page
+    /// is filled with events the reader is given, so its length, its last
+    /// sequence and the event past it say nothing of an event the reader is
+    /// not given. An event is judged over one observation of the items and
+    /// parent edges of the namespace
+    /// ([`crate::WorkGraphAudienceGrant`]); an event that names an item the
+    /// observation does not hold is not given. A reader that no audience
+    /// hides anything from gets [`Self::list_public_events`] as it is. A
+    /// reader's read names one realm and one namespace: without them, or
+    /// across namespaces, it is given nothing.
+    async fn list_public_events_for_reader(
+        &self,
+        mut filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.list_public_events(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.clone(),
+            filter.namespace.clone(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let visible_limit = filter.limit.unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        while page.len() < visible_limit {
+            let wanted = (visible_limit - page.len()).max(READER_EVENT_BATCH);
+            filter.limit = Some(wanted);
+            let batch = self.list_public_events(filter.clone()).await?;
+            // The namespace is read after the events it judges: every item
+            // an event of this batch names was written before the event, so
+            // the observation holds it. Read before them, an item created in
+            // between would be absent, its event would not be given, and a
+            // later event of the page would move the reader past it for
+            // good.
+            let (items, edges) = crate::audience::reader_graph(self, &realm_id, &namespace).await?;
+            let index = crate::audience::AudienceIndex::new(reader, &items, &edges);
+            let ledger_ended = batch.len() < wanted;
+            let last_seq = batch.last().and_then(|event| event.seq);
+            for event in batch {
+                if page.len() == visible_limit {
+                    break;
+                }
+                if index.reads_event(&event) {
+                    page.push(event);
+                }
+            }
+            // Continue after the last event read; a batch without a
+            // sequence, or one that did not move past the previous
+            // position, ends the page rather than read the same events
+            // again.
+            match last_seq {
+                Some(seq) if !ledger_ended && filter.after_seq.is_none_or(|after| seq > after) => {
+                    filter.after_seq = Some(seq);
+                }
+                _ => break,
+            }
+        }
+        Ok(page)
+    }
+
+    /// [`Self::latest_event_seq`] for one reader: the highest sequence of an
+    /// event the reader is given in the scope, internal execution events
+    /// included, judged as [`Self::list_public_events_for_reader`] judges.
+    /// It is the mark and the anchor a reader sees, so neither moves for an
+    /// event the reader is not given.
+    ///
+    /// The default reads every event of the scope through
+    /// [`Self::list_events`], over one observation of the namespace held
+    /// whole; every list and ready page of a reader reads it, so a store
+    /// that serves pages should override it, as the built-in stores do:
+    /// they read the ledger from its newest event and end at the first one
+    /// the reader is given.
+    async fn latest_event_seq_for_reader(
+        &self,
+        mut filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.latest_event_seq(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.clone(),
+            filter.namespace.clone(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(None);
+        };
+        let mut latest = None;
+        loop {
+            filter.limit = Some(READER_EVENT_BATCH);
+            let batch = self.list_events(filter.clone()).await?;
+            // As in the page read: the namespace after the events it judges.
+            let (items, edges) = crate::audience::reader_graph(self, &realm_id, &namespace).await?;
+            let index = crate::audience::AudienceIndex::new(reader, &items, &edges);
+            let ledger_ended = batch.len() < READER_EVENT_BATCH;
+            let last_seq = batch.last().and_then(|event| event.seq);
+            for event in &batch {
+                if index.reads_event(event) {
+                    latest = latest.max(event.seq);
+                }
+            }
+            match last_seq {
+                Some(seq) if !ledger_ended && filter.after_seq.is_none_or(|after| seq > after) => {
+                    filter.after_seq = Some(seq);
+                }
+                _ => break,
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Whether `reader` is given the item `id` of a namespace, decided in
+    /// one observation: by the item's own audience, else by every parent's
+    /// ([`crate::WorkGraphAudienceGrant`]). An id that names nothing is not
+    /// given. It is the judgment behind a read or a write of one item.
+    ///
+    /// The default judges over the namespace's items and parent edges held
+    /// whole, so it costs the namespace; a store that holds its rows by key
+    /// should override it, as the built-in stores do: they read the item
+    /// and the parents its judgment names.
+    async fn reader_is_given_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<bool, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return Ok(self.get_item(realm_id, namespace, id).await?.is_some());
+        }
+        let (items, edges) = crate::audience::reader_graph(self, realm_id, namespace).await?;
+        Ok(crate::audience::AudienceIndex::new(reader, &items, &edges).reads(id))
+    }
+
+    /// The audiences that decide who is given the item `id` as it stands,
+    /// in one observation: its own, else those of every parent, up the
+    /// tree. An empty set is an item every reader of the namespace is
+    /// given. `None` when it cannot be decided (an id that names nothing,
+    /// an audience that is not a name, a parent edge that loops). A write
+    /// that would put another item under this one asks it, because that
+    /// item then reads these audiences.
+    ///
+    /// The default reads the namespace's items and parent edges whole; the
+    /// built-in stores read the item and the parents the walk names.
+    async fn item_audiences(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<std::collections::BTreeSet<crate::WorkAudience>>, WorkGraphError> {
+        let (items, edges) = crate::audience::reader_graph(self, realm_id, namespace).await?;
+        let Ok(audiences) = crate::audience::deciding_audiences(
+            &crate::audience::NamespaceObservation::new(&items, &edges),
+            id,
+        );
+        Ok(audiences)
+    }
+
+    /// Whether an audience written to this store is safe from a build that
+    /// does not know audiences. Such a build reads an item without its
+    /// audience and writes it back without it, and the item is then given
+    /// to every reader of its namespace.
+    ///
+    /// The default is `false`, and the service then writes no item with an
+    /// audience to the store: [`crate::WorkGraphService::create_with_audience`]
+    /// and [`crate::WorkGraphService::set_audience`] to a name are refused
+    /// as [`WorkGraphError::UnsupportedBackend`] with nothing written. An
+    /// implementor answers `true` only when no build from before named
+    /// audiences can write the items this store holds: the items live in
+    /// one process, or the store refuses such a build before it reads or
+    /// writes a row. Both built-in stores answer `true` from their host's
+    /// opt-in ([`Self::opt_into_named_audiences`]) and `false` before it:
+    /// the SQLite store's opt-in takes its audience schema step, the memory
+    /// store's is noted in the store. A store that wraps
+    /// another answers what the wrapped store answers. The answer says
+    /// nothing of what the store holds: it is a fact of the host's own act
+    /// on the store, the same before and after every write of an item.
+    ///
+    /// The service's own writes are what it guards. A host that writes an
+    /// item with an audience through this trait's write methods itself is
+    /// outside it, and a parent link under such an item is then taken like
+    /// any other.
+    fn keeps_audiences(&self) -> bool {
+        false
+    }
+
+    /// Whether an item with an audience has ever been written in one realm
+    /// and namespace of this store. [`WorkGraphAudienceHistory::NotKnown`]
+    /// unless the implementor says otherwise.
+    ///
+    /// The service asks it, for the realm and namespace it serves, to spare
+    /// a reader a named audience could hide something from the cost of
+    /// being judged where nothing can be hidden: it reads as a reader of
+    /// every audience does, asks this AFTER that read, and answers what it
+    /// read only on [`WorkGraphAudienceHistory::NeverHeld`]. On every other
+    /// answer it drops what it read and judges the reader as it otherwise
+    /// does.
+    ///
+    /// The answer is of that realm and namespace alone: no write in another
+    /// realm or namespace changes it. An implementor may answer `NeverHeld`
+    /// only when two more things hold. The answer never goes back: once it
+    /// is not `NeverHeld` it is never `NeverHeld` again, also after every
+    /// audience is cleared. And it stops being `NeverHeld` no later than
+    /// the commit of the first write of an item with an audience in that
+    /// realm and namespace (the same transaction, the same guard, or an
+    /// earlier act that such a write requires), so that a read which
+    /// finished before `NeverHeld` was answered saw no audience there. The
+    /// built-in stores do all three. Neither takes an item with an audience
+    /// before its host's opt-in ([`Self::opt_into_named_audiences`]), and
+    /// both answer `NeverHeld` until then. From the opt-in the memory store
+    /// keeps a mark for each realm and namespace, set under its write
+    /// guard, and the SQLite store keeps none and answers `NotKnown` for
+    /// each. A store that wraps
+    /// another answers what the wrapped store answers.
+    async fn audience_history(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<WorkGraphAudienceHistory, WorkGraphError> {
+        Ok(WorkGraphAudienceHistory::NotKnown)
+    }
+
+    /// The host's one act that lets this store hold items with an audience:
+    /// from it [`Self::keeps_audiences`] answers `true`. It is the host's
+    /// decision about the whole store and is made once; it says nothing of
+    /// whether any item has an audience, and it is not undone.
+    ///
+    /// The provided answer refuses, as
+    /// [`WorkGraphError::UnsupportedBackend`]: a store that cannot keep an
+    /// audience from an older build has nothing to opt into. The memory
+    /// store notes the opt-in and answers `Ok`: its items live in one
+    /// process, so there is no step to take. The SQLite store
+    /// takes its audience schema step, in a transaction of its own: from
+    /// that commit a build that does not know named audiences refuses the
+    /// whole store, before it reads or writes a row, whether or not an item
+    /// with an audience is ever written. Calling it again changes nothing.
+    /// A store that wraps another forwards it.
+    async fn opt_into_named_audiences(&self) -> Result<(), WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(self.kind().to_string()))
+    }
+
     /// Whether this store keeps the targets of a work item
     /// ([`WorkItemTargets`]) beside it.
     ///
@@ -977,6 +1247,22 @@ pub trait WorkGraphStore: Send + Sync {
         items: &[WorkItemRef],
     ) -> Result<Vec<WorkItemTargets>, WorkGraphError> {
         Ok(vec![WorkItemTargets::none(); items.len()])
+    }
+
+    /// Whether the four reads below answer items and their targets from one
+    /// read: under one lock or in one transaction, so that no write lands
+    /// between an item and its targets. False unless the implementor says
+    /// otherwise, and their defaults are exactly that: two reads.
+    ///
+    /// The service asks this for a reader a named audience could hide
+    /// something from. Where the answer is no, it gives that reader an
+    /// item only when a read made after the targets were read gives it
+    /// too, so that an item hidden between the two reads is not answered
+    /// with its target. A store that overrides the four reads to read once
+    /// says so here; a store that wraps another answers what the wrapped
+    /// store answers.
+    fn reads_items_with_their_targets_at_once(&self) -> bool {
+        false
     }
 
     /// [`Self::get_item`] with the item's targets, from the same read.
@@ -1441,6 +1727,15 @@ fn item_revision_event_seq_in<'a>(
     found
 }
 
+/// How many events a reader's read asks the ledger for at a time while it
+/// fills a page with the events the reader is given.
+const READER_EVENT_BATCH: usize = 256;
+
+/// How many events a reader's mark asks the ledger for first, from its
+/// newest event: the newest event is nearly always one the reader is given.
+#[cfg(not(target_arch = "wasm32"))]
+const READER_NEWEST_FIRST_BATCH: usize = 4;
+
 /// The face of a store that records, in the mutation that appends an event,
 /// who wrote the event and the labels its item carried before it. A store
 /// has this face or it does not
@@ -1470,6 +1765,20 @@ pub trait WorkGraphAttributedStore: Send + Sync {
     async fn list_public_event_records(
         &self,
         filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError>;
+
+    /// [`Self::list_public_event_records`] for one reader: the records of
+    /// the public events the reader is given, in sequence order, cut at the
+    /// filter's `limit`. The reader is part of the read, as in
+    /// [`WorkGraphStore::list_public_events_for_reader`], and the events
+    /// are judged as that read judges them, in the same observation as the
+    /// page. A record is its event with two facts beside it, so a record a
+    /// reader is not given is an event it is not given: the feed read
+    /// answers a reader from here and from nowhere else.
+    async fn list_public_event_records_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
     ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError>;
 }
 
@@ -1641,6 +1950,15 @@ fn unsupported(kind: WorkGraphStoreKind) -> WorkGraphError {
 /// WorkGraph preserves the actual target result if a faulty fence contradicts
 /// it. This port grants no execution and creates no policy or lifecycle owner.
 /// Remote adapters unable to hold participating custody must refuse.
+///
+/// What a keyed create answers of an existing item is what the store read
+/// of it inside this fence. Where the service judges its caller by reads
+/// made after the fenced call (a caller a named audience could hide
+/// something from, an existing item with no audience of its own), those
+/// reads are never answered: they judge the caller and show whether the
+/// item changed. Unchanged, the item as the fence read it is answered;
+/// changed, the caller gets the refusal of a key that is already used,
+/// with no item.
 pub trait WorkGraphAdmissionFence: Send + Sync {
     fn execute_if_current(
         &self,
@@ -1759,11 +2077,67 @@ pub struct MemoryWorkGraphStore {
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
     actor: Option<WorkOwnerKey>,
+    /// Whether the host opted this store into named audiences
+    /// ([`WorkGraphStore::opt_into_named_audiences`]). It is set once and
+    /// never cleared, and every view of the store shares it.
+    named_audiences: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The memory store's items by key, and the realms and namespaces in which
+/// one of them ever had an audience. Every write of an item goes through
+/// [`MemoryItems::insert`], under the store's write guard: the mark of a
+/// realm and namespace is set in the write that first stores an item with an
+/// audience there and is never cleared
+/// ([`WorkGraphStore::audience_history`]). Reads go to the map. An item with
+/// an audience reaches the map only after the host's opt-in: the writers
+/// that take an item from their caller refuse it before
+/// ([`MemoryWorkGraphStore::require_the_opt_in`]), and the others rewrite a
+/// stored item, whose audience they do not change.
+#[derive(Debug, Default)]
+struct MemoryItems {
+    rows: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItem>,
+    held_an_audience: BTreeSet<(String, WorkNamespace)>,
+}
+
+impl MemoryItems {
+    fn insert(
+        &mut self,
+        key: (String, WorkNamespace, WorkItemId),
+        item: WorkItem,
+    ) -> Option<WorkItem> {
+        if item.machine_state.audience.is_some() {
+            self.held_an_audience.insert((key.0.clone(), key.1.clone()));
+        }
+        self.rows.insert(key, item)
+    }
+
+    fn held_an_audience_in(&self, realm_id: &str, namespace: &WorkNamespace) -> bool {
+        self.held_an_audience
+            .contains(&(realm_id.to_string(), namespace.clone()))
+    }
+}
+
+impl std::ops::Deref for MemoryItems {
+    type Target = BTreeMap<(String, WorkNamespace, WorkItemId), WorkItem>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+// Rows that tamper with a stored item in place reach the map itself. No
+// product write does: without this the store's own code cannot change an
+// item past `insert` and its mark.
+#[cfg(test)]
+impl std::ops::DerefMut for MemoryItems {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
 }
 
 #[derive(Default)]
 struct MemoryWorkGraphState {
-    items: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItem>,
+    items: MemoryItems,
     // The other half of an item's stored row: its targets, under the same key
     // and the same lock. Only an item that has a target has an entry. No item
     // write touches this map, so a rewrite of the item by any verb keeps what
@@ -1840,6 +2214,36 @@ impl MemoryWorkGraphStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// An item that has an audience is written only to a store its host
+    /// opted into named audiences. Before the opt-in the write is refused
+    /// as a backend that does not support it, with nothing written, as the
+    /// SQLite store refuses it below its audience step: no store that was
+    /// not opted in holds an item with an audience. An item with no
+    /// audience asks nothing of the store.
+    fn require_the_opt_in(&self, item: &WorkItem) -> Result<(), WorkGraphError> {
+        if item.machine_state.audience.is_none()
+            || self
+                .named_audiences
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        Err(WorkGraphError::UnsupportedBackend(
+            WorkGraphStoreKind::Memory.to_string(),
+        ))
+    }
+
+    /// A store whose host opted it into named audiences, for the rows of
+    /// this crate that write an item with an audience.
+    #[cfg(test)]
+    pub(crate) fn opted_into_named_audiences() -> Self {
+        let store = Self::default();
+        store
+            .named_audiences
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+    }
 }
 
 impl MemoryWorkGraphStore {
@@ -1856,6 +2260,7 @@ impl MemoryWorkGraphStore {
         targets: WorkItemTargets,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        self.require_the_opt_in(&item)?;
         let (admission_key, request_digest) = admitted_identity(&item, &admission)?;
         let exact = fenced_admission(&admission_key, &request_digest)?;
         let realm_id = item.realm_id.clone();
@@ -1922,6 +2327,7 @@ impl MemoryWorkGraphStore {
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         let GoalRecordStart { recreated, creator } = record;
         WorkGraphMachine::validate_item_projection(&item)?;
+        self.require_the_opt_in(&item)?;
         let mut guard = self.inner.write().await;
         let item_key = item_key(&item.realm_id, &item.namespace, &item.id);
         if guard.items.contains_key(&item_key) {
@@ -1982,6 +2388,7 @@ impl MemoryWorkGraphStore {
         targets: WorkItemTargets,
     ) -> Result<WorkItem, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        self.require_the_opt_in(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
         if guard.items.contains_key(&key) {
@@ -2019,6 +2426,7 @@ impl MemoryWorkGraphStore {
         written_by: &AttentionItemWriteMark,
     ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        self.require_the_opt_in(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
         let Some(current) = guard.items.get(&key) else {
@@ -2079,6 +2487,46 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         WorkGraphStoreKind::Memory
     }
 
+    // From its host's opt-in, as the SQLite store: a host that said nothing
+    // of audiences has a store that keeps none and hides nothing.
+    fn keeps_audiences(&self) -> bool {
+        self.named_audiences
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // The host's act. Its items live in this process and no other build
+    // writes them, so there is no step to take: the store notes the opt-in,
+    // once, for every view of it.
+    async fn opt_into_named_audiences(&self) -> Result<(), WorkGraphError> {
+        self.named_audiences
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    // The mark of a realm and namespace is set under the write guard, in
+    // the write that first stores an item with an audience there, and is
+    // never cleared. Before the host's opt-in no such write is taken, so
+    // no mark is set.
+    async fn audience_history(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<WorkGraphAudienceHistory, WorkGraphError> {
+        Ok(
+            if self
+                .inner
+                .read()
+                .await
+                .items
+                .held_an_audience_in(realm_id, namespace)
+            {
+                WorkGraphAudienceHistory::Held
+            } else {
+                WorkGraphAudienceHistory::NeverHeld
+            },
+        )
+    }
+
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
         Ok(Utc::now())
     }
@@ -2093,6 +2541,12 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 
     fn keeps_item_targets(&self) -> bool {
+        true
+    }
+
+    // The four reads with targets below read under one guard or in one
+    // transaction.
+    fn reads_items_with_their_targets_at_once(&self) -> bool {
         true
     }
 
@@ -3220,6 +3674,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
+        self.require_the_opt_in(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
         let Some(current) = guard.items.get(&key) else {
@@ -3806,14 +4261,23 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Ok(Vec::new());
         }
         let guard = self.inner.read().await;
-        Ok(guard
-            .events
-            .iter()
+        Ok(memory_public_event_records(&guard, &filter)
             .map(|record| &record.event)
-            .filter(|event| event_matches_filter(event, &filter))
-            .filter(|event| !is_internal_execution_event(event.kind))
             .take(limit)
             .cloned()
+            .collect())
+    }
+
+    async fn list_public_events_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        Ok(self
+            .list_public_event_records_for_reader(filter, reader)
+            .await?
+            .into_iter()
+            .map(|record| record.event)
             .collect())
     }
 
@@ -3829,6 +4293,82 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .filter(|event| event_matches_filter(event, &filter))
             .filter_map(|event| event.seq)
             .max())
+    }
+
+    async fn latest_event_seq_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.latest_event_seq(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.as_deref(),
+            filter.namespace.as_ref(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(None);
+        };
+        // One guard holds the namespace and its ledger. The ledger is in
+        // sequence order, so read from its end the first event the reader
+        // is given is its newest.
+        let guard = self.inner.read().await;
+        let judgment = crate::audience::ReaderJudgment::new(
+            reader,
+            MemoryNamespace {
+                state: &guard,
+                realm_id,
+                namespace,
+            },
+        );
+        let Ok(newest) = judgment.newest_given(
+            guard
+                .events
+                .iter()
+                .rev()
+                .map(|record| &record.event)
+                .filter(|event| event_matches_filter(event, &filter)),
+        );
+        Ok(newest)
+    }
+
+    async fn reader_is_given_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<bool, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let Ok(given) = crate::audience::ReaderJudgment::new(
+            reader,
+            MemoryNamespace {
+                state: &guard,
+                realm_id,
+                namespace,
+            },
+        )
+        .reads(id);
+        Ok(given)
+    }
+
+    async fn item_audiences(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<std::collections::BTreeSet<crate::WorkAudience>>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let Ok(audiences) = crate::audience::deciding_audiences(
+            &MemoryNamespace {
+                state: &guard,
+                realm_id,
+                namespace,
+            },
+            id,
+        );
+        Ok(audiences)
     }
 
     async fn item_revision_event_seq(
@@ -3878,6 +4418,55 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 }
 
+/// The recorded public events of the memory store that `filter` selects, in
+/// sequence order. The plain read, the record read and a reader's read all
+/// take them from here, so what selects a public event is written once.
+fn memory_public_event_records<'s>(
+    state: &'s MemoryWorkGraphState,
+    filter: &'s WorkGraphEventFilter,
+) -> impl Iterator<Item = &'s WorkGraphEventRecord> {
+    state
+        .events
+        .iter()
+        .filter(move |record| event_matches_filter(&record.event, filter))
+        .filter(|record| !is_internal_execution_event(record.event.kind))
+}
+
+/// One namespace of the memory store under one guard, as a reader's
+/// judgment reads it.
+struct MemoryNamespace<'g> {
+    state: &'g MemoryWorkGraphState,
+    realm_id: &'g str,
+    namespace: &'g WorkNamespace,
+}
+
+impl crate::audience::AudienceObservation for MemoryNamespace<'_> {
+    type Error = std::convert::Infallible;
+
+    fn own_audience(&self, id: &WorkItemId) -> Result<crate::audience::OwnAudience, Self::Error> {
+        Ok(crate::audience::OwnAudience::of(
+            self.state
+                .items
+                .get(&item_key(self.realm_id, self.namespace, id)),
+        ))
+    }
+
+    fn parents(&self, id: &WorkItemId) -> Result<Vec<WorkItemId>, Self::Error> {
+        Ok(self
+            .state
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kind == crate::WorkEdgeKind::Parent
+                    && edge.from_id == *id
+                    && edge.realm_id == self.realm_id
+                    && edge.namespace == *self.namespace
+            })
+            .map(|edge| edge.to_id.clone())
+            .collect())
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl WorkGraphAttributedStore for MemoryWorkGraphStore {
@@ -3889,6 +4478,9 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
             // write through the store does.
             wait_timer: self.wait_timer.clone(),
             actor: Some(actor),
+            // The opt-in is the store's: a view writes under it and takes
+            // it for the store.
+            named_audiences: Arc::clone(&self.named_audiences),
         })
     }
 
@@ -3905,14 +4497,49 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
             return Ok(Vec::new());
         }
         let guard = self.inner.read().await;
-        Ok(guard
-            .events
-            .iter()
-            .filter(|record| event_matches_filter(&record.event, &filter))
-            .filter(|record| !is_internal_execution_event(record.event.kind))
+        Ok(memory_public_event_records(&guard, &filter)
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn list_public_event_records_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.list_public_event_records(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.as_deref(),
+            filter.namespace.as_ref(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let limit = filter.limit.unwrap_or(usize::MAX);
+        // One guard holds the page and the rows its events are judged by.
+        let guard = self.inner.read().await;
+        let judgment = crate::audience::ReaderJudgment::new(
+            reader,
+            MemoryNamespace {
+                state: &guard,
+                realm_id,
+                namespace,
+            },
+        );
+        let mut page = Vec::new();
+        for record in memory_public_event_records(&guard, &filter) {
+            if page.len() == limit {
+                break;
+            }
+            let Ok(given) = judgment.reads_event(&record.event);
+            if given {
+                page.push(record.clone());
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -4345,7 +4972,10 @@ fn execution_binding_matches_filter(
             )))
 }
 
-fn item_matches_filter(item: &WorkItem, filter: &WorkItemFilter) -> bool {
+/// Whether `item` is one `filter` selects: the one rule of the built-in
+/// stores' item list, and of the service where it selects a reader's rows
+/// from an observation of the namespace it already holds.
+pub(crate) fn item_matches_filter(item: &WorkItem, filter: &WorkItemFilter) -> bool {
     if let Some(realm_id) = &filter.realm_id
         && &item.realm_id != realm_id
     {
@@ -4720,23 +5350,25 @@ impl SqliteWorkGraphStore {
             });
         }
         // Only explicit open may create a database or migrate its domain.
+        // It brings the domain to its head and no further: the audience
+        // step is taken by the host's opt-in alone, and a store that
+        // already stands on it is verified and left there.
         {
             let _guard = meerkat_sqlite::OperationGuard::for_database(&store.path)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            let mut conn = meerkat_sqlite::open_with(
+            let mut conn = meerkat_sqlite::open_with_lazy_steps(
                 &store.path,
                 meerkat_sqlite::ConnectionProfile::PRIMARY,
-                meerkat_sqlite::OpenOptions {
-                    schema_preflight: &[&WORKGRAPH_DOMAIN],
-                    ..Default::default()
-                },
+                meerkat_sqlite::OpenOptions::default(),
+                &[&WORKGRAPH_LAZY_STEPS],
             )
             .map_err(|err| {
                 workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string()))
             })?;
-            meerkat_sqlite::apply_domain_migrations(&mut conn, &WORKGRAPH_DOMAIN).map_err(
-                |err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())),
-            )?;
+            meerkat_sqlite::apply_lazy_domain_migrations(&mut conn, &WORKGRAPH_LAZY_STEPS)
+                .map_err(|err| {
+                    workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string()))
+                })?;
         }
         Ok(store)
     }
@@ -4802,15 +5434,15 @@ impl SqliteWorkGraphStore {
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
         let version = meerkat_sqlite::domain_version(&tx, WORKGRAPH_DOMAIN.name)
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if version != Some(WORKGRAPH_DOMAIN.supported_version()) {
+        if !is_current_workgraph_version(version) {
             return Err(WorkGraphError::Store(format!(
                 "workgraph observation requires current schema version {}; found {version:?}; open the store explicitly to initialize or migrate it",
                 WORKGRAPH_DOMAIN.supported_version(),
             )));
         }
-        meerkat_sqlite::preflight_schema_eligibility(&tx, &WORKGRAPH_DOMAIN).map_err(|err| {
-            workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string()))
-        })?;
+        meerkat_sqlite::preflight_lazy_domain_version(&tx, &WORKGRAPH_LAZY_STEPS).map_err(
+            |err| workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string())),
+        )?;
         let result = f(&tx)?;
         tx.commit()
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -4856,7 +5488,7 @@ impl SqliteWorkGraphStore {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
-        self.with_connection_checking(&[&WORKGRAPH_DOMAIN], f)
+        self.with_connection_checking(&[], f)
     }
 
     /// A connection for an operation on waits. The waits' domain is checked
@@ -4869,7 +5501,7 @@ impl SqliteWorkGraphStore {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
-        self.with_connection_checking(&[&WORKGRAPH_DOMAIN, &WORKGRAPH_WAITS_DOMAIN], f)
+        self.with_connection_checking(&[&WORKGRAPH_WAITS_DOMAIN], f)
     }
 
     /// Observe waits: `None` when the file does not carry the waits' domain,
@@ -4917,6 +5549,10 @@ impl SqliteWorkGraphStore {
         }
     }
 
+    /// A connection for a write. The WorkGraph domain is checked with its
+    /// lazy steps, so a store that stands on the audience step is opened as
+    /// this build's own; `schema_preflight` names the other domains checked
+    /// beside it (a domain is named in one of the two, never in both).
     fn with_connection_checking<T>(
         &self,
         schema_preflight: &'static [&'static meerkat_sqlite::SchemaDomain],
@@ -4925,18 +5561,19 @@ impl SqliteWorkGraphStore {
         // Per-operation fence guard: lives exactly as long as the connection
         // it admits.
         let _guard = self.operation_guard()?;
-        let mut conn = meerkat_sqlite::open_with(
+        let mut conn = meerkat_sqlite::open_with_lazy_steps(
             &self.path,
             meerkat_sqlite::ConnectionProfile::Primary { create: false },
             meerkat_sqlite::OpenOptions {
                 schema_preflight,
                 ..Default::default()
             },
+            &[&WORKGRAPH_LAZY_STEPS],
         )
         .map_err(|err| workgraph_schema_error(err, |err| self.backing_store_unavailable(err)))?;
         let version = meerkat_sqlite::domain_version(&conn, WORKGRAPH_DOMAIN.name)
             .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if version != Some(WORKGRAPH_DOMAIN.supported_version()) {
+        if !is_current_workgraph_version(version) {
             return Err(WorkGraphError::Store(format!(
                 "workgraph mutation requires current schema version {}; found {version:?}; open the store explicitly to initialize or migrate it",
                 WORKGRAPH_DOMAIN.supported_version(),
@@ -4944,6 +5581,16 @@ impl SqliteWorkGraphStore {
         }
         f(&mut conn)
     }
+}
+
+/// A store this binary reads and writes without an explicit open: it stands
+/// at the domain's head or on a lazy step this binary knows.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_current_workgraph_version(version: Option<i64>) -> bool {
+    version.is_some_and(|version| {
+        (WORKGRAPH_DOMAIN.supported_version()..=WORKGRAPH_LAZY_STEPS.highest_version())
+            .contains(&version)
+    })
 }
 
 /// A file stamped with the current workgraph version whose catalog is not
@@ -5265,6 +5912,49 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         WorkGraphStoreKind::Sqlite
     }
 
+    // The store keeps audiences from its host's opt-in, which takes the
+    // audience step (`WORKGRAPH_LAZY_STEPS`): a build that does not know the
+    // step refuses the store before it reads or writes a row. The step is
+    // read from the file on every call, since another handle on the same
+    // file may have taken it. A store that cannot be read is not one to
+    // write an audience to.
+    fn keeps_audiences(&self) -> bool {
+        self.with_observation(stands_on_the_audience_step)
+            .unwrap_or(false)
+    }
+
+    // The host's opt-in: the audience step, in a transaction of its own. A
+    // store that already stands on it is left as it is.
+    async fn opt_into_named_audiences(&self) -> Result<(), WorkGraphError> {
+        self.with_connection(|conn| {
+            meerkat_sqlite::raise_lazy_domain(conn, &WORKGRAPH_LAZY_STEPS, WORKGRAPH_AUDIENCE_STEP)
+                .map(|_| ())
+                .map_err(|err| {
+                    workgraph_schema_error(err, |err| WorkGraphError::Store(err.to_string()))
+                })
+        })
+    }
+
+    // Below the audience step no item with an audience was ever written:
+    // every writer of an item's row requires the step first, in its own
+    // transaction, and the step is never undone. From the step the store
+    // keeps no mark for a realm and namespace and cannot say. The step is
+    // read from the file on every call, since another handle on the same
+    // file may have taken it.
+    async fn audience_history(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<WorkGraphAudienceHistory, WorkGraphError> {
+        self.with_observation(|conn| {
+            Ok(if stands_on_the_audience_step(conn)? {
+                WorkGraphAudienceHistory::NotKnown
+            } else {
+                WorkGraphAudienceHistory::NeverHeld
+            })
+        })
+    }
+
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
         Ok(Utc::now())
     }
@@ -5279,6 +5969,12 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     }
 
     fn keeps_item_targets(&self) -> bool {
+        true
+    }
+
+    // The four reads with targets below read under one guard or in one
+    // transaction.
+    fn reads_items_with_their_targets_at_once(&self) -> bool {
         true
     }
 
@@ -7262,6 +7958,77 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         self.with_observation(|conn| latest_sqlite_event_seq(conn, &filter))
     }
 
+    async fn list_public_events_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        Ok(self
+            .list_public_event_records_for_reader(filter, reader)
+            .await?
+            .into_iter()
+            .map(|record| record.event)
+            .collect())
+    }
+
+    async fn latest_event_seq_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.latest_event_seq(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.as_deref(),
+            filter.namespace.as_ref(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(None);
+        };
+        self.with_observation(|conn| {
+            newest_sqlite_event_seq_for_reader(conn, realm_id, namespace, filter.after_seq, reader)
+        })
+    }
+
+    async fn reader_is_given_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<bool, WorkGraphError> {
+        self.with_observation(|conn| {
+            crate::audience::ReaderJudgment::new(
+                reader,
+                SqliteNamespace {
+                    conn,
+                    realm_id,
+                    namespace,
+                },
+            )
+            .reads(id)
+        })
+    }
+
+    async fn item_audiences(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<std::collections::BTreeSet<crate::WorkAudience>>, WorkGraphError> {
+        self.with_observation(|conn| {
+            crate::audience::deciding_audiences(
+                &SqliteNamespace {
+                    conn,
+                    realm_id,
+                    namespace,
+                },
+                id,
+            )
+        })
+    }
+
     async fn item_revision_event_seq(
         &self,
         realm_id: &str,
@@ -7312,6 +8079,61 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
         self.with_observation(|conn| list_sqlite_public_event_records(conn, &filter))
+    }
+
+    async fn list_public_event_records_for_reader(
+        &self,
+        mut filter: WorkGraphEventFilter,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.list_public_event_records(filter).await;
+        }
+        let (Some(realm_id), Some(namespace), false) = (
+            filter.realm_id.clone(),
+            filter.namespace.clone(),
+            filter.all_namespaces,
+        ) else {
+            return Ok(Vec::new());
+        };
+        // One observation holds the page and the rows its events are judged
+        // by: the items the events name and their parents, read by key.
+        self.with_observation(|conn| {
+            let judgment = crate::audience::ReaderJudgment::new(
+                reader,
+                SqliteNamespace {
+                    conn,
+                    realm_id: &realm_id,
+                    namespace: &namespace,
+                },
+            );
+            let visible_limit = filter.limit.unwrap_or(usize::MAX);
+            let mut page = Vec::new();
+            while page.len() < visible_limit {
+                let wanted = (visible_limit - page.len()).max(READER_EVENT_BATCH);
+                filter.limit = Some(wanted);
+                let batch = list_sqlite_public_event_records(conn, &filter)?;
+                let ledger_ended = batch.len() < wanted;
+                let last_seq = batch.last().and_then(|record| record.event.seq);
+                for record in batch {
+                    if page.len() == visible_limit {
+                        break;
+                    }
+                    if judgment.reads_event(&record.event)? {
+                        page.push(record);
+                    }
+                }
+                match last_seq {
+                    Some(seq)
+                        if !ledger_ended && filter.after_seq.is_none_or(|after| seq > after) =>
+                    {
+                        filter.after_seq = Some(seq);
+                    }
+                    _ => break,
+                }
+            }
+            Ok(page)
+        })
     }
 }
 
@@ -7897,6 +8719,74 @@ fn migration_0001_workgraph_schema(tx: &Transaction<'_>) -> Result<(), rusqlite:
     )
 }
 
+/// The version of the WorkGraph domain's audience step: the first version
+/// above the domain's head. See [`WORKGRAPH_LAZY_STEPS`].
+#[cfg(not(target_arch = "wasm32"))]
+pub const WORKGRAPH_AUDIENCE_STEP: i64 = 5;
+
+/// The steps of the WorkGraph domain that a store takes only when its host
+/// asks for them, above the domain's head.
+///
+/// Version 5, the audience step, changes no table. A store takes it when
+/// its host opts it into named audiences
+/// ([`WorkGraphStore::opt_into_named_audiences`]), in a transaction of its
+/// own, and never goes back. A store that was not opted in holds no item
+/// with an audience and stays at the domain's head, where a release that
+/// does not know audiences opens it as before. A release that does not know
+/// the step knows the domain only up to its head, so it refuses a store past
+/// the step as a schema from the future before it reads or writes a row,
+/// whatever the store holds: it never gives an audience's item to a reader
+/// outside the audience, and never writes the audience away.
+#[cfg(not(target_arch = "wasm32"))]
+pub const WORKGRAPH_LAZY_STEPS: meerkat_sqlite::LazySchemaSteps = meerkat_sqlite::LazySchemaSteps {
+    domain: &WORKGRAPH_DOMAIN,
+    steps: &[meerkat_sqlite::Migration {
+        version: WORKGRAPH_AUDIENCE_STEP,
+        name: "named-audiences",
+        apply: lazy_step_0005_named_audiences,
+    }],
+};
+
+/// The audience step writes nothing: it marks the store.
+#[cfg(not(target_arch = "wasm32"))]
+fn lazy_step_0005_named_audiences(_tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    Ok(())
+}
+
+/// Whether the store stands on the audience step: its host opted it into
+/// named audiences. Read in the caller's snapshot or transaction.
+#[cfg(not(target_arch = "wasm32"))]
+fn stands_on_the_audience_step(conn: &Connection) -> Result<bool, WorkGraphError> {
+    meerkat_sqlite::domain_version(conn, WORKGRAPH_DOMAIN.name)
+        .map(|version| version.is_some_and(|version| version >= WORKGRAPH_AUDIENCE_STEP))
+        .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// An item that has an audience is written only to a store that stands on
+/// the audience step. The step is the host's to take
+/// ([`WorkGraphStore::opt_into_named_audiences`]); it is read here, in the
+/// transaction of the write, and a store below it refuses the write as a
+/// backend that does not support it, with nothing written: no store below
+/// the step holds an item with an audience. An item with no audience asks
+/// nothing of the store.
+///
+/// Every writer of an item's row calls it before the row is written
+/// ([`insert_item_row_tx`], [`update_item_row_tx`], [`upsert_item_row_tx`]):
+/// a row is written in one form ([`stored_item_json`]) and by those three
+/// alone, so no write site reaches the table past the step.
+#[cfg(not(target_arch = "wasm32"))]
+fn require_the_audience_step_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+) -> Result<(), WorkGraphError> {
+    if item.machine_state.audience.is_none() || stands_on_the_audience_step(tx)? {
+        return Ok(());
+    }
+    Err(WorkGraphError::UnsupportedBackend(
+        WorkGraphStoreKind::Sqlite.to_string(),
+    ))
+}
+
 /// The one form an item row is written in: the released item and, beside it
 /// in the same object, its targets. No write site serializes a bare item
 /// into `item_json`.
@@ -7932,6 +8822,7 @@ fn insert_item_row_tx(
     item: &WorkItem,
     targets: &WorkItemTargets,
 ) -> Result<(), WorkGraphError> {
+    require_the_audience_step_tx(tx, item)?;
     let json = stored_item_json(item, targets)?;
     tx.execute(
         "INSERT INTO workgraph_items (realm_id, namespace, item_id, revision, updated_at_utc, item_json)
@@ -7989,6 +8880,7 @@ fn update_item_row_tx(
     targets: &WorkItemTargets,
     ended_waits: &std::cell::Cell<bool>,
 ) -> Result<usize, WorkGraphError> {
+    require_the_audience_step_tx(tx, item)?;
     let json = stored_item_json(item, targets)?;
     let changed = tx
         .execute(
@@ -8274,6 +9166,7 @@ fn upsert_item_row_tx(
     item: &WorkItem,
     targets: &WorkItemTargets,
 ) -> Result<(), WorkGraphError> {
+    require_the_audience_step_tx(tx, item)?;
     let json = stored_item_json(item, targets)?;
     tx.execute(
         "INSERT INTO workgraph_items
@@ -8735,6 +9628,13 @@ fn current_attention_revision_tx(
     .map_err(|err| WorkGraphError::Store(err.to_string()))
 }
 
+/// The text an edge's kind is keyed by in `workgraph_edges.edge_kind`: the
+/// one spelling for the insert and for a read by that key.
+#[cfg(not(target_arch = "wasm32"))]
+fn edge_kind_key(kind: crate::WorkEdgeKind) -> String {
+    format!("{kind:?}")
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn insert_edge_tx(tx: &Transaction<'_>, edge: &WorkEdge) -> Result<(), WorkGraphError> {
     let json = serde_json::to_string(edge).map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -8745,7 +9645,7 @@ fn insert_edge_tx(tx: &Transaction<'_>, edge: &WorkEdge) -> Result<(), WorkGraph
         params![
             edge.realm_id,
             edge.namespace.as_str(),
-            format!("{:?}", edge.kind),
+            edge_kind_key(edge.kind),
             edge.from_id.as_str(),
             edge.to_id.as_str(),
             json,
@@ -9463,6 +10363,133 @@ fn latest_sqlite_event_seq(
         |row| row.get::<_, Option<i64>>(0),
     )
     .map_err(|error| WorkGraphError::Store(error.to_string()))
+}
+
+/// One namespace of the SQLite store in one observation, as a reader's
+/// judgment reads it: the item row and the parent edge rows the judgment
+/// names, each by its key.
+#[cfg(not(target_arch = "wasm32"))]
+struct SqliteNamespace<'c> {
+    conn: &'c Connection,
+    realm_id: &'c str,
+    namespace: &'c WorkNamespace,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::audience::AudienceObservation for SqliteNamespace<'_> {
+    type Error = WorkGraphError;
+
+    fn own_audience(&self, id: &WorkItemId) -> Result<crate::audience::OwnAudience, Self::Error> {
+        Ok(crate::audience::OwnAudience::of(
+            select_item(self.conn, self.realm_id, self.namespace, id)?.as_ref(),
+        ))
+    }
+
+    fn parents(&self, id: &WorkItemId) -> Result<Vec<WorkItemId>, Self::Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT edge_json FROM workgraph_edges
+                 WHERE realm_id = ?1 AND namespace = ?2 AND edge_kind = ?3 AND from_id = ?4",
+            )
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    self.realm_id,
+                    self.namespace.as_str(),
+                    edge_kind_key(crate::WorkEdgeKind::Parent),
+                    id.as_str()
+                ],
+                |row| row_json::<WorkEdge>(row, 0),
+            )
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let mut parents = Vec::new();
+        for row in rows {
+            let edge = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            // The stored edge decides; the key columns only find it.
+            if edge.kind == crate::WorkEdgeKind::Parent && edge.from_id == *id {
+                parents.push(edge.to_id);
+            }
+        }
+        Ok(parents)
+    }
+}
+
+/// The sequence of the newest event of a namespace that `reader` is given:
+/// the ledger is read from its newest event, a few at a time and then more,
+/// and the read ends at the first event the reader is given.
+#[cfg(not(target_arch = "wasm32"))]
+fn newest_sqlite_event_seq_for_reader(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    after_seq: Option<i64>,
+    reader: &crate::WorkGraphAudienceGrant,
+) -> Result<Option<i64>, WorkGraphError> {
+    let judgment = crate::audience::ReaderJudgment::new(
+        reader,
+        SqliteNamespace {
+            conn,
+            realm_id,
+            namespace,
+        },
+    );
+    let mut before_seq = None;
+    let mut wanted = READER_NEWEST_FIRST_BATCH;
+    loop {
+        let batch = list_sqlite_events_newest_first(
+            conn, realm_id, namespace, after_seq, before_seq, wanted,
+        )?;
+        if let Some(seq) = judgment.newest_given(&batch)? {
+            return Ok(Some(seq));
+        }
+        match batch.last().and_then(|event| event.seq) {
+            Some(seq) if batch.len() == wanted => before_seq = Some(seq),
+            _ => return Ok(None),
+        }
+        wanted = wanted.saturating_mul(4).min(READER_EVENT_BATCH);
+    }
+}
+
+/// The events of one namespace between two sequences (both excluded), the
+/// newest first, cut at `limit`: every kind, as [`latest_sqlite_event_seq`]
+/// counts them.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_events_newest_first(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    after_seq: Option<i64>,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, event_json FROM workgraph_events
+             WHERE realm_id = ?1 AND namespace = ?2 AND seq > ?3 AND seq < ?4
+             ORDER BY seq DESC LIMIT ?5",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![
+                realm_id,
+                namespace.as_str(),
+                after_seq.unwrap_or(i64::MIN),
+                before_seq.unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                let seq = row.get::<_, i64>(0)?;
+                let mut event = row_json::<WorkGraphEvent>(row, 1)?;
+                event.seq = Some(seq);
+                Ok(event)
+            },
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -10547,6 +11574,442 @@ mod tests {
             .await
             .expect("current schema write");
         assert_eq!(catalog().2, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    /// A STORE THAT ITS HOST DID NOT OPT IN STAYS AT THE DOMAIN'S HEAD, AND
+    /// THE LAST RELEASE OPENS IT. Items written, changed and cleared of an
+    /// audience they never had leave the ledger at version 4. An item with
+    /// an audience is not written: the service refuses it as a backend
+    /// that does not support it, and so does the store's own write, bound
+    /// to the right revision, inside its transaction; neither takes the
+    /// step. The last release's explicit open then takes the store as its
+    /// current schema and its ordinary connection reads version 4; this
+    /// release reads every item and event as before.
+    async fn a_store_that_is_not_opted_in_stays_at_the_domains_head_and_the_last_release_opens_it()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let host = host_of(&path);
+        let first = host
+            .create(CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("an item");
+        host.create(CreateWorkItemRequest {
+            title: "the quarter's review".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("a second item");
+        let first = host
+            .update(
+                serde_json::from_value(json!({
+                    "id": first.id,
+                    "expected_revision": first.revision,
+                    "title": "the quarter's plan, revised",
+                }))
+                .expect("an update request"),
+            )
+            .await
+            .expect("an update");
+        // Clearing an audience the item never had writes no audience.
+        let first = host
+            .set_audience(None, None, first.id.clone(), first.revision, None)
+            .await
+            .expect("an audience cleared where none was set");
+        assert_eq!(ledger_version(&path), Some(4));
+        assert!(!host.store().keeps_audiences());
+        let before = everything(&host).await;
+        assert_eq!(before.0.len(), 2);
+
+        // The service refuses an item with an audience before the store is
+        // written, on a create and on an update.
+        for refused in [
+            host.set_audience(
+                None,
+                None,
+                first.id.clone(),
+                first.revision,
+                Some(finance()),
+            )
+            .await
+            .expect_err("an audience given, to a store that is not opted in"),
+            host.create_with_audience(
+                CreateWorkItemRequest {
+                    title: "the acquisition's price".to_string(),
+                    ..Default::default()
+                },
+                finance(),
+            )
+            .await
+            .expect_err("an item created with an audience, in a store that is not opted in"),
+        ] {
+            assert!(
+                matches!(refused, WorkGraphError::UnsupportedBackend(_)),
+                "{refused:?}"
+            );
+        }
+
+        // So does the store's own write, bound to the revision the item
+        // has: the audience is what it refuses, in its transaction.
+        let mut with_audience = serde_json::to_value(&first).expect("the item");
+        with_audience["machine_state"]["audience"] = json!("finance");
+        let with_audience: crate::WorkItem =
+            serde_json::from_value(with_audience).expect("the item with an audience");
+        assert_eq!(
+            with_audience.audience().expect("its audience"),
+            Some(finance())
+        );
+        let refused = host
+            .store()
+            .update_item_cas(
+                with_audience.clone(),
+                first.revision,
+                WorkGraphEvent::item(
+                    with_audience.realm_id.clone(),
+                    with_audience.namespace.clone(),
+                    with_audience.id.clone(),
+                    WorkGraphEventKind::Updated,
+                    Utc::now(),
+                    json!({}),
+                ),
+            )
+            .await
+            .expect_err("a store write of an item with an audience, not opted in");
+        assert!(
+            matches!(refused, WorkGraphError::UnsupportedBackend(_)),
+            "{refused:?}"
+        );
+        assert_eq!(ledger_version(&path), Some(4));
+        assert_eq!(everything(&host).await, before);
+
+        let report = open_as_the_last_release(&path)
+            .expect("the last release takes the store as its current schema");
+        assert_eq!((report.from_version, report.to_version), (4, 4));
+        assert_eq!(
+            operate_as_the_last_release(&path).expect("the last release's ordinary connection"),
+            Some(4)
+        );
+        assert_eq!(everything(&host_of(&path)).await, before);
+        assert_eq!(ledger_version(&path), Some(4));
+    }
+
+    /// The last release (0.9.19) as the rows below mean it. The WorkGraph
+    /// domain is the last release's own: its migrations, its head and its
+    /// verifiers are unchanged. What the last release does not know is the
+    /// step above the head. So its calls are the calls that take the domain
+    /// alone: the explicit open here, the ordinary connection below.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_as_the_last_release(
+        path: &std::path::Path,
+    ) -> Result<meerkat_sqlite::LedgerReport, meerkat_sqlite::SqliteStoreError> {
+        assert_eq!(
+            super::WORKGRAPH_DOMAIN.supported_version(),
+            4,
+            "the domain's head is no longer the last release's"
+        );
+        let _guard = meerkat_sqlite::OperationGuard::for_database(path)?;
+        let mut conn = meerkat_sqlite::open_with(
+            path,
+            meerkat_sqlite::ConnectionProfile::PRIMARY,
+            meerkat_sqlite::OpenOptions {
+                schema_preflight: &[&super::WORKGRAPH_DOMAIN],
+                ..Default::default()
+            },
+        )?;
+        meerkat_sqlite::apply_domain_migrations(&mut conn, &super::WORKGRAPH_DOMAIN)
+    }
+
+    /// The connection an ordinary read or write of the last release opens:
+    /// an existing file, the primary profile, the domain's preflight; it
+    /// then reads the version and takes only its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn operate_as_the_last_release(
+        path: &std::path::Path,
+    ) -> Result<Option<i64>, meerkat_sqlite::SqliteStoreError> {
+        let _guard = meerkat_sqlite::OperationGuard::for_database(path)?;
+        let conn = meerkat_sqlite::open_with(
+            path,
+            meerkat_sqlite::ConnectionProfile::Primary { create: false },
+            meerkat_sqlite::OpenOptions {
+                schema_preflight: &[&super::WORKGRAPH_DOMAIN],
+                ..Default::default()
+            },
+        )?;
+        meerkat_sqlite::domain_version(&conn, super::WORKGRAPH_DOMAIN.name)
+    }
+
+    /// Every file of the store's directory, by name, with its bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn files_of(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .expect("the store's directory")
+            .map(|entry| {
+                let entry = entry.expect("a directory entry");
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).expect("the file's bytes"),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ledger_version(path: &std::path::Path) -> Option<i64> {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("the store's file");
+        meerkat_sqlite::domain_version(&conn, super::WORKGRAPH_DOMAIN.name)
+            .expect("the ledger's version")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finance() -> crate::WorkAudience {
+        crate::WorkAudience::new("finance").expect("an audience name")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn host_of(path: &std::path::Path) -> WorkGraphService {
+        WorkGraphService::with_scope(
+            std::sync::Arc::new(crate::SqliteWorkGraphStore::open(path).expect("open")),
+            "realm",
+            WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host().assigning([finance()]))
+    }
+
+    /// The items and the events of the row's namespace, as the host's own
+    /// value reads them, in a form two reads can be compared in.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn everything(
+        host: &WorkGraphService,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let mut items = host
+            .store()
+            .list_items(WorkItemFilter {
+                realm_id: Some("realm".to_string()),
+                namespace: Some(WorkNamespace::default()),
+                include_terminal: true,
+                ..WorkItemFilter::default()
+            })
+            .await
+            .expect("the items")
+            .into_iter()
+            .map(|item| serde_json::to_value(item).expect("an item"))
+            .collect::<Vec<_>>();
+        items.sort_by_key(|item| item["id"].as_str().map(str::to_string));
+        let events = host
+            .store()
+            .list_events(WorkGraphEventFilter {
+                realm_id: Some("realm".to_string()),
+                namespace: Some(WorkNamespace::default()),
+                all_namespaces: false,
+                after_seq: None,
+                limit: None,
+            })
+            .await
+            .expect("the events")
+            .into_iter()
+            .map(|event| serde_json::to_value(event).expect("an event"))
+            .collect();
+        (items, events)
+    }
+
+    /// The store of the rows below: this release wrote a public item, its
+    /// host opted the store into named audiences, and this release wrote an
+    /// item confidential to "finance".
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn a_store_with_a_confidential_item(
+        path: &std::path::Path,
+    ) -> (crate::WorkItem, crate::WorkItem) {
+        let host = host_of(path);
+        let public = host
+            .create(CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the public item");
+        assert_eq!(ledger_version(path), Some(4));
+        host.store()
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let confidential = host
+            .create_with_audience(
+                CreateWorkItemRequest {
+                    title: "the acquisition's price".to_string(),
+                    ..Default::default()
+                },
+                finance(),
+            )
+            .await
+            .expect("the confidential item");
+        (public, confidential)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_refused_as_from_the_future(
+        result: Result<impl std::fmt::Debug, meerkat_sqlite::SqliteStoreError>,
+    ) {
+        let refused = result.expect_err("the last release must refuse the store");
+        assert!(
+            matches!(
+                &refused,
+                meerkat_sqlite::SqliteStoreError::SchemaFromTheFuture {
+                    domain,
+                    found: 5,
+                    supported: 4,
+                } if domain == "workgraph"
+            ),
+            "the last release must refuse the store as from the future, naming the version it \
+             found and the one it supports: {refused:?}"
+        );
+    }
+
+    /// THE HOST'S OPT-IN MOVES THE STORE PAST THE AUDIENCE STEP, AND THE LAST
+    /// RELEASE REFUSES IT BEFORE IT CHANGES A BYTE, WHATEVER THE STORE HOLDS.
+    /// The store stands at version 4 until its host opts it into named
+    /// audiences; from that commit the ledger says version 5, in a store
+    /// in which no item was ever given an audience (the first store) as in
+    /// one that then holds a confidential item (the second), and opting in
+    /// again changes nothing. The last release's explicit open and the
+    /// connection of its ordinary reads and writes are both refused with
+    /// the typed refusal of a schema from the future, which names version
+    /// 5 found and version 4 supported; after both attempts the database
+    /// file and every other file of the store have the bytes they had (the
+    /// store at rest, its write-ahead log folded away before the
+    /// attempts). SQLite's two sidecar files of a database in write-ahead
+    /// mode are not the store's content, and a log among them holds no
+    /// frame. So the last release reads no row of an opted-in store, and
+    /// writes none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn the_hosts_opt_in_moves_the_store_past_the_step_and_the_last_release_refuses_it() {
+        let unused = tempfile::tempdir().expect("tempdir");
+        let unused_path = unused.path().join("workgraph.sqlite3");
+        {
+            let host = host_of(&unused_path);
+            host.create(CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("an item with no audience");
+            assert_eq!(ledger_version(&unused_path), Some(4));
+            for _ in 0..2 {
+                host.store()
+                    .opt_into_named_audiences()
+                    .await
+                    .expect("the host's opt-in");
+                assert_eq!(ledger_version(&unused_path), Some(5));
+            }
+            assert!(host.store().keeps_audiences());
+        }
+
+        let used = tempfile::tempdir().expect("tempdir");
+        let used_path = used.path().join("workgraph.sqlite3");
+        a_store_with_a_confidential_item(&used_path).await;
+
+        for (dir, path) in [(&unused, &unused_path), (&used, &used_path)] {
+            assert_eq!(ledger_version(path), Some(5));
+            // The store at rest: every committed write is in the database
+            // file and its write-ahead log is folded away.
+            {
+                let conn = rusqlite::Connection::open(path).expect("the store's file");
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                    .expect("the checkpoint");
+            }
+            let sidecar = |name: &str| name.ends_with("-shm") || name.ends_with("-wal");
+            let before = files_of(dir.path());
+            assert!(before.contains_key("workgraph.sqlite3"));
+
+            assert_refused_as_from_the_future(open_as_the_last_release(path));
+            assert_refused_as_from_the_future(operate_as_the_last_release(path));
+
+            // The database file and every other file of the store are byte
+            // for byte what they were. SQLite's own two sidecar files of a
+            // database in write-ahead mode come and go with any connection,
+            // a refused one included; where a log is left, it holds no
+            // frame: nothing was written for the database to take up later.
+            let after = files_of(dir.path());
+            let kept = |files: &std::collections::BTreeMap<String, Vec<u8>>| {
+                files
+                    .iter()
+                    .filter(|(name, _)| !sidecar(name))
+                    .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                kept(&after) == kept(&before),
+                "the refusals changed, added or removed a file of the store"
+            );
+            assert_eq!(
+                after.get("workgraph.sqlite3-wal").map_or(0, Vec::len),
+                0,
+                "the write-ahead log holds a frame"
+            );
+            assert_eq!(ledger_version(path), Some(5));
+        }
+    }
+
+    /// THIS RELEASE OPENS THE STORE AGAIN AFTER THE LAST RELEASE REFUSED IT,
+    /// NOTHING IS LOST, AND THE STORE NEVER GOES BACK. After the refusals
+    /// of the row above, this release's open takes the store where it
+    /// stands: every item and event reads as before, the confidential item
+    /// still has its audience, a reader outside it is still given the
+    /// public item only, and the next write is taken. Clearing the item's
+    /// audience leaves the store past the step: its earlier events still
+    /// hold the audience's item, so the last release is still refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn this_release_opens_the_store_again_after_the_last_release_refused_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let (public, confidential) = a_store_with_a_confidential_item(&path).await;
+        let before = everything(&host_of(&path)).await;
+        assert_eq!(before.0.len(), 2);
+
+        assert_refused_as_from_the_future(open_as_the_last_release(&path));
+        assert_refused_as_from_the_future(operate_as_the_last_release(&path));
+
+        let host = host_of(&path);
+        assert_eq!(ledger_version(&path), Some(5));
+        assert_eq!(everything(&host).await, before);
+        let read = host
+            .get(None, None, confidential.id.clone())
+            .await
+            .expect("the confidential item");
+        assert_eq!(read.audience().expect("its audience"), Some(finance()));
+        let outside = host
+            .clone()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience());
+        let given = outside
+            .list(WorkItemFilter::default())
+            .await
+            .expect("the outside reader's list");
+        assert_eq!(
+            given.iter().map(|item| &item.id).collect::<Vec<_>>(),
+            vec![&public.id]
+        );
+        host.create(CreateWorkItemRequest {
+            title: "written after the refusal".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("a write after the refusal");
+
+        let cleared = host
+            .set_audience(None, None, read.id.clone(), read.revision, None)
+            .await
+            .expect("the audience cleared");
+        assert_eq!(cleared.audience().expect("its audience"), None);
+        assert_eq!(ledger_version(&path), Some(5));
+        assert_refused_as_from_the_future(open_as_the_last_release(&path));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

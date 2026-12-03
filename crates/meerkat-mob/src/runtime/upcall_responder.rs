@@ -1421,7 +1421,9 @@ async fn serve_candidate(
 ///
 /// Everything else is not served here and is `false`: params that are not
 /// an ask, an ask without a signer, one for a peer no member is, one from a
-/// signer no edge names. The caller then treats the request exactly as
+/// signer no edge names, and an admitted ask that finds the mob's
+/// admission closed (nothing is claimed for it: its id stays unspent, and
+/// its sender may ask again). The caller then treats the request exactly as
 /// before the ask existed and rejects it as a bridge request it cannot
 /// decode, with a cause and a text that come from the request's bytes alone
 /// ([`undecodable_command_rejection`]), so such a sender cannot tell a
@@ -1453,25 +1455,45 @@ async fn serve_peer_wake_ask(
     };
     // The guard first, then the claim, then the hand-over: see
     // [`wake_for_claimed_ask`].
-    let wake = wake_for_claimed_ask(handle, member, || {
+    let claimed = wake_for_claimed_ask(handle, member, || {
         let served_first = claim_served_wake_ask(runtime, candidate, signer);
         runtime.mark_interaction_complete(&candidate.interaction.id);
         served_first
     });
-    if let Some(wake) = wake {
-        tokio::spawn(wake);
+    match claimed {
+        ClaimedAsk::Wake(wake) => {
+            tokio::spawn(wake);
+            true
+        }
+        ClaimedAsk::ServedBefore => true,
+        ClaimedAsk::AdmissionClosed => false,
     }
-    true
 }
 
 /// The wake of a claimed peer wake ask, as the responder hands it to a
 /// task of its own.
 pub(super) type ClaimedAskWake = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Take a work guard of the mob for the wake of `member`, then claim the
-/// admitted ask through `claim`, and answer the wake as the future the
-/// responder hands to a task of its own. `None` when `claim` answers that
-/// the ask was served before: nobody is woken and the guard is settled.
+/// What became of an admitted peer wake ask ([`wake_for_claimed_ask`]).
+pub(super) enum ClaimedAsk {
+    /// The ask was claimed now: the member's wake, for a task of the
+    /// responder's own.
+    Wake(ClaimedAskWake),
+    /// The ask was served before (its id was held): nobody is woken.
+    ServedBefore,
+    /// The mob's admission is closed. Nothing was claimed, the ask's id is
+    /// unspent and nobody is woken: the ask is not served here.
+    AdmissionClosed,
+}
+
+/// Take a work guard of the mob for the wake of `member`, read whether the
+/// mob's admission is closed, then claim the admitted ask through `claim`,
+/// and answer the wake as the future the responder hands to a task of its
+/// own ([`ClaimedAsk::Wake`]). [`ClaimedAsk::ServedBefore`] when `claim`
+/// answers that the ask was served before: nobody is woken and the guard
+/// is settled. [`ClaimedAsk::AdmissionClosed`] when admission is closed:
+/// `claim` is not called, so the ask's id is unspent, and the guard is
+/// settled.
 ///
 /// The order is the point. The claim spends the ask's id, and until the
 /// wake's command is in the actor's queue (after the session lookup and the
@@ -1481,18 +1503,36 @@ pub(super) type ClaimedAskWake = std::pin::Pin<Box<dyn std::future::Future<Outpu
 /// scan counts the wake as guarded work, polled or not, so the mob's
 /// standing does not read idle between an ask's admission and its wake.
 /// The wake's end, whatever its answer, settles the guard.
+///
+/// The read of the closed admission comes after the take and before the
+/// claim, under the lock a close is decided under. An idle close and a
+/// last-owner close count the open guards under that same lock, so of an
+/// ask and such a close one sees the other: the close finds the guard and
+/// closes nothing, or the ask finds the close and claims nothing. No ask
+/// is claimed and then refused by a mob that closed idle under it. A close
+/// that does not ask whether the mob is idle (a shutdown, a destroy, an
+/// unconditional close) can still close after the claim; the wake's
+/// command is then refused with the close's reason.
 pub(super) fn wake_for_claimed_ask(
     handle: &MobHandle,
     member: AgentIdentity,
     claim: impl FnOnce() -> bool,
-) -> Option<ClaimedAskWake> {
+) -> ClaimedAsk {
     let work_guard = handle.work_guards.take("peer_wake_ask_wake");
+    // The guard is counted from here. An idle close or a last-owner close
+    // decided after this line counts it and closes nothing; one decided
+    // before it shows here, read under the lock it was decided under. So
+    // an ask is claimed only on a mob that no such close closes under it.
+    if handle.ownership.closed_and_leases().0.is_some() {
+        work_guard.settle();
+        return ClaimedAsk::AdmissionClosed;
+    }
     if !claim() {
         work_guard.settle();
-        return None;
+        return ClaimedAsk::ServedBefore;
     }
     let handle = handle.clone();
-    Some(Box::pin(work_guard.settled_after(async move {
+    ClaimedAsk::Wake(Box::pin(work_guard.settled_after(async move {
         if let Err(error) = handle.wake_member_for_peer_delivery(&member).await {
             tracing::debug!(%member, %error, "a peer wake ask did not make its member ready");
         }

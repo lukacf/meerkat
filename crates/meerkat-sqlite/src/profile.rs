@@ -238,6 +238,42 @@ pub fn open_with(
     profile: ConnectionProfile,
     options: OpenOptions,
 ) -> Result<Connection, SqliteStoreError> {
+    open_checked(path, profile, options, &[])
+}
+
+/// [`open_with`] for a file whose domains have lazy steps
+/// ([`crate::ledger::LazySchemaSteps`]): each of them is checked with
+/// [`crate::ledger::preflight_lazy_domain_version`] where
+/// [`OpenOptions::schema_preflight`] checks a domain, before any mutating
+/// pragma runs, so a store that stands on a lazy step this binary knows is
+/// eligible and one above the last step is refused with its logical content
+/// unmodified. A domain is named in `lazy` or in
+/// [`OpenOptions::schema_preflight`], not in both: the plain preflight
+/// refuses a raised store as from the future.
+///
+/// The online existing writer profile takes no lazy steps: it is refused
+/// here when `lazy` is not empty.
+pub fn open_with_lazy_steps(
+    path: &Path,
+    profile: ConnectionProfile,
+    options: OpenOptions,
+    lazy: &[&crate::ledger::LazySchemaSteps],
+) -> Result<Connection, SqliteStoreError> {
+    if profile == ConnectionProfile::OnlineExistingWriter && !lazy.is_empty() {
+        return Err(SqliteStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "online existing writer takes no lazy schema steps",
+        )));
+    }
+    open_checked(path, profile, options, lazy)
+}
+
+fn open_checked(
+    path: &Path,
+    profile: ConnectionProfile,
+    options: OpenOptions,
+    lazy: &[&crate::ledger::LazySchemaSteps],
+) -> Result<Connection, SqliteStoreError> {
     crate::lock_profile::check_at_first_open();
     if profile == ConnectionProfile::OnlineExistingWriter
         && options
@@ -304,6 +340,9 @@ pub fn open_with(
         } else {
             crate::ledger::preflight_schema_eligibility(&conn, domain)?;
         }
+    }
+    for steps in lazy {
+        crate::ledger::preflight_lazy_domain_version(&conn, steps)?;
     }
 
     match profile.journal_policy() {

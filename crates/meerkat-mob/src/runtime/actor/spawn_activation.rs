@@ -3184,6 +3184,8 @@ impl MobActor {
                     content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
                     // Mob-internal kickoff has no original requester.
                     requester: None,
+                    // A kickoff is never an operator's notice.
+                    operator_notice: None,
                     operation_id: Some(operation_id.clone()),
                     placed_completion_obligation: None,
                     placed_completion_context: None,

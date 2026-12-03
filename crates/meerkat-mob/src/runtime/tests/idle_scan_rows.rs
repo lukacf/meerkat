@@ -935,9 +935,11 @@ async fn a_held_work_task_is_busy_until_it_is_joined() {
 /// caller: busy by the count of guarded work, whether or not anything has
 /// polled the work. Settled: idle. A mob-owned guard dropped unsettled is
 /// work lost from view: unknown with `detached_work_lost`, and it stays so.
-/// The idle close reads none of it: with a guard open the released read
-/// says idle, and an idle close would close. (A mob with no member: the
-/// subject is the actor's own accounting.)
+/// The released read does not hold the guard: with a guard open it says
+/// idle. The idle close counts the open guards itself (its rows are in
+/// `admission_close`) and reads nothing of a lost one, which never falls:
+/// it closes a mob whose standing is unknown for lost work. (A mob with no
+/// member: the subject is the actor's own accounting.)
 #[tokio::test]
 async fn an_open_work_guard_is_busy_and_a_lost_one_is_unknown() {
     let _serial = lock_real_comms_tests();
@@ -951,8 +953,7 @@ async fn an_open_work_guard_is_busy_and_a_lost_one_is_unknown() {
     assert_eq!(open.standing(), MobStanding::Busy, "{open:?}");
     assert!(
         open.is_idle(),
-        "the released read, on which the idle close is decided, does not read the guard: \
-         {open:?}"
+        "the released read does not hold the guard: {open:?}"
     );
     assert!(open.busy.is_idle(), "{open:?}");
 
@@ -977,12 +978,12 @@ async fn an_open_work_guard_is_busy_and_a_lost_one_is_unknown() {
         "lost work stays lost: {still:?}"
     );
 
-    // The idle close decides on the released read alone: it closes a mob
-    // whose typed standing is unknown.
+    // The idle close reads the open guards, not the lost ones: it closes a
+    // mob whose typed standing is unknown for lost work.
     assert_eq!(
         handle.close_if_idle().await.expect("close if idle"),
         crate::CloseIfIdleOutcome::Closed,
-        "the idle close does not read the new evidence"
+        "a lost guard does not keep an idle close from closing"
     );
 }
 
@@ -3722,7 +3723,9 @@ async fn the_wake_of_an_admitted_peer_wake_ask_is_guarded_work_from_before_its_c
     assert_eq!(open, ["peer_wake_ask_wake"]);
 
     // What the responder hands to its task, made here and not polled.
-    let wake = wake.expect("a first claim hands the wake over");
+    let crate::runtime::upcall_responder::ClaimedAsk::Wake(wake) = wake else {
+        panic!("a first claim hands the wake over");
+    };
     let held = scene.handle.observe_idle().await.expect("observe");
     eprintln!("ROW the scan with that wake handed over and not run: {held:?}");
     assert_eq!(held.accounted.guarded_work, 1, "{held:?}");
@@ -3752,7 +3755,10 @@ async fn the_wake_of_an_admitted_peer_wake_ask_is_guarded_work_from_before_its_c
         || false,
     );
     assert!(
-        served_before.is_none(),
+        matches!(
+            served_before,
+            crate::runtime::upcall_responder::ClaimedAsk::ServedBefore
+        ),
         "an ask served before hands no wake over"
     );
     let after = scene.handle.work_guards.reading();
@@ -3760,6 +3766,91 @@ async fn the_wake_of_an_admitted_peer_wake_ask_is_guarded_work_from_before_its_c
     assert_eq!(
         (after.total, after.open, after.lost),
         (ended.total + 1, 0, before.lost),
+        "its guard was taken and settled, and nothing is lost: {after:?}"
+    );
+}
+
+/// ASK, THEN CLOSE. An admitted peer wake ask was claimed, which spent its
+/// id, and its wake is not in the actor's queue yet. An idle close asked
+/// in that window counts the wake's guard with the runs: it answers busy
+/// by that count and closes nothing, so the wake's command is admitted
+/// when it comes. Once the wake has ended the same close closes.
+#[tokio::test]
+async fn an_idle_close_does_not_close_under_a_claimed_peer_wake_ask() {
+    use crate::runtime::upcall_responder::{ClaimedAsk, wake_for_claimed_ask};
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("wake-ask-then-close").await;
+    let at_rest = scene.observed_idle().await;
+    assert_eq!(at_rest.standing(), MobStanding::Idle, "{at_rest:?}");
+
+    let ClaimedAsk::Wake(wake) = wake_for_claimed_ask(&scene.handle, scene.first.clone(), || true)
+    else {
+        panic!("a first claim on an open mob hands the wake over");
+    };
+    let refused = scene.handle.close_if_idle().await.expect("close if idle");
+    eprintln!("ROW an idle close between an ask's claim and its wake: {refused:?}");
+    assert_eq!(
+        refused,
+        crate::CloseIfIdleOutcome::Busy(crate::MobBusy {
+            runs: 1,
+            ..crate::MobBusy::default()
+        }),
+        "a claimed ask whose wake is not queued yet keeps an idle close from closing"
+    );
+    assert!(
+        scene.handle.admission_closed().borrow().is_none(),
+        "a refused idle close closes nothing"
+    );
+
+    // The wake's command comes to a mob whose admission is open.
+    wake.await;
+    assert!(
+        scene.handle.admission_closed().borrow().is_none(),
+        "the wake was not closed under"
+    );
+    let again = scene.observed_idle().await;
+    assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
+    let closed = scene.handle.close_if_idle().await.expect("close if idle");
+    eprintln!("ROW the same close once the wake has ended: {closed:?}");
+    assert_eq!(closed, crate::CloseIfIdleOutcome::Closed);
+}
+
+/// CLOSE, THEN ASK. The mob closed idle. An admitted peer wake ask that
+/// comes after the close takes its guard, finds admission closed and
+/// claims nothing: its id stays unspent (the sender may ask again), no
+/// wake is handed over, and the guard is settled, not lost.
+#[tokio::test]
+async fn a_peer_wake_ask_after_an_idle_close_claims_nothing() {
+    use crate::runtime::upcall_responder::{ClaimedAsk, wake_for_claimed_ask};
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("close-then-wake-ask").await;
+    let at_rest = scene.observed_idle().await;
+    assert_eq!(at_rest.standing(), MobStanding::Idle, "{at_rest:?}");
+    let before = scene.handle.work_guards.reading();
+    assert_eq!(
+        scene.handle.close_if_idle().await.expect("close if idle"),
+        crate::CloseIfIdleOutcome::Closed
+    );
+
+    let mut claims = 0;
+    let answered = wake_for_claimed_ask(&scene.handle, scene.first.clone(), || {
+        claims += 1;
+        true
+    });
+    let not_served = matches!(answered, ClaimedAsk::AdmissionClosed);
+    drop(answered);
+    let after = scene.handle.work_guards.reading();
+    eprintln!(
+        "ROW an ask after the idle close: not served {not_served}, claims {claims}, guards {after:?}"
+    );
+    assert!(
+        not_served,
+        "an ask that finds admission closed is not served"
+    );
+    assert_eq!(claims, 0, "the ask's id is not spent on a closed mob");
+    assert_eq!(
+        (after.total, after.open, after.lost),
+        (before.total + 1, 0, before.lost),
         "its guard was taken and settled, and nothing is lost: {after:?}"
     );
 }

@@ -221,17 +221,24 @@ impl AgentToolDispatcher for NoOpDispatcher {
 fn is_comms_tool(name: &str) -> bool {
     matches!(
         name,
-        "send_message" | "reply_to_peer" | "send_request" | "send_response" | "peers"
+        "send_message"
+            | "reply_to_peer"
+            | "send_request"
+            | "send_response"
+            | "peers"
+            | "acknowledge_arrival"
     )
 }
 
 /// Mutation class of a comms-owned tool.
 ///
 /// These wrappers execute comms tools themselves, so they own the declaration
-/// for them rather than forwarding it. `peers` is a roster read; every other
-/// comms tool delivers a message to another agent, which mutates state outside
-/// this session. Classified by the same `is_comms_tool` predicate that routes
-/// dispatch, so routing and classification cannot disagree on a name.
+/// for them rather than forwarding it. `peers` is a roster read.
+/// `acknowledge_arrival` delivers nothing and writes one fact of this
+/// session, its record of the arrival. Every other comms tool delivers a
+/// message to another agent, which mutates state outside this session.
+/// Classified by the same `is_comms_tool` predicate that routes dispatch, so
+/// routing and classification cannot disagree on a name.
 fn comms_tool_mutation_class(name: &str) -> meerkat_core::ToolMutationClass {
     match name {
         "peers" => meerkat_core::ToolMutationClass::ReadOnly,
@@ -1604,6 +1611,151 @@ mod tests {
         assert!(
             !is_comms_tool("send"),
             "the removed alias must not shadow an inner tool without a canonical local definition"
+        );
+    }
+
+    /// The comms owner resolves a plan for an acknowledgement that carries
+    /// the acknowledgement's own target, and dispatches it to the session's
+    /// attached authority with the id as written. Governed work is not
+    /// refused as malformed for it: the target is one of the comms owner's
+    /// kinds, so the work's policy is what decides.
+    #[tokio::test]
+    async fn an_acknowledgement_plan_carries_its_own_target_and_governed_work_is_not_malformed() {
+        use crate::mcp::tools::{ArrivalAcknowledgement, ArrivalAcknowledger};
+
+        struct QuietRuntime(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl meerkat_core::agent::CommsRuntime for QuietRuntime {
+            fn inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+                Arc::clone(&self.0)
+            }
+        }
+
+        struct Recorder(std::sync::Mutex<Vec<String>>);
+
+        #[async_trait]
+        impl ArrivalAcknowledger for Recorder {
+            async fn acknowledge(
+                &self,
+                shown_id: &str,
+            ) -> Result<ArrivalAcknowledgement, crate::mcp::tools::ArrivalAcknowledgeFailure>
+            {
+                self.0
+                    .lock()
+                    .expect("recorder lock")
+                    .push(shown_id.to_string());
+                Ok(ArrivalAcknowledgement::NotTold)
+            }
+        }
+
+        let (router, trusted_peers) = test_router();
+        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let runtime: Arc<dyn meerkat_core::agent::CommsRuntime> =
+            Arc::new(QuietRuntime(Arc::new(tokio::sync::Notify::new())));
+        let acknowledger: Arc<dyn ArrivalAcknowledger> = recorder.clone();
+        let owner = CommsToolDispatcher::<NoOpDispatcher> {
+            tool_context: ToolContext {
+                router,
+                trusted_peers,
+                runtime: Some(
+                    RuntimeCommsCommandHandle::new(runtime).with_arrival_acknowledger(acknowledger),
+                ),
+            },
+            inner: None,
+            tool_defs: comms_tool_defs().into(),
+            execution_authority: CommsExecutionAuthority::new(),
+        };
+        assert_eq!(
+            owner.tool_mutation_class("acknowledge_arrival"),
+            meerkat_core::ToolMutationClass::Mutating,
+            "an acknowledgement writes a fact of the session"
+        );
+        let dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(owner);
+
+        let args =
+            serde_json::value::RawValue::from_string(r#"{"delivery_id":"delivery-1"}"#.to_string())
+                .expect("valid JSON arguments");
+        let call = ToolCallView {
+            id: "acknowledge-1",
+            name: "acknowledge_arrival",
+            args: &args,
+        };
+        let plan = meerkat_core::agent::resolve_tool_execution_plan_fenced(
+            &dispatcher,
+            call,
+            &ToolDispatchContext::default(),
+            &execution_resolution_context(),
+        )
+        .expect("the comms owner resolves a plan for an acknowledgement");
+        let targets: Vec<&ToolOperationTarget> = plan
+            .owner_witnesses()
+            .iter()
+            .filter_map(meerkat_core::ToolExecutionOwnerWitness::operation_target)
+            .collect();
+        assert_eq!(targets, vec![&ToolOperationTarget::PeerArrivalAcknowledge]);
+
+        for (case, context) in [
+            ("ungoverned", ToolDispatchContext::default()),
+            ("governed", governed_context()),
+        ] {
+            let outcome = fenced(&dispatcher, call, &context).await;
+            assert!(
+                !is_malformed(&outcome),
+                "{case}: an acknowledgement's plan carries its owner's target: {outcome:?}"
+            );
+            let outcome = outcome.expect(case);
+            assert!(!outcome.result.is_error, "{case}");
+        }
+        assert_eq!(
+            *recorder.0.lock().expect("recorder lock"),
+            vec!["delivery-1".to_string(), "delivery-1".to_string()],
+            "each dispatch asks the session once, with the id as written"
+        );
+    }
+
+    /// A session whose host attached no acknowledgement authority is not
+    /// offered the tool at all, with or without a runtime: a host that
+    /// composes its sessions as before sees no new callable tool. The
+    /// runtime-bound send tools stay offered beside it.
+    #[test]
+    fn a_session_without_an_acknowledgement_authority_is_not_offered_the_tool() {
+        struct QuietRuntime(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl meerkat_core::agent::CommsRuntime for QuietRuntime {
+            fn inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+                Arc::clone(&self.0)
+            }
+        }
+
+        let offered = |dispatcher: &dyn AgentToolDispatcher| -> Vec<String> {
+            dispatcher
+                .tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+
+        let (router, trusted_peers) = test_router();
+        let runtime_less = CommsToolDispatcher::new(Arc::clone(&router), trusted_peers.clone());
+        assert!(
+            !offered(&runtime_less).contains(&"acknowledge_arrival".to_string()),
+            "no runtime: {:?}",
+            offered(&runtime_less)
+        );
+
+        let runtime: Arc<dyn meerkat_core::agent::CommsRuntime> =
+            Arc::new(QuietRuntime(Arc::new(tokio::sync::Notify::new())));
+        let runtime_bound = CommsToolDispatcher::new_with_runtime(router, trusted_peers, runtime);
+        let names = offered(&runtime_bound);
+        assert!(
+            names.contains(&"send_request".to_string()),
+            "the runtime-bound send tools are offered: {names:?}"
+        );
+        assert!(
+            !names.contains(&"acknowledge_arrival".to_string()),
+            "no authority attached: {names:?}"
         );
     }
 

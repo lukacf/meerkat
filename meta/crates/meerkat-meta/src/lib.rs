@@ -118,6 +118,7 @@ pub mod mobpack;
 pub mod mocks;
 pub(crate) mod native_realm;
 pub mod native_startup;
+pub(crate) mod operator_notice;
 pub mod personal_accounts;
 pub(crate) mod private_owners;
 pub mod process;

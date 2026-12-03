@@ -437,6 +437,10 @@ pub enum WakeSessionStanding {
     /// A host whose schedule mandate gate refuses the wake does none of
     /// that: there the wake stays owed for the refusal, the wait is told
     /// nothing and the wake does not age.
+    ///
+    /// The default telling of a schedule's expiry reads this standing as
+    /// the host's statement that it cannot tell: no wake is asked for, and
+    /// the telling is not asked for again.
     NeverDeliveredHere { detail: String },
     /// This host states no such fact about the session.
     Unclassified,
@@ -470,6 +474,10 @@ pub enum WakePromptDelivery {
     /// asked again at every pass, so a host that delivers after all (the
     /// session's other owner let go of it, a hold on it was lifted) delivers
     /// the wake before it ends.
+    ///
+    /// The telling of a schedule's expiry has no such end to wait for: it
+    /// reads this answer as the host's statement that it cannot tell, and
+    /// the telling is not asked for again.
     NeverDeliveredHere { detail: String },
 }
 
@@ -928,9 +936,10 @@ pub trait ScheduledSessionAgentBinding: Send + Sync {
 /// and the agent its schedule service commissions schedules for (if any).
 ///
 /// It is the one place the rule is written. The adapter asks it for every
-/// occurrence it is given, and the wait host asks it before it lends its
-/// timer and before it delivers a session's wake, so a wait is never a way
-/// around it.
+/// occurrence it is given, the wait host asks it before it lends its
+/// timer and before it delivers a session's wake, and the default telling
+/// of an expiry asks it before anything of the schedule's target, so
+/// neither a wait nor an expiry is a way around it.
 struct ScheduleMandateGate<'a> {
     session_agent_binding: Option<Arc<dyn ScheduledSessionAgentBinding>>,
     schedule_service: &'a ScheduleService,
@@ -995,7 +1004,6 @@ impl ScheduleMandateGate<'_> {
 
     /// Why this host does not fire `schedule`, as it is stored; `None` when
     /// it fires it.
-    #[cfg(not(target_arch = "wasm32"))]
     fn refuses_stored(&self, schedule: &meerkat_schedule::Schedule) -> Option<String> {
         self.refusal(
             &format_args!("schedule {}", schedule.schedule_id),
@@ -1087,8 +1095,44 @@ impl meerkat_schedule::ScheduleExpiryHost for ExpiryFallbackWake {
 /// this host can wake (a session each occurrence makes for itself, a mob
 /// or an identity target, a host runnable), have nobody to tell: the
 /// expiry stays recorded with nobody told.
+///
+/// The telling is never a way around the schedule mandate gate
+/// ([`ScheduleMandateGate`]): a host that would not fire the schedule
+/// starts no turn for its expiry. The gate is asked first, before anything
+/// of the target, and its refusal is the host's statement that it cannot
+/// tell. So is the session host's typed statement that it never delivers a
+/// wake to the target.
 struct TargetExpiryWake {
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    schedule_service: ScheduleService,
+    /// The agent the adapter's session host binds onto its scheduled
+    /// sessions, as the adapter's builders tell it; `None` for a session
+    /// host that binds none.
+    session_agent_binding: std::sync::Mutex<Option<Arc<dyn ScheduledSessionAgentBinding>>>,
+}
+
+impl TargetExpiryWake {
+    fn session_host_binds(&self, binding: Option<Arc<dyn ScheduledSessionAgentBinding>>) {
+        *self
+            .session_agent_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = binding;
+    }
+
+    /// Why the adapter this host serves does not fire `schedule`; `None`
+    /// when it fires it. The same binding and the same schedule service as
+    /// the adapter's gate, so the same answers.
+    fn mandate_refusal(&self, schedule: &meerkat_schedule::Schedule) -> Option<String> {
+        ScheduleMandateGate {
+            session_agent_binding: self
+                .session_agent_binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            schedule_service: &self.schedule_service,
+        }
+        .refuses_stored(schedule)
+    }
 }
 
 #[async_trait]
@@ -1098,6 +1142,9 @@ impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
         schedule: &meerkat_schedule::Schedule,
     ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
         use meerkat_schedule::ScheduleExpiryNotTold;
+        if let Some(refusal) = self.mandate_refusal(schedule) {
+            return Err(ScheduleExpiryNotTold::host_cannot_tell(refusal));
+        }
         let TargetBinding::Session(binding) = &schedule.target else {
             return Err(ScheduleExpiryNotTold::nobody_to_tell(
                 "the schedule's target is not a session",
@@ -1115,7 +1162,7 @@ impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
                 )));
             }
             Ok(WakeSessionStanding::NeverDeliveredHere { detail }) => {
-                return Err(ScheduleExpiryNotTold::new(detail));
+                return Err(ScheduleExpiryNotTold::host_cannot_tell(detail));
             }
             Ok(_) => {}
             Err(error) => {
@@ -1179,21 +1226,22 @@ async fn deliver_expiry_wake(
         additional_instructions: Vec::new(),
         materialized_session_id: None,
     };
-    // Told only where the wake's input was admitted. A host that does not
-    // deliver the wake to this session admitted nothing: the telling stays
-    // owed and is asked for again. A host that refuses the wake as one it
-    // does not deliver (the answer the trait itself gives for a wake
-    // outside a fired occurrence, and the one the stock hosts give for a
-    // session they do not find or one that is archived; read by its
-    // variant, as the wait host reads it) states that it cannot tell: it
-    // is not asked again.
+    // Told only where the wake's input was admitted. A delivery that
+    // failed admitted nothing: the telling stays owed and is asked for
+    // again. A host that states it does not deliver the wake is not asked
+    // again: by its typed answer that it does not deliver the wake to this
+    // session, or by refusing the wake as one it does not deliver (the
+    // answer the trait itself gives for a wake outside a fired occurrence,
+    // and the one the stock hosts give for a session they do not find or
+    // one that is archived; read by its variant, as the wait host reads
+    // it). Either states that the host cannot tell.
     match session_host
         .deliver_wake_prompt(session_id, &identity, dispatch)
         .await
     {
         Ok(WakePromptDelivery::Admitted(_)) => Ok(()),
-        Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => Err(not_told(detail)),
-        Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
+        Ok(WakePromptDelivery::NeverDeliveredHere { detail })
+        | Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
             meerkat_schedule::ScheduleExpiryNotTold::host_cannot_tell(detail),
         ),
         Err(error) => Err(not_told(error.to_string())),
@@ -1310,8 +1358,9 @@ pub struct SharedScheduleTargetAdapter {
     /// The telling of an expiry where the host configured none
     /// ([`TargetExpiryWake`]): the expired schedule's own target is woken.
     /// Kept here for the schedule service, which holds it weakly and asks
-    /// it only while no host's own expiry host is attached.
-    _default_expiry_host: Arc<dyn meerkat_schedule::ScheduleExpiryHost>,
+    /// it only while no host's own expiry host is attached, and told the
+    /// agent this adapter's session host binds: it asks the mandate gate.
+    default_expiry_wake: Arc<TargetExpiryWake>,
     /// The wait host of the WorkGraph store this adapter serves, if one is
     /// composed; see [`Self::with_workgraph_waits`].
     #[cfg(not(target_arch = "wasm32"))]
@@ -1403,10 +1452,13 @@ impl SharedScheduleTargetAdapter {
         // successor is told to the schedule's own target. A host's own
         // expiry host ([`Self::with_expiry_fallback`]) is asked in its
         // place: the service asks this one only while none is attached.
+        let default_expiry_wake = Arc::new(TargetExpiryWake {
+            session_host: Arc::clone(&session_host),
+            schedule_service: schedule_service.clone(),
+            session_agent_binding: std::sync::Mutex::new(None),
+        });
         let default_expiry_host: Arc<dyn meerkat_schedule::ScheduleExpiryHost> =
-            Arc::new(TargetExpiryWake {
-                session_host: Arc::clone(&session_host),
-            });
+            Arc::clone(&default_expiry_wake) as Arc<dyn meerkat_schedule::ScheduleExpiryHost>;
         schedule_service.attach_default_expiry_host(&default_expiry_host);
         Self {
             session_agent_binding: None,
@@ -1418,7 +1470,7 @@ impl SharedScheduleTargetAdapter {
             _condition_host: None,
             _expiry_host: None,
             _expiry_fallback_session: None,
-            _default_expiry_host: default_expiry_host,
+            default_expiry_wake,
             #[cfg(not(target_arch = "wasm32"))]
             workgraph_waits: None,
             _identity_target_probe: identity_target_probe,
@@ -1673,6 +1725,9 @@ impl SharedScheduleTargetAdapter {
         if let Some(waits) = &self.workgraph_waits {
             waits.session_host_binds(Some(Arc::clone(&binding)));
         }
+        // So does the default telling of an expiry.
+        self.default_expiry_wake
+            .session_host_binds(Some(Arc::clone(&binding)));
         self.session_agent_binding = Some(binding);
         self
     }
@@ -9527,8 +9582,8 @@ mod tests {
     }
 
     /// A session host that answers that it does not deliver the host's wake
-    /// to the configured session admitted nothing: the expiry is recorded,
-    /// the telling is not, and it stays owed for a later visit.
+    /// to the configured session admitted nothing: the expiry is recorded
+    /// and the telling is not.
     #[tokio::test]
     async fn an_expiry_wake_the_host_does_not_deliver_here_is_not_recorded_as_told() {
         let store =
@@ -9569,7 +9624,7 @@ mod tests {
         );
         assert!(
             !expired.expiry_told(),
-            "a wake no host admitted is not a telling: it stays owed"
+            "a wake no host admitted is not a telling"
         );
     }
 

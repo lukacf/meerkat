@@ -15169,17 +15169,29 @@ impl CallbackToolDispatcher {
                         .map_err(|e| e.to_string())?,
                     fence: meerkat::FenceToken::new(attempt.authority.fence),
                 };
-                match runtime
+                let lost = match runtime
                     .service
                     .observe_lease_expired(&job_id, write, now_ms)
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(lost) => lost,
                     Err(
                         meerkat::DetachedJobError::StaleRevision { .. }
                         | meerkat::DetachedJobError::InvalidTransition { .. },
                     ) => continue,
                     Err(error) => return Err(error.to_string()),
+                };
+                // A cancel requested before the worker was lost is still
+                // the job's intent: it ends cancelled, before the loss is
+                // classified or a retry is considered, and the pass goes on
+                // to the attempts after it.
+                if lost.cancel_requested {
+                    runtime
+                        .service
+                        .request_cancel(&job_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    continue;
                 }
                 match attempt.restart_class {
                     meerkat_contracts::JobRestartClass::NonResumable => {
@@ -15401,17 +15413,28 @@ async fn reconcile_missing_callback_after_lease(
                 .map_err(|error| error.to_string())?,
             fence: meerkat::FenceToken::new(authority.fence),
         };
-        match runtime
+        let lost = match runtime
             .service
             .observe_lease_expired(&job_id, write, now_ms)
             .await
         {
-            Ok(_) => {}
+            Ok(lost) => lost,
             Err(
                 meerkat::DetachedJobError::StaleRevision { .. }
                 | meerkat::DetachedJobError::InvalidTransition { .. },
             ) => return Ok(()),
             Err(error) => return Err(error.to_string()),
+        };
+        // A cancel requested before the worker was lost is still the job's
+        // intent: it ends cancelled, before the loss is classified or a
+        // retry is considered, and no attempt of it is started again.
+        if lost.cancel_requested {
+            runtime
+                .service
+                .request_cancel(&job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(());
         }
         let retry = match current.spec.restart_class {
             meerkat::RestartClass::NonResumable => {
@@ -26153,6 +26176,10 @@ mod host_app_routes_tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
+
+#[cfg(test)]
+#[path = "gateway_lost_job_cancel_request_tests.rs"]
+mod gateway_lost_job_cancel_request_tests;
 
 /// The gateway's close order for a held identity bootstrap whose pass ends in
 /// a terminal `Abort`: the host's admission is closed before the gateway

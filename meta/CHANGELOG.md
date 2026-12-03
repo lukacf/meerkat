@@ -769,6 +769,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch that is not answered goes on to its own start; where it keeps its
   state in the directory the running gateway holds, that start is refused
   (`-32014`). Stop the running gateway first.
+- **A callback job whose worker is lost after its cancel was requested ends cancelled.** When the SDK gateway observed that the worker of a callback job was lost, in its reconcile pass or at the end of the attempt's lease, it took the job on from the loss whatever had been requested: a job that may run again was scheduled and a new attempt started with the cancel request cleared, and any other was recorded as lost. A cancel request stands until the job ends: such a job now ends cancelled, by that request, before the loss is classified or a retry is considered, and the reconcile pass goes on to the attempts after it.
 
 ### Security
 

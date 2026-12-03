@@ -86,6 +86,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordReplacedDueTimes`(replaced_due_times: u64)
 - `ResolveCondition`(met: Bool, detail: Option<String>, at_utc_ms: u64)
 
+## CI Profile Samples
+The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurrence-1"}`; the Deep profile and every composition explore each field's whole domain.
+
 ## Signals
 
 ## Effects

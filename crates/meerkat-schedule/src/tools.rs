@@ -7211,7 +7211,7 @@ mod tests {
     /// and so do an update that sets an expiry and one that names another
     /// overdue choice; an update of what a wake reads keeps it.
     #[tokio::test]
-    async fn an_update_moves_the_revision_only_when_it_changes_the_trigger_the_target_or_a_policy()
+    async fn an_update_moves_the_revision_only_when_it_changes_the_trigger_the_target_a_policy_the_expiry_or_the_overdue_choice()
     -> Result<(), String> {
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
         let dispatcher = ScheduleToolDispatcher::new(service);

@@ -414,7 +414,7 @@ pub use runtime::{
     WorkDeliveryReceipt, WorkTurnHandle, materialize_nonpersistent_session_resume_verdict,
     mob_error_wire_code, observe_live_durable_source_via_projection_visibility,
     observe_member_status_view_via_read, profile_to_wire, render_bounded_delegation_task,
-    stored_realm_profile_to_wire, turn_context_refused_on_autonomous_lane,
+    stored_realm_profile_to_wire,
 };
 pub use runtime::{
     AdoptionSource, CreatedIdentityRequest, IdentityAdoption, IdentityArchiveChange,

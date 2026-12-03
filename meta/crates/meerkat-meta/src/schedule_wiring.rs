@@ -3476,8 +3476,9 @@ struct MobInternalLane {
 /// A fire a mob's internal lane delivers itself: words for one member of a
 /// mob. Every other target form is handed to the wrapped host. The delivery
 /// and the redelivery of both schedule mob host wrappers ask
-/// [`lane_fire_of_mob_target`] and [`lane_fire_of_identity_target`], so a
-/// redelivery never keeps a fire its delivery hands on, and no wrapper
+/// [`lane_fire_of_mob_target`] and [`lane_fire_of_identity_target`], and so
+/// does their delivery of a fire with its wake ([`lane_fire_of_target`]),
+/// so a redelivery never keeps a fire its delivery hands on, and no wrapper
 /// resolves a mob for a fire of a form its lane does not deliver.
 struct LaneFire<'a> {
     mob_id: std::borrow::Cow<'a, str>,
@@ -3527,6 +3528,19 @@ fn lane_fire_of_identity_target(binding: &meerkat::IdentityTargetBinding) -> Opt
         member_id: std::borrow::Cow::Owned(named.member),
         content: prompt,
     })
+}
+
+/// The fire a lane itself delivers for an occurrence's `target`: what
+/// [`lane_fire_of_mob_target`] answers for a mob target and
+/// [`lane_fire_of_identity_target`] for an identity target, and nothing for
+/// a target of any other kind. The deliveries that carry a fire's wake ask
+/// it, so they take and resolve exactly what the deliveries without one do.
+fn lane_fire_of_target(target: &TargetBinding) -> Option<LaneFire<'_>> {
+    match target {
+        TargetBinding::Mob(binding) => lane_fire_of_mob_target(binding),
+        TargetBinding::Identity(binding) => lane_fire_of_identity_target(binding),
+        TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
+    }
 }
 
 /// How a schedule fire meets an identity's refusal of its delivery.
@@ -3855,40 +3869,30 @@ impl InternalDeliveryScheduleMobHost {
         };
         // A wake's context rides the member's turn where its lane carries
         // one. An autonomous member's inbox carries none: the mob actor
-        // refuses such a send when it validates it, before anything is
-        // admitted, and the released delivery is made under the same
-        // delivery identity.
+        // refuses such a submit when it validates it, before anything is
+        // admitted, and tells the wake submit so as a typed fact; the
+        // released delivery is then made under the same delivery identity.
         let submitted = match wake_context {
-            Some(context) => {
-                match lane
-                    .handle
-                    .submit_work_with_mode_and_delivery_identity(
-                        entry.agent_runtime_id.clone(),
-                        entry.fence_token,
-                        spec.clone().with_transient_turn_context(context),
-                        meerkat_core::types::HandlingMode::Queue,
-                        mob_delivery_identity.clone(),
-                    )
-                    .await
-                {
-                    Err(error) if meerkat_mob::turn_context_refused_on_autonomous_lane(&error) => {
+            Some(context) => lane
+                .handle
+                .submit_scheduled_wake(
+                    entry.agent_runtime_id.clone(),
+                    entry.fence_token,
+                    spec,
+                    context,
+                    meerkat_core::types::HandlingMode::Queue,
+                    mob_delivery_identity,
+                )
+                .await
+                .map(|(receipt, carried)| {
+                    if carried == meerkat_mob::ScheduledWakeContext::NotCarried {
                         tracing::info!(
                             member = %member,
                             "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
                         );
-                        lane.handle
-                            .submit_work_with_mode_and_delivery_identity(
-                                entry.agent_runtime_id.clone(),
-                                entry.fence_token,
-                                spec,
-                                meerkat_core::types::HandlingMode::Queue,
-                                mob_delivery_identity,
-                            )
-                            .await
                     }
-                    submitted => submitted,
-                }
-            }
+                    receipt
+                }),
             None => {
                 lane.handle
                     .submit_work_with_mode_and_delivery_identity(
@@ -3999,53 +4003,19 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
         wake: &meerkat::surface::ScheduledWake<'_>,
     ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        match &occurrence.target_snapshot {
-            TargetBinding::Mob(binding) => {
-                if let MobTargetBinding::Member {
-                    mob_id,
-                    member_id,
-                    action: ScheduledMobAction::Send { content, .. },
-                } = binding.as_ref()
-                    && let Some(dispatch) = self
-                        .deliver_internal_member_wake(
-                            occurrence,
-                            delivery_identity,
-                            mob_id,
-                            member_id,
-                            content,
-                            Some(wake),
-                        )
-                        .await
-                {
-                    return dispatch.map(Some);
-                }
-            }
-            TargetBinding::Identity(binding) => {
-                if let Some(identity) = parse_mob_member_schedule_identity(binding.identity())
-                    && let meerkat::ScheduledSessionAction::Prompt {
-                        prompt,
-                        system_prompt: None,
-                        skill_refs,
-                        additional_instructions,
-                        ..
-                    } = binding.action()
-                    && skill_refs.is_empty()
-                    && additional_instructions.is_empty()
-                    && let Some(dispatch) = self
-                        .deliver_internal_member_wake(
-                            occurrence,
-                            delivery_identity,
-                            &identity.mob_id,
-                            &identity.member,
-                            prompt,
-                            Some(wake),
-                        )
-                        .await
-                {
-                    return dispatch.map(Some);
-                }
-            }
-            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => {}
+        if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
+            && let Some(dispatch) = self
+                .deliver_internal_member_wake(
+                    occurrence,
+                    delivery_identity,
+                    &fire.mob_id,
+                    &fire.member_id,
+                    fire.content,
+                    Some(wake),
+                )
+                .await
+        {
+            return dispatch.map(Some);
         }
         self.inner
             .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
@@ -4348,31 +4318,19 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     }
 
     /// The same routing as [`Self::deliver_mob_target`] and
-    /// [`Self::deliver_identity_target`], with the fire's wake: a fire
-    /// addressed to a member of another mob the host serves goes to that
-    /// mob's lane with its wake, and every other fire to the wrapped host.
+    /// [`Self::deliver_identity_target`], with the fire's wake: a fire a
+    /// lane itself delivers, addressed to a member of another mob the host
+    /// serves, goes to that mob's lane with its wake, and every other fire
+    /// to the wrapped host. No mob is resolved, and so none is loaded, for
+    /// a fire of a form no lane delivers.
     async fn deliver_owned_occurrence_with_wake(
         &self,
         occurrence: &meerkat::Occurrence,
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
         wake: &meerkat::surface::ScheduledWake<'_>,
     ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        let named_mob = match &occurrence.target_snapshot {
-            TargetBinding::Mob(binding) => match binding.as_ref() {
-                MobTargetBinding::Member {
-                    mob_id,
-                    action: ScheduledMobAction::Send { .. },
-                    ..
-                } => Some(mob_id.clone()),
-                _ => None,
-            },
-            TargetBinding::Identity(binding) => {
-                parse_mob_member_schedule_identity(binding.identity()).map(|named| named.mob_id)
-            }
-            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
-        };
-        if let Some(mob_id) = named_mob
-            && let Some(host) = self.host_of(&mob_id).await
+        if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
+            && let Some(host) = self.host_of(&fire.mob_id).await
         {
             return host
                 .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)

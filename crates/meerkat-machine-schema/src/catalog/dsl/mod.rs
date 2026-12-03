@@ -5923,6 +5923,17 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![],
     )
     .with_ci_step_limit(3)
+    // The CI profile gives the occurrence id one value, the occurrence's
+    // own, and a later due occurrence is another occurrence: without a
+    // second id for the input that names it, the latest-wins supersede of a
+    // pending occurrence cannot fire in the CI sweep.
+    .with_input_field_domain(
+        input_variant_id("SupersedeByLaterDue"),
+        crate::identity::FieldId::from_trusted_catalog_literal("later_occurrence_id"),
+        crate::InputFieldDomainKind::CiSamples(vec![crate::TlcValue::String(
+            "occurrence-1".into(),
+        )]),
+    )
 }
 
 pub fn dsl_workgraph_lifecycle_machine() -> MachineSchema {

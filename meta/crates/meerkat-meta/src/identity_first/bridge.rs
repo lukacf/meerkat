@@ -2833,13 +2833,14 @@ async fn submit_internal_bridge_work(
     }
     // A scheduled wake's context rides the turn where the member's lane
     // carries one. An autonomous member's inbox carries none and the mob
-    // actor refuses such a send when it validates it, before anything is
-    // admitted: the spec without the context is kept for the released
-    // delivery under the same delivery identity.
-    let (spec, released_spec) = match work.wake_context {
+    // actor refuses such a submit when it validates it, before anything is
+    // admitted: the work without the context and the context are kept apart
+    // for the wake submit, which makes the released delivery under the same
+    // delivery identity when the actor tells it that refusal.
+    let (spec, wake) = match work.wake_context {
         Some(context) => (
             spec.clone().with_transient_turn_context(context.clone()),
-            Some(spec),
+            Some((spec, context)),
         ),
         None => (spec, None),
     };
@@ -2994,31 +2995,35 @@ async fn submit_internal_bridge_work(
         // skips a SubmitWork whose caller left before dispatch.
         Some(delivery_identity) => match handle.capture_member_delivery_scope(member_id).await {
             Ok(scope) => {
-                let submitted = deadline
-                    .bound(
-                        "deliver.submit_work",
-                        member_id,
-                        handle.submit_work_with_mode_and_delivery_identity_bounded(
-                            &scope,
-                            spec,
-                            handling_mode,
-                            delivery_identity.clone(),
-                            actor_deadline,
-                        ),
-                    )
-                    .await?;
-                let submitted = match (submitted, released_spec) {
-                    (Err(error), Some(released))
-                        if meerkat_mob::turn_context_refused_on_autonomous_lane(&error) =>
-                    {
-                        log_wake_context_not_carried(member_id);
+                let submitted = match wake {
+                    Some((released, context)) => deadline
+                        .bound(
+                            "deliver.submit_work",
+                            member_id,
+                            handle.submit_scheduled_wake_bounded(
+                                &scope,
+                                released,
+                                context.clone(),
+                                handling_mode,
+                                delivery_identity.clone(),
+                                actor_deadline,
+                            ),
+                        )
+                        .await?
+                        .map(|(receipt, carried)| {
+                            if carried == meerkat_mob::ScheduledWakeContext::NotCarried {
+                                log_wake_context_not_carried(member_id);
+                            }
+                            receipt
+                        }),
+                    None => {
                         deadline
                             .bound(
                                 "deliver.submit_work",
                                 member_id,
                                 handle.submit_work_with_mode_and_delivery_identity_bounded(
                                     &scope,
-                                    released,
+                                    spec,
                                     handling_mode,
                                     delivery_identity.clone(),
                                     actor_deadline,
@@ -3026,31 +3031,34 @@ async fn submit_internal_bridge_work(
                             )
                             .await?
                     }
-                    (submitted, _) => submitted,
                 };
                 submitted
                     .map(|_| None)
                     .map_err(|err| classify_submit_mob_error(member_id, err, deadline))
             }
             Err(meerkat_mob::MobError::DeliveryScopeUnavailable { .. }) => {
-                let submitted = deadline
-                    .bound(
-                        "deliver.submit_work",
-                        member_id,
-                        handle.submit_work_with_mode_and_delivery_identity(
-                            entry.agent_runtime_id.clone(),
-                            entry.fence_token,
-                            spec,
-                            handling_mode,
-                            delivery_identity.clone(),
-                        ),
-                    )
-                    .await?;
-                let submitted = match (submitted, released_spec) {
-                    (Err(error), Some(released))
-                        if meerkat_mob::turn_context_refused_on_autonomous_lane(&error) =>
-                    {
-                        log_wake_context_not_carried(member_id);
+                let submitted = match wake {
+                    Some((released, context)) => deadline
+                        .bound(
+                            "deliver.submit_work",
+                            member_id,
+                            handle.submit_scheduled_wake(
+                                entry.agent_runtime_id.clone(),
+                                entry.fence_token,
+                                released,
+                                context.clone(),
+                                handling_mode,
+                                delivery_identity.clone(),
+                            ),
+                        )
+                        .await?
+                        .map(|(receipt, carried)| {
+                            if carried == meerkat_mob::ScheduledWakeContext::NotCarried {
+                                log_wake_context_not_carried(member_id);
+                            }
+                            receipt
+                        }),
+                    None => {
                         deadline
                             .bound(
                                 "deliver.submit_work",
@@ -3058,14 +3066,13 @@ async fn submit_internal_bridge_work(
                                 handle.submit_work_with_mode_and_delivery_identity(
                                     entry.agent_runtime_id.clone(),
                                     entry.fence_token,
-                                    released,
+                                    spec,
                                     handling_mode,
                                     delivery_identity.clone(),
                                 ),
                             )
                             .await?
                     }
-                    (submitted, _) => submitted,
                 };
                 submitted
                     .map(|_| None)

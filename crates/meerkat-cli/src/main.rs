@@ -3116,6 +3116,18 @@ enum SessionCommands {
         /// Session ID
         id: String,
     },
+    /// Print a session's no-action record as JSON, or `none`
+    ///
+    /// Prints the record of a run that ended by declaring no action: the
+    /// run's id and the declared reason, as JSON. Prints `none` when nothing
+    /// is on record. With --run-id, only that run's record is printed.
+    NoActionRecord {
+        /// Session ID
+        id: String,
+        /// Print the record only if it is this run's
+        #[arg(long, value_name = "RUN_ID")]
+        run_id: Option<String>,
+    },
     /// Diagnose, and with --apply repair, a WholeBlob session stuck on reload_required
     ///
     /// Diagnoses, and with --apply repairs, a WholeBlob session whose
@@ -4845,6 +4857,9 @@ async fn cli_main() -> anyhow::Result<ExitCode> {
                 labels,
             } => list_sessions(limit, offset, labels, &cli_scope).await,
             SessionCommands::Show { id } => show_session(&id, &cli_scope).await,
+            SessionCommands::NoActionRecord { id, run_id } => {
+                print_session_no_action_record(&id, run_id.as_deref(), &cli_scope).await
+            }
             SessionCommands::RepairWholeblob {
                 id,
                 apply,
@@ -22280,6 +22295,69 @@ fn held_tail_repair_failure(
             "the repair of session {session_id}'s held durable tail answered a verdict this \
              rkat does not know: {other:?}"
         )),
+    }
+}
+
+/// What `rkat session no-action-record` prints for `result`: the wire
+/// record's JSON, or `none` when nothing is on record.
+#[cfg(feature = "session-store")]
+fn render_no_action_record(
+    result: &meerkat_contracts::SessionNoActionRecordResult,
+) -> anyhow::Result<String> {
+    match &result.record {
+        Some(record) => Ok(serde_json::to_string_pretty(record)?),
+        None => Ok("none".to_string()),
+    }
+}
+
+/// `rkat session no-action-record`: print the session's no-action record,
+/// the id and the reason of a run that ended by declaring no action, as
+/// JSON, or `none` when nothing is on record. With `run_id`, only that
+/// run's record is printed, as `session/no_action_record` answers `run_id`.
+async fn print_session_no_action_record(
+    id: &str,
+    run_id: Option<&str>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<()> {
+    #[cfg(not(feature = "session-store"))]
+    {
+        let _ = (id, run_id, scope);
+        anyhow::bail!(
+            "reading a session's no-action record requires rkat built with session-store support"
+        );
+    }
+    #[cfg(feature = "session-store")]
+    {
+        // Parse session locator (<session_id> or <realm_id>:<session_id>).
+        let session_id = resolve_scoped_session_id(id, scope)?;
+        // A caller that asks about one run names it: the record is then
+        // printed only if it is that run's.
+        let asked_run = run_id
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("--run-id is not a run id: {error}"))?
+            .map(meerkat_core::lifecycle::RunId);
+
+        let (config, _) = load_config(scope).await?;
+        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+        let record =
+            service
+                .read_no_action_record(&session_id)
+                .await
+                .map_err(|error| match error {
+                    meerkat_core::SessionError::NotFound { .. } => {
+                        exit_status::session_not_found(&session_id)
+                    }
+                    other => exit_status::typed_failure(other, |e| {
+                        format!("Failed to read the session's no-action record: {e}")
+                    }),
+                })?;
+        let result = meerkat_contracts::SessionNoActionRecordResult::from_record_for(
+            record,
+            asked_run.as_ref(),
+        );
+        println!("{}", render_no_action_record(&result)?);
+        Ok(())
     }
 }
 

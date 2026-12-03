@@ -2393,15 +2393,19 @@ What a caller reads afterwards:
 - The session keeps one record of a run that ended this way: the run's id
   and the declared `reason`. Ask for it: `session/no_action_record` over
   JSON-RPC, `GET /sessions/{id}/no_action_record` over REST,
+  `rkat session no-action-record <SESSION_ID>` on the command line, the
+  `meerkat_no_action_record` tool of the MCP server,
   `Session::no_action_record()` and `SessionService::read_no_action_record`
-  in Rust. The answer is the record, or nothing (`record: null`) when
+  in Rust. The answer is the record, or nothing (`record: null`, the word
+  `none` on the command line) when
   nothing is on record. The record is the record of ONE run, always carries
   that run's id, and is answered while that run is the last thing the
   session holds. Anything stored after it ends the answer, a later prompt
   alone and a later run's first committed round included, and so does a
   later run that the answering service itself hosts, from its start.
-  A caller that asks about a run gives its id (`run_id` in the request,
-  `?run_id=` over REST, `no_action_record_for_run` in Rust) and is answered
+  A caller that asks about a run gives its id (`run_id` in the request and
+  in the MCP tool's arguments, `?run_id=` over REST, `--run-id` on the
+  command line, `no_action_record_for_run` in Rust) and is answered
   the record only if it is that run's, or compares the record's `run_id`
   itself.
 - Limit: a session service that keeps sessions in a store reads the stored

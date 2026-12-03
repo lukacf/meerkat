@@ -105,7 +105,7 @@ Top-level commands:
 rkat init
 rkat run <PROMPT> [OPTIONS]
 rkat help <QUESTION> [OPTIONS]
-rkat session list|show|repair-wholeblob|resolve-held-tail|export-atif|delete|interrupt ...
+rkat session list|show|no-action-record|repair-wholeblob|resolve-held-tail|export-atif|delete|interrupt ...
 rkat blob get <BLOB-ID> [--output <FILE>] [--json]
 rkat realm current|list|show|create|govern|grant|revoke-grant|delete|prune ...
 rkat mcp add|login|remove|list|get ...
@@ -295,6 +295,7 @@ Do not use `rkat sessions show --json`, `rkat rpc blob/get`, or `rkat blob get
 ```bash
 rkat session list [--limit N] [--offset N] [--label KEY=VALUE]   # --limit defaults to 20
 rkat session show <ID>
+rkat session no-action-record <ID> [--run-id <RUN-ID>]   # the record as JSON (run_id, reason), or the word none
 rkat session repair-wholeblob <ID> [--apply [--accept-shorter]] [--runtime-store <FILE>] [--json]
 rkat session resolve-held-tail <ID> [--apply] [--runtime-store <FILE>] [--json]
 rkat session export-atif <ID> [--output <FILE>]

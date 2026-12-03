@@ -45,6 +45,7 @@ source of truth for tool names and availability.
 | `meerkat_help` | Ask Meerkat usage help with the embedded platform skill |
 | `meerkat_read` | Read a session's state |
 | `meerkat_history` | Read a session's committed history |
+| `meerkat_no_action_record` | Read a session's no-action record: the id and the reason of a run that ended by declaring no action. Takes `session_id` and an optional `run_id`; answers `SessionNoActionRecordResult` (`record` is `null` when nothing is on record, and with `run_id` only that run's record is answered) |
 | `meerkat_sessions` | List sessions in the active realm |
 | `meerkat_blob_get` | Fetch a blob payload by id |
 | `meerkat_interrupt` | Interrupt an in-flight turn |

@@ -67,8 +67,15 @@ fn fixture_person_token() -> Result<String, FixtureError> {
     )?)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), FixtureError> {
+/// The fixture stands for a gateway, so it runs on the runtime the shipped
+/// gateways build (`gateway_tokio_runtime`: their worker stacks and worker
+/// count), not on Tokio's default one.
+fn main() -> Result<(), FixtureError> {
+    let runtime = meerkat_meta::gateway_composition::gateway_tokio_runtime()?;
+    runtime.block_on(Box::pin(run()))
+}
+
+async fn run() -> Result<(), FixtureError> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)

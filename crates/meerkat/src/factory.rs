@@ -4330,6 +4330,16 @@ pub struct AgentFactory {
     /// Session requests and recovered job metadata cannot weaken this policy.
     #[cfg(not(target_arch = "wasm32"))]
     shell_confinement: meerkat_tools::builtin::shell::ShellConfinement,
+    /// Host variables, by name, that a shell launch of a session declaring
+    /// secret slots still takes from the host's environment. Host
+    /// configuration: a session request cannot add to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_secret_slot_inherit: std::collections::BTreeSet<String>,
+    /// The host's decision of which named secret slots a session's shell
+    /// commands receive, asked at every build. Without one no session
+    /// receives a slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_secret_slot_policy: Option<Arc<dyn meerkat_core::auth::ShellSecretSlotPolicy>>,
     /// The host's limits on the shell processes of the sessions this
     /// factory builds ([`Self::with_shell_limits`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -4472,6 +4482,16 @@ pub struct AgentFactory {
     auth_failure_detail_slot: Option<meerkat_core::AuthFailureDetailSlot>,
 }
 
+// `AgentFactory` is shared between a host's surfaces and their tasks. A
+// private member that is not `Send + Sync` (a trait object without those
+// bounds, an `Rc`), or one that is not `Unpin` held inline, would take that
+// away from every holder without a word; it stops the native build here.
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    const fn keeps_its_auto_traits<T: Send + Sync + Unpin>() {}
+    keeps_its_auto_traits::<AgentFactory>();
+};
+
 impl std::fmt::Debug for AgentFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("AgentFactory");
@@ -4488,6 +4508,13 @@ impl std::fmt::Debug for AgentFactory {
             .field("enable_mob", &self.enable_mob);
         #[cfg(not(target_arch = "wasm32"))]
         d.field("shell_confinement", &self.shell_confinement);
+        #[cfg(not(target_arch = "wasm32"))]
+        d.field("shell_secret_slot_inherit", &self.shell_secret_slot_inherit);
+        #[cfg(not(target_arch = "wasm32"))]
+        d.field(
+            "shell_secret_slot_policy",
+            &self.shell_secret_slot_policy.is_some(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         d.field("hook_source_trust", &self.hook_source_trust.is_some());
         #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -4529,6 +4556,43 @@ impl std::fmt::Debug for AgentFactory {
 struct AccountModelDefinition {
     definition: Option<meerkat_core::config::CustomModelConfig>,
     connection: meerkat_llm_core::provider_runtime::ResolvedConnection,
+}
+
+/// Build the text client of `target`. When the route does not build the
+/// client and the account behind the connection states that it does not
+/// serve the model
+/// ([`meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::account_model`]:
+/// it does not offer it, lists it with a policy that is not enabled, lists
+/// it with no endpoints, or offers it only on endpoints Meerkat does not
+/// speak), the failure is that statement ([`FactoryError::AccountModel`])
+/// in place of the client error. The account is asked only after its route
+/// did not build the client: a model whose route builds is never asked
+/// about. An account whose model list is not loaded, and one that offers
+/// the model, keep the client error. Nothing is read from the error's text.
+fn build_text_client_or_account_refusal(
+    registry: &meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry,
+    target: meerkat_llm_core::provider_runtime::ResolvedTextTarget,
+) -> Result<Arc<dyn LlmClient>, FactoryError> {
+    use meerkat_llm_core::provider_runtime::{
+        AccountModelLookup, AccountModelRefusal, ProviderClientError,
+    };
+
+    let connection = target.connection().clone();
+    let model = target.identity().model.clone();
+    let error = match registry.build_text_client(target) {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if matches!(error, ProviderClientError::ClientInit(_)) {
+        match registry.account_model(&connection, &model) {
+            AccountModelLookup::Refused(AccountModelRefusal::ModelsUnavailable { .. }) => {}
+            AccountModelLookup::Refused(refusal) => {
+                return Err(FactoryError::AccountModel(Box::new(refusal)));
+            }
+            _ => {}
+        }
+    }
+    Err(FactoryError::ClientBuild(error))
 }
 
 /// Output of `AgentFactory::resolve_llm_client_phase` (build_agent phase 3).
@@ -5678,6 +5742,10 @@ impl AgentFactory {
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_inherit: std::collections::BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_policy: None,
+            #[cfg(not(target_arch = "wasm32"))]
             shell_limits: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             command_hook_confinement: None,
@@ -5896,6 +5964,10 @@ impl AgentFactory {
             enable_shell: false,
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_inherit: std::collections::BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_policy: None,
             #[cfg(not(target_arch = "wasm32"))]
             shell_limits: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -6286,6 +6358,47 @@ impl AgentFactory {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shell_confinement(&self) -> &meerkat_tools::builtin::shell::ShellConfinement {
         &self.shell_confinement
+    }
+
+    /// The host variables, by name, that a shell launch of a session with
+    /// secret slots still takes from this host's environment (`PATH`, for
+    /// one). Such a launch starts from an empty environment and asks the
+    /// granted custody for each slot; a name the host does not set stays
+    /// unset. Host configuration: no session request adds a name, and a
+    /// confined launch takes nothing from the host's environment whatever
+    /// this lists.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_shell_secret_slot_inherit(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.shell_secret_slot_inherit = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Install the host's secret slot policy: which named secret slots the
+    /// shell commands of each session this factory builds receive, and the
+    /// custody that answers their values.
+    ///
+    /// The host grants slots by who a session is, from facts the host itself
+    /// stamped (its realm and its id); no build request names a slot, and no
+    /// name a spawn or a caller chose reaches the policy.
+    /// The policy is asked at every build, so nothing of its answer is
+    /// stored with a session and a rebuild or a fork child gets what the
+    /// policy says then. Meerkat keeps no slot value: a grant names the
+    /// host's own custody over a secret store the host already has, each
+    /// launch asks it, and a slot it has no value for refuses the launch by
+    /// name. Without a policy no session receives a slot; the stock hosts
+    /// (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`) install none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_shell_secret_slot_policy(
+        mut self,
+        policy: Arc<dyn meerkat_core::auth::ShellSecretSlotPolicy>,
+    ) -> Self {
+        self.shell_secret_slot_policy = Some(policy);
+        self
     }
 
     /// Set the host's limits on the shell processes of the sessions this
@@ -7356,9 +7469,8 @@ impl AgentFactory {
                             "resolved text target identity mismatch".to_string(),
                         )
                     })?;
-                    let client = provider_registry
-                        .build_text_client(text_target)
-                        .map_err(FactoryError::ClientBuild)?;
+                    let client =
+                        build_text_client_or_account_refusal(&provider_registry, text_target)?;
                     return Ok(LlmClientForIdentity { client, selection });
                 }
                 // A credential command the host refused ends resolution with
@@ -8626,6 +8738,7 @@ impl AgentFactory {
             Vec::new(),
             false,
             None,
+            meerkat_tools::builtin::shell::ShellSecretSlots::default(),
         )
         .await
     }
@@ -8660,6 +8773,7 @@ impl AgentFactory {
         brain_swap_models: Vec<String>,
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
+        shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
     ) -> Result<Arc<dyn AgentToolDispatcher>, CompositeDispatcherError> {
         let BuiltinDispatcherConfig {
             store,
@@ -8692,16 +8806,18 @@ impl AgentFactory {
             .or_else(|| Some(self.shell_project_root()));
 
         #[cfg_attr(not(feature = "skills"), allow(unused_mut))]
-        let mut composite = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
-            store,
-            &config,
-            project_root,
-            shell_config,
-            external,
-            session_id.clone(),
-            ops_lifecycle,
-            durable_shell_runtime,
-        )?;
+        let mut composite =
+            CompositeDispatcher::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+                store,
+                &config,
+                project_root,
+                shell_config,
+                external,
+                session_id.clone(),
+                ops_lifecycle,
+                durable_shell_runtime,
+                shell_secret_slots,
+            )?;
         // Before the blob file tools are registered: they are built with the
         // declared paths.
         self.protect_host_paths_of(&mut composite);
@@ -10943,6 +11059,27 @@ impl AgentFactory {
         // family-level guidance whose owning tools are actually composed is
         // appended below (comms usage, deferred catalog discovery, skill
         // discovery).
+        // The secret slots this session's shell commands receive, and the
+        // custody that answers their values: what the host's policy grants
+        // this session, asked at every build, so nothing of it is stored with
+        // the session and a rebuild asks again. Without a policy no session
+        // receives a slot. The values are never part of a build; each launch
+        // asks the granted custody.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shell_secret_slot_grant = match &self.shell_secret_slot_policy {
+            Some(policy) => policy
+                .grant_for(&meerkat_core::auth::ShellSecretSlotSubject::new(
+                    build_config.realm_id.as_ref(),
+                    session.id(),
+                ))
+                .map_err(|refusal| {
+                    BuildAgentError::Config(format!(
+                        "the shell secret slot policy refused this session: {}",
+                        refusal.kind()
+                    ))
+                })?,
+            None => None,
+        };
         #[allow(unused_mut)]
         let mut tools: Arc<dyn AgentToolDispatcher> =
             if let Some(dispatcher) = build_config.tool_dispatcher_override.take() {
@@ -10989,6 +11126,7 @@ impl AgentFactory {
                         brain_swap_models,
                         brain_swap_realization_host_ready,
                         durable_shell_runtime,
+                        self.shell_secret_slots_for(shell_secret_slot_grant),
                     )
                     .await?
                 }
@@ -13455,19 +13593,13 @@ impl AgentFactory {
                                     BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
                                 })?
                         } else {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                         #[cfg(not(feature = "openai-realtime"))]
                         {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                     }
                 }
@@ -28819,6 +28951,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("dispatcher should build with blob store");
@@ -28882,6 +29015,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("dispatcher should build without blob store");
@@ -28942,6 +29076,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("shell-only builtin composition should succeed");
@@ -29001,6 +29136,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29078,6 +29214,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29172,6 +29309,7 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 Some(durable),
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
             )
             .await
             .expect("shell composition with a durable job runtime should succeed");
@@ -29222,6 +29360,25 @@ auth_profile = "openai_key"
 }
 
 impl AgentFactory {
+    /// The secret slots a session's shell launches with: the names the
+    /// host's policy granted it, the custody that grant named, and the host
+    /// variables this host lets such a launch inherit. A session with no
+    /// grant, or a grant of no slot, gets none of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shell_secret_slots_for(
+        &self,
+        grant: Option<meerkat_core::auth::ShellSecretSlotGrant>,
+    ) -> meerkat_tools::builtin::shell::ShellSecretSlots {
+        let Some(grant) = grant.filter(|grant| !grant.slots.is_empty()) else {
+            return meerkat_tools::builtin::shell::ShellSecretSlots::default();
+        };
+        let mut slots = meerkat_tools::builtin::shell::ShellSecretSlots::default();
+        slots.declared = grant.slots;
+        slots.inherit = self.shell_secret_slot_inherit.clone();
+        slots.custody = Some(grant.custody);
+        slots
+    }
+
     /// Build the base tool dispatcher.
     ///
     /// `effective_builtins` and `effective_shell` override the factory-level
@@ -29253,6 +29410,7 @@ impl AgentFactory {
         brain_swap_models: Vec<String>,
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
+        shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
     ) -> Result<Arc<dyn AgentToolDispatcher>, BuildAgentError> {
         let compose_image_generation =
             image_generation_visibility.resolve(false) && image_generation_machine.is_some();
@@ -29367,6 +29525,7 @@ impl AgentFactory {
                 brain_swap_models,
                 brain_swap_realization_host_ready,
                 durable_shell_runtime,
+                shell_secret_slots,
             )
             .await?;
 

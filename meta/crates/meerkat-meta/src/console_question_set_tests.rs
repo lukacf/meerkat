@@ -36,6 +36,7 @@ use crate::console_schedules::{
     ConsoleScheduleDoor, ConsoleScheduleDoorSlot, ConsoleScheduledSend,
 };
 use crate::durable_decisions::RuntimeDecisions;
+use crate::identity_creation::IDENTITY_TOOLS;
 
 const QUESTIONS: &str = "meta/gating/questions";
 const DECIDE: &str = "meta/gating/decide";
@@ -2629,9 +2630,11 @@ async fn a_build_through_its_registrations_surface_gate_gets_no_tool() {
 /// tools already name `ask_user` (not mounted) and a build through its
 /// registration's tool-surface gate (not mounted). So a restriction that
 /// denies `ask_user` names a known tool on each. What is declared is the
-/// stock names, beside the vocabularies the restriction already had. A
-/// member build without a declared restriction gets none made for it, and
-/// a request that is not a member build is not touched.
+/// stock names and, with them, the identity tools' names (a member build
+/// can come without the identity tools, so its deny list may name those on
+/// every build too), beside the vocabularies the restriction already had.
+/// A member build without a declared restriction gets none made for it,
+/// and a request that is not a member build is not touched.
 #[tokio::test]
 async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     use meerkat_core::ToolVocabularySource;
@@ -2672,7 +2675,13 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
         names.sort();
         Some(names)
     }
-    let stock = Some(vec![ASK_USER_TOOL.to_string()]);
+    // What every member build is told as names of its host tools.
+    let told_names = {
+        let mut names = vec![ASK_USER_TOOL.to_string()];
+        names.extend(IDENTITY_TOOLS.into_iter().map(str::to_string));
+        names.sort();
+        Some(names)
+    };
     let slot = AskUserSlot::default();
 
     let mut mounted = restricted(build_request(Some("agent-a"), None));
@@ -2681,7 +2690,10 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
         names_of(build_of(&mounted).host_tools.as_ref()),
         vec![ASK_USER_TOOL.to_string()]
     );
-    assert_eq!(declared(&mounted, &ToolVocabularySource::HostTools), stock);
+    assert_eq!(
+        declared(&mounted, &ToolVocabularySource::HostTools),
+        told_names
+    );
     assert_eq!(
         declared(&mounted, &ToolVocabularySource::MobOperator),
         Some(vec!["spawn_member".to_string()]),
@@ -2696,7 +2708,7 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     assert!(build_of(&own).host_tools.is_none());
     assert_eq!(
         declared(&own, &ToolVocabularySource::HostTools),
-        stock,
+        told_names,
         "a build with its own ask_user is told the stock names too"
     );
 
@@ -2728,7 +2740,7 @@ async fn every_member_build_is_told_the_stock_names_mounted_or_not() {
     assert!(build_of(&gated).host_tools.is_none());
     assert_eq!(
         declared(&gated, &ToolVocabularySource::HostTools),
-        stock,
+        told_names,
         "a build through its registration's gate is told the stock names too"
     );
 

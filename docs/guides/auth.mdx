@@ -711,6 +711,49 @@ is refused with an error that says the account lists no endpoints for it, and
 one the account lists under a policy other than `enabled` is refused with an
 error that names the state.
 
+#### An account that does not serve the model
+
+A model the account does not serve is the caller's choice of model, not a
+fault of the service. For a request that builds the session's client
+(creating a session, a new `rkat run`), the first four rows of the table are
+answered as an invalid request, for a model only the account defines and for
+a catalog model alike: `rkat run` exits 2, JSON-RPC answers `INVALID_PARAMS`
+(-32602) and REST 400. The error's data is typed, so a caller does not read
+the text:
+
+```json
+{
+  "kind": "account_model_refused",
+  "retryable": false,
+  "account_model_refusal": {
+    "reason": "not_offered",
+    "provider": "openai",
+    "model": "gpt-5.4-mini",
+    "available": ["gpt-5.5", "gpt-5.6-luna"],
+    "realm_id": "global",
+    "binding_id": "copilot_openai"
+  },
+  "agent_build_failure_cause": "LlmIdentityUnresolvable"
+}
+```
+
+`reason` is `not_offered`, `policy_not_enabled`, `no_endpoints` or
+`unsupported_endpoints`, in the order of the table's rows. `available` holds
+the ids the account offers and is present for `not_offered` when the account
+offers any; `policy_state` holds the state the account states and is present
+for `policy_not_enabled`. `provider` is the provider family of the route that
+was asked, and `realm_id` and `binding_id` name that route when the request
+named one. `retryable` is `false`: the same request is refused again until
+another model is named or the account changes. A `reason` a caller does not
+know (from a newer server) is still this refusal; read `kind`.
+
+The text is the account's statement and keeps the ids it offers. For a
+catalog model the account is asked only after its route did not build its
+client, and the answer replaces that route's own error. The table's last two
+rows keep their answers: a model list that is not available is not the
+caller's choice (the error stays internal and says to retry once the list
+loads), and a missing route is the credential account's refusal.
+
 A `[models.<id>]` entry keeps owning its model: the account is never asked
 about it, and its `provider` still decides the route. To move from the
 explicit tables to the section, remove the `copilot_openai`,

@@ -1343,7 +1343,8 @@ impl AccessController {
     /// and the agent is recorded as such: the private-owner rule and the
     /// question whether the console knows the agent read the entry as any
     /// other, and a rule keyed on a role, a label that is not held or
-    /// another agent is decided closed for it ([`AccessView::decide_agent`]).
+    /// another agent is decided closed for it, as is a deny keyed on a held
+    /// label with another value ([`AccessView::decide_agent`]).
     /// Nothing the console's spawn registry holds under the name is among
     /// them: it is of the last spawn a tool made under the name, which need
     /// not be the agent that ended. The same record is made of a member
@@ -1398,9 +1399,10 @@ impl AccessController {
     /// for this request: `attributes` holds its identity, its role and the
     /// labels its own roster row carries. Its other labels and its spawn
     /// ancestors are not known, and the agent is recorded as such: a rule
-    /// keyed on a label that is not held or on another agent is decided
-    /// closed for it ([`AccessView::decide_agent`]). The next request that
-    /// can tell records the agent whole
+    /// keyed on what a spawn ancestor may be (another role, a label the
+    /// row does not carry or carries with another value, another agent) is
+    /// decided closed for it ([`AccessView::decide_agent`]). The next
+    /// request that can tell records the agent whole
     /// ([`Self::record_agent_attributes`]). The agent is recorded as an
     /// agent of the default mob.
     pub(crate) fn record_agent_spawn_facts_not_known(&self, attributes: AgentResourceAttributes) {
@@ -2219,10 +2221,12 @@ impl HeldAccessView<'_> {
     /// agent of which what a spawn registered cannot be told: `attributes`
     /// holds its identity, its role and the labels its own roster row
     /// carries, and the agent is decided as the records decide one recorded
-    /// so ([`AccessController::record_agent_spawn_facts_not_known_in`]). Its
-    /// own row decides, and a rule keyed on a label the row does not carry
-    /// or on another agent is decided closed: such an allow does not reach
-    /// it and such a deny applies. Nothing is recorded.
+    /// so ([`AccessController::record_agent_spawn_facts_not_known_in`]). A
+    /// rule the row's own role and labels match is decided by them. Every
+    /// other rule is keyed on what a spawn ancestor may be (another role,
+    /// a label the row does not carry or carries with another value,
+    /// another agent) and is decided closed: such an allow does not reach
+    /// the agent and such a deny applies. Nothing is recorded.
     pub(crate) fn decide_agent_spawn_facts_not_known(
         &self,
         action: &str,

@@ -1783,6 +1783,19 @@ meerkat_machine_later_runtime_internal_inputs!(
         RecoverOperatorNotice,
         RecoverInputAcknowledgement,
     ],
+    // Whether an end is still untold (a completion that wakes stands on the
+    // feed above the agent's applied cursor), asked by the operations
+    // registry of its own instance when its registration ends.
+    OperationLifecycle => [
+        ClassifyCompletionNoticeOwed,
+    ],
+    // The durability verdict of an unregister whose operations registry
+    // answered that an end is untold: the operations snapshot is kept for
+    // the next registration. Asked in place of
+    // `ResolveRuntimeOpsLifecycleDurability`.
+    OperationLifecycle => [
+        ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ],
     // A sender's record of its own peer sends and of what their addressees
     // reported, applied by the session's comms runtime through the
     // peer-interaction handle.

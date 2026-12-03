@@ -65,20 +65,22 @@ agent's next model request, with the one exception the list names:
   declared delivery decides how its signals arrive.
 - A job whose process could not be started. The `shell` call that asked for
   it returns the failure, in the turn that made the call.
-- A job that a session built again finds or starts: the exception. A
+- A job that a session built again finds or starts: the exception. A job
+  that waits in the session whose call asked for it is not that case: a
   background command over a limit on running processes waits and is started
   later. It is the agent's own job from the call that asked for it, like one
   that starts at once: its end gives the agent a turn, also when its process
   could not be started in the end. The session stays loaded for it for as
   long as it waits; behind a mob's or the realm's limit that is as long as
-  other sessions hold the places. A session that was built again took no
-  call. A waiting job its tools start, and a job of an earlier build of the
-  session that it finds, is not its agent's own: building the session again
-  starts no turn for the job, and the job's end starts none. A notice at the
-  agent's next model request is not guaranteed for such a job. To learn its
-  end, call `shell_job_status` with the job id the original call returned.
-  A waiting job that was cancelled before it ran ends as a notice, and so
-  does one an earlier host process left waiting.
+  other sessions hold the places. The exception is a session that was built
+  again in the same host process: it took no call. A waiting job its tools
+  start, and a job of an earlier build of the session that it finds, is not
+  its agent's own: building the session again starts no turn for the job,
+  and the job's end starts none. A notice at the agent's next model request
+  is not guaranteed for such a job. To learn its end, call
+  `shell_job_status` with the job id the original call returned. A waiting
+  job that was cancelled before it ran ends as a notice, and so does one an
+  earlier host process left waiting.
 - A job whose starter is no longer permitted, in a governed realm. There the
   turn is a governed turn: the host's delivery owner starts it as a resume of
   the work the starting run held, and checks again the original invocation,
@@ -147,6 +149,25 @@ and this release ends gets its event like any other); the job store cannot
 be read or written when the event is due. While
 an end that a turn told is taken by no completed turn, the session stays
 loaded: a notice for something else does not unload it.
+
+A notice does not need a loaded session. An operation with no durable record
+of its own (a wait on a job, for one) can end without starting a turn while
+its session is idle, and the idle session is then unloaded with the end
+still untold. The end is kept with the session's stored operations, and the
+first model request of the session's next prompt carries it, once. No turn
+starts for it at that prompt either. The kept end is no work for a host's
+start: a start that finds only such an end does not load the session for it.
+If the host process died before its runtime had woken for the end, the next
+start wakes the session once for it; after that the end is kept in the same
+way and no later start wakes the session for it again. An operation that was
+still running when its session was unloaded is not kept this way. Nor is a
+shell job: its own durable record tells its end (above), the kept operations
+hold nothing of it, and a job that still runs when its session is unloaded
+is not told as terminated by the session built again. A limit: a host that
+dies while the session is being unloaded, between the write that ends its
+running operations and the write that leaves the shell jobs out, leaves the
+shell jobs' operations stored, and a job that still runs can then be told as
+terminated at the session's next prompt.
 
 This is a bounded behaviour, not automatic continuation without end: at most
 eight such turns in a row, then the ordinary notice. The count starts again

@@ -5231,6 +5231,32 @@ macro_rules! meerkat_catalog_machine_dsl {
             // keeps the time, and `RecoverInputAcknowledgement` re-enters
             // the id.
             input_acknowledged: Set<String>,
+            // The highest sequence of a completion on the feed that the
+            // agent's boundary owes its next model request: a completion
+            // whose kind wakes (a background tool operation, a detached job
+            // wait) and whose end no durable job record tells
+            // (`op_end_told_from_record`). An operation the teardown itself
+            // terminated does not
+            // count: that end is the registry's own. Above
+            // `completion_agent_applied_cursor` it says that an
+            // end is still untold (`ClassifyCompletionNoticeOwed`, asked of
+            // the operations registry's instance, which is the one that
+            // writes it). A registration that ends with an untold end keeps
+            // its operations snapshot, so the next registration recovers the
+            // feed and tells the end. It is no stored member of its own:
+            // recovery raises it again from the records it restores.
+            completion_notice_owed_through: u64,
+            // The operations whose end a durable job record tells: a
+            // background tool operation whose typed source is a detached job
+            // (a shell job's operation, stated by the job manager at its
+            // registration). The job's own record tells such an end to the
+            // session, so it is never an untold end of this registry, and
+            // the snapshot a registration keeps for an untold end is written
+            // without these operations. A detached job wait carries the same
+            // source and is not in the set: its own end has no record.
+            // Entered where the operation is registered or recovered, left
+            // where it is removed.
+            op_end_told_from_record: Set<String>,
 
             // --- A sender's record of its own peer sends ---
             //
@@ -5475,6 +5501,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             wait_operation_id_tokens = EmptySet,
             next_completion_seq = 0,
             completion_agent_applied_cursor = 0,
+            completion_notice_owed_through = 0,
+            op_end_told_from_record = EmptySet,
             completion_runtime_observed_cursor = 0,
             completion_runtime_injected_cursor = 0,
             // Surface request lifecycle substate
@@ -8221,6 +8249,23 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             // Recovery re-enters the acknowledgement a stored row carries.
             RecoverInputAcknowledgement { input_id: String },
+            // Whether an end is still untold: a completion whose kind wakes
+            // stands on the feed above the agent's applied cursor. Asked of
+            // the operations registry's own instance when a registration
+            // ends.
+            ClassifyCompletionNoticeOwed,
+            // The durability verdict of an unregister whose operations
+            // registry answered that an end is untold: the operations
+            // snapshot is kept for the next registration, whatever the
+            // teardown said. The members are those of
+            // `ResolveRuntimeOpsLifecycleDurability`.
+            ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+                session_id: SessionId,
+                agent_runtime_id: Option<AgentRuntimeId>,
+                fence_token: Option<FenceToken>,
+                generation: Option<Generation>,
+                runtime_epoch_id: Option<RuntimeEpochId>,
+            },
             // A sender's read of its own peer send. Appended after the
             // inputs above: every input before them keeps its place.
             //
@@ -9703,6 +9748,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 disposition: Enum<InputAcknowledgeDisposition>,
             },
+            // The answer to `ClassifyCompletionNoticeOwed`.
+            CompletionNoticeOwedClassified { owed: bool },
         }
 
         // =====================================================================
@@ -10014,6 +10061,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The driver that asks the machine to acknowledge an input reads the
         // answer from its own transition.
         disposition InputAcknowledgeResolved => local seam SurfaceResultAlignment,
+        disposition CompletionNoticeOwedClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -14637,6 +14685,32 @@ macro_rules! meerkat_catalog_machine_dsl {
                 generation: generation,
                 runtime_epoch_id: runtime_epoch_id,
                 action: if self.unregister_teardown_retains_snapshot { RuntimeOpsLifecycleDurabilityAction::RetainSnapshot } else { RuntimeOpsLifecycleDurabilityAction::DeleteSnapshot }
+            }
+        }
+
+        // The verdict of an unregister whose operations registry answered
+        // that an end is untold (`ClassifyCompletionNoticeOwed`): the
+        // snapshot is kept. The registration that ends has told the agent
+        // nothing of that end; the next one recovers the feed and its
+        // cursors, and its first model request tells it. Only the exact
+        // binding is answered, as for `ResolveRuntimeOpsLifecycleDurability`.
+        transition ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd { session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id }
+            guard "session_matches_current" { self.session_id == Some(session_id) }
+            guard "runtime_binding_matches_observation" { self.active_runtime_id == agent_runtime_id }
+            guard "fence_binding_matches_observation" { self.active_fence_token == fence_token }
+            guard "generation_binding_matches_observation" { self.active_runtime_generation == generation }
+            guard "epoch_binding_matches_observation" { self.active_runtime_epoch_id == runtime_epoch_id }
+            update {}
+            to Idle
+            emit RuntimeOpsLifecycleDurabilityResolved {
+                session_id: session_id,
+                agent_runtime_id: agent_runtime_id,
+                fence_token: fence_token,
+                generation: generation,
+                runtime_epoch_id: runtime_epoch_id,
+                action: RuntimeOpsLifecycleDurabilityAction::RetainSnapshot
             }
         }
 
@@ -29717,6 +29791,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 if source != None {
                     self.op_sources.insert(operation_id, source.get("value"));
                 }
+                if kind == OperationKind::BackgroundToolOp
+                    && source != None
+                    && source.get("value").kind == OperationSourceKind::DetachedJob {
+                    self.op_end_told_from_record.insert(operation_id);
+                }
                 self.op_peer_ready.insert(operation_id, false);
                 self.op_progress_counts.insert(operation_id, 0);
                 self.active_op_count += 1;
@@ -29848,6 +29927,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_sources.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
@@ -29888,6 +29968,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -29930,6 +30015,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
+                }
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -29966,6 +30056,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -30004,6 +30099,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -30099,6 +30199,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
+                }
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -30141,6 +30246,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                // `completion_notice_owed_through` is not raised here: this
+                // end is the teardown's own (the registry terminates what
+                // still lives when its registration ends), not an end the
+                // agent was owed a notice of.
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -30231,6 +30340,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 if source != None {
                     self.op_sources.insert(operation_id, source.get("value"));
                 }
+                if kind == OperationKind::BackgroundToolOp
+                    && source != None
+                    && source.get("value").kind == OperationSourceKind::DetachedJob {
+                    self.op_end_told_from_record.insert(operation_id);
+                }
                 self.op_peer_ready.insert(operation_id, peer_ready);
                 self.op_progress_counts.insert(operation_id, progress_count);
                 if terminal_outcome != None {
@@ -30267,6 +30381,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 if completion_sequence != None
                     && self.next_completion_seq < completion_sequence.get("value") {
                     self.next_completion_seq = completion_sequence.get("value");
+                }
+                if completion_sequence != None
+                    && (kind == OperationKind::BackgroundToolOp
+                        || kind == OperationKind::DetachedJobWait)
+                    && !(terminal_outcome == Some(OperationTerminalOutcomeKind::Terminated))
+                    && !self.op_end_told_from_record.contains(operation_id)
+                    && self.completion_notice_owed_through < completion_sequence.get("value") {
+                    self.completion_notice_owed_through = completion_sequence.get("value");
                 }
             }
             to Idle
@@ -30573,6 +30695,34 @@ macro_rules! meerkat_catalog_machine_dsl {
                 operation_id: operation_id,
                 outstanding: false
             }
+        }
+
+        // Whether an end is still untold: a completion whose kind wakes
+        // stands on the feed above the agent's applied cursor. The operations
+        // registry's instance answers, and the unregister of the session
+        // takes the answer for the snapshot's durability verdict
+        // (`ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`). Two arms, so
+        // the answer is which arm is enabled.
+        transition ClassifyCompletionNoticeOwedOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyCompletionNoticeOwed
+            guard "an_end_is_untold" {
+                self.completion_notice_owed_through > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletionNoticeOwedClassified { owed: true }
+        }
+
+        transition ClassifyCompletionNoticeOwedTold {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyCompletionNoticeOwed
+            guard "every_end_is_told" {
+                !(self.completion_notice_owed_through > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit CompletionNoticeOwedClassified { owed: false }
         }
 
         // The starter fact is declared only for a registered background tool
@@ -31091,6 +31241,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_kinds.insert(operation_id, kind);
                 self.completion_feed_terminal_outcomes.insert(operation_id, terminal_outcome);
                 self.completion_feed_terminal_payload.insert(operation_id, terminal_payload);
+                if (kind == OperationKind::BackgroundToolOp
+                        || kind == OperationKind::DetachedJobWait)
+                    && !(terminal_outcome == OperationTerminalOutcomeKind::Terminated)
+                    && self.completion_notice_owed_through < completion_sequence {
+                    self.completion_notice_owed_through = completion_sequence;
+                }
             }
             to Idle
             emit CompletionFeedEntryRecovered {
@@ -31411,6 +31567,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
                 self.op_terminal_outcomes.remove(operation_id);
@@ -31496,6 +31653,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
                 self.op_terminal_outcomes.remove(operation_id);

@@ -15529,6 +15529,8 @@ pub struct State {
     pub input_operator_notice: std::collections::BTreeMap<String, OperatorNoticePhase>,
     pub next_operator_notice_seq: u64,
     pub input_acknowledged: std::collections::BTreeSet<String>,
+    pub completion_notice_owed_through: u64,
+    pub op_end_told_from_record: std::collections::BTreeSet<String>,
     pub peer_send_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub peer_send_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub peer_send_sent_at_ms_a: std::collections::BTreeMap<PeerCorrelationId, u64>,
@@ -17208,6 +17210,11 @@ impl std::fmt::Debug for State {
             .field("input_operator_notice", &self.input_operator_notice)
             .field("next_operator_notice_seq", &self.next_operator_notice_seq)
             .field("input_acknowledged", &self.input_acknowledged)
+            .field(
+                "completion_notice_owed_through",
+                &self.completion_notice_owed_through,
+            )
+            .field("op_end_told_from_record", &self.op_end_told_from_record)
             .field("peer_send_addressees_a", &self.peer_send_addressees_a)
             .field("peer_send_addressees_b", &self.peer_send_addressees_b)
             .field("peer_send_sent_at_ms_a", &self.peer_send_sent_at_ms_a)
@@ -20300,6 +20307,16 @@ pub mod inputs {
         pub input_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyCompletionNoticeOwed {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+        pub session_id: SessionId,
+        pub agent_runtime_id: Option<AgentRuntimeId>,
+        pub fence_token: Option<FenceToken>,
+        pub generation: Option<Generation>,
+        pub runtime_epoch_id: Option<RuntimeEpochId>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerSendRecorded {
         pub corr_id: PeerCorrelationId,
         pub addressee: PeerId,
@@ -20787,6 +20804,10 @@ pub enum Input {
     AcknowledgeInput(inputs::AcknowledgeInput),
     RecoverOperatorNotice(inputs::RecoverOperatorNotice),
     RecoverInputAcknowledgement(inputs::RecoverInputAcknowledgement),
+    ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
+        inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ),
     PeerSendRecorded(inputs::PeerSendRecorded),
     PeerSendStateObserved(inputs::PeerSendStateObserved),
 }
@@ -21443,6 +21464,10 @@ impl Input {
             Self::AcknowledgeInput(_) => InputKind::AcknowledgeInput,
             Self::RecoverOperatorNotice(_) => InputKind::RecoverOperatorNotice,
             Self::RecoverInputAcknowledgement(_) => InputKind::RecoverInputAcknowledgement,
+            Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
+            Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
+                InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
+            }
             Self::PeerSendRecorded(_) => InputKind::PeerSendRecorded,
             Self::PeerSendStateObserved(_) => InputKind::PeerSendStateObserved,
         }
@@ -21910,6 +21935,8 @@ pub enum InputKind {
     AcknowledgeInput,
     RecoverOperatorNotice,
     RecoverInputAcknowledgement,
+    ClassifyCompletionNoticeOwed,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
     PeerSendRecorded,
     PeerSendStateObserved,
 }
@@ -23783,6 +23810,10 @@ pub mod effects {
         pub input_id: String,
         pub disposition: InputAcknowledgeDisposition,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletionNoticeOwedClassified {
+        pub owed: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24078,6 +24109,7 @@ pub enum Effect {
     AgentCompletionCursorCarried(effects::AgentCompletionCursorCarried),
     AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
     InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
+    CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24360,6 +24392,7 @@ pub enum EffectKind {
     AgentCompletionCursorCarried,
     AgentCompletionCarryOutstandingClassified,
     InputAcknowledgeResolved,
+    CompletionNoticeOwedClassified,
 }
 
 pub mod command_capabilities {
@@ -28062,6 +28095,21 @@ pub enum TransitionId {
     AcknowledgeInputUntrackedDestroyed,
     AcknowledgeInputClosedInitializing,
     AcknowledgeInputClosedDestroyed,
+    ClassifyCompletionNoticeOwedOwedIdle,
+    ClassifyCompletionNoticeOwedOwedAttached,
+    ClassifyCompletionNoticeOwedOwedRunning,
+    ClassifyCompletionNoticeOwedOwedRetired,
+    ClassifyCompletionNoticeOwedOwedStopped,
+    ClassifyCompletionNoticeOwedToldIdle,
+    ClassifyCompletionNoticeOwedToldAttached,
+    ClassifyCompletionNoticeOwedToldRunning,
+    ClassifyCompletionNoticeOwedToldRetired,
+    ClassifyCompletionNoticeOwedToldStopped,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped,
     PeerSendRecordedRecordingAIdle,
     PeerSendRecordedRecordingAAttached,
     PeerSendRecordedRecordingARunning,
@@ -28664,6 +28712,8 @@ pub fn initial_state() -> State {
         input_operator_notice: Default::default(),
         next_operator_notice_seq: 1,
         input_acknowledged: Default::default(),
+        completion_notice_owed_through: 0,
+        op_end_told_from_record: Default::default(),
         peer_send_addressees_a: Default::default(),
         peer_send_addressees_b: Default::default(),
         peer_send_sent_at_ms_a: Default::default(),

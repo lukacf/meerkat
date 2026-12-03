@@ -642,7 +642,10 @@ fn the_first_scan_guard_is_taken_only_by_a_start_that_recovered_remote_turns() {
     let one_run = BTreeSet::from([run_id]);
     assert!(!start_recovered_remote_turns(&no_runs, &[]));
     assert!(start_recovered_remote_turns(&one_run, &[]));
-    assert!(start_recovered_remote_turns(&no_runs, &[owed.clone()]));
+    assert!(start_recovered_remote_turns(
+        &no_runs,
+        std::slice::from_ref(&owed)
+    ));
     assert!(start_recovered_remote_turns(&one_run, &[owed]));
 }
 

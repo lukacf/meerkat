@@ -41,6 +41,9 @@ use tower::ServiceExt;
 mod manual_recovery;
 
 const CALL: &str = "authenticated-five-role-find";
+// The one fresh Find the controlled model proposes when Core refused the
+// first before it was dispatched (see `Control::response`).
+const FRESH_CALL: &str = "authenticated-five-role-find-fresh";
 const TEXT: &str = "sdk-child-a: prepare one ordinary helper with the selected five role parents";
 const ISSUER: &str = "http://controlled-helper-console.localhost";
 const SUBJECT: &str = "controlled-helper-subject";
@@ -91,6 +94,8 @@ pub(super) struct Control {
     result: OnceLock<Value>,
     helper_calls: AtomicUsize,
     barrier: AtomicBool,
+    // Whether the one fresh Find was proposed.
+    fresh_find: AtomicBool,
     promotion_diagnostic: AtomicBool,
     manual_recovery: Option<Arc<manual_recovery::Recovery>>,
     promotion_probe: Mutex<Option<toolkit_mobkit::private_originals::OriginalPromotionProbe>>,
@@ -115,6 +120,7 @@ impl Control {
             result: OnceLock::new(),
             helper_calls: AtomicUsize::new(0),
             barrier: AtomicBool::new(false),
+            fresh_find: AtomicBool::new(false),
             promotion_diagnostic: AtomicBool::new(false),
             manual_recovery: None,
             promotion_probe: Mutex::new(None),
@@ -178,6 +184,20 @@ impl Control {
     }
     pub(super) fn review(&self) -> Arc<BoundOperationReview> {
         self.review.get().unwrap().clone()
+    }
+    // Only the canonical five-role row takes a fresh Find: the promotion
+    // characterization and the manual recovery rows script their own calls.
+    fn fresh_find_allowed(&self) -> bool {
+        !self.promotion_diagnostic.load(Ordering::SeqCst) && self.manual_recovery.is_none()
+    }
+    // The Find whose answers the row reads: the fresh one where it was
+    // proposed, else the first.
+    fn answered_find(&self) -> &'static str {
+        if self.fresh_find.load(Ordering::SeqCst) {
+            FRESH_CALL
+        } else {
+            CALL
+        }
     }
     pub(super) fn retain_readback(&self, readback: PreparedHelperReadback) {
         self.readback.set(readback).ok().unwrap();
@@ -278,16 +298,23 @@ impl Control {
         {
             return recovery.response(self, request).await;
         }
-        let matching = request
+        let results = request
             .messages
             .iter()
             .flat_map(|message| match message {
                 Message::ToolResults { results, .. } => results.iter().collect::<Vec<_>>(),
                 _ => vec![],
             })
-            .filter(|row| row.tool_use_id == CALL)
             .collect::<Vec<_>>();
-        if matching.is_empty() {
+        let of = |call: &str| {
+            results
+                .iter()
+                .copied()
+                .filter(|row| row.tool_use_id == call)
+                .collect::<Vec<_>>()
+        };
+        let first = of(CALL);
+        if first.is_empty() {
             assert!(
                 request
                     .tools
@@ -316,6 +343,45 @@ impl Control {
                 },
             ];
         }
+        assert_eq!(first.len(), 1);
+        // Core's certified refusal of the first Find before it was dispatched
+        // (the reprepare kind, the tool not invoked) means nothing ran. The
+        // controlled model then proposes the same Find once more, and the row
+        // reads that Find's answers. Any other first answer, and any refusal
+        // of the fresh Find, is read below as it is.
+        let fresh = of(FRESH_CALL);
+        let (call, matching) =
+            if self.fresh_find_allowed() && find_feedback::certified_reprepare(first[0]) {
+                if fresh.is_empty() {
+                    assert!(
+                        !self.fresh_find.swap(true, Ordering::SeqCst),
+                        "one fresh Find after a certified reprepare, never a second"
+                    );
+                    script.calls.lock().unwrap().push((
+                        FRESH_CALL.into(),
+                        toolkit_mobkit::FIND_AND_INSTALL.into(),
+                        arguments(),
+                    ));
+                    return vec![
+                        LlmEvent::ToolCallComplete {
+                            id: FRESH_CALL.into(),
+                            name: toolkit_mobkit::FIND_AND_INSTALL.into(),
+                            args: arguments(),
+                            meta: None,
+                        },
+                        LlmEvent::Done {
+                            outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+                        },
+                    ];
+                }
+                (FRESH_CALL, fresh)
+            } else {
+                assert!(
+                    fresh.is_empty(),
+                    "a fresh Find follows only a certified reprepare"
+                );
+                (CALL, first)
+            };
         assert_eq!(matching.len(), 1);
         let notices = request
             .messages
@@ -332,7 +398,7 @@ impl Control {
                     content,
                     ..
                 } if category == "consent_attempt"
-                    && payload.get("tool_use_id") == Some(&json!(CALL)) =>
+                    && payload.get("tool_use_id") == Some(&json!(call)) =>
                 {
                     Some((payload, content))
                 }
@@ -592,6 +658,75 @@ async fn wait(semaphore: &tokio::sync::Semaphore) {
         .unwrap()
         .forget();
 }
+// What the first-answer assertion below adds to its failure message. Both
+// functions return one word of a fixed list, so nothing the answer holds (no
+// id, path, text or payload) can reach the message.
+//
+// The refusal kind: one of the three wire spellings of an authorization
+// refusal's kind, "other" for any other value of the field, "absent" when the
+// answer's data has no such field.
+fn answer_refusal_kind(answer: &Value) -> &'static str {
+    match answer["data"].get("kind") {
+        None => "absent",
+        Some(kind) => match kind.as_str() {
+            Some("reprepare_required") => "reprepare_required",
+            Some("denied") => "denied",
+            Some("malformed_facts") => "malformed_facts",
+            _ => "other",
+        },
+    }
+}
+// Whether the answer says the tool was invoked: "true" or "false" for a JSON
+// boolean only, "absent" for a missing field and for every other value.
+fn answer_tool_invoked(answer: &Value) -> &'static str {
+    match answer["data"].get("tool_invoked").and_then(Value::as_bool) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    }
+}
+#[test]
+fn answer_words_come_from_a_fixed_list() {
+    for kind in [
+        meerkat_core::OperationRefusalKind::ReprepareRequired,
+        meerkat_core::OperationRefusalKind::Denied,
+        meerkat_core::OperationRefusalKind::MalformedFacts,
+    ] {
+        let wire = serde_json::to_value(kind).unwrap();
+        let answer = json!({
+            "error": "operation_refused",
+            "data": {"kind": wire, "tool_invoked": false},
+        });
+        assert_eq!(answer_refusal_kind(&answer), wire.as_str().unwrap());
+        assert_eq!(answer_tool_invoked(&answer), "false");
+    }
+    for kind in [
+        json!("human_consent_required"),
+        json!("Denied"),
+        json!(null),
+        json!(7),
+        json!({"kind": "denied"}),
+    ] {
+        let answer = json!({"data": {"kind": kind, "tool_invoked": true}});
+        assert_eq!(answer_refusal_kind(&answer), "other");
+        assert_eq!(answer_tool_invoked(&answer), "true");
+    }
+    for answer in [
+        json!({}),
+        json!({"data": null}),
+        json!({"data": {}}),
+        json!({"data": "denied"}),
+        json!({"kind": "denied", "tool_invoked": true}),
+        json!("denied"),
+    ] {
+        assert_eq!(answer_refusal_kind(&answer), "absent");
+        assert_eq!(answer_tool_invoked(&answer), "absent");
+    }
+    for tool_invoked in [json!("unknown"), json!("true"), json!(1), json!(null)] {
+        let answer = json!({"data": {"kind": "denied", "tool_invoked": tool_invoked}});
+        assert_eq!(answer_tool_invoked(&answer), "absent");
+    }
+}
 async fn exercise(case: &mut Case, control: &Arc<Control>) {
     let launch = case.launch.as_ref().unwrap().clone();
     assert!(
@@ -640,7 +775,16 @@ async fn exercise(case: &mut Case, control: &Arc<Control>) {
     let refusal = control.refusal.get().unwrap();
     assert!(refusal.is_error);
     let refused: Value = serde_json::from_str(&refusal.text_content()).unwrap();
-    assert_eq!(refused["error"], "review_unsatisfied");
+    // The answer of the Find the row reads: the first, or the fresh one the
+    // controlled model proposed after a certified reprepare of the first.
+    assert_eq!(
+        refused["error"],
+        "review_unsatisfied",
+        "the answer of {}: refusal kind {}, tool_invoked {}",
+        control.answered_find(),
+        answer_refusal_kind(&refused),
+        answer_tool_invoked(&refused),
+    );
     assert_eq!(refused["data"]["kind"], "human_consent_required");
     let approval_id = serde_json::from_value(refused["data"]["approval_id"].clone()).unwrap();
     let approvals = control.owner.get().unwrap().approvals();
@@ -769,13 +913,23 @@ async fn exercise(case: &mut Case, control: &Arc<Control>) {
     );
     assert_eq!(ids.len(), 5);
     assert_eq!(control.helper_calls.load(Ordering::SeqCst), 1);
+    // The first Find, and after it only the one fresh Find a certified
+    // reprepare of the first allows.
+    let mut finds = vec![(
+        CALL.to_owned(),
+        toolkit_mobkit::FIND_AND_INSTALL.to_owned(),
+        arguments(),
+    )];
+    if control.answered_find() == FRESH_CALL {
+        finds.push((
+            FRESH_CALL.to_owned(),
+            toolkit_mobkit::FIND_AND_INSTALL.to_owned(),
+            arguments(),
+        ));
+    }
     assert_eq!(
         case.script.calls.lock().unwrap().as_slice(),
-        &[(
-            CALL.to_owned(),
-            toolkit_mobkit::FIND_AND_INSTALL.to_owned(),
-            arguments()
-        )]
+        finds.as_slice()
     );
     let session = &case.audit_sessions["helper-a"];
     assert_eq!(
@@ -907,9 +1061,25 @@ fn authenticated_r3_find_issues_all_five_real_helper_roles_from_one_retained_ent
             })
             .await
             .expect("actual joined review owner must publish Used");
-            let rows = control.observed.0.lock().unwrap();
+            let observed = control.observed.0.lock().unwrap();
+            // The review's rows are those of the Find the row read. A first
+            // Find that Core refused before dispatch was never used.
+            let find = control.answered_find();
+            if find == CALL {
+                assert!(observed.iter().all(|row| row.tool_call_id.as_ref() == CALL));
+            }
+            assert!(
+                observed
+                    .iter()
+                    .filter(|row| row.tool_call_id.as_ref() != find)
+                    .all(|row| row.status != ReviewAttemptStatus::Used),
+                "only the Find the row read is used"
+            );
+            let rows = observed
+                .iter()
+                .filter(|row| row.tool_call_id.as_ref() == find)
+                .collect::<Vec<_>>();
             assert!(!rows.is_empty());
-            assert!(rows.iter().all(|row| row.tool_call_id.as_ref() == CALL));
             let used = rows
                 .iter()
                 .filter(|row| row.status == ReviewAttemptStatus::Used)
@@ -930,7 +1100,10 @@ fn authenticated_r3_find_issues_all_five_real_helper_roles_from_one_retained_ent
                     "no retirement after entered effects"
                 );
             }
-            assert_eq!(case.script.calls.lock().unwrap().len(), 1);
+            assert_eq!(
+                case.script.calls.lock().unwrap().len(),
+                if find == CALL { 1 } else { 2 }
+            );
         });
 }
 

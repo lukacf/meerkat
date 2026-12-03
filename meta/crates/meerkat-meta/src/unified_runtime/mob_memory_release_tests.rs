@@ -3677,4 +3677,166 @@ mod mob_state_dir_tests {
         );
         shut_down(&host, &[&id]).await;
     }
+
+    /// A mob that a member of a host-created mob made keeps its images in
+    /// that mob's own store, which lies in that mob's directory and goes with
+    /// it at its destroy. So the destroy of the upper mob ends the lower mob
+    /// too: a lower mob left standing would hold sessions whose images are
+    /// gone. The row prints what such a mob is answered where it still
+    /// stands.
+    #[tokio::test]
+    async fn a_mob_made_under_a_destroyed_host_mob_does_not_stand_without_its_images() {
+        use crate::blob_store::{Base64BlobStoreAdapter, BinaryBlobStore, ObjectStoreBlobStore};
+        use crate::host_blob_stores::HostBlobStores;
+
+        let stored = StoredHost::new();
+        let launch_binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        let launch_core: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&launch_binary)));
+        let stores = HostBlobStores::over_directory(launch_core);
+        let given = stores.clone();
+        let host = launch_with(&stored, move |spec| spec.with_host_blob_stores(given)).await;
+
+        // The upper mob, created by the host, and a member seated in it. The
+        // row keeps no handle of the upper mob past this block: a destroy
+        // is asked by a caller that released its own.
+        let upper = second_mob(&host, definition("second")).await;
+        let owner_session = {
+            let upper_handle = set_of(&host)
+                .handle_for(&upper)
+                .await
+                .expect("the set serves the upper mob");
+            let resolved = host.resolve_mob(Some(&upper)).await;
+            assert!(
+                resolved.is_ok(),
+                "the upper mob resolves: {:?}",
+                resolved.as_ref().err()
+            );
+            if let Ok(mob) = resolved {
+                let seated =
+                    Box::pin(mob.spawn(meerkat_mob::SpawnMemberSpec::new("worker", "owner"))).await;
+                assert!(
+                    seated.is_ok(),
+                    "a member of the upper mob: {:?}",
+                    seated.as_ref().err()
+                );
+            }
+            upper_handle
+                .resolve_bridge_session_id(&meerkat_mob::AgentIdentity::from("owner"))
+                .await
+                .expect("the member's session")
+        };
+
+        // The member makes a mob of its own: the lower mob.
+        let lower = Box::pin(
+            set_of(&host).mob_create_definition_with_owner_bridge_session(
+                definition("lower"),
+                owner_session,
+                true,
+                false,
+            ),
+        )
+        .await
+        .expect("a mob the member owns");
+
+        // A session of the lower mob holds the store the launch's record
+        // answers for its mob: the upper mob's own.
+        let core = stores.core();
+        let of_the_upper = core
+            .store_of_mob(upper.as_str())
+            .expect("the upper mob has a store")
+            .expect("and it is its own");
+        let mut of_the_lower = None;
+        for _ in 0..200 {
+            if let Ok(Some(store)) = core.store_of_mob(lower.as_str())
+                && std::ptr::addr_eq(Arc::as_ptr(&store), Arc::as_ptr(&of_the_upper))
+            {
+                of_the_lower = Some(store);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let of_the_lower = of_the_lower.expect("the lower mob's members use the upper mob's store");
+        let written = of_the_lower
+            .put_image("image/png", "iVBORw0KGgo=")
+            .await
+            .expect("a session of the lower mob stores an image");
+        assert!(
+            of_the_lower.get(&written.blob_id).await.is_ok(),
+            "and reads it while the upper mob stands"
+        );
+        let blobs = dir_of(&stored, &upper).join("blobs");
+        assert!(
+            blobs.is_dir(),
+            "the image lies in the upper mob's directory"
+        );
+        assert!(
+            matches!(
+                launch_binary.get_bytes(&written.blob_id).await,
+                Err(meerkat_core::BlobStoreError::NotFound(_))
+            ),
+            "and not in the launch's store"
+        );
+
+        // The host destroys the upper mob. A destroy whose storage cleanup
+        // is still owed answers that it is incomplete, and its repeat
+        // continues it.
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/mobs/destroy",
+            "params": {"mob_id": upper.to_string()},
+        })
+        .to_string();
+        let mut destroyed = serde_json::Value::Null;
+        let mut asked = 0;
+        while asked < 100 {
+            asked += 1;
+            let answer = crate::rpc::handle_unified_rpc_json(
+                &host,
+                &request,
+                std::time::Duration::from_secs(1),
+                None,
+                None,
+            )
+            .await;
+            destroyed = serde_json::from_str(&answer).expect("a JSON answer");
+            if destroyed.get("error").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        println!("the destroy of the upper mob was asked {asked} time(s): {destroyed}");
+        let stands = set_of(&host).handle_for(&lower).await.is_ok();
+        println!("the lower mob stands after the upper mob's destroy: {stands}");
+        println!(
+            "the upper mob's blobs directory exists after its destroy: {}",
+            blobs.exists()
+        );
+        if stands {
+            // What a session of a lower mob that still stands is answered for
+            // the image it stored: printed, not judged.
+            let read = of_the_lower.get(&written.blob_id).await;
+            println!(
+                "the standing lower mob's session reads its image: {:?}",
+                read.as_ref()
+                    .map(|_| "found")
+                    .map_err(|error| format!("{error:?}"))
+            );
+        }
+        assert!(
+            destroyed.get("error").is_none(),
+            "the destroy of the upper mob answers: {destroyed}"
+        );
+        assert!(
+            !blobs.exists(),
+            "the upper mob's blobs directory is gone with the mob"
+        );
+        assert!(
+            !stands,
+            "a mob that a member of the destroyed mob made does not stand after that mob's \
+             destroy: its images lay in the destroyed mob's store"
+        );
+        shut_down(&host, &[&lower]).await;
+    }
 }

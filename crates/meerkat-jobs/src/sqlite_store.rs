@@ -2189,4 +2189,94 @@ mod tests {
             "the rewritten job reads as a cancel with no cause"
         );
     }
+
+    /// A job's end is stored with two members the 0.9.19 release does not
+    /// know: whether the end's host event was emitted, and whether a
+    /// completed run took the end. That release reads the stored job all the
+    /// same, as an ordinary ended job. A record it writes back has neither
+    /// member, and this release then reads the event as untracked (none is
+    /// emitted on a guess) and the end as taken by no completed run (it is
+    /// told again, never lost).
+    #[tokio::test]
+    async fn an_end_with_its_two_end_facts_reads_as_an_ended_job_under_the_released_type() {
+        use crate::machines::detached_job::DetachedJobEndHostEvent;
+
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("ended-with-both-end-facts").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let claim = service
+            .claim_attempt(
+                &job_id,
+                crate::AttemptClaim::new(
+                    crate::WorkerId::new("worker-that-ends-the-job").expect("worker"),
+                    1,
+                    60_000,
+                    crate::RunnerHandleRef::new("pid-that-ends-the-job").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .complete_attempt(&job_id, crate::AttemptWriteAuthority::from(&claim), 2, None)
+            .await
+            .expect("the job ends");
+        assert_eq!(
+            service
+                .claim_end_host_event(&job_id)
+                .await
+                .expect("claim the end's host event"),
+            crate::JobEndHostEventClaim::RecordedNow
+        );
+        service
+            .record_end_taken_by_completed_run(&job_id)
+            .await
+            .expect("the take is written to the job's record");
+        let stored_job = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&stored_job).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["end_host_event"], "emitted");
+        assert_eq!(stored["end_taken_by_completed_run"], true);
+
+        let released = released_v0_9_19::read(stored.clone())
+            .expect("the 0.9.19 release reads the stored state");
+        assert!(released.terminal, "it reads as an ended job");
+        assert!(!released.queued);
+        assert_eq!(released.attempt_count, 1);
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("end_host_event").is_none()
+                && rewritten.get("end_taken_by_completed_run").is_none(),
+            "the released type writes neither member: {rewritten}"
+        );
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Succeeded);
+        assert_eq!(
+            state.end_host_event,
+            DetachedJobEndHostEvent::Untracked,
+            "the rewritten end's host event reads as known"
+        );
+        assert!(
+            !state.end_taken_by_completed_run,
+            "the rewritten end reads as taken by a completed run"
+        );
+    }
 }

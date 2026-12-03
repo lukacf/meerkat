@@ -749,3 +749,6 @@ mod held_work_and_replaced_sender;
 /// A retirement does not take the wire away while the answer it made owed is
 /// claimed and unsent.
 mod answer_before_the_wire_goes;
+
+/// What a sender's latest word on a topic replaced, read through the mob.
+mod latest_brief_cause;

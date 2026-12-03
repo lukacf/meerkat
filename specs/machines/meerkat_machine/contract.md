@@ -516,6 +516,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_operator_notice`: `Map<String, OperatorNoticePhase>`
 - `next_operator_notice_seq`: `u64`
 - `input_acknowledged`: `Set<String>`
+- `completion_notice_owed_through`: `u64`
+- `op_end_told_from_record`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -991,6 +993,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AcknowledgeInput`(input_id: String)
 - `RecoverOperatorNotice`(input_id: String, phase: OperatorNoticePhase, admission_sequence: Option<u64>)
 - `RecoverInputAcknowledgement`(input_id: String)
+- `ClassifyCompletionNoticeOwed`
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
 
 ## Signals
 - `Initialize`
@@ -1284,6 +1288,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AgentCompletionCursorCarried`(cursor: u64)
 - `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
 - `InputAcknowledgeResolved`(input_id: String, disposition: InputAcknowledgeDisposition)
+- `CompletionNoticeOwedClassified`(owed: Bool)
 
 ## Helpers
 - `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
@@ -2883,6 +2888,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `ResolveRuntimeOpsLifecycleDurabilityStopped`
 - From: `Stopped`
 - On: `ResolveRuntimeOpsLifecycleDurability`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Stopped`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
+- From: `Idle`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Idle`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
+- From: `Attached`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Attached`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
+- From: `Running`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Running`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
+- From: `Retired`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Retired`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
+- From: `Stopped`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
 - Guards:
   - `session_matches_current`
   - `runtime_binding_matches_observation`
@@ -16126,6 +16191,86 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_starter_fact_or_end_taken`
 - Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedOwedIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedOwedAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedOwedRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedOwedRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedOwedStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedToldIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedToldAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedToldRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedToldRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedToldStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
 - To: `Stopped`
 
 ### `DeclareOperationStarterJobIdle`
@@ -33781,6 +33926,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### Code Anchors
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
+- `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome

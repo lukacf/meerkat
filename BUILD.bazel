@@ -652,6 +652,7 @@ test_suite(
         "//crates/meerkat-cli:run_reasoning_effort_test",
         "//crates/meerkat-cli:run_stdin_held_open_test",
         "//crates/meerkat-cli:runtime_backed_ingress_test",
+        "//crates/meerkat-cli:session_no_action_record_cli_test",
         "//crates/meerkat-cli:shell_limit_variables_test",
         "//crates/meerkat-cli:slim_feature_graph_test",
         "//crates/meerkat-cli:sqlite_tools_full_reuse_test",

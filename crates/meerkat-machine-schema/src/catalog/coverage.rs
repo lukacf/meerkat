@@ -546,6 +546,31 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "MeerkatMachine snapshot/diagnostic facade",
                     CoverageClaims::none(),
                 ),
+                machine_anchor(
+                    "meerkat_untold_end_snapshot_retention",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/session_management.rs",
+                    "the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ClassifyCompletionNoticeOwedOwedIdle",
+                            "ClassifyCompletionNoticeOwedOwedAttached",
+                            "ClassifyCompletionNoticeOwedOwedRunning",
+                            "ClassifyCompletionNoticeOwedOwedRetired",
+                            "ClassifyCompletionNoticeOwedOwedStopped",
+                            "ClassifyCompletionNoticeOwedToldIdle",
+                            "ClassifyCompletionNoticeOwedToldAttached",
+                            "ClassifyCompletionNoticeOwedToldRunning",
+                            "ClassifyCompletionNoticeOwedToldRetired",
+                            "ClassifyCompletionNoticeOwedToldStopped",
+                            "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle",
+                            "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached",
+                            "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
+                            "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
+                            "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+                        ])
+                        .effects(&["CompletionNoticeOwedClassified"]),
+                ),
             ],
             &[
                 scenario(

@@ -64,11 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Limits: socket endpoints only (`member_comms_address`, TCP). The cross-mob control channel (`meta/cross_mob/wire` through a contact directory) does not carry the contact. The Console's `wire_local` takes no contact.
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
-- **`meta/agent_memory/*` answer and take `record_id`.** With the bundled SQLite store an update writes a new version of a record, and `memory_id` names one version. The record's id, the id the agent's `memory` tool and its memory index name the record by, is now a member of its own over stdio, the Console and both SDKs. `memory_id` keeps its meaning in every request and answer: a request as it was sent before is answered as before.
+- **`meta/agent_memory/*` answer and take `record_id`.** With the bundled SQLite store an update writes a new version of a record, and `memory_id` names one version. The record's id, the id the agent's `memory` tool and its memory index name the record by, is now a member of its own over stdio, the Console and both SDKs. `memory_id` keeps its meaning in every request and answer, and a request as it was sent before is answered as before with one exception: an update that names a `memory_id` outside the scope the request names is answered with the same refusal as an id no record has.
   - Answers: `remember`, `recall`, `manifest`, `update` and `forget` carry an optional `record_id` beside the version they name. A provider that keeps no record ids answers none, neither does a `forget` that withdrew nothing, and an answer is given without it when the store cannot name the record at that moment.
   - Requests: `update`, `forget` and `recall` take an optional `record_id`. An update by `record_id` edits the record's active version, whichever version's id the request holds, and answers the new version as `memory_id` and the replaced one as `supersedes`; a forget by `record_id` forgets the record and answers the version it withdrew; a recall by `record_id` reads that one record. A provider that keeps no record ids refuses such a request as unsupported (`-32601`).
   - A request that names both ids must name one record with them and is then served as its `memory_id` alone is. One that names two records is refused invalid params (`-32602`) with the new `data.kind` `memory_target_mismatch`, and changes nothing.
-  - Every id is read in the memory of the identity the request names. A `record_id` of another identity's record is answered as an id no record has, and so are two ids of such a record in one request, and its `memory_id` in a `forget`.
+  - Every id is read in the memory of the identity the request names. A `record_id` of another identity's record is answered as an id no record has, and so are two ids of such a record in one request, and its `memory_id` in a `forget` or an `update`.
   - Unchanged for a request by `memory_id`: an update answers a new `memory_id` and the named `supersedes`; an update that names a version a later one replaced is refused invalid params (not active); a forget of such a version withdraws that version only and the record stays recalled.
   - SDKs: the Python and TypeScript models read `record_id` (`recordId`); `update_agent_memory`, `forget_agent_memory` and `recall_agent_memory` (`updateAgentMemory`, `forgetAgentMemory`, `recallAgentMemory`) take it, with `None` (`null`) as the `memory_id` argument to name the record by it alone.
 - An agent's `mob_member_inbox` (a new agent mob tool of Meerkat: what a member the agent owns was sent that is queued, waiting for a run or taken by one, by sender, without content) keeps to the private-agent audience like `mob_check_member`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read. Of an agent it may read, the calling agent is shown the items of the senders it is shown and is told `may_be_incomplete` on every answer; the hand-off history and the ended inputs are not shown to it. It is mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny it, so add `mob_member_inbox` to that list to deny it (an earlier Meerkat release does not know the name and can refuse to build a member whose deny list holds it). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before the tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling: a member seated under an encoded spelling is not read by naming that spelling.
@@ -148,6 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
 - Urgent notices. A keyed `meta/send` and a Console send (`meta/console/send`, `POST /console/send`) take an optional `"notice": "urgent"`: the member's next turn takes the send before every other queued input and shows that it is an urgent notice from the operator. The new read `meta/input_facts` (params `identity`, `session_id`, `input_id`, as `meta/send_status`, with its checks and refusals) answers `{"facts": null}` when the session holds no such input, and otherwise whether the input is a notice (`none`, `waiting`, `told` with its time, `not_known`) and whether the member acknowledged it (`not_acknowledged`, `acknowledged` with its time, `not_known`); it is advertised in `meta/capabilities` on the stdio gateway and on the Console, where it needs the `agent.view` grant on the identity. A notice is refused, with nothing sent or recorded, for a value other than `"urgent"`, with steer handling, on a `meta/send` without `idempotency_key`, on a governed send, and for a member that is externally bound or placed on another host. A keyed `meta/send` answers that last case with `-32602` (invalid params) as it answers its other notice refusals, and not with `-32603`, the class the identity runtime's refusal of host input for such a member has everywhere else. `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/cross_mob/send`, `meta/live/send_input`, `meta/schedule/create` and `meta/schedule/update` refuse a `notice` parameter with `-32602`, and `meta/mob_announcements/announce` refuses it as it refuses every parameter it does not know; the methods that create a member with a first message, `meta/console/voice/answer_received`, `meta/delivery/send` and `meta/recover_delivery` read past it and make nothing urgent. Rust: `PublicIdentityRuntime::send_keyed_operator_notice` and `PublicIdentityRuntime::input_facts`, the result types `InputFactsResult`, `InputFacts`, `InputNoticeFact` and `InputAcknowledgedFact`, and the provided trait method `SessionBridge::deliver_host_human_operator_notice`, which refuses unless a bridge overrides it. Python: `send(..., idempotency_key=..., notice="urgent")` and `input_facts(identity, session_id, input_id)` on the runtime, the mob handle and the agent handle. TypeScript: `send(identity, content, { idempotencyKey, notice: "urgent" })` and `inputFacts(identity, sessionId, inputId)` on the runtime and the mob handle. Both SDKs refuse a notice with `CapabilityUnavailableError` on a gateway that does not advertise `meta/input_facts`, which would send it as ordinary work. Limits: a notice reads `told` once the turn that shows it has completed, or earlier when the member acknowledges it inside that turn, and `waiting` until then, a turn that is showing it included; the acknowledgement is the member's own and no gateway method makes it; a copy of an input whose facts the runtime withheld reads `not_known`, before and after an acknowledgement alike, which a row shows at the runtime's release functions and none through a gateway; an earlier release started on a store that holds an urgent Console send it must dispatch again delivers it as ordinary work.
+- An agent's `mob_member_input_cause` and `mob_member_load` (two new agent mob tools of Meerkat: what one input of a member the agent owns answers and what it replaced, and how loaded that member is) keep to the private-agent audience like `mob_member_inbox`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read and whatever else the call holds. They are mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny them, so add `mob_member_input_cause` and `mob_member_load` to that list to deny them (an earlier Meerkat release does not know the names and can refuse to build a member whose deny list holds one). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before either tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling.
 
 ### Changed
 
@@ -765,16 +766,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   expired case. Not shown by a row: a restart across the end of a
   process, and a respawn of a member with a turn in flight.
 - The Console's member lists (`meta/list_members`, `meta/find_members`,
-  `meta/console/list_identities` and `GET /console/identities`) decide a
-  member whose spawn facts cannot be told for the request as the access
-  records decide such an agent. A request cannot tell them for the members
-  of a mob whose member lifecycle journal it could not read to its head.
-  Such a member was decided as a member no spawn registered anything for: by
-  its own row alone. It is now decided by its own row with every rule keyed
-  on a label the row does not carry, or on another agent, decided closed:
-  such a deny applies and such an allow does not reach it. An administrator,
-  and a caller no such rule concerns, see the member as before. The lists of
-  a mob whose journal is read are unchanged.
+  `meta/mob_status` called without names, `meta/console/list_identities`
+  and `GET /console/identities`) decide a member whose spawn facts cannot
+  be told for the request as the access records decide such an agent. A
+  request cannot tell them for the members of a mob whose member lifecycle
+  journal it could not read to its head. Such a member was decided as a
+  member no spawn registered anything for: by its own row alone. It is now
+  decided closed where its spawner could decide otherwise. A rule that the
+  row's own role and labels match is decided by them. Every other rule is
+  keyed on what the member's spawner may be (another role, a label the row
+  does not carry or carries with another value, another agent): such a
+  deny applies and such an allow does not reach the member. The access
+  records decide an agent recorded without its spawn facts by the same
+  rules, on every surface that asks them by the agent's name; a deny keyed
+  on a role other than the agent's own, or on a label the agent carries
+  with another value, did not apply to such an agent there before. The
+  records now hold every member of such a mob so, a member no spawn
+  registered anything for included, as the lists decide it; such a member
+  was recorded whole from its row before. The
+  cost: a caller with a deny on agents by role or by label is not shown
+  such a member until a request that can tell its spawn facts, and no
+  longer reads an agent that has ended, which the records hold without its
+  spawn facts (a deny by role, or by a label the ended agent does not
+  hold, refused it before; a deny by a label it holds with another value
+  does now). An
+  administrator, and a caller no such rule concerns, see the member as
+  before. The lists of a mob whose journal is read are unchanged.
 - A launch of `meta_gateway` with `--resume-from-registry` is answered by a
   running gateway only where three more launch settings agree: the scoped
   tool grants' maximum lifetime (`tool_grants`), the mob announcement
@@ -824,6 +841,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stacks no shipped gateway has, and a development build of it could
   overflow one when a restart restored a member. The shipped gateways are
   unchanged.
+- The releases owed after a hosted mob's destroy run to their end when the
+  destroy's request is abandoned. `meta/mobs/destroy` releases what the host
+  kept for the mob after the mob set destroyed it: the mob's topology state,
+  the stores that go with it and its agent memory. Each release begins with
+  a pass over the host's other mobs. The releases and their passes now run
+  on a task of the runtime's own, which the runtime's shutdown joins, and
+  the request waits for their answers: a request that is dropped while it
+  waits leaves them to finish. The entry of another mob that such a pass was
+  making is put in, and each release is made once. The answers of a destroy
+  whose request waits are unchanged, and so is what a request that is
+  dropped before the releases begin leaves.
+- **A callback job whose worker is lost after its cancel was requested ends cancelled.** When the SDK gateway observed that the worker of a callback job was lost, in its reconcile pass or at the end of the attempt's lease, it took the job on from the loss whatever had been requested: a job that may run again was scheduled and a new attempt started with the cancel request cleared, and any other was recorded as lost. A cancel request stands until the job ends: such a job now ends cancelled, by that request, before the loss is classified or a retry is considered, and the reconcile pass goes on to the attempts after it.
 
 ### Security
 

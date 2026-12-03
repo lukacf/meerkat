@@ -405,8 +405,9 @@ impl AskUserSlot {
     /// only the tools it was asked for and Meta adds none of its own.
     ///
     /// Every member build, with the tool or without it, is first told the
-    /// stock names (`declare_stock_tools`): a deny of `ask_user` is a deny
-    /// of a known name on each of them.
+    /// names its deny list may name on every build (`declare_stock_tools`:
+    /// the stock names and the identity tools' names): a deny of `ask_user`
+    /// or of an identity tool is a deny of a known name on each of them.
     pub(crate) fn mount(&self, req: &mut CreateSessionRequest) {
         let Some(build) = req.build.as_mut() else {
             return;

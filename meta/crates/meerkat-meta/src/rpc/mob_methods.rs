@@ -2824,7 +2824,14 @@ pub(super) async fn handle_cross_mob_send(
     let from_member_id = params.get("from_member_id").and_then(Value::as_str);
     let remote_member_id = params.get("remote_member_id").and_then(Value::as_str);
     let remote_mob_id = params.get("remote_mob_id").and_then(Value::as_str);
-    let content = match extract_content(params) {
+    use crate::cross_mob_source::CrossMobContent;
+    let content = match params.get("content") {
+        Some(value) if value.is_object() => CrossMobContent::decode(value)
+            .map(Some)
+            .map_err(|error| format!("invalid content: {error}")),
+        _ => extract_content(params).map(|plain| plain.map(CrossMobContent::Plain)),
+    };
+    let content = match content {
         Ok(content) => content,
         Err(message) => {
             return JsonRpcResponse {
@@ -2851,7 +2858,7 @@ pub(super) async fn handle_cross_mob_send(
             // request the send refuses for its sending member gets that
             // refusal from the send, and nothing about the remote member.
             if let Some(refusal) = local_mob
-                .raw_door_content_refusal(from, identity_runtime, remote, mob, &content)
+                .raw_door_content_refusal(from, identity_runtime, remote, mob, content.body())
                 .await
             {
                 return JsonRpcResponse {

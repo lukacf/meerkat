@@ -19,9 +19,140 @@
 //! A source the host cannot establish is unknown with its cause, for that
 //! delivery only: the message is delivered all the same.
 
-use serde::Serialize;
+use meerkat_core::{ContentBlock, ContentInput};
+use serde::{Deserialize, Serialize};
 
 use crate::contact_directory::ContactDirectory;
+
+/// The ordinary content representation stays unchanged. A report occupies an
+/// object, which a receiver that only knows strings and block lists refuses.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum CrossMobContent {
+    Plain(ContentInput),
+    Report(TaggedReport),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum TaggedReport {
+    Report {
+        content: ContentInput,
+        sender_report: SenderReport,
+    },
+}
+
+/// Sender statements, not facts of the receiving host or updates to a work item.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SenderReport {
+    status: meerkat::WorkStatus,
+    #[serde(default)]
+    links: Vec<ReportRef>,
+    #[serde(default)]
+    evidence_refs: Vec<ReportRef>,
+}
+
+/// An inert reference, not a WorkEvidenceRef: its sender may not assert a
+/// trusted confirmation, name a confirming owner or bind an execution here.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReportRef {
+    kind: String,
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+impl SenderReport {
+    fn validate(&self) -> Result<(), String> {
+        if self.links.len() > 16 || self.evidence_refs.len() > 16 {
+            return Err(
+                "a sender report accepts at most 16 links and 16 evidence references".into(),
+            );
+        }
+        for entry in self.links.iter().chain(&self.evidence_refs) {
+            for (field, text, limit) in [
+                ("kind", entry.kind.as_str(), 64),
+                ("id", entry.id.as_str(), 256),
+            ]
+            .into_iter()
+            .chain(entry.url.as_deref().map(|url| ("url", url, 2048)))
+            {
+                if text.trim().is_empty()
+                    || text.len() > limit
+                    || text.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "report reference {field} must have 1..={limit} bytes without control characters"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CrossMobContent {
+    pub(crate) fn decode(value: &serde_json::Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return ContentInput::deserialize(value)
+                .map(Self::Plain)
+                .map_err(|e| e.to_string());
+        }
+        let envelope = TaggedReport::deserialize(value).map_err(|e| e.to_string())?;
+        let TaggedReport::Report { sender_report, .. } = &envelope;
+        sender_report.validate()?;
+        Ok(Self::Report(envelope))
+    }
+
+    pub(crate) fn body(&self) -> &ContentInput {
+        match self {
+            Self::Plain(content) | Self::Report(TaggedReport::Report { content, .. }) => content,
+        }
+    }
+
+    /// Add sender data as a block of the sender's own message, not as host
+    /// context. The event is only a notice: dropping it does not drop the report.
+    pub(crate) async fn into_delivery(
+        self,
+        handle: &meerkat_mob::MobHandle,
+        member: &str,
+    ) -> Result<(ContentInput, Option<ReportNotice>), serde_json::Error> {
+        match self {
+            Self::Plain(content) => Ok((content, None)),
+            Self::Report(TaggedReport::Report {
+                content,
+                sender_report,
+            }) => {
+                #[derive(Serialize)]
+                struct SenderBlock<'a> {
+                    sender_report: &'a SenderReport,
+                }
+                let mut blocks = content.into_blocks();
+                blocks.push(ContentBlock::structured(&SenderBlock {
+                    sender_report: &sender_report,
+                })?);
+                // A receipt that outlives this incarnation must not disclose
+                // its sender data on a replacement member's event stream.
+                let member = crate::member_comms_id::roster_member_id_for_supplied_id(member);
+                let runtime_id = handle
+                    .get_member(&member)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.agent_runtime_id);
+                Ok((
+                    ContentInput::Blocks(blocks),
+                    Some(ReportNotice {
+                        runtime_id,
+                        sender_report,
+                    }),
+                ))
+            }
+        }
+    }
+}
 
 /// The event every reader of the receiving member's events gets for a
 /// delivery from another mob.
@@ -128,6 +259,11 @@ impl CrossMobSource {
     }
 }
 
+pub(crate) struct ReportNotice {
+    runtime_id: Option<meerkat_mob::AgentRuntimeId>,
+    sender_report: SenderReport,
+}
+
 /// Tell every reader of the receiving member's events that a report from
 /// another mob reached `member` of `handle`'s mob, with its source. Called
 /// once the delivery is accepted. A host with no place for its own member
@@ -138,6 +274,7 @@ pub(crate) async fn report_received(
     handle: &meerkat_mob::MobHandle,
     member: &str,
     source: CrossMobSource,
+    notice: Option<ReportNotice>,
 ) {
     let Some(events) = events else {
         return;
@@ -146,12 +283,19 @@ pub(crate) async fn report_received(
     let Ok(Some(entry)) = handle.get_member(&member).await else {
         return;
     };
+    let mut payload = source.event_payload();
+    if let Some(notice) = notice {
+        if notice.runtime_id.as_ref() != Some(&entry.agent_runtime_id) {
+            return;
+        }
+        payload["sender_report"] = serde_json::json!(notice.sender_report);
+    }
     events.publish(crate::unified_runtime::HostMemberEvent {
         mob_id: handle.mob_id().clone(),
         mob_incarnation: handle.incarnation(),
         runtime_id: entry.agent_runtime_id,
         event_type: REPORT_RECEIVED_EVENT,
-        payload: source.event_payload(),
+        payload,
     });
 }
 

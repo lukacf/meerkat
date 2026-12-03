@@ -443,6 +443,36 @@ delivery has no place for one): its model reads the message alone, and the
 event, which its readers still get, is the host's only word on the source.
 The event is a notice: a host that drains no events can drop it.
 
+To send a structured report, pass an object as the `content` of
+`meta/cross_mob/send` instead of a string or a list of blocks:
+
+```json
+{
+  "kind": "report",
+  "content": "Waiting for the replacement part.",
+  "sender_report": {
+    "status": "blocked",
+    "links": [{"kind": "issue", "id": "example-3", "url": "https://example.invalid/3"}],
+    "evidence_refs": [{"kind": "artifact", "id": "sample-7"}]
+  }
+}
+```
+
+`status` is the sender's assessment: `open`, `in_progress`, `blocked`,
+`completed`, `cancelled` or `failed`. It does not update a work item. Each
+list is optional and accepts at most 16 references. Each reference has a
+nonblank `kind` (up to 64 bytes) and `id` (256 bytes), and may have a `url`
+(2048 bytes); none may contain control characters. References are data:
+receiving one neither fetches its contents nor grants access to them.
+
+The receiving member gets `sender_report` as a structured block in the
+sender's message. On a structured receipt the event also carries
+`payload.sender_report`, separately from the receiving host's `payload.source`.
+The host establishes the source, not the truth of the status or evidence.
+The sender gets the usual send answer. Ordinary `message` and `content`
+sends are unchanged. A gateway that understands only strings and block lists
+refuses the tagged object before delivery; it does not retry it as plain text.
+
 A member that is no durable identity takes an image through these two doors
 only when its model does, as for `meta/send_message`: `meta/cross_mob/send`
 refuses with `-32602` and the direct send's words, and a peer gateway's

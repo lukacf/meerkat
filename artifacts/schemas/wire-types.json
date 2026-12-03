@@ -12216,6 +12216,11 @@
         "type": "string"
       },
       {
+        "const": "store_written_past",
+        "description": "The witness carries the ledger, and the store was written past the\nledger by a writer that knows no ledger (an earlier build, or a\nstore object that holds no witness): no attention turn starts and\nnone is resolved in this store until a declared restore.",
+        "type": "string"
+      },
+      {
         "const": "announcement_outstanding",
         "description": "Not settled yet, ask again: the witness was told of a resolution it\nhas not counted, so for this moment it names nothing. It is the\nwitness's own word, never read from the counts, and it is not \"not\ncarried\": the next act in the store counts the resolution or finds\nthe mismatch, and nothing is closed by this answer.",
         "type": "string"
@@ -12240,6 +12245,11 @@
           {
             "const": "not_carried",
             "description": "It does not: no attention turn starts and none is resolved in this\nstore until a declared restore.",
+            "type": "string"
+          },
+          {
+            "const": "store_written_past",
+            "description": "The witness carries the ledger, and the store was written past the\nledger by a writer that knows no ledger (an earlier build, or a\nstore object that holds no witness): no attention turn starts and\nnone is resolved in this store until a declared restore.",
             "type": "string"
           },
           {
@@ -12917,7 +12927,7 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is another than a pursuer of the item: nobody is called\n\"another\" without a name. The tag `writer` says which answer it is.",
+    "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is not the binding's own target (another member that pursues\nthe item is another for this record): nobody is called \"another\"\nwithout a name. The tag `writer` says which answer it is.",
     "oneOf": [
       {
         "description": "No write by another is marked on the record.",
@@ -14104,7 +14114,7 @@
           },
           {
             "const": "ended_incomplete",
-            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by another than a pursuer is marked past the started revision\nor an operator reconciles the record.",
+            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by a named writer other than the binding's own target is\nmarked past the started revision or an operator reconciles the\nrecord.",
             "type": "string"
           },
           {
@@ -14396,7 +14406,7 @@
             "type": "object"
           },
           {
-            "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by another than a pursuer is marked past it: nothing\nstarts. The item waits for such a write or for an operator.",
+            "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by a named writer other than the binding's own target\nis marked past it: nothing starts. The item waits for such a write\nor for an operator.",
             "properties": {
               "kind": {
                 "const": "ended_incomplete",
@@ -14422,10 +14432,48 @@
             "type": "object"
           },
           {
+            "description": "A turn is owed and is not started now: members that pursue the item\nanswered each other's named writes in a chain, and this start would\nbe link `starts` of it, past the `limit`. Nothing was handed over\nand the turn stays owed.",
+            "properties": {
+              "kind": {
+                "const": "exchange_limit",
+                "type": "string"
+              },
+              "limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "starts",
+              "limit"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The host's continuity witness does not carry the ledger: nothing\nstarts in this store until a declared restore.",
             "properties": {
               "kind": {
                 "const": "continuity_not_carried",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host's witness carries the ledger and the store was written past\nit by a writer that knows no ledger (an earlier build, or a store\nobject that holds no witness): nothing starts in this store until a\ndeclared restore.",
+            "properties": {
+              "kind": {
+                "const": "store_written_past_the_ledger",
                 "type": "string"
               }
             },
@@ -14848,7 +14896,7 @@
         "type": "object"
       },
       {
-        "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by another than a pursuer is marked past it: nothing\nstarts. The item waits for such a write or for an operator.",
+        "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by a named writer other than the binding's own target\nis marked past it: nothing starts. The item waits for such a write\nor for an operator.",
         "properties": {
           "kind": {
             "const": "ended_incomplete",
@@ -14874,10 +14922,48 @@
         "type": "object"
       },
       {
+        "description": "A turn is owed and is not started now: members that pursue the item\nanswered each other's named writes in a chain, and this start would\nbe link `starts` of it, past the `limit`. Nothing was handed over\nand the turn stays owed.",
+        "properties": {
+          "kind": {
+            "const": "exchange_limit",
+            "type": "string"
+          },
+          "limit": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "starts": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "starts",
+          "limit"
+        ],
+        "type": "object"
+      },
+      {
         "description": "The host's continuity witness does not carry the ledger: nothing\nstarts in this store until a declared restore.",
         "properties": {
           "kind": {
             "const": "continuity_not_carried",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The host's witness carries the ledger and the store was written past\nit by a writer that knows no ledger (an earlier build, or a store\nobject that holds no witness): nothing starts in this store until a\ndeclared restore.",
+        "properties": {
+          "kind": {
+            "const": "store_written_past_the_ledger",
             "type": "string"
           }
         },
@@ -15085,7 +15171,7 @@
       },
       {
         "const": "ended_incomplete",
-        "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by another than a pursuer is marked past the started revision\nor an operator reconciles the record.",
+        "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by a named writer other than the binding's own target is\nmarked past the started revision or an operator reconciles the\nrecord.",
         "type": "string"
       },
       {
@@ -15194,7 +15280,7 @@
         "description": "Whether the ledger's evidence carries the row, as the machine judged it."
       },
       "AttentionMarkedByView": {
-        "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is another than a pursuer of the item: nobody is called\n\"another\" without a name. The tag `writer` says which answer it is.",
+        "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is not the binding's own target (another member that pursues\nthe item is another for this record): nobody is called \"another\"\nwithout a name. The tag `writer` says which answer it is.",
         "oneOf": [
           {
             "description": "No write by another is marked on the record.",
@@ -15338,7 +15424,7 @@
           },
           {
             "const": "ended_incomplete",
-            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by another than a pursuer is marked past the started revision\nor an operator reconciles the record.",
+            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by a named writer other than the binding's own target is\nmarked past the started revision or an operator reconciles the\nrecord.",
             "type": "string"
           },
           {
@@ -15564,7 +15650,7 @@
             "description": "Who made the write `marked_item_revision` stands for, by name.\n`not_marked` exactly while `marked_item_revision` is `0`."
           },
           "marked_item_revision": {
-            "description": "The item revision at which a write by another than a pursuer\nwas last marked while a start was outstanding or after it\nended incomplete; `0` for none. `0` beside an `ended_incomplete`\nrecord whose item moved past `item_revision` reads \"moved\nsince, writer not known\": a write nobody observed is not\nmarked, and nothing is inferred for it.",
+            "description": "The item revision at which a write by a named writer other\nthan the binding's own target\nwas last marked while a start was outstanding or after it\nended incomplete; `0` for none. `0` beside an `ended_incomplete`\nrecord whose item moved past `item_revision` reads \"moved\nsince, writer not known\": a write nobody observed is not\nmarked, and nothing is inferred for it.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -121044,6 +121130,11 @@
             "type": "string"
           },
           {
+            "const": "store_written_past",
+            "description": "The witness carries the ledger, and the store was written past the\nledger by a writer that knows no ledger (an earlier build, or a\nstore object that holds no witness): no attention turn starts and\nnone is resolved in this store until a declared restore.",
+            "type": "string"
+          },
+          {
             "const": "announcement_outstanding",
             "description": "Not settled yet, ask again: the witness was told of a resolution it\nhas not counted, so for this moment it names nothing. It is the\nwitness's own word, never read from the counts, and it is not \"not\ncarried\": the next act in the store counts the resolution or finds\nthe mismatch, and nothing is closed by this answer.",
             "type": "string"
@@ -121169,7 +121260,7 @@
         "description": "Whether the ledger's evidence carries the row, as the machine judged it."
       },
       "AttentionMarkedByView": {
-        "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is another than a pursuer of the item: nobody is called\n\"another\" without a name. The tag `writer` says which answer it is.",
+        "description": "Who made the write a record's marked revision stands for. A mark is\nrecorded only for a write whose commit names its writer and whose\nwriter is not the binding's own target (another member that pursues\nthe item is another for this record): nobody is called \"another\"\nwithout a name. The tag `writer` says which answer it is.",
         "oneOf": [
           {
             "description": "No write by another is marked on the record.",
@@ -121575,7 +121666,7 @@
             "type": "object"
           },
           {
-            "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by another than a pursuer is marked past it: nothing\nstarts. The item waits for such a write or for an operator.",
+            "description": "The record's latest start ended incomplete, with effects unknown,\nand no write by a named writer other than the binding's own target\nis marked past it: nothing starts. The item waits for such a write\nor for an operator.",
             "properties": {
               "kind": {
                 "const": "ended_incomplete",
@@ -121601,10 +121692,48 @@
             "type": "object"
           },
           {
+            "description": "A turn is owed and is not started now: members that pursue the item\nanswered each other's named writes in a chain, and this start would\nbe link `starts` of it, past the `limit`. Nothing was handed over\nand the turn stays owed.",
+            "properties": {
+              "kind": {
+                "const": "exchange_limit",
+                "type": "string"
+              },
+              "limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "starts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "starts",
+              "limit"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The host's continuity witness does not carry the ledger: nothing\nstarts in this store until a declared restore.",
             "properties": {
               "kind": {
                 "const": "continuity_not_carried",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host's witness carries the ledger and the store was written past\nit by a writer that knows no ledger (an earlier build, or a store\nobject that holds no witness): nothing starts in this store until a\ndeclared restore.",
+            "properties": {
+              "kind": {
+                "const": "store_written_past_the_ledger",
                 "type": "string"
               }
             },
@@ -121806,7 +121935,7 @@
           },
           {
             "const": "ended_incomplete",
-            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by another than a pursuer is marked past the started revision\nor an operator reconciles the record.",
+            "description": "A started turn's run ended without completing after a model request\nwas staged: what the run did is not known. The started revision\n(`item_revision`), the count and the claim of that start are kept.\nThe old request is never sent again, and nothing starts until a\nwrite by a named writer other than the binding's own target is\nmarked past the started revision or an operator reconciles the\nrecord.",
             "type": "string"
           },
           {
@@ -122006,7 +122135,7 @@
                 "description": "Who made the write `marked_item_revision` stands for, by name.\n`not_marked` exactly while `marked_item_revision` is `0`."
               },
               "marked_item_revision": {
-                "description": "The item revision at which a write by another than a pursuer\nwas last marked while a start was outstanding or after it\nended incomplete; `0` for none. `0` beside an `ended_incomplete`\nrecord whose item moved past `item_revision` reads \"moved\nsince, writer not known\": a write nobody observed is not\nmarked, and nothing is inferred for it.",
+                "description": "The item revision at which a write by a named writer other\nthan the binding's own target\nwas last marked while a start was outstanding or after it\nended incomplete; `0` for none. `0` beside an `ended_incomplete`\nrecord whose item moved past `item_revision` reads \"moved\nsince, writer not known\": a write nobody observed is not\nmarked, and nothing is inferred for it.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"

@@ -82,6 +82,8 @@ mod store_owned_identity_rows;
 mod survivor_dispatch_doors_today;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod workgraph_pursuit_rows;
 use crate::definition::{
     BackendConfig, CollectionPolicy, ConditionExpr, DependencyMode, DispatchMode, FlowSpec,
     FlowStepSpec, LimitsSpec, MobDefinition, OrchestratorConfig, PolicyMode, RoleWiringRule,
@@ -40199,6 +40201,47 @@ async fn test_member_turn_options_dispatch_context_reaches_session_dispatcher() 
     handle.shutdown().await.expect("shutdown test mob");
 }
 
+/// The host's opt-in to the attention weighing ledger is a fact of the
+/// host: the mob-scoped copy of the host's WorkGraph service carries it as
+/// the host put it there, and carries opted out when the host put nothing.
+#[test]
+fn mob_scoped_workgraph_service_carries_the_hosts_attention_ledger_opt_in() {
+    let definition = sample_definition();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(
+        meerkat::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3")).expect("open"),
+    );
+    let host = meerkat::WorkGraphService::with_scope(
+        Arc::clone(&store) as Arc<dyn meerkat::WorkGraphStore>,
+        "mob-attention-realm",
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    );
+    let scoped_of = |host: &meerkat::WorkGraphService| {
+        crate::mob_scoped_workgraph_service(host, &definition.id)
+            .expect("mob realm")
+            .expect("mob-scoped WorkGraph service")
+    };
+    assert_eq!(
+        scoped_of(&host).attention_ledger_opt_in(),
+        meerkat::AttentionLedgerOptIn::OptedOut,
+        "a host that put nothing on its service"
+    );
+    let opted_in = host.with_attention_ledger_host(meerkat::AttentionLedgerHost::of_sqlite_store(
+        store,
+        meerkat::AttentionLedgerOptIn::OptedIn,
+    ));
+    let scoped = scoped_of(&opted_in);
+    assert_eq!(
+        scoped.attention_ledger_opt_in(),
+        meerkat::AttentionLedgerOptIn::OptedIn
+    );
+    assert_ne!(
+        scoped.default_realm_id(),
+        opted_in.default_realm_id(),
+        "the copy is the rescoped one"
+    );
+}
+
 #[tokio::test]
 async fn test_workgraph_owner_attention_survives_respawn_and_scopes_member_turn() {
     let definition = sample_definition();
@@ -40352,6 +40395,639 @@ async fn test_workgraph_owner_attention_survives_respawn_and_scopes_member_turn(
     assert!(
         format!("{stale_error:?}").contains("stale or inactive WorkGraph attention projection"),
         "unexpected stale projection error: {stale_error:?}"
+    );
+}
+
+/// A mob with one turn-driven member the host bound to a goal of the mob's
+/// WorkGraph realm, the projection of that binding as the store holds it
+/// when the fixture returns, and the probes of the member's model calls.
+struct AttentionBoundMember {
+    handle: MobHandle,
+    workgraph_service: meerkat::WorkGraphService,
+    goal: meerkat::GoalCreateResult,
+    identity: AgentIdentity,
+    projection: meerkat::AttentionContextProjection,
+    provider_visible_tools: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::ToolName>>>>,
+    provider_turn_overlays: Arc<std::sync::Mutex<Vec<Option<TurnToolOverlay>>>>,
+}
+
+impl AttentionBoundMember {
+    /// How often the member's model was called so far.
+    fn model_calls(&self) -> usize {
+        self.provider_visible_tools
+            .lock()
+            .expect("provider_visible_tools lock poisoned")
+            .len()
+    }
+
+    /// A turn of the member whose input is stored with `overlay`, to its end.
+    async fn turn_stored_with(
+        &self,
+        overlay: TurnToolOverlay,
+    ) -> Result<crate::MemberDeliveryReceipt, MobError> {
+        let turn = self
+            .handle
+            .member(&self.identity)
+            .await
+            .expect("member handle")
+            .start_turn(
+                ContentInput::Text("pursue the bound item".to_string()),
+                HandlingMode::Queue,
+                crate::MemberTurnOptions::new().with_turn_tool_overlay(overlay),
+                None,
+            )
+            .await
+            .expect("a member turn stored with an attention projection is admitted");
+        tokio::time::timeout(Duration::from_mins(1), turn.wait())
+            .await
+            .expect("the member turn ends within a minute")
+    }
+}
+
+async fn attention_bound_member(member: &str) -> AttentionBoundMember {
+    let mut definition = sample_definition();
+    definition
+        .profiles
+        .get_mut(&ProfileName::from("worker"))
+        .and_then(ProfileBinding::as_inline_mut)
+        .expect("worker profile")
+        .external_addressable = true;
+    let identity = AgentIdentity::from(member);
+    // As in the row above: the goal is made in the mob realm, where the
+    // member's attention is resolved.
+    let host_workgraph_service = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "mob-attention-realm",
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    );
+    let workgraph_service =
+        crate::mob_scoped_workgraph_service(&host_workgraph_service, &definition.id)
+            .expect("mob realm")
+            .expect("mob-scoped WorkGraph service");
+    let goal = workgraph_service
+        .create_goal(meerkat::GoalCreateRequest {
+            failed_child_join_policy: Default::default(),
+            cancelled_child_join_policy: Default::default(),
+            priority: Default::default(),
+            labels: Default::default(),
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+            evidence_refs: Vec::new(),
+            status: None,
+            realm_id: None,
+            namespace: None,
+            title: "A goal the member is bound to".to_string(),
+            description: None,
+            target: crate::lower_agent_identity_attention_target(&definition.id, &identity)
+                .expect("lower mob identity to owner target"),
+            mode: meerkat::WorkAttentionMode::Coordinate,
+            completion_policy: meerkat::WorkCompletionPolicy::SelfAttest,
+            delegated_authority: meerkat::AttentionDelegatedAuthority::AddEvidence,
+            projection_policy: meerkat::AttentionProjectionPolicy::default(),
+        })
+        .await
+        .expect("create owner-bound goal");
+    let (handle, provider_visible_tools, provider_turn_overlays, _) =
+        create_test_mob_with_overlay_probe_service_and_workgraph(
+            definition,
+            Some(host_workgraph_service),
+        )
+        .await;
+    handle
+        .spawn_with_options(
+            ProfileName::from("worker"),
+            identity.clone(),
+            None,
+            Some(crate::MobRuntimeMode::TurnDriven),
+            None,
+        )
+        .await
+        .expect("spawn turn-driven worker");
+    let projection = workgraph_service
+        .attention_projection(meerkat::AttentionProjectionRequest {
+            binding_id: goal.attention.binding_id.clone(),
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the binding's projection")
+        .projection;
+    AttentionBoundMember {
+        handle,
+        workgraph_service,
+        goal,
+        identity,
+        projection,
+        provider_visible_tools,
+        provider_turn_overlays,
+    }
+}
+
+/// A member's turn whose input was stored with a WorkGraph attention
+/// projection is not run once the store no longer holds that projection as
+/// current. The host closes the bound item after the projection was made,
+/// which stops the binding. The turn stored with that projection then calls
+/// the member's model zero times and ends abandoned, with the cause readable
+/// by the one who waits for it.
+#[tokio::test]
+async fn test_member_turn_stored_with_a_stale_workgraph_attention_projection_calls_no_model() {
+    let bound = attention_bound_member("w-stale-attention").await;
+    let stored =
+        meerkat::WorkGraphToolSurface::turn_overlay_for_attention_projection(&bound.projection)
+            .expect("the projection's turn overlay");
+
+    bound
+        .workgraph_service
+        .close(meerkat::CloseWorkItemRequest {
+            id: bound.goal.item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: bound.goal.item.revision,
+            status: meerkat::WorkStatus::Cancelled,
+        })
+        .await
+        .expect("the host closes the bound item");
+    let active = bound
+        .workgraph_service
+        .list_attention(meerkat::AttentionListRequest {
+            realm_id: None,
+            namespace: None,
+            target: None,
+            status: Some(meerkat::WorkAttentionStatus::Active),
+        })
+        .await
+        .expect("list the active bindings")
+        .attention;
+    assert!(
+        active.is_empty(),
+        "the close stops the item's binding: {active:?}"
+    );
+
+    let calls_before = bound.model_calls();
+    let ended = bound.turn_stored_with(stored).await;
+    let calls = bound.model_calls() - calls_before;
+
+    let mut wrong = Vec::new();
+    if calls != 0 {
+        wrong.push(format!(
+            "the member's model was called {calls} time(s) under a projection the store no \
+             longer holds as current"
+        ));
+    }
+    let binding = bound.goal.attention.binding_id.to_string();
+    match &ended {
+        Ok(_) => wrong.push("the turn ended as delivered".to_string()),
+        Err(error) => {
+            let told = error.to_string();
+            if !(told.contains("turn abandoned")
+                && told.contains("runtime_apply_failure")
+                && told.contains(&binding))
+            {
+                wrong.push(format!(
+                    "the turn's end does not say that its apply failed and it was abandoned, \
+                     for the binding {binding}: {told}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
+/// The same for a binding that still stands: the host revises the bound
+/// item after the projection was made. The turn stored with the older
+/// projection calls the member's model zero times and ends abandoned, and
+/// the one who waits is told the projection is stale.
+#[tokio::test]
+async fn test_member_turn_stored_with_a_revised_items_older_attention_projection_calls_no_model() {
+    let bound = attention_bound_member("w-revised-attention").await;
+    let stored =
+        meerkat::WorkGraphToolSurface::turn_overlay_for_attention_projection(&bound.projection)
+            .expect("the projection's turn overlay");
+
+    let revision: meerkat::UpdateWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": bound.goal.item.id,
+        "expected_revision": bound.goal.item.revision,
+        "description": "Revised after the projection was made",
+    }))
+    .expect("an item revision");
+    bound
+        .workgraph_service
+        .update(revision)
+        .await
+        .expect("the host revises the bound item");
+    let active = bound
+        .workgraph_service
+        .list_attention(meerkat::AttentionListRequest {
+            realm_id: None,
+            namespace: None,
+            target: None,
+            status: Some(meerkat::WorkAttentionStatus::Active),
+        })
+        .await
+        .expect("list the active bindings")
+        .attention;
+    assert_eq!(
+        active.len(),
+        1,
+        "the binding still stands after the revision: {active:?}"
+    );
+
+    let calls_before = bound.model_calls();
+    let ended = bound.turn_stored_with(stored).await;
+    let calls = bound.model_calls() - calls_before;
+
+    let mut wrong = Vec::new();
+    if calls != 0 {
+        wrong.push(format!(
+            "the member's model was called {calls} time(s) under a projection of the item \
+             before its revision"
+        ));
+    }
+    match &ended {
+        Ok(_) => wrong.push("the turn ended as delivered".to_string()),
+        Err(error) => {
+            let told = error.to_string();
+            if !(told.contains("turn abandoned")
+                && told.contains("runtime_apply_failure")
+                && told.contains("stale WorkGraph attention projection"))
+            {
+                wrong.push(format!(
+                    "the turn's end does not say that its apply failed for a stale projection \
+                     and it was abandoned: {told}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
+/// The control of the row above: the same turn, stored with the projection
+/// the store still holds as current, takes exactly one turn, under that
+/// projection.
+#[tokio::test]
+async fn test_member_turn_stored_with_the_current_workgraph_attention_projection_takes_one_turn() {
+    let bound = attention_bound_member("w-current-attention").await;
+    let stored =
+        meerkat::WorkGraphToolSurface::turn_overlay_for_attention_projection(&bound.projection)
+            .expect("the projection's turn overlay");
+
+    let calls_before = bound.model_calls();
+    let ended = bound.turn_stored_with(stored).await;
+    let calls = bound.model_calls() - calls_before;
+
+    assert!(
+        ended.is_ok(),
+        "a turn stored with the current projection is delivered: {:?}",
+        ended.as_ref().err()
+    );
+    assert_eq!(
+        calls, 1,
+        "a turn stored with the current projection calls the member's model once"
+    );
+    let applied = bound
+        .provider_turn_overlays
+        .lock()
+        .expect("provider_turn_overlays lock poisoned")
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the turn's overlay");
+    let applied_projection = meerkat::workgraph_attention_projection_from_overlay(Some(&applied))
+        .expect("decode attention projection from overlay")
+        .expect("attention projection present");
+    assert_eq!(
+        applied_projection, bound.projection,
+        "the turn runs under the projection it was stored with"
+    );
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
+/// The refusal a WorkGraph attention continuation is answered with when its
+/// member is hosted elsewhere or has no session of this process.
+#[cfg(feature = "runtime-adapter")]
+const ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION: &str =
+    "a WorkGraph attention continuation requires a local session-backed member";
+
+/// A WorkGraph attention continuation made from a binding in a store no mob
+/// reads: for the rows where the continuation is refused before any member
+/// looks at its projection. It is the hand-over of a started turn, as the
+/// mob's doors take one, so a row that hands it over is answered for its
+/// member and not for a missing start.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+async fn unread_attention_continuation() -> meerkat_runtime::ContinuationInput {
+    let service = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "attention-refusal-realm",
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    );
+    let request: meerkat::GoalCreateRequest = serde_json::from_value(serde_json::json!({
+        "title": "A goal no member of the row is asked about",
+        "target": { "kind": "session", "session_id": SessionId::new().to_string() },
+    }))
+    .expect("a goal request");
+    let goal = service.create_goal(request).await.expect("create the goal");
+    let projection = service
+        .attention_projection(meerkat::AttentionProjectionRequest {
+            binding_id: goal.attention.binding_id,
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the binding's projection")
+        .projection;
+    as_a_started_attention_turn(
+        meerkat::surface::workgraph_attention_continuation(&projection)
+            .expect("the projection's continuation"),
+        &projection,
+        1,
+    )
+}
+
+/// `continuation` as the mob's doors take one: the hand-over of start
+/// `starts` of the projection's binding, keyed by that start's attempt and
+/// carrying it on its overlay, made as the idle pursuit makes it. The start
+/// is the row's own: no ledger of the row need hold it.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+fn as_a_started_attention_turn(
+    continuation: meerkat_runtime::ContinuationInput,
+    projection: &meerkat::AttentionContextProjection,
+    starts: u64,
+) -> meerkat_runtime::ContinuationInput {
+    let turn = meerkat::StartedAttentionTurn::from_carrier(&serde_json::json!({
+        "version": 1,
+        "attempt": {
+            "realm_id": projection.work_ref.realm_id,
+            "namespace": projection.work_ref.namespace.as_str(),
+            "binding_id": projection.binding_id.as_str(),
+            "starts": starts,
+        },
+        "item_revision": 1,
+    }))
+    .expect("a started turn");
+    crate::runtime::workgraph_pursuit::continuation_of_started_turn(continuation, &turn)
+}
+
+/// THE DOOR'S CONTRACT. A WorkGraph attention continuation is handed to a
+/// member only as a started attention turn: its overlay carries the start
+/// and its key is that start's attempt key. The executor that runs the
+/// turn keys its check before dispatch on the carried start; without it
+/// the continuation would run as an ordinary input, which nothing keeps
+/// from being sent again after a restart. So the door refuses, typed and
+/// before anything is admitted:
+///
+/// - a continuation of the binding's projection that carries no start;
+/// - one that carries a start under another key than that start's (here
+///   the projection's own key);
+/// - one whose carried start cannot be read.
+///
+/// The member's model is called for none of them. The same continuation as
+/// the hand-over of a start is admitted and takes its one turn.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn test_an_attention_continuation_that_carries_no_started_turn_is_refused_at_the_door() {
+    let bound = attention_bound_member("w-attention-unbound").await;
+    let session_id = bound
+        .handle
+        .resolve_bridge_session_id(&bound.identity)
+        .await
+        .expect("the member's session");
+    let plain = || {
+        meerkat::surface::workgraph_attention_continuation(&bound.projection)
+            .expect("the projection's continuation")
+    };
+    let started = as_a_started_attention_turn(plain(), &bound.projection, 1);
+
+    // The start is carried, the key is the projection's.
+    let mut another_key = started.clone();
+    another_key.header.idempotency_key = plain().header.idempotency_key;
+    // The carrier names a version this build does not know.
+    let mut unreadable = started.clone();
+    unreadable
+        .turn_tool_overlay
+        .as_mut()
+        .expect("the hand-over's overlay")
+        .dispatch_context
+        .insert(
+            meerkat::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            serde_json::json!({ "version": 99 }),
+        );
+
+    let calls_before = bound.model_calls();
+    for (continuation, what) in [
+        (plain(), "a continuation that carries no start"),
+        (another_key, "a start under another key than its own"),
+        (unreadable, "a start that cannot be read"),
+    ] {
+        let refused = bound
+            .handle
+            .start_attention_continuation(&bound.identity, continuation)
+            .await
+            .map(|_| ());
+        match refused {
+            Err(MobError::AttentionContinuationUnbound {
+                session_id: refused_for,
+            }) => {
+                assert_eq!(refused_for, session_id, "{what}");
+            }
+            other => panic!("{what} is refused at the door, typed: {other:?}"),
+        }
+    }
+    assert_eq!(
+        bound.model_calls(),
+        calls_before,
+        "the member's model is called for no refused continuation"
+    );
+
+    let turn = bound
+        .handle
+        .start_attention_continuation(&bound.identity, started)
+        .await
+        .expect("the hand-over of a started turn is admitted");
+    let ended = tokio::time::timeout(Duration::from_mins(1), turn.wait())
+        .await
+        .expect("the turn ends within a minute");
+    assert!(
+        ended.is_ok(),
+        "the turn is delivered: {:?}",
+        ended.as_ref().err()
+    );
+    assert_eq!(
+        bound.model_calls() - calls_before,
+        1,
+        "the hand-over of a started turn takes its one turn"
+    );
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
+/// A WorkGraph attention continuation handed to a bound member is admitted
+/// by the member's session as a continuation and the member takes exactly
+/// one turn, under the continuation's projection. The one who handed it
+/// over is answered with the session's admission.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn test_an_attention_continuation_handed_to_a_member_takes_one_turn_under_its_projection() {
+    let bound = attention_bound_member("w-attention-continuation").await;
+    let continuation = as_a_started_attention_turn(
+        meerkat::surface::workgraph_attention_continuation(&bound.projection)
+            .expect("the projection's continuation"),
+        &bound.projection,
+        1,
+    );
+    let handed_over = continuation.header.id.clone();
+
+    let calls_before = bound.model_calls();
+    let turn = bound
+        .handle
+        .start_attention_continuation(&bound.identity, continuation)
+        .await
+        .expect("the member's session admits the continuation");
+    let admission = turn
+        .admission()
+        .expect("the one who handed it over is answered with the admission");
+    assert!(
+        !admission.deduplicated,
+        "the first handover of a continuation matches no earlier one"
+    );
+    assert_eq!(
+        admission.input_id, handed_over,
+        "the session admitted the continuation that was handed over"
+    );
+    let ended = tokio::time::timeout(Duration::from_mins(1), turn.wait())
+        .await
+        .expect("the continuation's turn ends within a minute");
+    assert!(
+        ended.is_ok(),
+        "the continuation's turn is delivered: {:?}",
+        ended.as_ref().err()
+    );
+    assert_eq!(
+        bound.model_calls() - calls_before,
+        1,
+        "a continuation calls the member's model once"
+    );
+    let applied = bound
+        .provider_turn_overlays
+        .lock()
+        .expect("provider_turn_overlays lock poisoned")
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the turn's overlay");
+    let applied_projection = meerkat::workgraph_attention_projection_from_overlay(Some(&applied))
+        .expect("decode attention projection from overlay")
+        .expect("attention projection present");
+    assert_eq!(
+        applied_projection, bound.projection,
+        "the turn runs under the continuation's projection"
+    );
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
+/// A member hosted by another host takes no WorkGraph attention
+/// continuation: the handover is refused, typed, and nothing is delivered
+/// to the member's host for it.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_attention_continuation_for_a_member_hosted_elsewhere_is_refused() {
+    let _guard = placement_support::REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = placement_support::spawn_scripted_host_peer("attention-placed-host").await;
+    let member_endpoint = Arc::new(
+        placement_support::spawn_peer_comms_endpoint("attention-placed-member", true, None).await,
+    );
+    let member =
+        placement_support::spawn_scripted_member_turn_responder(Arc::clone(&member_endpoint));
+    scripted.script_member_identity(
+        "attention-placed",
+        placement_support::member_identity_of(&member_endpoint),
+    );
+    scripted.bind_member_endpoint("attention-placed", member_endpoint);
+    let controlling = placement_support::create_controlling_mob("attention-placed").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let spec = placement_support::placed_spawn_spec("worker", "attention-placed", &report.host_id)
+        .with_runtime_mode(crate::MobRuntimeMode::TurnDriven);
+    tokio::time::timeout(Duration::from_secs(10), controlling.handle.spawn_spec(spec))
+        .await
+        .expect("the placed spawn settles")
+        .expect("the placed spawn commits");
+    let delivered_before = member.admitted_delivery_count();
+
+    let refused = controlling
+        .handle
+        .start_attention_continuation(
+            &AgentIdentity::from("attention-placed"),
+            unread_attention_continuation().await,
+        )
+        .await
+        .map(|_| ());
+
+    match refused {
+        Err(MobError::UnsupportedForMode { reason, .. }) => {
+            assert_eq!(reason, ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION);
+        }
+        other => panic!("a member hosted elsewhere is refused the continuation: {other:?}"),
+    }
+    assert_eq!(
+        member.admitted_delivery_count(),
+        delivered_before,
+        "nothing is delivered to the member's host for a refused continuation"
+    );
+    member.shutdown();
+    scripted.shutdown();
+}
+
+/// A member with no session of this process (a peer-only member of an
+/// external backend) takes no WorkGraph attention continuation: the
+/// handover is refused, typed, and nothing is sent to the member.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test]
+async fn test_an_attention_continuation_for_a_member_without_a_session_is_refused() {
+    let _serial = lock_real_comms_tests();
+    let definition = with_unique_mob_id(
+        sample_definition_with_external_backend(),
+        "external-attention-continuation",
+    );
+    let mob_id = definition.id.clone();
+    let (handle, service) = create_test_mob(definition).await;
+    let external =
+        spawn_live_external_peer(&test_comms_name_for(&mob_id, "lead", "l-ext-attention")).await;
+    {
+        let mut spec = SpawnMemberSpec::new("lead", "l-ext-attention");
+        spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
+        spec.binding = Some(external.binding());
+        spawn_spec_with_test_ops_owner(&handle, spec)
+            .await
+            .expect("spawn external turn-driven lead");
+    }
+    let baseline_start_turn = service.start_turn_call_count();
+    let baseline_inject = service.inject_call_count();
+
+    let refused = handle
+        .start_attention_continuation(
+            &AgentIdentity::from("l-ext-attention"),
+            unread_attention_continuation().await,
+        )
+        .await
+        .map(|_| ());
+
+    match refused {
+        Err(MobError::UnsupportedForMode { reason, .. }) => {
+            assert_eq!(reason, ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION);
+        }
+        other => panic!("a member without a session is refused the continuation: {other:?}"),
+    }
+    assert_eq!(
+        service.start_turn_call_count(),
+        baseline_start_turn,
+        "no turn is started for a refused continuation"
+    );
+    assert_eq!(
+        service.inject_call_count(),
+        baseline_inject,
+        "nothing is injected for a refused continuation"
     );
 }
 
@@ -98719,6 +99395,9 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         }
         MobError::MemberInputRefused { .. } => "member_input_refused".to_string(),
         MobError::GovernedInputUnbound { .. } => "governed_input_unbound".to_string(),
+        MobError::AttentionContinuationUnbound { .. } => {
+            "attention_continuation_unbound".to_string()
+        }
         MobError::InvalidTransition { from, to } => {
             format!("invalid_transition:{}->{}", from.as_str(), to.as_str())
         }

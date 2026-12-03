@@ -8520,6 +8520,11 @@ pub struct MobBootstrapSpec {
     /// ([`crate::workgraph_wiring::MemberWorkGraphTools`]). Its admission
     /// slot is filled with [`Self::workgraph_admission_slots`].
     pub(crate) member_workgraph_tools: crate::workgraph_wiring::MemberWorkGraphTools,
+    /// The launch's idle pursuit of WorkGraph work, when the launch asked
+    /// for one: `MobRuntime::bootstrap` opens it for the mob before the mob
+    /// is created or loaded and binds it once the mob's handle exists
+    /// ([`crate::workgraph_pursuit`]). `None` composes nothing.
+    pub(crate) workgraph_pursuit: Option<meerkat_mob::WorkGraphPursuit>,
     /// Empties this spec's builder tool slots once nothing holds the
     /// composition (see [`CompositionRelease`]).
     pub(crate) composition_release: CompositionRelease,
@@ -8537,6 +8542,13 @@ pub struct MobBootstrapSpec {
     /// predate meerkat's mob-realm rescoping (see
     /// [`crate::workgraph_realm::migrate_member_bindings_to_mob_realms`]).
     pub(crate) workgraph_realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationMode,
+    /// The witness directory an opted-in host named for a launch that has
+    /// no state directory to place it for
+    /// ([`crate::workgraph_wiring::with_host_workgraph_attention`]). The
+    /// constructor of such a launch sets it, and the launch's error for
+    /// failed WorkGraph start steps says it: the store's own refusal knows
+    /// only that it was given no witness.
+    pub(crate) workgraph_witness_without_place: Option<PathBuf>,
     /// Composition-time storage durability resolution (H1/H2), surfaced by
     /// the runtime health surfaces. The stock constructors record it;
     /// externally-composed specs (`MobBootstrapSpec::new` — both gateway
@@ -8860,11 +8872,13 @@ impl MobBootstrapSpec {
             workgraph_service: None,
             workgraph_admission_slots: Vec::new(),
             member_workgraph_tools,
+            workgraph_pursuit: None,
             composition_release: CompositionRelease::default(),
             workgraph_admission_sidecar: None,
             persistent_store_dir: None,
             workgraph_realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationMode::default(
             ),
+            workgraph_witness_without_place: None,
             resolved_storage: None,
             durable_runtime_store: None,
             durable_session_store: None,
@@ -9162,6 +9176,20 @@ impl MobBootstrapSpec {
     #[must_use]
     pub fn with_workgraph_service(mut self, service: Option<meerkat::WorkGraphService>) -> Self {
         self.workgraph_service = service;
+        self
+    }
+
+    /// Hand the launch's pursuit of WorkGraph work to the mob runtime
+    /// ([`crate::workgraph_pursuit::launch_pursuit`]). `MobRuntime::bootstrap`
+    /// opens it for the launch mob before the mob is created or loaded
+    /// and attaches it after the WorkGraph's start steps: the start-time
+    /// pass, and for a pursuit that weighs writes the writes told from
+    /// the opening on. The spec's WorkGraph service must be the pursuit's
+    /// value of it ([`meerkat_mob::WorkGraphPursuit::workgraph_service`]),
+    /// so that the goal status read shows the pass.
+    #[must_use]
+    pub fn with_workgraph_pursuit(mut self, pursuit: meerkat_mob::WorkGraphPursuit) -> Self {
+        self.workgraph_pursuit = Some(pursuit);
         self
     }
 
@@ -10927,6 +10955,9 @@ impl MobBootstrapSpec {
             None,
             None,
             Vec::new(),
+            // This entry is given no statement about the attention ledger:
+            // not opted in, no witness.
+            meerkat::WorkGraphAttentionHostKeys::default(),
         )
         .await
     }
@@ -10959,6 +10990,13 @@ impl MobBootstrapSpec {
     /// accounts on MCP servers, when it has any: it is installed on the
     /// factory, which keeps the accounts in its own credential store, and the
     /// spec is given the same check.
+    ///
+    /// `workgraph_attention` is what the host stated about the WorkGraph
+    /// attention weighing ledger (its opt-in and its witness directory). It
+    /// goes with the WorkGraph service of whichever store the runtime runs
+    /// on ([`crate::workgraph_wiring::with_host_workgraph_attention`]), with
+    /// the witness placed for `store_path`: the store answers what it
+    /// keeps at the runtime's start.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn persistent_inner_with_provider_stores(
         definition: MobDefinition,
@@ -10985,6 +11023,7 @@ impl MobBootstrapSpec {
         provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
         personal_accounts: Option<crate::personal_accounts::PersonalAccountOwnerCheck>,
         host_named_paths: Vec<PathBuf>,
+        workgraph_attention: meerkat::WorkGraphAttentionHostKeys,
     ) -> Result<Self, StorageResolutionError> {
         // The startup checks and the composition record need to know whether
         // the mob store outlives the process.
@@ -11286,60 +11325,76 @@ impl MobBootstrapSpec {
         // bundle when installed (M4b single-bundle), otherwise local SQLite
         // beside runtime.sqlite (boot-without on open failure — a
         // sanctioned, health-visible degradation).
-        let (workgraph_service, workgraph_admission_slot, workgraph_slot) =
-            if let Some(store) = workgraph_store {
-                // Per-slot injection (item 5) wins over the composite
-                // provider's bundle. The ORDER is load-bearing: this fn is
-                // `pub(crate)` and reachable WITHOUT `UnifiedRuntimeBuilder`'s
-                // conflict check, so if the provider arm ran first an
-                // explicitly injected store would be dropped silently rather
-                // than refused.
-                let (service, slot) = crate::workgraph_wiring::attach_workgraph_tools_with_store(
-                    &builder,
-                    store,
-                    definition.id.as_str(),
-                );
-                (
-                    Some(service),
-                    Some(slot),
-                    StorageSlotSummary::unverified(
-                        "workgraph",
-                        meerkat_core::DurabilityClass::Durable,
-                        "custom workgraph store",
-                    )
-                    .with_detail("caller-injected store; no durability declaration"),
+        let (workgraph_service, workgraph_admission_slot, workgraph_slot) = if let Some(store) =
+            workgraph_store
+        {
+            // Per-slot injection (item 5) wins over the composite
+            // provider's bundle. The ORDER is load-bearing: this fn is
+            // `pub(crate)` and reachable WITHOUT `UnifiedRuntimeBuilder`'s
+            // conflict check, so if the provider arm ran first an
+            // explicitly injected store would be dropped silently rather
+            // than refused.
+            //
+            // The host's statement about the attention ledger goes with
+            // the service, as with every WorkGraph service of this
+            // runtime: the injected store answers what it keeps.
+            let service = crate::workgraph_wiring::with_host_workgraph_attention(
+                crate::workgraph_wiring::scoped_workgraph_service(store, definition.id.as_str()),
+                Some(store_path.as_path()),
+                &workgraph_attention,
+            );
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
+            (
+                Some(service),
+                Some(slot),
+                StorageSlotSummary::unverified(
+                    "workgraph",
+                    meerkat_core::DurabilityClass::Durable,
+                    "custom workgraph store",
                 )
-            } else if let Some(provider) = provider_meerkat_stores.as_ref() {
-                // Canonical mob realm via the one helper - see
-                // `workgraph_wiring::scoped_workgraph_service`. A second
-                // spelling here is what made every workgraph member unbuildable.
-                let service = crate::workgraph_wiring::scoped_workgraph_service(
+                .with_detail("caller-injected store; no durability declaration"),
+            )
+        } else if let Some(provider) = provider_meerkat_stores.as_ref() {
+            // Canonical mob realm via the one helper - see
+            // `workgraph_wiring::scoped_workgraph_service`. A second
+            // spelling here is what made every workgraph member unbuildable.
+            let service = crate::workgraph_wiring::with_host_workgraph_attention(
+                crate::workgraph_wiring::scoped_workgraph_service(
                     Arc::clone(&provider.workgraph_store),
                     definition.id.as_str(),
-                );
-                let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
-                (Some(service), Some(slot), provider.workgraph_slot_summary())
-            } else {
-                match crate::workgraph_wiring::attach_workgraph_tools_reporting(
-                    &builder,
-                    &store_path,
-                    definition.id.as_str(),
-                ) {
-                    Ok((service, slot)) => (
-                        Some(service),
-                        Some(slot),
-                        StorageSlotSummary::persistent("workgraph", "SqliteWorkGraphStore"),
+                ),
+                Some(store_path.as_path()),
+                &workgraph_attention,
+            );
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
+            (Some(service), Some(slot), provider.workgraph_slot_summary())
+        } else {
+            // The runtime's own store beside `runtime.sqlite`, with what
+            // the host stated about the attention ledger
+            // (`workgraph_attention`), as on the arms above. The
+            // runtime's start step then gives the store the witness and
+            // the opt-in, before the mob is created or loaded.
+            match crate::workgraph_wiring::attach_workgraph_tools_for_host(
+                &builder,
+                &store_path,
+                definition.id.as_str(),
+                &workgraph_attention,
+            ) {
+                Ok((service, slot)) => (
+                    Some(service),
+                    Some(slot),
+                    StorageSlotSummary::persistent("workgraph", "SqliteWorkGraphStore"),
+                ),
+                Err(error) => (
+                    None,
+                    None,
+                    StorageSlotSummary::degraded(
+                        "workgraph",
+                        format!("workgraph store failed to open; workgraph disabled: {error}"),
                     ),
-                    Err(error) => (
-                        None,
-                        None,
-                        StorageSlotSummary::degraded(
-                            "workgraph",
-                            format!("workgraph store failed to open; workgraph disabled: {error}"),
-                        ),
-                    ),
-                }
-            };
+                ),
+            }
+        };
         let durable_runtime_store = Arc::clone(&runtime_store);
         let durable_session_store = Arc::clone(&session_store);
         let archived_terminal_authority = Arc::clone(&runtime_store);
@@ -11562,6 +11617,7 @@ impl MobBootstrapSpec {
             None,
             None,
             Vec::new(),
+            meerkat::WorkGraphAttentionHostKeys::default(),
         )
     }
 
@@ -11594,6 +11650,7 @@ impl MobBootstrapSpec {
         provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
         personal_accounts: Option<crate::personal_accounts::PersonalAccountOwnerCheck>,
         host_named_paths: Vec<PathBuf>,
+        workgraph_attention: meerkat::WorkGraphAttentionHostKeys,
     ) -> Result<Self, StorageResolutionError> {
         caps.image_generation |= mob_definition_may_use_image_generation(&definition);
         let config = crate::compaction_policy::with_meta_compaction_defaults(
@@ -11785,49 +11842,62 @@ impl MobBootstrapSpec {
                  attaches schedule tools without a firing host",
             )
         });
-        let (workgraph_service, workgraph_admission_slot, workgraph_slot) =
-            if let Some(store) = workgraph_store {
-                // Per-slot injection wins over the provider bundle. Keep the
-                // census with the exact selected source rather than the mode.
-                let (service, slot) = crate::workgraph_wiring::attach_workgraph_tools_with_store(
-                    &builder,
-                    store,
-                    definition.id.as_str(),
-                );
-                (
-                    service,
-                    slot,
-                    StorageSlotSummary::unverified(
-                        "workgraph",
-                        meerkat_core::DurabilityClass::Durable,
-                        "custom workgraph store",
-                    )
-                    .with_detail("caller-injected store; no durability declaration"),
+        let (workgraph_service, workgraph_admission_slot, workgraph_slot) = if let Some(store) =
+            workgraph_store
+        {
+            // Per-slot injection wins over the provider bundle. Keep the
+            // census with the exact selected source rather than the mode.
+            // The host's statement about the attention ledger goes with
+            // the service (an ephemeral launch has no state directory,
+            // so it places no witness): the store answers what it keeps.
+            let service = crate::workgraph_wiring::with_host_workgraph_attention(
+                crate::workgraph_wiring::scoped_workgraph_service(store, definition.id.as_str()),
+                None,
+                &workgraph_attention,
+            );
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
+            (
+                service,
+                slot,
+                StorageSlotSummary::unverified(
+                    "workgraph",
+                    meerkat_core::DurabilityClass::Durable,
+                    "custom workgraph store",
                 )
-            } else if let Some(provider) = provider_meerkat_stores.as_ref() {
-                // Use the canonical mob realm and the declaration of the
-                // provider store actually selected by this branch.
-                let service = crate::workgraph_wiring::scoped_workgraph_service(
+                .with_detail("caller-injected store; no durability declaration"),
+            )
+        } else if let Some(provider) = provider_meerkat_stores.as_ref() {
+            // Use the canonical mob realm and the declaration of the
+            // provider store actually selected by this branch.
+            let service = crate::workgraph_wiring::with_host_workgraph_attention(
+                crate::workgraph_wiring::scoped_workgraph_service(
                     Arc::clone(&provider.workgraph_store),
                     definition.id.as_str(),
-                );
-                let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
-                (service, slot, provider.workgraph_slot_summary())
-            } else {
-                let (service, slot) = crate::workgraph_wiring::attach_workgraph_tools_ephemeral(
-                    &builder,
-                    definition.id.as_str(),
-                );
-                (
-                    service,
-                    slot,
-                    StorageSlotSummary::declared_ephemeral(
-                        "workgraph",
-                        "MemoryWorkGraphStore",
-                        "declared by the ephemeral launch mode",
-                    ),
-                )
-            };
+                ),
+                None,
+                &workgraph_attention,
+            );
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
+            (service, slot, provider.workgraph_slot_summary())
+        } else {
+            // The memory store keeps no attention ledger: an opted-in
+            // host's start answers `not_taken` over it.
+            let service = crate::workgraph_wiring::with_host_workgraph_attention(
+                crate::workgraph_wiring::ephemeral_workgraph_service(definition.id.as_str()),
+                None,
+                &workgraph_attention,
+            );
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &service);
+            (
+                service,
+                slot,
+                StorageSlotSummary::declared_ephemeral(
+                    "workgraph",
+                    "MemoryWorkGraphStore",
+                    "declared by the ephemeral launch mode",
+                ),
+            )
+        };
         let live_factory = builder.factory().clone();
         let live_config = builder.config().clone();
         let concrete_session_service = Arc::new(meerkat_session::PersistentSessionService::new(
@@ -11936,6 +12006,13 @@ impl MobBootstrapSpec {
         spec.binary_blob_store = Some(binary_blob_store);
         spec = spec.with_host_blob_stores(host_blob_stores);
         spec.workgraph_service = Some(workgraph_service);
+        // This launch has no state directory, so a witness directory an
+        // opted-in host named has no place: kept for the launch's error.
+        spec.workgraph_witness_without_place = if workgraph_attention.ledger_enabled {
+            workgraph_attention.continuity_witness_dir
+        } else {
+            None
+        };
         spec.workgraph_admission_slots
             .push(workgraph_admission_slot);
         let mut slots = vec![
@@ -12533,6 +12610,13 @@ struct MobRuntimeMobPart {
     /// bindings into their mob realm; `None` when no WorkGraph service is
     /// configured or the runtime was adopted from a bare handle.
     workgraph_realm_migration: Option<Arc<crate::workgraph_realm::WorkGraphRealmMigrationReport>>,
+    /// How this runtime's start left the attention ledger of its WorkGraph
+    /// store: set once in the bootstrap, by the start steps, and never
+    /// changed after. `None` when no WorkGraph service is configured, when
+    /// the launch ran no start steps (a candidate launch) or when the
+    /// runtime was adopted from a bare handle.
+    workgraph_attention_ledger_start:
+        Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart>,
     /// The verified side chat lineage of each member incarnation the console
     /// has read, shared by every clone (see
     /// [`crate::side_chat::SideChatLineageCache`]).
@@ -13745,6 +13829,20 @@ impl MobRuntime {
         spec.member_workgraph_tools
             .bind(spec.workgraph_service.as_ref(), &mob_id);
 
+        // Idle pursuit listens from here, before the launch mob is created
+        // or loaded: a member the mob's own load brings up (it has a turn to
+        // take up again) can commit a write before this function holds the
+        // mob's handle. What is told from here on waits until the pursuit
+        // is bound to the handle, below. Opening wakes and loads nothing. A
+        // refused opening fails the bootstrap; whatever fails before the
+        // bind drops the opened pursuit with it. A launch that does not
+        // speak for its mob's composition opens none.
+        let opened_workgraph_pursuit = crate::workgraph_pursuit::open(
+            spec.workgraph_pursuit.as_ref(),
+            spec.composition_authority,
+            &mob_id,
+        )?;
+
         // A launch over a declared store declared its mob to its mob set,
         // and the set creates or loads the mob; a launch over an opened
         // storage builds the mob over it here and inserts its handle into
@@ -13760,6 +13858,109 @@ impl MobRuntime {
         } else {
             None
         };
+
+        // The WorkGraph start steps run HERE, before the launch mob is
+        // created or loaded. Loading a mob revives its members, and a member
+        // with a run to take up takes it up at once: what that run asks of
+        // the attention ledger must find the host's continuity witness held
+        // and the ledger adopted, or the ask is refused for a handle that
+        // holds no witness and the run's turn is lost. So the order of a
+        // launch is: pursuit opened, realm migration, witness held, ledger
+        // adopted, mob created or loaded, pursuit attached.
+        //
+        // Member-bound attention bindings written before meerkat rescoped
+        // member attention to the mob realm are moved there first, before any
+        // member turn resolves its overlay. The report is exposed on
+        // `meta/capabilities`; a failure of the migration is recorded there,
+        // not raised, because the typed realm refusal already prevents new
+        // misplaced rows. The attention ledger's host start step runs after
+        // the migration and never before it: the one order is
+        // `workgraph_wiring::run_workgraph_start_steps`. A failure of that
+        // step IS raised (an opted-in host whose named witness cannot be
+        // held): the launch is refused here, with its mob neither created
+        // nor loaded, so no member is revived over a ledger that would have
+        // been made closed.
+        //
+        // Only the launch that speaks for the composition runs the start
+        // steps. Both write into the WorkGraph store (the migration
+        // re-creates goals; an opted-in host start creates the attention
+        // ledger, which stays and makes every later host's creating acts
+        // write ledger rows), and a candidate launch boots on the directory
+        // production is promoted onto: it writes nothing there, and the
+        // launch that speaks for the composition runs both steps at its own
+        // start.
+        let (workgraph_realm_migration, workgraph_attention_ledger_start) =
+            match spec.workgraph_service.as_ref() {
+                Some(service) if spec.composition_authority.speaks_for_composition() => {
+                    match crate::workgraph_wiring::run_workgraph_start_steps(
+                        service,
+                        spec.workgraph_realm_migration,
+                    )
+                    .await
+                    {
+                        Ok(steps) => (
+                            Some(Arc::new(steps.realm_migration)),
+                            Some(steps.attention_ledger_start),
+                        ),
+                        Err(error) => {
+                            // As for a launch refused before its serve: the set
+                            // is stood down, so a lookup that waits for the
+                            // launch's serve of its mob is answered.
+                            if let Some(state) = declared_set.as_ref() {
+                                let stood_down = state
+                                    .stand_down(
+                                        std::time::Instant::now()
+                                            + REFUSED_LAUNCH_SET_STAND_DOWN_BOUND,
+                                    )
+                                    .await;
+                                if !stood_down.is_clean() {
+                                    tracing::warn!(
+                                        mob_id = %mob_id,
+                                        ?stood_down,
+                                        "the mob set of a launch refused at its WorkGraph start \
+                                         steps did not settle its own work within the bound; its \
+                                         admission is closed and no lookup waits for the launch"
+                                    );
+                                }
+                            }
+                            // The store's refusal knows only that it was
+                            // given no witness. Where the host named one
+                            // and this launch had no state directory to
+                            // place it for, the launch says so itself.
+                            let unplaced = spec
+                                .workgraph_witness_without_place
+                                .as_ref()
+                                .map(|directory| {
+                                    format!(
+                                        " This launch has no state directory, so the continuity \
+                                         witness directory the host named ({}) had no place and \
+                                         the store was given no witness: give the runtime a state \
+                                         directory.",
+                                        directory.display()
+                                    )
+                                })
+                                .unwrap_or_default();
+                            return Err(MobRuntimeError::InvalidConfig(format!(
+                                "the WorkGraph start steps of this launch failed and the launch \
+                             does not go on (its mob is neither created nor loaded, and no \
+                             member is revived): {error}{unplaced}"
+                            )));
+                        }
+                    }
+                }
+                Some(service) => {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        attention_ledger = ?service.attention_ledger_opt_in(),
+                        "candidate launch census: the WorkGraph start steps do not run (no member \
+                         binding is moved to its mob realm, and the attention ledger's host start \
+                         step is not taken); the authoritative launch runs them"
+                    );
+                    (None, None)
+                }
+                None => (None, None),
+            };
+
         let (handle, created) = if let Some(state) = declared_set.as_ref() {
             // From the mob set's first verb to the serve: what the store
             // holds, judged, and handed to the composition.
@@ -14057,6 +14258,9 @@ impl MobRuntime {
                 }
             }
         }
+        // Idle pursuit: the pursuit opened above is attached to the mob
+        // further down, after the WorkGraph's start steps. What is told
+        // until then waits.
         // A side chat's `memory` tool is gated as its source agent's own is:
         // by the definition this mob runs (a resumed mob runs its stored
         // one), which is the handle's.
@@ -14139,21 +14343,6 @@ impl MobRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(Arc::clone(&workgraph_admission));
         }
-        // Member-bound attention bindings written before meerkat rescoped
-        // member attention to the mob realm are moved there now, before any
-        // member turn resolves its overlay. The report is exposed on
-        // `meta/capabilities`; a failure is recorded there, not raised, because
-        // the typed realm refusal already prevents new misplaced rows.
-        let workgraph_realm_migration = match spec.workgraph_service.as_ref() {
-            Some(service) => Some(Arc::new(
-                crate::workgraph_realm::migrate_member_bindings_to_mob_realms(
-                    service,
-                    spec.workgraph_realm_migration,
-                )
-                .await,
-            )),
-            None => None,
-        };
         // A stored attention binding whose target is a member private to a
         // person is held paused from the start, before any member takes a
         // turn (`WorkGraphAdmission::hold_bindings_onto_private_members`).
@@ -14183,6 +14372,21 @@ impl MobRuntime {
             }
             _ => Vec::new(),
         };
+        // Idle pursuit: the host start for the launch mob. It comes after
+        // every step that moves or holds attention bindings (the WorkGraph
+        // start steps before the mob's load, the hold above) and after the
+        // attention ledger's host start step, and never before:
+        // the pass asks the WorkGraph's start entry about the bindings as
+        // they stand now. A pursuit that weighs writes then weighs what was
+        // told since the opening and every later write. A launch that does
+        // not speak for the composition asks nothing. A refused attach
+        // fails the bootstrap.
+        crate::workgraph_pursuit::attach_after_start_steps(
+            spec.workgraph_pursuit.as_ref(),
+            opened_workgraph_pursuit,
+            spec.composition_authority,
+            &handle,
+        )?;
         let held_private_member_bindings_slot =
             (!held_private_member_bindings.is_empty()).then(|| {
                 crate::storage_health::StorageSlotSummary::degraded(
@@ -14228,6 +14432,7 @@ impl MobRuntime {
                 workgraph_service: spec.workgraph_service,
                 workgraph_admission,
                 workgraph_realm_migration,
+                workgraph_attention_ledger_start,
                 side_chat_lineages: Arc::default(),
                 console_mob_records: Arc::default(),
                 run_members: Arc::default(),
@@ -14324,6 +14529,7 @@ impl MobRuntime {
                 workgraph_service: None,
                 workgraph_admission,
                 workgraph_realm_migration: None,
+                workgraph_attention_ledger_start: None,
                 side_chat_lineages: Arc::default(),
                 console_mob_records: Arc::default(),
                 run_members: Arc::default(),
@@ -15049,6 +15255,7 @@ impl MobRuntime {
                 workgraph_service,
                 workgraph_admission,
                 workgraph_realm_migration: None,
+                workgraph_attention_ledger_start: None,
                 side_chat_lineages: Arc::default(),
                 console_mob_records: Arc::default(),
                 run_members: Arc::default(),
@@ -15092,6 +15299,15 @@ impl MobRuntime {
         &self,
     ) -> Option<Arc<crate::workgraph_realm::WorkGraphRealmMigrationReport>> {
         self.mob.workgraph_realm_migration.clone()
+    }
+
+    /// How this runtime's start left the attention ledger of its WorkGraph
+    /// store, as the start steps answered it; `None` when no WorkGraph
+    /// service is configured or the launch ran no start steps.
+    pub fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.mob.workgraph_attention_ledger_start
     }
 
     /// The runtime-wide admission authority for the workgraph
@@ -26875,6 +27091,7 @@ comms = true
                 None,
                 None,
                 Vec::new(),
+                meerkat::WorkGraphAttentionHostKeys::default(),
             )
             .await
             .expect("persistent constructor")
@@ -26899,6 +27116,7 @@ comms = true
                 None,
                 None,
                 Vec::new(),
+                meerkat::WorkGraphAttentionHostKeys::default(),
             )
             .expect("bootstrap spec")
         }

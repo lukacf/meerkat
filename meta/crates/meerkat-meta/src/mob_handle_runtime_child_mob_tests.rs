@@ -3715,6 +3715,7 @@ async fn governed_bound_lifetime_of(
         None,
         None,
         Vec::new(),
+        meerkat::WorkGraphAttentionHostKeys::default(),
     )
     .await
     .expect("persistent spec")

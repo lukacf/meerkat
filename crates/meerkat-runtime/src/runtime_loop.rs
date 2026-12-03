@@ -8870,6 +8870,61 @@ async fn realize_suspended_run(
     }
 }
 
+/// What the loop can say of the stage attempt of a run it dispatches. The
+/// executor is told only whether a first dispatch can be shown
+/// ([`StageAttemptStatement::first_dispatch`]); the loop logs which of the
+/// three it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageAttemptStatement {
+    /// The highest count the machine holds among the run's inputs, read
+    /// after the stage that counted it.
+    Counted(u32),
+    /// The run is resumed: it is dispatched again without a new stage, from
+    /// its provisional tail or, with no tail, from its inputs. The count its
+    /// inputs kept would read as a first dispatch of inputs an earlier
+    /// dispatch already held, so none is stated.
+    ResumedRun,
+    /// The count could not be read for every input of the run. The highest
+    /// of the readable ones could be lower than the true one, so none is
+    /// stated.
+    CountNotRead,
+}
+
+impl StageAttemptStatement {
+    fn of(
+        d: &crate::meerkat_machine::driver::DriverEntry,
+        input_ids: &[InputId],
+        resumed_run: bool,
+    ) -> Self {
+        if resumed_run {
+            return Self::ResumedRun;
+        }
+        let counts = input_ids
+            .iter()
+            .map(|input_id| {
+                d.as_driver()
+                    .stored_input_state(input_id)
+                    .map(|stored| stored.seed.attempt_count)
+            })
+            .collect::<Option<Vec<u32>>>();
+        match counts.and_then(|counts| counts.into_iter().max()) {
+            Some(count) => Self::Counted(count),
+            None => Self::CountNotRead,
+        }
+    }
+
+    /// What the executor is told of a dispatch: a first dispatch is shown
+    /// only by a count of one, for a primitive the loop staged
+    /// (`staged_primitive`).
+    fn first_dispatch(self, staged_primitive: bool) -> meerkat_core::lifecycle::RunFirstDispatch {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+        match self {
+            Self::Counted(1) if staged_primitive => RunFirstDispatch::Shown,
+            Self::Counted(_) | Self::ResumedRun | Self::CountNotRead => RunFirstDispatch::NotShown,
+        }
+    }
+}
+
 /// What became of the loop's request to keep a resumed run for the next
 /// start.
 enum KeptResumedRun {
@@ -10011,16 +10066,50 @@ async fn process_queue(
                 // clock and its watchdog start here rather than at `apply`.
                 let staged_at = crate::run_progress::Instant::now();
                 let turn_start_signal = crate::run_progress::TurnStartSignalCell::default();
-                let (staged_directed_interaction_ids, shared_dsl_authority, run_start_window) = {
+                let (
+                    staged_directed_interaction_ids,
+                    shared_dsl_authority,
+                    run_start_window,
+                    stage_attempt,
+                ) = {
                     let driver_guard = driver.lock().await;
+                    // The machine's stage attempt of this run's inputs, read
+                    // after the stage that counted it. Where a first dispatch
+                    // cannot be shown the executor is told so, and the loop
+                    // says here which it knew: an executor that refuses the
+                    // run for it cannot tell the cases apart.
+                    let stage_attempt = StageAttemptStatement::of(
+                        &driver_guard,
+                        &input_ids,
+                        resumed_run_id.is_some(),
+                    );
+                    match stage_attempt {
+                        StageAttemptStatement::Counted(1) => {}
+                        StageAttemptStatement::Counted(stage_attempt) => tracing::info!(
+                            %run_id,
+                            stage_attempt,
+                            "the run's inputs were staged before: its executor is told that a first dispatch cannot be shown"
+                        ),
+                        StageAttemptStatement::ResumedRun => tracing::info!(
+                            %run_id,
+                            "the run is resumed: its executor is told that a first dispatch cannot be shown"
+                        ),
+                        StageAttemptStatement::CountNotRead => tracing::warn!(
+                            %run_id,
+                            "the stage attempt of an input of the run could not be read: its executor is told that a first dispatch cannot be shown"
+                        ),
+                    }
                     let shared_dsl_authority = driver_guard.shared_dsl_authority();
                     let run_start_window = driver_guard.run_start_window_handle();
                     match crate::meerkat_machine::driver::machine_staged_directed_interaction_ids(
                         &driver_guard,
                     ) {
-                        Ok(interaction_ids) => {
-                            (interaction_ids, shared_dsl_authority, run_start_window)
-                        }
+                        Ok(interaction_ids) => (
+                            interaction_ids,
+                            shared_dsl_authority,
+                            run_start_window,
+                            stage_attempt,
+                        ),
                         Err(error) => {
                             drop(driver_guard);
                             drop(queue_authority_guard);
@@ -10438,6 +10527,13 @@ async fn process_queue(
                 authority_binding
                     .run_before_executor_apply_test_hook()
                     .await;
+
+                // The executor is told, before the apply, whether the loop can
+                // show that this is the first dispatch of the run's inputs.
+                executor.state_first_dispatch(
+                    &run_id,
+                    stage_attempt.first_dispatch(matches!(primitive, RunPrimitive::StagedInput(_))),
+                );
 
                 // Execute outside the driver lock (this calls start_turn, which is slow).
                 // The staged -> executing transition is bounded and typed: a
@@ -15200,6 +15296,126 @@ mod tests {
         }
     }
 
+    /// Keeps what the loop states of each dispatch, with the run it names
+    /// and the run the apply that follows is for, and fails every apply.
+    struct FirstDispatchRecordingExecutor {
+        stated: Arc<std::sync::Mutex<Vec<meerkat_core::lifecycle::RunFirstDispatch>>>,
+        stated_for: Option<RunId>,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::lifecycle::CoreExecutor for FirstDispatchRecordingExecutor {
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.stated_for = Some(run_id.clone());
+            self.stated
+                .lock()
+                .expect("the stated dispatches")
+                .push(first_dispatch);
+        }
+
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<
+            meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+            meerkat_core::lifecycle::core_executor::CoreExecutorError,
+        > {
+            assert_eq!(
+                self.stated_for.take(),
+                Some(run_id),
+                "the statement before an apply names the run of that apply"
+            );
+            Err(
+                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
+                    "refused before anything ran",
+                ),
+            )
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    /// THE LOOP TELLS THE EXECUTOR WHICH DISPATCH IS SHOWN FIRST. An input
+    /// whose apply is refused is offered again until the machine's attempt
+    /// cap. Before each apply the loop states, for the run of that apply,
+    /// whether a first dispatch can be shown, from the machine's stage
+    /// attempt of the input read after the stage that counted it: shown on
+    /// the first dispatch, not shown on the second and the third. An
+    /// executor tells a first dispatch from a later one by it.
+    #[tokio::test]
+    async fn the_loop_states_a_first_dispatch_only_for_the_first_stage_of_its_inputs() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stage-attempt-stated");
+        bind_runtime_for_progress_test(&driver, "stage-attempt-stated").await;
+        let input_id =
+            accept_queued_input_id(&driver, make_peer_message("lead-rt", "refused each time"))
+                .await;
+
+        let stated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = FirstDispatchRecordingExecutor {
+            stated: Arc::clone(&stated),
+            stated_for: None,
+        };
+        let (_effect_tx, mut effect_rx) = tokio::sync::mpsc::channel(1);
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+        let teardown_slot = RuntimeLoopTeardownSlot::pending();
+        let mut terminal_handoff = RuntimeLoopTerminalHandoff::default();
+        let should_stop = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_queue(
+                &driver,
+                &mut executor,
+                &mut effect_rx,
+                None,
+                &authority_binding,
+                &teardown_slot,
+                &mut terminal_handoff,
+            ),
+        )
+        .await
+        .expect("the wake drains the refused input to its cap");
+        assert!(!should_stop, "a refused input does not stop the loop");
+
+        assert_eq!(
+            *stated.lock().expect("the stated dispatches"),
+            vec![
+                RunFirstDispatch::Shown,
+                RunFirstDispatch::NotShown,
+                RunFirstDispatch::NotShown
+            ],
+            "only the dispatch of the first stage of the input is shown first"
+        );
+        let guard = driver.lock().await;
+        match &*guard {
+            crate::meerkat_machine::DriverEntry::Ephemeral(d) => {
+                assert_eq!(d.input_attempt_count(&input_id), 3);
+                assert_eq!(
+                    d.input_phase(&input_id),
+                    Some(crate::input_state::InputLifecycleState::Abandoned)
+                );
+            }
+            _ => panic!("expected ephemeral driver"),
+        }
+    }
+
     /// Field class (0.7.23 crew gateway): a poison input reaching the
     /// machine's max-attempts abandonment mid-wake must not wedge the queue.
     /// Pre-fix, the whole-batch defer sweep hit `GuardRejected` on the
@@ -16845,6 +17061,62 @@ mod tests {
         }
     }
 
+    /// What the loop states of a dispatch. For a run's first stage the
+    /// machine's count is one and a first dispatch is shown, on a staged
+    /// primitive only. For a resumed run none is shown, with or without a
+    /// provisional tail: it is dispatched again without a new stage, and
+    /// the count its inputs kept would read as a first dispatch.
+    #[tokio::test]
+    async fn the_loop_shows_no_first_dispatch_for_a_resumed_run() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stated-stage-attempt-resumed");
+        let (_run_id, input_id) = stage_one_run_for_disposition_test(&driver).await;
+        let guard = driver.lock().await;
+        let staged = std::slice::from_ref(&input_id);
+
+        let first = StageAttemptStatement::of(&guard, staged, false);
+        assert_eq!(first, StageAttemptStatement::Counted(1));
+        assert_eq!(first.first_dispatch(true), RunFirstDispatch::Shown);
+        assert_eq!(
+            first.first_dispatch(false),
+            RunFirstDispatch::NotShown,
+            "a primitive the loop did not stage shows no first dispatch"
+        );
+        assert_eq!(
+            StageAttemptStatement::Counted(2).first_dispatch(true),
+            RunFirstDispatch::NotShown
+        );
+        let resumed = StageAttemptStatement::of(&guard, staged, true);
+        assert_eq!(resumed, StageAttemptStatement::ResumedRun);
+        assert_eq!(resumed.first_dispatch(true), RunFirstDispatch::NotShown);
+    }
+
+    /// When the count of one input cannot be read the loop shows no first
+    /// dispatch, also beside an input whose count can be read: the highest
+    /// of the readable ones could be lower than the true one.
+    #[tokio::test]
+    async fn the_loop_shows_no_first_dispatch_when_a_count_cannot_be_read() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stated-stage-attempt-unread");
+        let (_run_id, input_id) = stage_one_run_for_disposition_test(&driver).await;
+        let guard = driver.lock().await;
+
+        let beside_an_unknown_input = [input_id.clone(), InputId::new()];
+        let unread = StageAttemptStatement::of(&guard, &beside_an_unknown_input, false);
+        assert_eq!(unread, StageAttemptStatement::CountNotRead);
+        assert_eq!(unread.first_dispatch(true), RunFirstDispatch::NotShown);
+        assert_eq!(
+            StageAttemptStatement::of(&guard, &[InputId::new()], false),
+            StageAttemptStatement::CountNotRead
+        );
+        assert_eq!(
+            StageAttemptStatement::of(&guard, std::slice::from_ref(&input_id), false),
+            StageAttemptStatement::Counted(1)
+        );
+    }
+
     /// A resumed batch names only inputs still bound to the run: another
     /// run's id finds nothing to resume and refuses to hydrate.
     #[tokio::test]
@@ -17112,6 +17384,37 @@ mod tests {
         assert_eq!(
             failed_run_contributor_disposition(&CoreExecutorError::apply_failed(rate_limited)),
             FailedRunContributorDisposition::Replayed
+        );
+    }
+
+    /// An executor that refused a request before anything of it ran says so
+    /// with its own kind, and the machine's cause for it is `RequestRefused`
+    /// with no typed reason on the failure. The loop hands it over as
+    /// replayable like every answered failure: the failed-run realization
+    /// ends its contributors from the cause the machine recorded. A rejected
+    /// primitive stays a rejected primitive.
+    ///
+    /// Red form: with the kind mapped onto another cause this row fails by
+    /// its own assertion (the form that was run); with the mapping's arm
+    /// removed it fails by the panic of the mapping's wildcard arm.
+    #[test]
+    fn the_executors_request_refused_kind_is_a_refused_request_for_the_machine() {
+        use crate::meerkat_machine::FailedRunContributorDisposition;
+        use crate::meerkat_machine::dsl::RuntimeApplyFailureCause;
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCause;
+
+        let refused = CoreApplyFailureCause::request_refused("refused before it ran");
+        assert_eq!(
+            RuntimeApplyFailureCause::from(&refused),
+            RuntimeApplyFailureCause::RequestRefused
+        );
+        assert_eq!(
+            failed_run_contributor_disposition(&CoreExecutorError::apply_failed(refused)),
+            FailedRunContributorDisposition::Replayed
+        );
+        assert_eq!(
+            RuntimeApplyFailureCause::from(&CoreApplyFailureCause::primitive_rejected("rejected")),
+            RuntimeApplyFailureCause::PrimitiveRejected
         );
     }
 

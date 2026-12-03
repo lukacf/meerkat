@@ -137,11 +137,14 @@ fn all_other_canonical_owners_keep_implicit_model_defaults() {
     // require every arm in its CI run; it samples no named domain.
     // The durable decision machine declares an explicit model to give its
     // two key types two values each and to require every arm in its CI run.
+    // The continuity witness machine does the same for its ledger identity
+    // and its attempt binding.
     for schema in meerkat_machine_schema::canonical_machine_schemas() {
         if ![
             "GrantAuthorityMachine",
             "ToolGrantLifecycleMachine",
             "DurableDecisionMachine",
+            "WorkAttentionContinuityWitnessMachine",
         ]
         .contains(&schema.machine.as_str())
         {

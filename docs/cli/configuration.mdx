@@ -128,6 +128,8 @@ mob_enabled = false
 schedule_enabled = true
 workgraph_enabled = false
 agent_schedules_may_create_sessions = false
+workgraph_attention_ledger_enabled = false
+# workgraph_attention_continuity_witness_dir = "/var/lib/meerkat-witness"  # no default
 default_timeout = "10m"
 max_concurrent = 10
 
@@ -153,6 +155,103 @@ own session is built as the host builds one by default; any other agent's
 write is refused (`schedule_session_creation_not_allowed`). On, every agent
 that holds the schedule tools may. The host reads it when it starts. See
 [scheduling](/guides/scheduling).
+
+`workgraph_attention_ledger_enabled` says whether this host opted in to the
+WorkGraph attention ledger: a durable record, kept beside a WorkGraph store's
+attention bindings, of the attention turns the host started for each binding.
+It is a boolean and nothing else is read as on or off. Off, the default, and
+with the key absent, the host opens and starts on its WorkGraph store as
+every earlier release does, the store file gains nothing, and no host starts
+a turn on account of an attention binding, as before. It is a key of its
+own: `workgraph_enabled` does not set it.
+The key is read once, when a host starts: by the Meta gateways
+(`meta_gateway` and `rpc_gateway`), for the durable store they open
+themselves in their state directory, and by `rkat-rpc`, `rkat-rest`,
+`rkat-mcp` and the CLI's mob host, for the WorkGraph store of the realm they
+serve. A host that is running obeys what it read at its start: a change to
+the key, by patch or by editing the document, takes effect at that host's
+next start. The command line is the same: one `rkat run` or `rkat resume`
+process reads the key once, and every WorkGraph service that process builds
+takes that one read. Turning the key off and on again is not a pause: a host
+that runs with the key off writes past the ledger, and one such write closes
+the store's attention turns until an operator declares a restore and
+reconciles the bindings. Turning it on for a
+store that already holds goals closes every one of them until an operator
+reconciles it (on a Core realm with `rkat workgraph attention-reconcile`,
+after `rkat workgraph attention-declare-restore` where the witness does not
+carry the ledger): read
+[the WorkGraph reference](/reference/workgraph-reference#attention-ledger-opt-in)
+first, for that, for what an opted-in host does, for restoring a store from a
+copy and for turning the key off again. What an earlier release does with a
+document that holds the key is in the upgrade notes of the release that adds
+the key.
+
+`workgraph_attention_continuity_witness_dir` names the directory in which an
+opted-in host keeps the continuity witness of its attention ledger: a small
+file, owned by the host, that records how far the ledger had come. It is what
+notices that the state directory was put back from an older copy. The value
+is an absolute path and there is no default. Nobody creates the directory: it
+must exist when the host starts (a missing one may be a volume that is not
+mounted), and it must not be the host's state directory or lie inside it.
+Keep it out of whatever you back up and restore together with the state
+directory: a copy of both taken at one moment and put back together is not
+noticed. One witness directory serves one state directory. The key is read by
+the same hosts as the opt-in, when they start. A host that opted in and names
+no directory, or a directory that is refused (not absolute, not there, the
+state directory or inside it, or held by another process), does not start:
+it fails with the reason before any member is revived, and makes no ledger:
+see [the continuity witness](/reference/workgraph-reference#attention-ledger-opt-in).
+A start also fails when the store's commit call for the ledger failed and it
+is not known whether it was written; for that one answer no ledger "made" or
+"not made" is claimed, and the next start reads what the store holds.
+A host that names the directory and did not opt in does not touch it.
+
+These two keys are read from the configuration document itself. They are
+not part of the configuration the `config` commands and methods exchange, so
+the configuration surfaces treat them differently from every other key
+here:
+
+- **Read.** `config get` (CLI, `config/get`, `GET /config`, `meerkat_config`
+  with `action = "get"`) does not show them, whether or not the document
+  holds them, and neither do the config schema and the SDK configuration
+  types. To see what a realm's document states, read the document.
+- **Patch.** `config patch` writes them into the realm's document and a
+  `null` removes them, as for any other key. The answer shows the
+  configuration without them. A host that is running goes on as it started:
+  what a patch wrote is obeyed at the host's next start, and the answer does
+  not say so. `rkat config patch` prints one line that does, and a host
+  that takes the patch logs the same line where it writes. A configuration
+  store that holds no document (a host with no
+  realm document behind its configuration) refuses a patch that names either
+  key, and the preview of that patch, with the key's name: it has nowhere to
+  keep it.
+- **Full replace.** `config set` keeps what the realm's document states for
+  the two keys and cannot state them. A payload that names neither key is
+  the replace it always was. A payload that names either key, on or off, is
+  refused with the key's name and nothing is written: `config/set` and
+  `meerkat_config` with `action = "set"` answer invalid params, `PUT /config`
+  answers 400, and `rkat config set` fails. The refusal is read by its
+  message; it carries no typed data. Set, change and remove the keys by
+  patch, or edit the document.
+- **Realms.** A realm that states neither key takes them from its parent
+  chain, key by key, as it takes the other `[tools]` keys; a key a realm
+  states wins, an explicit `false` included.
+- **Hosts without documents.** A program that embeds Meerkat and builds its
+  runtime from a configuration held in memory reads no document. It states
+  the two keys itself, as a value (`WorkGraphAttentionHostKeys`), where it
+  builds its host: `SessionRuntime::new_with_config_store_and_workgraph_attention`
+  for an RPC session runtime, `surface::host_workgraph_service` for a
+  WorkGraph service of its own, and the runtime builder's
+  `workgraph_attention_host_keys` for a Meta library runtime. A host built
+  without that statement runs opted out whatever a document says.
+- **Mobpack deploys.** `rkat mob deploy`, on either surface, states nothing
+  about the ledger whatever the realm's document says: a deploy starts no
+  attention turns. Run the mob under `rkat run` or a stock host for that.
+- **Hosts without a WorkGraph.** A host that serves a governed realm as
+  governed JSONL has no WorkGraph: it refuses a configuration that enables
+  the WorkGraph tools, serves no WorkGraph method and starts no attention
+  turn, so the two keys mean nothing to it. The same holds for `rkat-mob-mcp`
+  and for the browser runtime.
 
 `default_timeout` and each per-tool timeout in `[tools.tool_timeouts]` accept
 humantime strings such as `"30s"`, `"2m"` or `"1h 2m"`. A per-tool timeout

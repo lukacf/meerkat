@@ -405,6 +405,42 @@ pub enum AttentionWriteAttribution {
     AnotherThanAPursuer,
 }
 
+/// Why a continuity observation answered as it did. A ledger is carried
+/// only by `Carried`; the other two say which comparison closed it. The
+/// witness is compared first: a ledger the witness does not carry answers
+/// `NotCarriedByTheWitness` whatever the store reads, as it did before the
+/// store was compared at all, and `StoreWrittenPast` is answered only for a
+/// ledger the witness carries.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionContinuityCause {
+    /// The host's witness does not carry the ledger: it names another
+    /// ledger or none, or its epoch or one of its two counts differs from
+    /// the ledger's.
+    #[default]
+    NotCarriedByTheWitness,
+    /// The store is level with the ledger's record of it and the host's
+    /// witness carries the ledger.
+    Carried,
+    /// The host's witness carries the ledger, and the store's event
+    /// sequence is not the one the ledger last recorded, or the ledger
+    /// holds no record of it: a writer that knows no ledger wrote the
+    /// store.
+    StoreWrittenPast,
+}
+
 machine! {
     machine WorkAttentionLifecycleMachine {
         version: 2,
@@ -772,6 +808,16 @@ machine! {
             // counts, read by the store in the transaction of the act that
             // needs the answer. This machine owns the comparison, and makes
             // it for this one input: the other inputs take its answer.
+            // The last two members are of the store itself and not of the
+            // witness: `store_sequence` is the store's event sequence as
+            // that transaction reads it (every write of an item, a binding,
+            // an edge or an execution binding appends an event, whichever
+            // build makes it), and `ledger_store_seen` is the sequence the
+            // ledger's head last recorded, which only a writer that holds
+            // the witness moves, in the transaction of its own write. No
+            // value says that the head never recorded one. A store that is
+            // not level with that record was written by a writer that
+            // knows no ledger, and is carried by nothing.
             ObserveAttentionContinuity {
                 witness_names_ledger: bool,
                 witness_epoch: u64,
@@ -780,6 +826,8 @@ machine! {
                 ledger_starts: u64,
                 witness_resolutions: u64,
                 ledger_resolutions: u64,
+                ledger_store_seen: Option<u64>,
+                store_sequence: u64,
             },
             // The end of a started turn's run that did not complete, as
             // raw facts. `item_revision` is the revision the start was
@@ -839,7 +887,8 @@ machine! {
             AttentionClaimBound { claimed_at_utc_ms: u64 },
             AttentionWeighingReconciled { item_revision: u64, starts: u64 },
             AttentionAttemptClassified { verdict: Enum<AttentionAttemptVerdict> },
-            AttentionContinuityObserved { carried: bool },
+            // `carried` is true for the cause `Carried` and for no other.
+            AttentionContinuityObserved { carried: bool, cause: Enum<AttentionContinuityCause> },
             AttentionAnothersWriteMarked { item_revision: u64 },
             // `kept_marked_item_revision` is the revision of the write by a
             // named writer that was marked when the acknowledgment was
@@ -986,6 +1035,18 @@ machine! {
             } else {
                 false
             }
+        }
+
+        // Whether the store is level with the ledger's record of it: the
+        // head holds a value and that value is the store's event sequence.
+        // A head with no value is never level. One comparison of two
+        // options, so that the arms guarded by it and the arm guarded by
+        // its negation carry the same test.
+        helper attention_store_level(
+            ledger_store_seen: Option<u64>,
+            store_sequence: u64
+        ) -> bool {
+            ledger_store_seen == Some(store_sequence)
         }
 
         // The record's claim is not lost when the target holds a live claim,
@@ -1730,16 +1791,22 @@ machine! {
             emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::NotActive }
         }
 
-        // Whether the host's continuity witness carries the ledger. Exactly
-        // one of the two arms below is enabled for every argument, in every
-        // phase. The comparison is made here and nowhere else: the other
-        // inputs take this answer, so the six values are compared once per
-        // act and not drawn again with every act's own values.
+        // Whether the ledger is carried: the store is level with the ledger's
+        // record of it AND the host's continuity witness carries the ledger.
+        // Exactly one of the three arms below is enabled for every argument,
+        // in every phase. The witness is compared first: where it does not
+        // carry the ledger the second arm answers, whatever the store
+        // reads, as before; where it carries the ledger the first and the
+        // third split on the store (not level: a writer that knows no
+        // ledger wrote it, or the head holds no record of the store's
+        // sequence). The comparisons are made here and nowhere else:
+        // the other inputs take this answer, so the values are compared once
+        // per act and not drawn again with every act's own values.
         transition ObserveContinuityCarried {
             per_phase [Active, Paused, Superseded, Stopped]
             on input ObserveAttentionContinuity {
                 witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts,
-                witness_resolutions, ledger_resolutions
+                witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence
             }
             guard "continuity_carried" {
                 attention_continuity_carried(
@@ -1752,16 +1819,22 @@ machine! {
                     ledger_resolutions
                 )
             }
+            guard "store_level" {
+                attention_store_level(ledger_store_seen, store_sequence)
+            }
             update {}
             to Active
-            emit AttentionContinuityObserved { carried: true }
+            emit AttentionContinuityObserved {
+                carried: true,
+                cause: AttentionContinuityCause::Carried
+            }
         }
 
         transition ObserveContinuityNotCarried {
             per_phase [Active, Paused, Superseded, Stopped]
             on input ObserveAttentionContinuity {
                 witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts,
-                witness_resolutions, ledger_resolutions
+                witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence
             }
             guard "continuity_not_carried" {
                 attention_continuity_carried(
@@ -1776,7 +1849,42 @@ machine! {
             }
             update {}
             to Active
-            emit AttentionContinuityObserved { carried: false }
+            emit AttentionContinuityObserved {
+                carried: false,
+                cause: AttentionContinuityCause::NotCarriedByTheWitness
+            }
+        }
+
+        // The witness carries the ledger and the store is not level with
+        // the ledger's record of it. Nothing is carried, and the answer says
+        // why, so that a host and an operator read which of the two closed
+        // the ledger. It updates nothing.
+        transition ObserveContinuityStoreWrittenPast {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ObserveAttentionContinuity {
+                witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts,
+                witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence
+            }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "store_not_level" {
+                attention_store_level(ledger_store_seen, store_sequence) == false
+            }
+            update {}
+            to Active
+            emit AttentionContinuityObserved {
+                carried: false,
+                cause: AttentionContinuityCause::StoreWrittenPast
+            }
         }
 
         // The attempt classification: whether one attempt is still the

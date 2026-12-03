@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkAttentionLifecycleMachine.
 
-CONSTANTS AttentionAttemptVerdictValues, AttentionBindingCreatorValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionRunTerminalValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, AttentionWriteAttributionValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
+CONSTANTS AttentionAttemptVerdictValues, AttentionBindingCreatorValues, AttentionContinuityCauseValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionRunTerminalValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, AttentionWriteAttributionValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -29,6 +29,7 @@ VARIABLES phase, model_step_count, revision, paused_until_utc_ms, superseded_by_
 vars == << phase, model_step_count, revision, paused_until_utc_ms, superseded_by_binding_key, terminal_at_utc_ms, weighing_record, weighed_item_revision, bound_claimed_at_utc_ms, weighing_starts, started_claimed_at_utc_ms, incomplete_end_starts, marked_item_revision, started_over_record, started_over_item_revision, own_writes_through_item_revision >>
 
 attention_replaced_turn_owed(replaced_record, replaced_weighed_item_revision, item_revision) == (IF (replaced_record = "NeverWeighed") THEN TRUE ELSE ((IF (replaced_record = "Baselined") THEN TRUE ELSE (replaced_record = "Weighed")) /\ (replaced_weighed_item_revision < item_revision)))
+attention_store_level(ledger_store_seen, store_sequence) == (ledger_store_seen = Some(store_sequence))
 attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) == (IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)
 attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) == (IF (claimed_at_utc_ms > 0) THEN (IF (lease_expires_at_utc_ms = 0) THEN TRUE ELSE (lease_expires_at_utc_ms > now_utc_ms)) ELSE FALSE)
 attention_can_close_own_review_item(mode, delegated_authority) == ((IF (mode = "Review") THEN TRUE ELSE (mode = "Falsify")) /\ (delegated_authority = "CloseOwnReviewItem"))
@@ -417,39 +418,43 @@ ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Active"
     /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ attention_store_level(ledger_store_seen, store_sequence)
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Paused"
     /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ attention_store_level(ledger_store_seen, store_sequence)
     /\ phase' = "Paused"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Superseded"
     /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ attention_store_level(ledger_store_seen, store_sequence)
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Stopped"
     /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ attention_store_level(ledger_store_seen, store_sequence)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityNotCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityNotCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Active"
     /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
     /\ phase' = "Active"
@@ -457,7 +462,7 @@ ObserveContinuityNotCarriedActive(witness_names_ledger, witness_epoch, ledger_ep
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityNotCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityNotCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Paused"
     /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
     /\ phase' = "Paused"
@@ -465,7 +470,7 @@ ObserveContinuityNotCarriedPaused(witness_names_ledger, witness_epoch, ledger_ep
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityNotCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityNotCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Superseded"
     /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
     /\ phase' = "Superseded"
@@ -473,9 +478,45 @@ ObserveContinuityNotCarriedSuperseded(witness_names_ledger, witness_epoch, ledge
     /\ UnchangedFrame_3ba99e497b8db985
 
 
-ObserveContinuityNotCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) ==
+ObserveContinuityNotCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
     /\ phase = "Stopped"
     /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3ba99e497b8db985
+
+
+ObserveContinuityStoreWrittenPastActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
+    /\ phase = "Active"
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (attention_store_level(ledger_store_seen, store_sequence) = FALSE)
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3ba99e497b8db985
+
+
+ObserveContinuityStoreWrittenPastPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
+    /\ phase = "Paused"
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (attention_store_level(ledger_store_seen, store_sequence) = FALSE)
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3ba99e497b8db985
+
+
+ObserveContinuityStoreWrittenPastSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
+    /\ phase = "Superseded"
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (attention_store_level(ledger_store_seen, store_sequence) = FALSE)
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3ba99e497b8db985
+
+
+ObserveContinuityStoreWrittenPastStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence) ==
+    /\ phase = "Stopped"
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (attention_store_level(ledger_store_seen, store_sequence) = FALSE)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_3ba99e497b8db985
@@ -2389,14 +2430,18 @@ Next ==
     \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Active") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Paused") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Superseded") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Stopped") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Active") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityNotCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Paused") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityNotCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Superseded") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityNotCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
-    \/ (phase = "Stopped") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : ObserveContinuityNotCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    \/ (phase = "Active") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Paused") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Superseded") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Stopped") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Active") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityNotCarriedActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Paused") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityNotCarriedPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Superseded") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityNotCarriedSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Stopped") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityNotCarriedStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Active") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityStoreWrittenPastActive(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Paused") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityStoreWrittenPastPaused(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Superseded") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityStoreWrittenPastSuperseded(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+    \/ (phase = "Stopped") /\ \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E ledger_store_seen \in OptionU64Values : \E store_sequence \in 0..2 : ObserveContinuityStoreWrittenPastStopped(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
     \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptOptedOut(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, FALSE, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptContinuityNotCarried(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, FALSE, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptUntrusted(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, TRUE, record_epoch, ledger_epoch, record_names_binding)

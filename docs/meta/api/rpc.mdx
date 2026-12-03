@@ -5945,7 +5945,7 @@ construction and agent tool calls are scope-pinned to it.
 | `meta/workgraph/events` | `{namespace?, all_namespaces?, after_seq?, limit?}` | `{events: WorkGraphEvent[], truncated, next_after_seq?, event_high_water_mark?}` |
 | `meta/workgraph/facts` | `{after_seq?, limit?}` (default 256, clamped to 1..=1000) | `{facts, next_after_seq?, more_may_be_pending, events_without_seq}`; the cursor-tail projection behind the SSE wake stream |
 | `meta/workgraph/attention/list` | `{namespace?, status?}`; `status` accepts `active`, `paused`, `superseded`, `stopped`, or the tagged `{state}` form | `{attention: WorkAttentionBinding[]}` |
-| `meta/workgraph/goal/status` | `{binding_id, namespace?}` | `{item, attention}` |
+| `meta/workgraph/goal/status` | `{binding_id, namespace?}` | `{item, attention, attention_weighing?, attention_turn_starts?, attention_continuity?, attention_start_pass?}` |
 
 A list, ready or snapshot page that ended early has `truncated: true` and a
 `next_cursor`; pass it back as `cursor` (same method) for the next page. A

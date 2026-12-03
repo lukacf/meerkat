@@ -310,6 +310,22 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # unregistered.
 # live_media_health_audit.sh also requires a non-empty trace for each goal and
 # firing run, so the fake prints one trace state.
+# continuity_witness_audit.sh (work_attention_continuity_witness) requires
+# the success line and status 0 for its whole-space run, and for each
+# witness run and each seeded defect exactly one whole violation line for
+# the run's own name and a TLC exit status that is neither 0 nor the cap's 3.
+# The list below reports every line on every run with status 0, which cannot
+# serve it. So a run of that module is answered before anything else, from
+# the run's own config: safety.cfg gets the success line and status 0; any
+# other config must name exactly one audit property (a line of its own, two
+# spaces and a name that starts with Audit or NotAuditWitness, other than
+# the state constraint), and that violation is reported, alone, with TLC's
+# status for its kind (13 for an action property, which such a config lists
+# under PROPERTIES, 12 for an invariant); a config that names none or more
+# than one fails the stand-in. For this runner the stand-in therefore shows
+# that each run is made and judged, never which violation TLC would report:
+# no name of that audit is listed here, and a witness or property it gains
+# needs no entry.
 # live_context_causal_tail_batch_audit.sh requires its four goals violated,
 # and with --mutants each seeded defect's property violated.
 # live_close_replay_audit.sh requires its seven goals and its six firing
@@ -524,6 +540,19 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # entry.
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"/continuity_witness_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  case "$cfg" in */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;; esac' \
+  '  names="$(grep -E "^  (NotAuditWitness|Audit)[A-Za-z]+$" "$cfg" | grep -v -x "  AuditStateConstraint" | sed "s/^  //")"' \
+  '  if [ "$(printf "%s" "$names" | grep -c "")" != 1 ]; then' \
+  '    echo "stand-in tlc: $cfg is no whole-space config and does not name exactly one audit property" >&2; exit 2' \
+  '  fi' \
+  '  echo "State 1: <Initial predicate>"' \
+  '  if grep -q -x "PROPERTIES" "$cfg"; then echo "Error: Action property $names is violated."; exit 13; fi' \
+  '  echo "Error: Invariant $names is violated."' \
+  '  exit 12 ;;' \
+  'esac' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   'printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
   'case "$*" in *"/attention_turn_start_audit.tla")' \

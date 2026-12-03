@@ -182,6 +182,10 @@ pub struct UnifiedRuntimeBuilder {
     injected_continuity_seams: bool,
     schedule_store: Option<Arc<dyn meerkat::ScheduleStore>>,
     workgraph_store: Option<Arc<dyn meerkat::WorkGraphStore>>,
+    /// What the host stated about the WorkGraph attention weighing ledger
+    /// ([`Self::workgraph_attention_host_keys`]); the default states
+    /// nothing.
+    workgraph_attention_host_keys: meerkat::WorkGraphAttentionHostKeys,
     storage_provider: Option<Arc<dyn crate::storage_provider::MetaStorageProvider>>,
     /// The bundled agent memory store, when the storage provider's agent
     /// memory is that store: the build runs its first start's step.
@@ -1033,6 +1037,38 @@ impl UnifiedRuntimeBuilder {
     ///   sharing this store.
     pub fn workgraph_store(mut self, store: Arc<dyn meerkat::WorkGraphStore>) -> Self {
         self.workgraph_store = Some(store);
+        self
+    }
+
+    /// State what this host says about the WorkGraph attention weighing
+    /// ledger: whether it opted in, and the directory of the ledger's
+    /// continuity witness ([`meerkat::WorkGraphAttentionHostKeys`]: read
+    /// from a configuration document with its `from_toml_str`, or a default
+    /// with its members set). A runtime that is not given this states
+    /// nothing: it is not opted in and starts no attention turn.
+    ///
+    /// The statement goes with every WorkGraph service the runtime builds,
+    /// and the store answers what it keeps. The runtime's own store, the
+    /// one it opens beside `runtime.sqlite` in its state directory, keeps
+    /// an attention ledger, and so does an injected
+    /// ([`Self::workgraph_store`]) or a storage provider's store that is a
+    /// SQLite WorkGraph store: the runtime's start gives such a store the
+    /// witness and then the opt-in, before its mob is created or loaded,
+    /// and an opted-in host that names no witness directory, or whose named
+    /// witness cannot be held, does not start. A store that keeps no ledger
+    /// (the memory store of a runtime with no state directory, any other
+    /// injected store) answers `not_taken`: nothing is made and no
+    /// attention turn starts. The witness is placed for the state
+    /// directory: a runtime with no state directory places none, and an
+    /// opted-in runtime there over a store that keeps a ledger does not
+    /// start; its error says that the witness directory had no place. How
+    /// the start left the ledger is answered by
+    /// [`UnifiedRuntime::workgraph_attention_ledger_start`].
+    pub fn workgraph_attention_host_keys(
+        mut self,
+        keys: meerkat::WorkGraphAttentionHostKeys,
+    ) -> Self {
+        self.workgraph_attention_host_keys = keys;
         self
     }
 
@@ -4001,6 +4037,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 personal_accounts.clone(),
                 host_named_paths,
+                self.workgraph_attention_host_keys.clone(),
             )
             .await
             .map_err(storage_resolution_builder_error)?
@@ -4032,6 +4069,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 personal_accounts.clone(),
                 host_named_paths,
+                self.workgraph_attention_host_keys.clone(),
             )
             .map_err(storage_resolution_builder_error)?
         } else {
@@ -4061,6 +4099,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 personal_accounts.clone(),
                 host_named_paths,
+                self.workgraph_attention_host_keys.clone(),
             )
             .map_err(storage_resolution_builder_error)?;
             spec._ephemeral_dir = Some(Arc::new(temp_dir));

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- Behaviour only (wire; not measured by the Rust semver gate): WorkGraph targets in the identity form. `meta/workgraph/goal/create`, `meta/workgraph/attention/reassign` and the Console's `meta/workgraph/attention/break_glass_reassign` refuse a target `{kind: "identity", identity}` whose `identity` begins with `mk--`, the marker of an encoded member id: JSON-RPC `-32602`, message `Invalid params: target.identity may not use the reserved encoded roster-id namespace`, no `data`. The refused request writes nothing to the work graph. Through 0.9.19 such a string was taken as it was written. The identity form takes an identity's name; see Upgrade notes for what each form of a target names.
+- Behaviour only (wire): the owner key answered for a new WorkGraph goal or reassignment made in the identity form, for an identity whose name is not its own member id (any name that is not a valid member id as written: an ASCII letter or `_` first, then only ASCII letters, digits, `-` and `_`; a name with a colon, such as `team:helper`, is not one): `attention.target.owner_key.id` ends in the member id (`mob/<mob_id>/agent/mk--team_chelper`). Through 0.9.19 it ended in the name (`mob/<mob_id>/agent/team:helper`). A name that is its own member id (`helper`) is answered as before. See Fixed and Upgrade notes.
+- Behaviour only (wire): for such an identity, the identity form and the session form of one member are one binding target. A second goal or reassignment onto the member through the other form is refused `-32042` (`workgraph_conflict`), naming the binding that holds the member, where through 0.9.19 it was admitted. And a refusal `-32042` is no longer given in one case: a binding whose owner key ends in the name (stored by a release through 0.9.19 in the identity form, or written with the owner form) and a new goal or reassignment in the identity form are two binding targets, where through 0.9.19 they were one, so the new one is admitted.
+- Behaviour only (wire): for such an identity, a WorkGraph target that is a member private to a person is refused in the identity form as it is in the other forms and for every other name, on `goal/create`, `attention/reassign` and `attention/break_glass_reassign`: JSON-RPC `-32602` with `data.kind = "private_member_workgraph_target"`. The refusal's `data.member` and its message name the member by its member id (the encoded form, `mk--...`), not by the name the request sent. The refused request writes nothing to the work graph. A client that sends the identity form handles this refusal as it does for the other forms of a target: the member takes no goal and no reassignment through any form, so bind the work to a member that is not private to a person. A binding made in the identity form onto such a name before its member exists is held paused when the member is built private to a person, as it is for every other name.
+
 ### Added
 
 - **An agent can alert a person and learn that the person read it.** A member of a Meta gateway raises an alert with the stock tool `alert_user` (a text of at most 1,024 bytes, an optional `timeout_seconds`); the call returns at once with the alert's id and the time it waits until. People see each open alert as one card in the Console, on the Pending tab of Approvals and in the raising agent's chat, with one button, Acknowledge. "Read" is that act and nothing else: the signed-in person's own acknowledgement, recorded with who gave it, the digest of what they were shown and its time. That a page listed or drew an alert is recorded nowhere. The agent then receives one input, keyed by the alert's id: `acknowledged` with the time, `timed_out` at the deadline (one hour by default), or `withdrawn`. It is never told who acknowledged.
@@ -29,6 +36,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
   - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
   - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+- A WorkGraph write through the Console is attributed to the principal the
+  Console authenticated for the connection. The handler of the
+  `meta/workgraph/*` methods sets that principal as the host operator of
+  the write's origin (`WorkGraphCommitOrigin::Operator`), which the
+  WorkGraph tells its commit observer. Nothing in a request is read for
+  it: a member of the params that spells a principal or an origin changes
+  nothing. A Console whose caller presented no token, and the host's
+  stdin door, name nobody, and their writes stay unattributed. The name
+  matters to the idle pursuit after an attention turn whose run ended
+  incomplete: a write by a named operator owes the bound member one
+  turn, and a write nobody is named for owes none. No wire change: no
+  answer and no stored item carries the origin.
+- `rpc_gateway`: idle pursuit of WorkGraph work, as a launch opt-in. A launch
+  that states `runtime_options.workgraph_pursuit: true` starts a turn of a
+  member of its own mob when work that the member's attention is bound to is
+  written: a committed write to the item or to the binding, through the
+  gateway's `meta/workgraph/*` methods or through the `workgraph_*` tools of
+  a member that does not pursue that work. The member is told by the
+  attention notice; no prompt is sent. The default is off, and a launch that does not state the key, or
+  states it `false`, behaves as before.
+  - Pursued are the active bindings in the `pursue` mode whose target is a
+    member of the launch's own mob. `pursue` is the mode of a goal created
+    without a `mode`, so a goal made with the defaults is pursued once the
+    key is on. A binding in any other mode is left as it is, and so is a mob
+    hosted beside the launch's own.
+  - A member's own write to work it pursues starts no turn. Time by itself
+    starts none, and neither does work the store already held when the
+    launch started: the next committed write of its item is the first one
+    weighed.
+  - An accepted launch can still wake nobody: a pursued binding whose target
+    is a member key that no member of the launch's mob holds gets no turn.
+    The write commits and the gateway logs a warning for the hand-over it
+    could not make; nothing is kept of it.
+  - Two limits. A peer's message that waits in a member's queue beside a
+    pursuit's turn is answered in that turn, which is offered the tools of
+    the binding's mode only: the member answers its peer without its other
+    tools. And a member that is hosted on another host, or that has no
+    session, takes no pursuit turn: the write commits and the hand-over is
+    refused and logged, as for a key no member holds.
+  - The key needs the WorkGraph, a state directory and a mob id that forms a
+    WorkGraph realm. With `workgraph: false`, without `persistent_state`, or
+    for a mob id that forms none, a launch that states `true` fails
+    initialization, and so does a value that is not a boolean. A launch that
+    states `true` and whose WorkGraph store does not open fails
+    initialization too, after its state directory has been made.
+  - A candidate launch (`mob_composition.authority = "candidate"`) composes
+    no pursuit, whatever the key says: the key is validated there as on any
+    launch, and nothing is attached.
+  - A gateway from before this key refuses a launch that names it at all
+    (`unsupported runtime_options fields: workgraph_pursuit`), whatever the
+    value, so name it only to opt in.
+  - No new RPC method or permission, and no new stored type. A turn that
+    was handed over and still waits is stored, though, as a continuation
+    that a 0.9.19 gateway refuses when it starts: read the warning in
+    Upgrade notes before going back to 0.9.19. `meta_gateway` and a Rust host that
+    embeds Meta compose no pursuit from this key.
+- `meta_gateway`: the launch composes the WorkGraph pursuit for its launch
+  mob, as `rpc_gateway` does. At the launch's start it asks once, after the
+  WorkGraph's start steps, what attention turn each member of the launch mob
+  is owed (the goal status read's `attention_start_pass`), and on a host
+  that opted in to the attention ledger it is told of committed writes and
+  starts the owed turn of a binding in the `pursue` mode. On a host that did
+  not opt in every binding is answered `opted_out`: nothing starts and
+  nothing is written. A candidate launch attaches nothing.
+- The gateways read the host's opt-in to the WorkGraph attention ledger: `workgraph_attention_ledger_enabled` under `[tools]` in the Meerkat host configuration a gateway starts from, a boolean, off by default. `meta_gateway` and `rpc_gateway` read it where they open the durable WorkGraph store of their state directory (and `rpc_gateway` for a `runtime_options.workgraph` directory). A library runtime reads no file: its embedder states the two keys through the runtime builder's new `workgraph_attention_host_keys`, for the durable store of its `persistent_state`, and the new `UnifiedRuntime::workgraph_attention_ledger_start` answers how its start left the ledger; built without that statement it is not opted in. They decide nothing from it: they put it on the WorkGraph service they keep, and each runtime's start hands it to the store once, after the realm migration of member bindings and before the launch's mob is created or loaded, so before any member is revived or takes a turn. (The realm migration ran after the mob's load before; it now runs before it, for every host.) With the key absent or `false` nothing changes: the store file gains nothing and a launch runs as on 0.9.19. The host's statement goes with every WorkGraph service a host builds, and the store answers what it keeps: the state directory's store keeps the ledger, and so does an injected or a storage provider's store that is a SQLite WorkGraph store (with the witness placed for the state directory; an opted-in host that names no witness does not start over it, and a second runtime with another state directory over the same store goes on with attention turns closed, `continuity_not_carried`); an ephemeral launch's memory store and any other store answer `not_taken` at the start, with a warning, and nothing is made. The key is read from the host configuration file itself (`runtime_options.meerkat_config_path`, or the documents of `runtime_options.native_realm`): it is not part of the typed configuration the gateway's agents are built from. Rust: `gateway_composition::load_gateway_host_workgraph_attention(path)` reads the two keys of a host configuration file (`meerkat::WorkGraphAttentionHostKeys`); `workgraph_wiring::open_workgraph_service_for_host(state_dir, realm_id, attention)` opens the store for a host that states them, and `attach_workgraph_tools_for_host` attaches its tools; `open_workgraph_service_reporting` and `attach_workgraph_tools_reporting` open it for a host that stated nothing, as before (an embedder that gives a builder a configuration in memory states nothing through it). See Meerkat's WorkGraph reference, "Attention Ledger (Opt-In)".
+- `meta/capabilities` reports how a mob's start left the WorkGraph attention ledger: the new member `workgraph_attention_ledger_start`, beside `workgraph_realm_migration`. It is `null` for a mob with no WorkGraph service and for a launch that ran no start steps (a candidate launch); otherwise an object tagged by `outcome`, set once at the start and not changed after: `not_opted_in`; `taken` (the witness is held and carries the ledger); `taken_attention_turns_closed` with `reason` = `continuity_not_carried`, `store_written_past_the_ledger` (the witness carries the ledger and the store was written past it by a writer that knows no ledger, a 0.9.19 build or a store object that holds no witness, such as a host that did not opt in; see Meerkat's changelog, "The attention ledger notices a store that was written past it"), `ledger_exists_closed` or `ledger_created_closed_over_earlier_rows`, or `reason_not_known` for a reason of the store that this gateway does not know, which is closed all the same (the gateway runs, and nothing starts from the ledger until a restore is declared); `not_taken` (opted in over a store that keeps no ledger); `outcome_not_known` for an answer of the store that this gateway does not know, which is read as neither taken nor not taken. A start that was refused reports nothing: its `meta/init` error is the refusal. Until now only a log line said that a start went on with attention turns closed. Rust: `MobRuntime::workgraph_attention_ledger_start()` and the types `workgraph_wiring::WorkGraphAttentionLedgerStart` and `WorkGraphAttentionTurnsClosed` (non-exhaustive: a `match` over the reason has a wildcard arm).
+- The gateways read the directory of the attention ledger's continuity witness: `workgraph_attention_continuity_witness_dir` under `[tools]` in the same host configuration, an absolute path of an existing directory outside the state dir, with no default. A gateway keeps one witness file there for its state dir, and each runtime's start takes hold of it before the ledger's host start step; one process holds it at a time. An opted-in gateway that names no directory, or whose directory is refused (not absolute, not there, in the state dir, held by another process), does not start: the launch fails with the reason before its mob is created or loaded, no member is revived and no ledger is made. So does one whose witness refuses to be enrolled for a new ledger, and one over a ledger of a version this release does not know. A gateway whose ledger is closed starts, with attention turns closed until the restore is declared. Rust: `workgraph_wiring::attention_continuity_witness_place(state_dir, directory)` names the witness's place for a state dir, the same for a gateway's start and for the operator's commands.
+- `meta_gateway storage-declare-restore --state-dir <dir> [--witness-dir <dir>] [--apply] [--json]`: declares that the WorkGraph store of a state dir was put back from an older copy. Run it with no gateway on the state dir, after the files are in place. It refuses a state dir a runtime is using, takes the maintenance fence, raises the attention ledger's epoch, so nothing recorded before it starts an attention turn until an operator reconciles the binding, and with `--witness-dir` seats the continuity witness on the ledger again. A dry run (no `--apply`) declares nothing. Exit codes: 0 declared or nothing to declare, 1 refused or not completed, 2 usage error. Rust: `workgraph_restore::declare_workgraph_restore`. See the configuration reference, "Declaring a restore".
+
+- `meta_gateway storage-reconcile-attention`: the operator's reconciliation of WorkGraph attention ledger records, with no gateway running on the state directory. The ledger resolves some records only by an operator's act: a turn start whose outcome was never recorded (`started`), a binding that is older than the ledger or began beside such a start (`unresolved`), and after a declared restore every earlier record. A reconciliation leaves a record baselined at its item's revision as it is then, with its start count kept: nothing is owed for the work already there, and a turn is owed from the item's next write. That is the only result it has, and the store keeps who reconciled and why. `--state-dir <dir> --realm <realm> --binding <binding id> --witness-dir <dir>` is a dry run for one record: it writes nothing to the store and shows the record and the ledger's continuity as the store reads them. With `--starts`, `--binding-revision`, `--item-revision`, `--principal`, `--reason` and `--apply` it reconciles that record. `--all-awaiting` in place of `--binding` names every record of the realm and namespace that awaits a reconciliation behind a boundary (each binding that existed before the host opted in; after a declared restore every record of the earlier epoch): the list is the ledger's own, the dry run shows each record with its three values and why it awaits, and with `--principal`, `--reason` and `--apply` each is reconciled by an act of its own, fenced by the values listed for it. A record whose item moved since the list was read is refused and the others go on; the run stops at the first record the continuity witness refuses. The ledger takes a reconciliation, and gives its list, only through its continuity witness (`--witness-dir`, the host's `workgraph_attention_continuity_witness_dir`) and only while the witness carries it, so after a restore of the state directory the order is `storage-declare-restore` with the witness directory first, then the reconciliations. The ledger also refuses a statement that differs from what the store holds, a record that needs no reconciliation and a second run of the same reconciliation; each refusal is reported by its kind and writes nothing for that record. A directory a runtime is using is refused, and the store file is neither created nor migrated. Rust: `workgraph_reconcile::reconcile_attention` runs it for an `AttentionReconcileRequest`. See the configuration reference, "WorkGraph".
+- `meta/workgraph/attention/reconcile`: the same reconciliation for one named record while the gateway runs, on the console surface only. A record can come to await an operator with the gateway up (a binding reassigned while a turn is started leaves its replacement `unresolved`), and the offline verb refuses a state directory a runtime is using. Params `{binding_id, expected_revision, item_revision, starts, reason}`, the values `meta/workgraph/goal/status` shows; the result is `{reconciled: {record, item_revision, starts}}`. The gateway's own store handle makes the act, through the continuity witness the gateway holds, and the ledger's machine applies the same guards. It is an access admin's alone: a caller that holds `workgraph.manage` and is no access admin, and every caller of a console with no access configuration, is refused (`-32030`, `access_denied`), and `meta/capabilities` lists the method only to an access admin. The receipt names the signed-in caller, never a wire param. A refusal of the ledger is `data.kind` `attention_reconciliation_refused` with the ledger's own refusal under `data.refusal`, and writes nothing. The method is not on the stdin surface and in neither SDK.
+- `meta/workgraph/goal/status`: the answer gains four optional members beside `item` and `attention`: `attention_weighing` (what the attention weighing ledger holds for the binding), `attention_turn_starts` (the host's opt-in as the lifecycle machine answers it; `opted_out` on a host that did not opt in), `attention_continuity` (whether the continuity witness carries the ledger) and `attention_start_pass` (the host's newest start-time pass for the binding). It is the answer of `WorkGraphService::goal_attention_status`; `item` and `attention` are as before. A reader of an earlier release reads past the four. See Meerkat's changelog, the entry on where an attention turn start stands.
+
 - WorkGraph items in the Python and TypeScript SDKs carry an optional
   informational finish-by target. Create and goal-create take a timestamp;
   updates use explicit set/clear operations, with omission or null keeping
@@ -195,6 +275,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   read. The refusal a member still gets carries Core's `cause`, `not_before`
   and `retryable` (see Core's changelog). No Meta request or response
   changes shape.
+- A candidate launch (`runtime_options.mob_composition.authority =
+  "candidate"`) no longer runs the WorkGraph start steps. Until now every
+  launch with a WorkGraph service ran the realm migration at its start, a
+  candidate launch included: for each member-bound goal written into the
+  parent's realm before 0.9.0 it created the goal anew in the member's mob
+  realm and cancelled the original, in the WorkGraph store of the state
+  directory. A candidate launch starts on the directory production is
+  promoted onto, so it changed production's store whether or not it was
+  promoted afterwards. Now only the launch that speaks for the composition
+  runs the migration, at its own start. A candidate launch writes nothing
+  into the WorkGraph store there: it logs a `candidate launch census` WARN
+  that names the steps it did not run, and `workgraph_realm_migration` in
+  its `meta/capabilities` is `null`, as for a launch with no WorkGraph
+  service. The same guard keeps a candidate launch whose host configuration
+  sets `workgraph_attention_ledger_enabled` from creating the attention
+  ledger in that store.
+
+- Console, work item card: the "From" chip and the "updated" line show the
+  day in the viewer's own time zone. They showed the first ten characters
+  of the timestamp, the UTC day for the gateway's timestamps, so for a time
+  near midnight the day can differ by one from what an earlier release
+  showed. A value that is a day with no time of day is shown as written.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
   `meta/decisions/list`, `get`, `rendering` and `withdraw`): the message of
@@ -649,6 +751,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changelog has the whole of it) and is shown here through a launch over a
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
+- WorkGraph: a new goal or reassignment whose target is given in the identity form stores the member's own owner key when the identity's name is not its own member id (any name that is not a valid member id as written; a name with a colon, such as `team:helper`, is one), the key the session form stores for that member. The member's turns now run under such a goal: while the binding is active a turn of the member is offered only those tools of the binding's mode that the member was built with, as for any other member a goal is bound to, and none of its other tools, the comms tools and the rest of the WorkGraph tools among them; a member built with none of the mode's tools is not narrowed and keeps its own tools (see Upgrade). Goals created before this release are not changed (see Breaking and Upgrade).
 
 - Console schedules: a `meta/schedule/update` or a
   `meta/schedule/resume` that another writer overtakes between the
@@ -964,6 +1067,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   timestamp) and raise the existing `ContractMismatchError` when the request
   is not confirmed, including when an older gateway ignores the field. The
   write may already have committed;
+- WorkGraph, the three forms of a goal's or a reassignment's target, and what each names:
+  - `{kind: "identity", identity}` takes an identity's NAME (`team:helper`) and names the member seated for that name in this mob. It is the form for a caller that knows a member by its name. From this release it stores the member's owner key.
+  - `{kind: "session", session_id}` takes a session id and names the member that holds that session, or the session itself when no member of this mob holds it.
+  - `{kind: "owner", owner_key: {kind, id}}` (and `lowered_owner`, the spelling answers use) takes an owner key exactly as written and stores it unchanged. A member's owner key is `{kind: "agent", id: "mob/<mob_id>/agent/<member_id>"}`. Nothing is looked up or rewritten for it: a key whose last segment is not a member id of this mob names no member.
+- WorkGraph, what a member is offered under a new goal: for an identity whose name is not its own member id (for one, a name with a colon, such as `team:helper`), a new goal or reassignment in the identity form now reaches the member's turns. While that binding is active, a turn of the member is offered only those tools of the binding's mode that the member was built with, and none of its other tools: the comms tools (`send_message` among them) and the WorkGraph tools outside the mode (`workgraph_create` and `workgraph_claim` under a `pursue` binding) are not offered. A member built with none of the mode's tools (for one, a profile without the WorkGraph tools) is not narrowed: its turns keep its own tools. This is what a member whose name is its own member id is offered under such a goal, in this release and before. Through 0.9.19 such a goal reached no turn of a member with such a name, and its turns kept every tool. Instructions or flows that count on such a member messaging its peers or creating work while a goal is bound to it in the identity form meet this with the first new goal.
+- WorkGraph goals created before this release are not changed by the upgrade: there is no migration. For an identity whose name is not its own member id, a binding that an earlier release stored through the identity form keeps the key that release stored (its last segment is the name). Such a binding is listed as before and reads active, and no turn of the member runs under it, as before the upgrade. An operator who wants that work to reach the member may close the goal and create it again, or reassign the binding in the identity form (`meta/workgraph/attention/reassign` for a `coordinate` binding; the Console's break-glass reassignment for a `pursue` binding). Nothing does this automatically.
+- A client that keeps owner keys from earlier answers: a key kept from a release through 0.9.19 for such an identity is still accepted wherever an owner key is (it is stored and compared as written), and it is not the key new goals store. `meta/workgraph/attention/list` filtered by the kept key lists the bindings stored under it and not new goals, and a new goal in the identity form is admitted beside a binding stored under the kept key. Take the key from the answer of the goal you created.
+- A client that sent a member's encoded id (`mk--...`) in the identity form: send the identity's name there (see Breaking).
   the helpers do not retry. When the returned item has a valid id and revision,
   the error carries `returned_item_id` / `returned_item_revision` in Python and
   `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with
@@ -971,7 +1082,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of repeating create or goal-create. Malformed responses leave the
   pair absent. Older readers accept an absent target, but older
   writers can drop it when rewriting an item.
-
+- Warning, idle pursuit and going back to a 0.9.19 gateway: do not go back
+  to 0.9.19 on a state directory on which
+  `runtime_options.workgraph_pursuit` is on while pursuit work is pending
+  or running. If you did, go forward again. A turn that was handed to a
+  member and is not ended stays in the state directory as a stored
+  continuation, and the recovery of 0.9.19 refuses a continuation of this
+  kind. A state directory on which the key was never on is not affected.
+  What was observed, point by point:
+  - The process starts, the mob does not start normally. A 0.9.19 gateway
+    on such a state directory starts and answers `meta/init` without an
+    error (it is started without the key, which it does not know). But
+    that mob does not start normally: one agent is reported broken, in the
+    `broken_members` of the init result and in a warning of the gateway's
+    log, no turn is started for the waiting work, and the mob's other
+    agents must not be relied on to serve.
+  - When it arises. It was observed after the gateway was killed while a
+    continuation was waiting. By the source, not by a run: an orderly stop
+    ends a continuation that is only queued; one whose turn is running
+    when the gateway stops may be left unfinished. Neither orderly-stop
+    case has been run. On a state directory in which no continuation was
+    left unfinished, a 0.9.19 gateway started its agent and the agent took
+    a prompt (observed once, on a directory the gateway left at a kill
+    after its turn had ended).
+  - Going forward again. This release's gateway, started again on that
+    state directory with the key on, reported no broken agent, and a
+    waiting continuation whose work had not changed took its one turn.
+  - Work that changed in between. A waiting continuation whose item was
+    revised, or whose binding was paused, while the 0.9.19 gateway held the
+    directory was not run on the return: it was refused three times and
+    ended abandoned.
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
 
 ## [0.9.19] - 2026-11-26

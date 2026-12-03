@@ -44,6 +44,7 @@ mod stdin_blob;
 mod stdin_events;
 mod storage_migrate;
 mod stream_renderer;
+mod workgraph_attention_operator;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -3693,6 +3694,66 @@ enum WorkGraphCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Declare that the realm's WorkGraph store was put back from an older
+    /// copy, or open an attention ledger that has no witness enrolled.
+    /// Offline: stop the realm's host first
+    AttentionDeclareRestore {
+        /// The host's continuity witness directory (the value of
+        /// `workgraph_attention_continuity_witness_dir`)
+        #[arg(long)]
+        witness_dir: PathBuf,
+        /// Declare. Without it the run writes nothing
+        #[arg(long)]
+        apply: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reconcile attention weighing records of the realm's WorkGraph store.
+    /// Offline: stop the realm's host first
+    AttentionReconcile {
+        /// The host's continuity witness directory (the value of
+        /// `workgraph_attention_continuity_witness_dir`)
+        #[arg(long)]
+        witness_dir: PathBuf,
+        /// One record, by its attention binding ID
+        #[arg(long, conflicts_with = "all_awaiting")]
+        binding: Option<String>,
+        /// Every record that awaits a reconciliation behind a boundary (an
+        /// opt-in over goals the store already held, a declared restore)
+        #[arg(long)]
+        all_awaiting: bool,
+        /// The mob whose members' records these are. Without it the
+        /// records of the realm's own sessions
+        #[arg(long)]
+        mob: Option<String>,
+        /// WorkGraph namespace. Defaults to `default`
+        #[arg(long)]
+        namespace: Option<String>,
+        /// The record's start count as you read it (with --binding and
+        /// --apply)
+        #[arg(long)]
+        starts: Option<u64>,
+        /// The binding's revision as you read it (with --binding and
+        /// --apply)
+        #[arg(long)]
+        binding_revision: Option<u64>,
+        /// The item's revision as you read it (with --binding and --apply)
+        #[arg(long)]
+        item_revision: Option<u64>,
+        /// Who reconciles; kept in the receipt (with --apply)
+        #[arg(long)]
+        principal: Option<String>,
+        /// Why; kept in the receipt (with --apply)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Reconcile. Without it the run writes nothing
+        #[arg(long)]
+        apply: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show how waits and their wakes stand
     Waits {
         /// WorkGraph namespace. Defaults to `default`, the only namespace the
@@ -6077,11 +6138,40 @@ struct RuntimeScope {
         feature = "mcp"
     ))]
     provider_auth_authority: meerkat_runtime::ProviderAuthRuntimeAuthority,
+    /// What the realm's documents state about the WorkGraph attention
+    /// ledger, read at most once for this process
+    /// ([`cli_workgraph_attention_keys`]). A clone shares it, so every
+    /// WorkGraph service a run or a resume builds takes the one value.
+    workgraph_attention: Arc<tokio::sync::OnceCell<meerkat_core::WorkGraphAttentionHostKeys>>,
 }
 
 impl RuntimeScope {
     fn backend_hint(&self) -> Option<RealmBackend> {
         self.backend_hint
+    }
+
+    /// This scope for a process that states nothing about the attention
+    /// ledger, whatever the realm's documents state: a mobpack deploy. Its
+    /// one read is made here, and it is the default, so every WorkGraph
+    /// service the process builds states nothing.
+    #[cfg(feature = "mob")]
+    fn stating_nothing_about_the_attention_ledger(&self) -> Self {
+        Self {
+            workgraph_attention: Arc::new(tokio::sync::OnceCell::new_with(Some(
+                meerkat_core::WorkGraphAttentionHostKeys::default(),
+            ))),
+            ..self.clone()
+        }
+    }
+
+    /// This scope as the next process of the same realm holds it: nothing
+    /// of the attention ledger's keys is read yet.
+    #[cfg(test)]
+    fn as_another_process(&self) -> Self {
+        Self {
+            workgraph_attention: Arc::default(),
+            ..self.clone()
+        }
     }
 }
 
@@ -6196,6 +6286,7 @@ fn resolve_runtime_scope_with_realm(
     let auth_lease = new_cli_auth_lease();
     Ok(RuntimeScope {
         locator,
+        workgraph_attention: Arc::default(),
         layout: resolved.layout,
         root_choice: resolved.root_choice,
         instance_id: cli.instance.clone(),
@@ -6821,6 +6912,14 @@ fn parse_config_set_json(content: &str) -> anyhow::Result<Config> {
     if value.get("config").is_some() {
         return Err(anyhow::anyhow!(WRAPPED_CONFIG_REFUSAL));
     }
+    // A full replace writes the typed configuration, which cannot state the
+    // two keys of the WorkGraph attention ledger and would drop them
+    // without a word: an input that names either, on or off, is refused.
+    if let Some(key) = meerkat_core::WorkGraphAttentionHostKeys::named_in_json(&value) {
+        return Err(anyhow::anyhow!(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key)
+        ));
+    }
     // A config is a JSON object (an array would be read by position, an
     // empty one as a config of defaults), and a top-level member the config
     // does not hold is refused, not skipped.
@@ -6841,6 +6940,14 @@ fn parse_config_set_toml(content: &str) -> anyhow::Result<Config> {
     // skipped.
     meerkat_contracts::wire::check_config_member_names(table.keys().map(String::as_str))
         .map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))?;
+    // As for a JSON input: see `parse_config_set_json`.
+    if let Some(key) =
+        meerkat_core::WorkGraphAttentionHostKeys::named_in_document(&toml::Value::Table(table))
+    {
+        return Err(anyhow::anyhow!(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key)
+        ));
+    }
     toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))
 }
 
@@ -6973,6 +7080,7 @@ async fn handle_config_patch(
     meerkat_contracts::wire::check_config_patch(&patch_value)
         .map_err(|e| anyhow::anyhow!("Failed to parse JSON patch: {e}"))?;
 
+    let note = config_patch_note(&patch_value);
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
@@ -6981,7 +7089,19 @@ async fn handle_config_patch(
         .await
         .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     println!("generation={}", snapshot.generation);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// What `rkat config patch` says beside its answer for a patch that names a
+/// key of the WorkGraph attention ledger, set or removed: when a host obeys
+/// the change. The answer itself does not show the keys. A patch that names
+/// neither key says nothing.
+fn config_patch_note(patch: &serde_json::Value) -> Option<String> {
+    meerkat_core::WorkGraphAttentionHostKeys::named_in_json(patch)
+        .map(meerkat_core::WorkGraphAttentionHostKeys::next_start_note)
 }
 
 async fn handle_capabilities(scope: &RuntimeScope) -> anyhow::Result<()> {
@@ -11458,12 +11578,141 @@ async fn handle_realm_command(command: RealmCommands, scope: &RuntimeScope) -> a
     }
 }
 
+/// The operator's two offline commands on the attention ledger
+/// ([`workgraph_attention_operator`]). They open the realm's store file
+/// themselves, as it is, so they are answered before the realm's
+/// persistence is opened. Any other command is handed back.
+async fn handle_workgraph_attention_operator_command(
+    command: WorkGraphCommands,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Option<WorkGraphCommands>> {
+    use workgraph_attention_operator::{OperatorRealm, ReconcileSelection, ReconcileStatement};
+
+    let realm = || OperatorRealm {
+        realm_id: scope.locator.realm.to_string(),
+        state_root: scope.locator.state_root.clone(),
+        realm_root: meerkat_store::realm_paths_in(
+            &scope.locator.state_root,
+            scope.locator.realm.as_str(),
+        )
+        .root,
+    };
+    match command {
+        WorkGraphCommands::AttentionDeclareRestore {
+            witness_dir,
+            apply,
+            json,
+        } => {
+            let report =
+                workgraph_attention_operator::declare_restore(&realm(), &witness_dir, apply)
+                    .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            if report.failed() {
+                anyhow::bail!("the restore was not declared");
+            }
+            Ok(None)
+        }
+        WorkGraphCommands::AttentionReconcile {
+            witness_dir,
+            binding,
+            all_awaiting,
+            mob,
+            namespace,
+            starts,
+            binding_revision,
+            item_revision,
+            principal,
+            reason,
+            apply,
+            json,
+        } => {
+            let realm = realm();
+            let read = match (starts, binding_revision, item_revision) {
+                (Some(starts), Some(binding_revision), Some(item_revision)) => {
+                    Some((starts, binding_revision, item_revision))
+                }
+                (None, None, None) => None,
+                _ => anyhow::bail!(
+                    "--starts, --binding-revision and --item-revision are given together"
+                ),
+            };
+            let selection = match (binding, all_awaiting) {
+                (Some(binding), false) => {
+                    ReconcileSelection::Binding(meerkat::WorkAttentionBindingId::new(binding)?)
+                }
+                (None, true) if read.is_some() => anyhow::bail!(
+                    "--all-awaiting takes each record's values from the ledger's own list: \
+                     --starts, --binding-revision and --item-revision name one record \
+                     (--binding)"
+                ),
+                (None, true) => ReconcileSelection::AllAwaiting,
+                _ => anyhow::bail!(
+                    "name one record with --binding, or every awaiting record with \
+                     --all-awaiting"
+                ),
+            };
+            let work_realm = match mob {
+                Some(mob) => meerkat_core::mob_realm_id(&mob)
+                    .map_err(|error| anyhow::anyhow!("invalid --mob '{mob}': {error}"))?
+                    .to_string(),
+                None => realm.realm_id.clone(),
+            };
+            let namespace = parse_work_namespace(namespace)?.unwrap_or_default();
+            let statement = if apply {
+                let (Some(principal), Some(reason)) = (principal, reason) else {
+                    anyhow::bail!("--apply needs who reconciles and why: --principal and --reason");
+                };
+                Some(ReconcileStatement {
+                    read,
+                    principal,
+                    reason,
+                })
+            } else {
+                None
+            };
+            let report = workgraph_attention_operator::reconcile(
+                &realm,
+                &work_realm,
+                &namespace,
+                &witness_dir,
+                selection,
+                statement,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            if report.failed() {
+                anyhow::bail!("not every record named was reconciled");
+            }
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
+}
+
 async fn handle_workgraph_command(
     command: WorkGraphCommands,
     scope: &RuntimeScope,
 ) -> anyhow::Result<()> {
+    let Some(command) = handle_workgraph_attention_operator_command(command, scope).await? else {
+        return Ok(());
+    };
     let service = open_workgraph_service(scope).await?;
     match command {
+        WorkGraphCommands::AttentionDeclareRestore { .. }
+        | WorkGraphCommands::AttentionReconcile { .. } => {
+            anyhow::bail!(
+                "the attention ledger's operator commands are answered before the realm is \
+                 opened"
+            )
+        }
         WorkGraphCommands::List {
             namespace,
             all_namespaces,
@@ -11798,7 +12047,34 @@ async fn handle_workgraph_command(
 
 async fn open_workgraph_service(scope: &RuntimeScope) -> anyhow::Result<meerkat::WorkGraphService> {
     let (_manifest, persistence) = create_persistence_bundle(scope).await?;
-    Ok(scoped_workgraph_service(scope, &persistence))
+    let attention = cli_workgraph_attention_keys(scope).await?;
+    Ok(scoped_workgraph_service(scope, &persistence, &attention))
+}
+
+/// What the scope realm's configuration documents state about the
+/// WorkGraph attention ledger: the two keys, layered over the same chain a
+/// command's configuration is composed from. They are read from the
+/// documents; the typed configuration does not carry them.
+///
+/// They are read once for a process: the first call reads the documents,
+/// and every later call with the same scope, or with a clone of it,
+/// answers that value. A run or a resume builds several WorkGraph services
+/// (the session tools', the runtime executor's, the mob surface's), and a
+/// document written between two of them must not make them disagree. A
+/// running process obeys what it read until its next start.
+async fn cli_workgraph_attention_keys(
+    scope: &RuntimeScope,
+) -> anyhow::Result<meerkat_core::WorkGraphAttentionHostKeys> {
+    scope
+        .workgraph_attention
+        .get_or_try_init(|| async {
+            meerkat_core::EffectiveConfigReader::new(cli_realm_config_source(scope))
+                .workgraph_attention_host_keys(&scope.locator.realm)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to read the WorkGraph attention keys: {e}"))
+        })
+        .await
+        .cloned()
 }
 
 async fn workgraph_goal_attention_target_for_session(
@@ -11825,14 +12101,22 @@ async fn workgraph_goal_attention_target_for_session(
     Ok(meerkat::GoalAttentionTarget::Session { session_id })
 }
 
+/// The CLI's WorkGraph service over the scope's realm: the realm's store,
+/// carrying what `attention`, the two keys of the realm's configuration
+/// documents ([`cli_workgraph_attention_keys`]), states about the
+/// attention ledger (`meerkat::surface::host_workgraph_service`).
 fn scoped_workgraph_service(
     scope: &RuntimeScope,
     persistence: &PersistenceBundle,
+    attention: &meerkat_core::WorkGraphAttentionHostKeys,
 ) -> meerkat::WorkGraphService {
-    meerkat::WorkGraphService::with_scope(
+    let realm_root =
+        meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str()).root;
+    meerkat::surface::host_workgraph_service(
         persistence.workgraph_store(),
-        scope.locator.realm.to_string(),
-        meerkat::WorkNamespace::default(),
+        scope.locator.realm.as_str(),
+        attention,
+        Some(&realm_root),
     )
 }
 
@@ -13045,6 +13329,8 @@ fn workspace_fresh_run_storage_fallback_scope(
     )
     .map_err(|error| anyhow::anyhow!("failed to generate fallback realm identity: {error}"))?;
     fallback.locator.realm = generated_realm;
+    // Another realm: what its documents state is read for it.
+    fallback.workgraph_attention = Arc::default();
     fallback.backend_hint = Some(RealmBackend::Sqlite);
     fallback.origin_hint = RealmOrigin::Generated;
     Ok(Some(fallback))
@@ -14032,32 +14318,24 @@ struct CliRuntimeExecutor {
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     workgraph_service: Option<meerkat::WorkGraphService>,
     event_tx: Option<mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    /// What the runtime's loop stated of the dispatch it makes next.
+    stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch,
 }
 
 async fn validate_cli_workgraph_attention_overlay(
     workgraph_service: Option<&meerkat::WorkGraphService>,
     overlay: Option<&meerkat_core::service::TurnToolOverlay>,
-) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
-    let Some(workgraph_service) = workgraph_service else {
-        return Ok(());
-    };
-    let projection = meerkat::workgraph_attention_projection_from_overlay(overlay).map_err(
-        |error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        },
-    )?;
-    let Some(projection) = projection else {
-        return Ok(());
-    };
-    meerkat::validate_workgraph_attention_projection_current(workgraph_service, &projection)
-        .await
-        .map_err(|error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        })
+    dispatch: meerkat::surface::WorkGraphAttentionTurnDispatch,
+) -> Result<
+    meerkat::surface::WorkGraphAttentionTurnChecked,
+    meerkat_core::lifecycle::core_executor::CoreExecutorError,
+> {
+    meerkat::surface::validate_workgraph_attention_turn_overlay(
+        workgraph_service,
+        overlay,
+        dispatch,
+    )
+    .await
 }
 
 struct CliRuntimeBoundaryHandle {
@@ -14262,6 +14540,14 @@ fn cli_executor_wide_boundary_cancel_result(
 
 #[async_trait::async_trait]
 impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated_first_dispatch.state(run_id, first_dispatch);
+    }
+
     /// Every turn forwards the primitive's native work context into the
     /// session turn (see `apply`), as the shared runtime-backed executor does.
     fn supports_work_authorization(&self) -> bool {
@@ -14409,6 +14695,21 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
         meerkat_core::lifecycle::core_executor::CoreApplyOutput,
         meerkat_core::lifecycle::core_executor::CoreExecutorError,
     > {
+        // The pre-dispatch check, on the overlay the input was stored
+        // with, before the turn is prepared: its answer is the proof the
+        // preparation asks for. The overlay the preparation composes
+        // further down is read from the store at this apply and needs no
+        // such check.
+        let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
+        let attention_checked = validate_cli_workgraph_attention_overlay(
+            self.workgraph_service.as_ref(),
+            primitive
+                .turn_metadata()
+                .and_then(|meta| meta.turn_tool_overlay.as_ref()),
+            meerkat::surface::WorkGraphAttentionTurnDispatch::of(first_dispatch, &primitive),
+        )
+        .await?;
+
         // Forward the primitive metadata carrier as the single runtime-authored
         // source for per-turn policy.
         let mut turn_req = StartTurnRequest {
@@ -14430,26 +14731,14 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
             )
             .with_typed_turn_appends(primitive.typed_turn_appends()),
         };
-        meerkat::surface::inject_workgraph_attention_turn_overlay(
+        let attention_turn = meerkat::surface::inject_checked_workgraph_attention_turn_overlay(
+            attention_checked,
             self.service.as_ref(),
             self.workgraph_service.as_ref(),
             &self.session_id,
             &mut turn_req,
         )
-        .await
-        .map_err(|error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        })?;
-        let overlay = turn_req
-            .runtime
-            .turn_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
-            .or(turn_req.runtime.turn_tool_overlay.as_ref());
-        validate_cli_workgraph_attention_overlay(self.workgraph_service.as_ref(), overlay).await?;
-
+        .await?;
         // Persistent path: use apply_runtime_turn for real receipt + snapshot.
         #[cfg(feature = "session-store")]
         if let Some(ref persistent) = self.persistent_service {
@@ -14459,7 +14748,7 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
                 }
                 _ => meerkat_core::lifecycle::run_primitive::RunApplyBoundary::Immediate,
             };
-            let output = persistent
+            let applied = persistent
                 .apply_runtime_turn(
                     &self.session_id,
                     run_id,
@@ -14467,21 +14756,28 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
                     boundary,
                     primitive.contributing_input_ids().to_vec(),
                 )
-                .await
-                .map_err(
-                    meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
-                )?;
+                .await;
+            attention_turn
+                .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                    &applied,
+                ))
+                .await;
+            let output = applied.map_err(
+                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
+            )?;
             return Ok(output);
         }
 
         // Ephemeral path: start_turn + placeholder receipt.
-        let result = self
-            .service
-            .start_turn(&self.session_id, turn_req)
-            .await
-            .map_err(
-                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
-            )?;
+        let started = self.service.start_turn(&self.session_id, turn_req).await;
+        attention_turn
+            .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                &started,
+            ))
+            .await;
+        let result = started.map_err(
+            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
+        )?;
 
         Ok(
             meerkat_core::lifecycle::core_executor::CoreApplyOutput::with_run_result(
@@ -16670,9 +16966,13 @@ async fn run_agent_with_llm_override(
         let default_schedule_tools =
             Some(Arc::new(ScheduleToolDispatcher::new(schedule_service))
                 as Arc<dyn AgentToolDispatcher>);
-        let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-            scoped_workgraph_service(storage_scope, &persistence),
-        )) as Arc<dyn AgentToolDispatcher>);
+        let default_workgraph_tools = Some(meerkat::surface::session_workgraph_tools(
+            scoped_workgraph_service(
+                storage_scope,
+                &persistence,
+                &cli_workgraph_attention_keys(scope).await?,
+            ),
+        ));
         let (service, runtime_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
             factory,
             config.clone(),
@@ -16982,6 +17282,7 @@ async fn run_agent_with_llm_override(
                 )
             })?;
             let executor = Box::new(CliRuntimeExecutor {
+                stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
                 service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
                 #[cfg(feature = "session-store")]
                 persistent_service: Some(service.clone()),
@@ -16989,7 +17290,11 @@ async fn run_agent_with_llm_override(
                 publication_actor_witness: Some(publication_actor_witness),
                 session_id: session_id.clone(),
                 runtime_adapter: runtime_adapter.clone(),
-                workgraph_service: Some(scoped_workgraph_service(storage_scope, &persistence)),
+                workgraph_service: Some(scoped_workgraph_service(
+                    storage_scope,
+                    &persistence,
+                    &cli_workgraph_attention_keys(scope).await?,
+                )),
                 event_tx: output_pipeline.event_sender(),
             });
             runtime_adapter
@@ -17998,9 +18303,14 @@ async fn compose_cli_resumed_session(
     let default_schedule_tools = Some(
         Arc::new(ScheduleToolDispatcher::new(schedule_service)) as Arc<dyn AgentToolDispatcher>
     );
-    let workgraph_service = host_workgraph
-        .cloned()
-        .unwrap_or_else(|| scoped_workgraph_service(scope, persistence));
+    let workgraph_service = match host_workgraph.cloned() {
+        Some(service) => service,
+        None => scoped_workgraph_service(
+            scope,
+            persistence,
+            &cli_workgraph_attention_keys(scope).await?,
+        ),
+    };
     let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
         workgraph_service,
     )) as Arc<dyn AgentToolDispatcher>);
@@ -18263,6 +18573,7 @@ async fn start_cli_resumed_session(
             )
         })?;
     let executor = Box::new(CliRuntimeExecutor {
+        stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
         service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
         #[cfg(feature = "session-store")]
         persistent_service: Some(service.clone()),
@@ -18270,7 +18581,11 @@ async fn start_cli_resumed_session(
         publication_actor_witness: Some(publication_actor_witness),
         session_id: session_id.clone(),
         runtime_adapter: resume_adapter.clone(),
-        workgraph_service: Some(scoped_workgraph_service(scope, persistence)),
+        workgraph_service: Some(scoped_workgraph_service(
+            scope,
+            persistence,
+            &cli_workgraph_attention_keys(scope).await?,
+        )),
         event_tx,
     });
     resume_adapter
@@ -18388,16 +18703,20 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
     let default_schedule_tools = Some(Arc::new(ScheduleToolDispatcher::new(
         schedule_service.clone(),
     )) as Arc<dyn AgentToolDispatcher>);
-    let workgraph_service = scoped_workgraph_service(scope, &persistence);
+    let workgraph_service = scoped_workgraph_service(
+        scope,
+        &persistence,
+        &cli_workgraph_attention_keys(scope).await?,
+    );
     // The store this host's agents' WorkGraph tools write to: while the
     // schedule host runs, it lends that store its timer.
     let workgraph_store = persistence.workgraph_store();
     // The realm's stored session records, as the schedule host reads them
     // to say how a session a wake is owed to stands.
     let stored_sessions = persistence.session_store();
-    let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+    let default_workgraph_tools = Some(meerkat::surface::session_workgraph_tools(
         workgraph_service.clone(),
-    )) as Arc<dyn AgentToolDispatcher>);
+    ));
     let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
         factory,
         config,
@@ -19424,6 +19743,7 @@ impl CliScheduleSessionHost {
                 ))
             })?;
         Ok(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&self.service) as Arc<dyn meerkat_core::service::SessionService>,
             #[cfg(feature = "session-store")]
             persistent_service: Some(Arc::clone(&self.service)),
@@ -23957,7 +24277,10 @@ async fn hydrate_mob_state(
         meerkat_mob::MobControlPrincipal::Owner,
     )?
     .with_persistent_storage_root(Some(mob_persistent_runtime_root(scope)))
-    .with_workgraph_service(Some(workgraph_service))
+    // The service comes with the host's pursuit over it: each mob of this
+    // host (restored, created, or seeded below) is asked once, when it
+    // comes up in this process, what attention turn its members are owed.
+    .with_workgraph_host_start_pursuit(Some(workgraph_service))
     .with_default_llm_client_provider(default_llm_client_provider)
     .with_external_tools_provider(external_tools_provider.clone())
     // The CLI is one-shot unless a surface declares otherwise: a detached
@@ -25027,6 +25350,12 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
         return Ok(());
     }
 
+    // A deploy states nothing about the WorkGraph attention ledger
+    // (`execute_mob_deploy_internal` takes a scope that holds the default
+    // keys). On the cli surface that rests on this place: one command runs
+    // per process, and this branch returns before anything makes the
+    // process's kept persistent surface, which is kept by state root and
+    // realm and not by the scope that asks for it.
     if let MobCommands::Deploy {
         pack,
         prompt,
@@ -26533,6 +26862,13 @@ async fn execute_mob_deploy_internal(
     prompt: &str,
     invocation: DeployInvocation,
 ) -> anyhow::Result<String> {
+    // A mobpack deploy states nothing about the attention ledger, whatever
+    // the realm's documents state: every WorkGraph service this process
+    // builds (the deployed mob's, the rpc surface's, its mob set's) takes
+    // the default keys, so the process makes no ledger, enrolls no witness
+    // and starts no attention turn. A mob that is to have attention turns
+    // runs under `rkat run` or a stock host.
+    let scope = &scope.stating_nothing_about_the_attention_ledger();
     let VerifiedMobpack {
         archive,
         trust_warnings: mut warnings,
@@ -27101,14 +27437,19 @@ where
     // fan-out. `NotificationSink` (next line) wraps `mpsc::Sender<RpcNotification>`
     // (RPC wire type — see `crates/meerkat-rpc/src/router.rs`). Both are RPC-host
     // contracts and not lift candidates.
-    let runtime = meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store(
-        factory,
-        config.clone(),
-        Arc::clone(&config_store),
-        max_sessions,
-        persistence,
-        meerkat_rpc::router::NotificationSink::noop(),
-    )?;
+    // What the realm's documents state about the WorkGraph attention ledger
+    // goes with the runtime: the typed configuration does not carry it.
+    let workgraph_attention = cli_workgraph_attention_keys(scope).await?;
+    let runtime =
+        meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store_and_workgraph_attention(
+            factory,
+            config.clone(),
+            Arc::clone(&config_store),
+            &workgraph_attention,
+            max_sessions,
+            persistence,
+            meerkat_rpc::router::NotificationSink::noop(),
+        )?;
     let session_service = runtime.session_service();
     let runtime_adapter = runtime.runtime_adapter();
     let default_user_root = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -27390,6 +27731,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "mob")]
+    mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
     mod workgraph_wait_rows;
 
@@ -27774,6 +28117,7 @@ mod tests {
         )))]
         let auth_lease = new_cli_auth_lease();
         RuntimeScope {
+            workgraph_attention: Arc::default(),
             root_choice: meerkat_core::RealmRootChoice::Explicit,
             locator: RealmLocator {
                 state_root: state_root.clone(),
@@ -31223,6 +31567,7 @@ default_model = "gemma"
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let service = Arc::new(BoundaryCancelTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&service) as Arc<dyn meerkat_core::service::SessionService>,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -31424,6 +31769,7 @@ default_model = "gemma"
             .await
             .expect("the created session has a live actor");
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&service) as Arc<dyn meerkat_core::service::SessionService>,
             persistent_service: Some(Arc::clone(&service)),
             publication_actor_witness: Some(publication_actor_witness),
@@ -31543,6 +31889,7 @@ default_model = "gemma"
         let service: Arc<dyn meerkat_core::service::SessionService> =
             Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -31648,6 +31995,7 @@ default_model = "gemma"
         let service: Arc<dyn meerkat_core::service::SessionService> =
             Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -33863,6 +34211,7 @@ default_model = "gemma"
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let (event_tx, mut event_rx) = mpsc::channel::<EventEnvelope<AgentEvent>>(8);
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -33920,6 +34269,7 @@ default_model = "gemma"
         let session_id = SessionId::new();
         let service = Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -34245,6 +34595,7 @@ default_model = "gemma"
             .expect("create session-scoped goal");
 
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -34298,6 +34649,7 @@ default_model = "gemma"
         let service = Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -35065,6 +35417,59 @@ default_model = "gemma"
             }
             _ => unreachable!("expected run command"),
         }
+    }
+
+    /// `rkat workgraph goal-create --finish-by` parses an RFC3339 instant as
+    /// the goal's finish-by target. The flag is optional, an offset is read
+    /// as the same instant, and a value that is not an RFC3339 instant is
+    /// refused at the command line. This row reads the parsed command only:
+    /// it does not run the command, so it does not show the value reaching
+    /// the created goal.
+    #[test]
+    fn test_workgraph_goal_create_takes_a_finish_by_target() {
+        fn goal_create(extra: &[&str]) -> Result<Cli, clap::Error> {
+            let mut args = vec![
+                "rkat",
+                "workgraph",
+                "goal-create",
+                "019e63c2-0000-7000-8000-000000000030",
+                "goal title",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        }
+        fn finish_by_of(cli: Cli) -> Option<String> {
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::WorkGraph {
+                    command: WorkGraphCommands::GoalCreate { finish_by, .. },
+                } => finish_by.map(|at| at.to_rfc3339()),
+                _ => unreachable!("expected workgraph goal-create command"),
+            }
+        }
+
+        let with_target = goal_create(&["--finish-by", "2031-03-04T05:06:07Z"])
+            .expect("goal-create --finish-by should take an RFC3339 instant");
+        assert_eq!(
+            finish_by_of(with_target).as_deref(),
+            Some("2031-03-04T05:06:07+00:00")
+        );
+        let with_offset = goal_create(&["--finish-by", "2031-03-04T07:06:07+02:00"])
+            .expect("goal-create --finish-by should take an instant with an offset");
+        assert_eq!(
+            finish_by_of(with_offset).as_deref(),
+            Some("2031-03-04T05:06:07+00:00"),
+            "an offset is read as the same instant"
+        );
+        let without = goal_create(&[]).expect("goal-create should not need --finish-by");
+        assert_eq!(finish_by_of(without), None);
+        assert!(
+            goal_create(&["--finish-by", "next week"]).is_err(),
+            "a value that is not an RFC3339 instant must be refused"
+        );
+        assert!(
+            goal_create(&["--finish-by", "2031-03-04"]).is_err(),
+            "a date without a time must be refused"
+        );
     }
 
     #[cfg(feature = "mob")]
@@ -42770,7 +43175,11 @@ default_model = "gpt-5.4"
         let (_, persistence) = create_persistence_bundle(&scope)
             .await
             .expect("the realm opens");
-        let workgraph = scoped_workgraph_service(&scope, &persistence);
+        let workgraph = scoped_workgraph_service(
+            &scope,
+            &persistence,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+        );
         let schedule_service = persistence.schedule_service();
         let stored_sessions = persistence.session_store();
         let factory = AgentFactory::new(temp.path().join("sessions"))
@@ -42953,7 +43362,11 @@ default_model = "gpt-5.4"
         let (_, persistence) = create_persistence_bundle(&scope)
             .await
             .expect("the realm opens");
-        let workgraph = scoped_workgraph_service(&scope, &persistence);
+        let workgraph = scoped_workgraph_service(
+            &scope,
+            &persistence,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+        );
         let schedule_service = persistence.schedule_service();
         let stored_sessions = persistence.session_store();
         let factory = AgentFactory::new(temp.path().join("sessions"))
@@ -46559,6 +46972,7 @@ supports_reasoning = true
         )))]
         let auth_lease = new_cli_auth_lease();
         RuntimeScope {
+            workgraph_attention: Arc::default(),
             root_choice: meerkat_core::RealmRootChoice::Explicit,
             locator: RealmLocator {
                 state_root: root.clone(),

@@ -358,8 +358,13 @@ async fn migrate_one(
         WorkStatus::Blocked => Some(WorkStatus::Blocked),
         _ => None,
     };
+    // The copy RE-CREATES the original, so it goes in through the entry for
+    // that: where the store keeps an attention weighing ledger, the copy's
+    // first record is unresolved, whatever the original's record said. A
+    // goal the migration moves never begins as one nobody had started a
+    // turn for. On a store with no ledger this is `create_goal_with_targets`.
     let created = sibling
-        .create_goal_with_targets(
+        .recreate_goal_with_targets(
             GoalCreateRequest {
                 realm_id: None,
                 namespace: None,
@@ -861,6 +866,96 @@ mod tests {
         assert!(again.migrated.is_empty());
         assert_eq!(again.skipped_terminal, 2);
         assert_eq!(bindings_in(&child).await.len(), 2);
+    }
+
+    /// Every object of a store file and every row of its schema record.
+    fn file_schema(path: &std::path::Path) -> (Vec<String>, Vec<String>) {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open the store file read-only");
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).expect("prepare");
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("rows")
+        };
+        (
+            rows(
+                "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master \
+                 ORDER BY type, name",
+            ),
+            rows("SELECT domain || ' ' || version FROM meerkat_schema ORDER BY domain"),
+        )
+    }
+
+    /// ON A STORE WITH NO LEDGER THE MIGRATION IS TODAY'S. The copy goes in
+    /// through the entry for a re-created goal, and on a durable store that
+    /// holds no attention weighing ledger that entry is `create_goal`: the
+    /// binding is moved to the mob realm with what it carried, the original
+    /// is cancelled, a second run finds nothing, and the file holds exactly
+    /// the objects and the schema record of a plain store: nothing of the
+    /// ledger is created by a migration.
+    #[tokio::test]
+    async fn migration_on_a_durable_store_with_no_ledger_moves_the_binding_and_creates_no_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain_path = dir.path().join("plain.sqlite3");
+        meerkat::SqliteWorkGraphStore::open(&plain_path).expect("a plain store");
+        let plain = file_schema(&plain_path);
+
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(meerkat::SqliteWorkGraphStore::open(&path).expect("open"));
+        let parent = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("parent"),
+            WorkNamespace::default(),
+        );
+        let child = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("child"),
+            WorkNamespace::default(),
+        );
+        let legacy = seed_legacy_binding(
+            &parent,
+            member_key("child", "worker"),
+            "moved to the child realm",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+
+        let report =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert_eq!(
+            report.outcome,
+            WorkGraphRealmMigrationOutcome::Completed,
+            "{report:?}"
+        );
+        assert_eq!(report.migrated.len(), 1, "{report:?}");
+        let moved = bindings_in(&child).await;
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].status, WorkAttentionStatus::Active);
+        assert_eq!(moved[0].mode, legacy.mode);
+        assert_eq!(moved[0].target, legacy.target);
+        let original = parent
+            .get(None, None, legacy.work_ref.item_id.clone())
+            .await
+            .expect("the original item");
+        assert_eq!(original.status, WorkStatus::Cancelled);
+
+        let again =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert!(again.migrated.is_empty(), "{again:?}");
+        assert_eq!(bindings_in(&child).await.len(), 1);
+
+        assert_eq!(
+            file_schema(&path),
+            plain,
+            "the migration created nothing of the ledger"
+        );
     }
 
     #[tokio::test]

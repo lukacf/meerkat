@@ -2855,6 +2855,7 @@ fn candidate_refused_operator_mutations() -> Vec<(&'static str, Value)> {
             "meta/workgraph/attention/reassign",
             "meta/workgraph/attention/prune",
             "meta/workgraph/attention/break_glass_reassign",
+            "meta/workgraph/attention/reconcile",
             // The mob's operator instructions, which the authoritative
             // launch delivers to its members.
             "meta/set_instruction",

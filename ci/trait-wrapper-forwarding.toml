@@ -87,7 +87,7 @@ min_methods = 24
 [[trait]]
 name = "WorkGraphStore"
 file = "crates/meerkat-workgraph/src/store.rs"
-min_methods = 85
+min_methods = 89
 
 # The schedule host's mob side. Meta's own implementors lie outside the scan
 # roots and are not read.
@@ -485,7 +485,7 @@ reason = "the SQLite store itself, over its own file: it holds no other implemen
 [[trait]]
 name = "CoreExecutor"
 file = "crates/meerkat-core/src/lifecycle/core_executor.rs"
-min_methods = 21
+min_methods = 22
 
 [[impl]]
 trait = "CoreExecutor"

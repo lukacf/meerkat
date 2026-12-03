@@ -1517,6 +1517,30 @@ impl std::error::Error for GatewayHostConfigError {
     }
 }
 
+/// What the meerkat host `config.toml` at `path` states about the WorkGraph
+/// attention weighing ledger: the two `[tools]` keys
+/// ([`meerkat::WorkGraphAttentionHostKeys`]), read from the file itself.
+///
+/// The typed configuration [`load_gateway_host_config`] returns does not
+/// carry them, so a gateway that is handed a host config path reads them
+/// here, from the same file and nothing else, and hands them to the place
+/// its WorkGraph store is opened. A file that does not read or is not TOML,
+/// and a key whose value is of another type, are refused by path.
+pub fn load_gateway_host_workgraph_attention(
+    path: &Path,
+) -> Result<meerkat::WorkGraphAttentionHostKeys, GatewayHostConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| GatewayHostConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    meerkat::WorkGraphAttentionHostKeys::from_toml_str(&text).map_err(|source| {
+        GatewayHostConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
 /// Load a meerkat host `config.toml` as the base config for every agent a
 /// gateway builds.
 ///

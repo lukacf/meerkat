@@ -39,7 +39,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool)
 - `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, acknowledges_incomplete_end: Bool)
 - `ClassifyAttentionAttempt`(attempt_starts: u64, handover_target_is_recorded: Bool, deduplication: AttentionHandoverDeduplication, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `ObserveAttentionContinuity`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64)
+- `ObserveAttentionContinuity`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64, ledger_store_seen: Option<u64>, store_sequence: u64)
 - `RecordAttentionTurnEnded`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, terminal: AttentionRunTerminal, stage_attempts: u64, receipt_names_the_start: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool)
 
 ## Signals
@@ -56,7 +56,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionClaimBound`(claimed_at_utc_ms: u64)
 - `AttentionWeighingReconciled`(item_revision: u64, starts: u64)
 - `AttentionAttemptClassified`(verdict: AttentionAttemptVerdict)
-- `AttentionContinuityObserved`(carried: Bool)
+- `AttentionContinuityObserved`(carried: Bool, cause: AttentionContinuityCause)
 - `AttentionAnothersWriteMarked`(item_revision: u64)
 - `AttentionIncompleteEndAcknowledged`(starts: u64, kept_marked_item_revision: u64)
 - `AttentionIncompleteEndAcknowledgmentDeferred`(outstanding_starts: u64)
@@ -77,6 +77,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `attention_can_close_if_policy_allows`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority) -> `Bool`
 - `attention_claim_live`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64) -> `Bool`
 - `attention_continuity_carried`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64) -> `Bool`
+- `attention_store_level`(ledger_store_seen: Option<u64>, store_sequence: u64) -> `Bool`
 - `attention_claim_not_lost`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
 - `attention_claim_stands`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
 - `attention_replaced_turn_owed`(replaced_record: AttentionWeighingRecord, replaced_weighed_item_revision: u64, item_revision: u64) -> `Bool`
@@ -393,39 +394,43 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ObserveContinuityCarriedActive`
 - From: `Active`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_carried`
+  - `store_level`
 - Emits: `AttentionContinuityObserved`
 - To: `Active`
 
 ### `ObserveContinuityCarriedPaused`
 - From: `Paused`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_carried`
+  - `store_level`
 - Emits: `AttentionContinuityObserved`
 - To: `Paused`
 
 ### `ObserveContinuityCarriedSuperseded`
 - From: `Superseded`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_carried`
+  - `store_level`
 - Emits: `AttentionContinuityObserved`
 - To: `Superseded`
 
 ### `ObserveContinuityCarriedStopped`
 - From: `Stopped`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_carried`
+  - `store_level`
 - Emits: `AttentionContinuityObserved`
 - To: `Stopped`
 
 ### `ObserveContinuityNotCarriedActive`
 - From: `Active`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_not_carried`
 - Emits: `AttentionContinuityObserved`
@@ -433,7 +438,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ObserveContinuityNotCarriedPaused`
 - From: `Paused`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_not_carried`
 - Emits: `AttentionContinuityObserved`
@@ -441,7 +446,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ObserveContinuityNotCarriedSuperseded`
 - From: `Superseded`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_not_carried`
 - Emits: `AttentionContinuityObserved`
@@ -449,9 +454,45 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ObserveContinuityNotCarriedStopped`
 - From: `Stopped`
-- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
 - Guards:
   - `continuity_not_carried`
+- Emits: `AttentionContinuityObserved`
+- To: `Stopped`
+
+### `ObserveContinuityStoreWrittenPastActive`
+- From: `Active`
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+- Guards:
+  - `continuity_carried`
+  - `store_not_level`
+- Emits: `AttentionContinuityObserved`
+- To: `Active`
+
+### `ObserveContinuityStoreWrittenPastPaused`
+- From: `Paused`
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+- Guards:
+  - `continuity_carried`
+  - `store_not_level`
+- Emits: `AttentionContinuityObserved`
+- To: `Paused`
+
+### `ObserveContinuityStoreWrittenPastSuperseded`
+- From: `Superseded`
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+- Guards:
+  - `continuity_carried`
+  - `store_not_level`
+- Emits: `AttentionContinuityObserved`
+- To: `Superseded`
+
+### `ObserveContinuityStoreWrittenPastStopped`
+- From: `Stopped`
+- On: `ObserveAttentionContinuity`(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, ledger_store_seen, store_sequence)
+- Guards:
+  - `continuity_carried`
+  - `store_not_level`
 - Emits: `AttentionContinuityObserved`
 - To: `Stopped`
 

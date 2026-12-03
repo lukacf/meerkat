@@ -12,6 +12,9 @@
 mod resumed_run_tests;
 mod runtime_ingress;
 mod schedule_host;
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod workgraph_pursuit_host_start_tests;
 
 #[cfg(test)]
 use meerkat::SessionStore;
@@ -1903,12 +1906,30 @@ impl MeerkatMcpState {
         // session, from the host's own configuration.
         schedule_service
             .allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
-        let workgraph_service = meerkat::WorkGraphService::with_scope(
-            persistence.workgraph_store(),
-            realm_id.as_str().to_owned(),
-            meerkat::WorkNamespace::default(),
-        );
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm_id.as_str());
+        // The host's WorkGraph service: the realm's store, carrying what the
+        // realm's configuration documents state about the attention ledger
+        // (the opt-in and the place of its continuity witness). The two
+        // keys are read from the documents: the typed configuration does
+        // not carry them.
+        let workgraph_attention_keys = meerkat_core::EffectiveConfigReader::new(Arc::clone(
+            &fs_realm_config_source,
+        )
+            as Arc<dyn meerkat_core::RealmConfigSource>)
+        .workgraph_attention_host_keys(&realm_id)
+        .await
+        .map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("failed to read the WorkGraph attention keys of realm '{realm_id}': {err}"),
+            )
+        })?;
+        let workgraph_service = meerkat::surface::host_workgraph_service(
+            persistence.workgraph_store(),
+            realm_id.as_str(),
+            &workgraph_attention_keys,
+            Some(&realm_paths.root),
+        );
         let conventions_context_root = bootstrap.context.context_root.clone();
         let project_root = conventions_context_root
             .clone()
@@ -1935,6 +1956,12 @@ impl MeerkatMcpState {
             "rkat-mcp",
         )
         .await?;
+        // The attention ledger's step of this host's start: the realm's
+        // lease is held, no mob set is composed and no session is loaded
+        // yet. A failed step fails the start.
+        meerkat::surface::run_host_workgraph_start(&workgraph_service)
+            .await
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
         // The host's OS process confinement over --context-root: the
         // workspace preset never grants the realm's own directory. This
@@ -2033,9 +2060,9 @@ impl MeerkatMcpState {
         );
         meerkat::surface::set_default_workgraph_tools(
             &builder,
-            Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+            Some(meerkat::surface::session_workgraph_tools(
                 workgraph_service.clone(),
-            ))),
+            )),
         );
         meerkat::surface::set_default_workgraph_namespace_grant(
             &builder,
@@ -2071,7 +2098,12 @@ impl MeerkatMcpState {
                 meerkat_mob::MobControlPrincipal::Owner,
             )?
             .with_persistent_storage_root(Some(persistent_mob_root))
-            .with_workgraph_service(Some(workgraph_service.clone()));
+            // The service comes with the host's pursuit over it: each mob
+            // of this host is asked once, when it comes up in this process,
+            // what attention turn its members are owed.
+            .with_workgraph_host_start_pursuit(Some(workgraph_service.clone()))
+            // This host ran the ledger's step above, where it started.
+            .with_workgraph_ledger_host_start_run();
             if let Some(acceptor) = controlling_acceptor {
                 state = state.with_controlling_acceptor(acceptor);
             }
@@ -2303,9 +2335,9 @@ impl MeerkatMcpState {
         );
         meerkat::surface::set_default_workgraph_tools(
             &builder,
-            Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+            Some(meerkat::surface::session_workgraph_tools(
                 workgraph_service.clone(),
-            ))),
+            )),
         );
         meerkat::surface::set_default_workgraph_namespace_grant(
             &builder,
@@ -4089,6 +4121,17 @@ async fn handle_meerkat_config(
             let config_value = input.config.ok_or_else(|| {
                 ToolCallError::invalid_params("config is required for action=set")
             })?;
+            // A full replace writes the typed configuration, which cannot
+            // state the two keys of the WorkGraph attention ledger: a
+            // payload that names either, on or off, is refused in the words
+            // every door uses, which name the key and the way to set it.
+            if let Some(key) =
+                meerkat_core::WorkGraphAttentionHostKeys::named_in_json(&config_value)
+            {
+                return Err(ToolCallError::invalid_params(
+                    meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key),
+                ));
+            }
             // A config is a JSON object. The config type would read a JSON
             // array by position, an empty one as a config of defaults.
             meerkat_contracts::wire::require_config_object(&config_value)
@@ -12249,6 +12292,112 @@ mod tests {
         let replaced = config_tool_get(&state).await;
         assert_eq!(replaced["config"]["max_tokens"], 4096);
         assert_eq!(replaced["config"]["rest"], before["config"]["rest"]);
+    }
+
+    /// The `meerkat_config` door and the two keys of the WorkGraph attention
+    /// ledger, which are read from the realm's document and are not members
+    /// of the typed configuration. A patch writes them into the document; a
+    /// read shows neither; a full replace of what was read keeps what the
+    /// document states, and a full replace that names one, on or off, is
+    /// refused: the keys are set by patch.
+    #[tokio::test]
+    async fn test_config_door_writes_keeps_and_does_not_show_the_attention_keys() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, document) =
+            config_state_over_realm_documents(&temp, &[("team", "max_tokens = 1024\n")], "team")
+                .await;
+        let stated = || {
+            meerkat_core::WorkGraphAttentionHostKeys::from_toml_str(
+                &std::fs::read_to_string(&document).expect("the realm's document"),
+            )
+            .expect("the document's keys")
+        };
+
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({"action": "patch", "patch": {"tools": {
+                "workgraph_attention_ledger_enabled": true,
+                "workgraph_attention_continuity_witness_dir": "/var/lib/witness",
+            }}}),
+        ))
+        .await
+        .expect("the patch commits");
+        let after_patch = stated();
+        assert!(after_patch.ledger_enabled, "the patch wrote the opt-in");
+        assert_eq!(
+            after_patch.continuity_witness_dir,
+            Some(PathBuf::from("/var/lib/witness"))
+        );
+
+        let read = config_tool_get(&state).await;
+        assert!(
+            !read.to_string().contains("workgraph_attention"),
+            "a read shows neither key: {read}"
+        );
+
+        // A full replace of what was read, with another key changed.
+        let mut config = read["config"].clone();
+        config["max_tokens"] = json!(4096);
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({"action": "set", "config": config}),
+        ))
+        .await
+        .expect("the full replace commits");
+        assert_eq!(config_tool_get(&state).await["config"]["max_tokens"], 4096);
+        assert_eq!(stated(), after_patch, "a full replace keeps both keys");
+
+        // A full replace that names a key is refused, on and off: the typed
+        // configuration has no such member. The refusal names the key and
+        // the way to set it, and nothing is written.
+        for (key, value) in [
+            ("workgraph_attention_ledger_enabled", json!(false)),
+            ("workgraph_attention_ledger_enabled", json!(true)),
+            (
+                "workgraph_attention_continuity_witness_dir",
+                json!("/other/witness"),
+            ),
+        ] {
+            let mut naming = config.clone();
+            naming["max_tokens"] = json!(8192);
+            naming["tools"][key] = value.clone();
+            let refused = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_config",
+                &json!({"action": "set", "config": naming}),
+            ))
+            .await
+            .expect_err("a full replace cannot state the keys");
+            assert!(
+                refused.message.contains(key) && refused.message.contains("by patch"),
+                "{key} = {value}: the refusal names the key and the patch: {}",
+                refused.message
+            );
+        }
+        assert_eq!(stated(), after_patch);
+        assert_eq!(
+            config_tool_get(&state).await["config"]["max_tokens"],
+            4096,
+            "a refused replace writes nothing"
+        );
+
+        // A patch with a null removes a key.
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({"action": "patch", "patch": {"tools": {
+                "workgraph_attention_ledger_enabled": null,
+            }}}),
+        ))
+        .await
+        .expect("the patch commits");
+        assert!(!stated().ledger_enabled);
+        assert_eq!(
+            stated().continuity_witness_dir,
+            after_patch.continuity_witness_dir
+        );
     }
 
     /// A `meerkat_config` patch that restates the committed `rest` table

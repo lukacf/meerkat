@@ -2778,6 +2778,12 @@ mod tests {
             self.inner.kind()
         }
 
+        // The store behind the probe is told what the host states of the
+        // ledger, as a store that wraps another forwards it.
+        fn attention_ledger_host_stated(&self, statement: &crate::AttentionLedgerHostStart) {
+            self.inner.attention_ledger_host_stated(statement);
+        }
+
         // What the bundled store says about audiences is the bundled
         // store's too: a store that wraps another forwards it.
         fn keeps_audiences(&self) -> bool {

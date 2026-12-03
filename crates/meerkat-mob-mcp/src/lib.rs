@@ -50,6 +50,7 @@ pub mod temporary_council;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 mod workgraph_flow;
+mod workgraph_host_pursuit;
 pub use agent_tools::{
     AgentMobToolSurface, AgentMobToolSurfaceFactory, archive_session_with_mob_cleanup,
 };
@@ -82,6 +83,8 @@ pub use workgraph_flow::{
     AbandonUncertainWorkGraphFlowRequest, LaunchWorkGraphFlowRequest, WorkGraphFlowAbandonResult,
     WorkGraphFlowBridgeError, WorkGraphFlowLaunchResult, WorkGraphFlowReconcileResult,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use workgraph_host_pursuit::host_start_workgraph_pursuit;
 
 #[cfg(target_arch = "wasm32")]
 mod tokio {
@@ -3686,6 +3689,10 @@ pub struct MobMcpState {
     session_service: Arc<dyn MobSessionService>,
     runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
     workgraph_service: Option<meerkat::WorkGraphService>,
+    /// The host's WorkGraph pursuit, attached to each mob that becomes
+    /// managed (the `workgraph_host_pursuit` module).
+    #[cfg(not(target_arch = "wasm32"))]
+    workgraph_pursuit: workgraph_host_pursuit::HostWorkGraphPursuit,
     default_llm_client: Option<Arc<dyn LlmClient>>,
     default_llm_client_provider: Option<DefaultLlmClientProvider>,
     external_tools_provider: Option<meerkat_mob::ExternalToolsProvider>,
@@ -4021,6 +4028,8 @@ impl MobMcpState {
             session_service,
             runtime_adapter,
             workgraph_service: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            workgraph_pursuit: workgraph_host_pursuit::HostWorkGraphPursuit::default(),
             default_llm_client: None,
             default_llm_client_provider: None,
             external_tools_provider: None,
@@ -9460,6 +9469,10 @@ impl MobMcpState {
         // The builder and its resume are built in their own frame, and so is
         // the registration: at opt-level 0 each awaited future reserved twice
         // its size in this poll frame, beneath the mob's whole resume.
+        let _workgraph_opening = match created.as_ref() {
+            Some(definition) => Some(self.workgraph_host_open(&definition.id).await?),
+            None => None,
+        };
         let (handle, on_managed) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
             self.resume_composed(storage, path, created.as_ref())
         })
@@ -9596,6 +9609,7 @@ impl MobMcpState {
                 // operator. Boxed: the read of council custody stays out of
                 // the restore's frame.
                 Box::pin(self.note_reserved_form_mob(&mob_id, incarnation, "restore")).await;
+                self.workgraph_host_start(&mob_id).await;
                 Ok(mob_id)
             }
             // A destroyed mob's storage cleanup is owed under this id; that
@@ -11513,7 +11527,17 @@ impl MobMcpState {
                 Err(error) => return Err(error),
             }
         };
+        // A failed attention ledger start step refuses the create, through
+        // the create's own resolution below.
+        let (_workgraph_opening, workgraph_refusal) = match self.workgraph_host_open(&mob_id).await
+        {
+            Ok(opening) => (Some(opening), None),
+            Err(refusal) => (None, Some(refusal)),
+        };
         let built = async {
+            if let Some(refusal) = workgraph_refusal {
+                return Err(refusal);
+            }
             // The host admits or refuses the create before anything of the
             // mob exists. A mobpack is the host's own create: no owner
             // session.
@@ -11800,7 +11824,17 @@ impl MobMcpState {
         let Some(attempt) = self.reserve_create(&mob_id, launch).await? else {
             return Err(MobError::MobAlreadyExists(mob_id.clone()));
         };
+        // A failed attention ledger start step refuses the create, through
+        // the create's own resolution below.
+        let (_workgraph_opening, workgraph_refusal) = match self.workgraph_host_open(&mob_id).await
+        {
+            Ok(opening) => (Some(opening), None),
+            Err(refusal) => (None, Some(refusal)),
+        };
         let built = async {
+            if let Some(refusal) = workgraph_refusal {
+                return Err(refusal);
+            }
             // Who creates the mob, recorded with its creation: the host when no
             // session calls, otherwise what the complete lookup of the hosted
             // rosters finds for the caller session, and whether that session
@@ -12775,6 +12809,7 @@ impl MobMcpState {
         // a host resumes its mobs): one under the council id form that no
         // council owns is only named to the operator.
         Box::pin(self.note_reserved_form_mob(&mob_id, incarnation, "host insert")).await;
+        self.workgraph_host_start(&mob_id).await;
         // A host that restores mobs by inserting their handles (Meta) gets
         // the council sweep (when its council store is durable) and the
         // fork_off re-link for each restored mob here.
@@ -13065,6 +13100,8 @@ impl MobMcpState {
         if let Some(on_managed) = on_managed {
             on_managed(mob_id);
         }
+        drop(hosted);
+        self.workgraph_host_start(mob_id).await;
         true
     }
 

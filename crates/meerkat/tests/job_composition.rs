@@ -5634,9 +5634,18 @@ mod job_end_wakes_starter_rows {
             .iter()
             .flat_map(|(_, blocks)| blocks)
             .collect();
+        // A block names its job by the id of what told it (an operation's id
+        // from the registry's feed, a job's id from its record), so the
+        // blocks are counted and not matched by a job's id: while the long
+        // job runs only the short job's end can be told, and over both
+        // prompts each of the two ends at most once.
         assert!(
-            first_blocks.iter().all(|block| block.job_id != running),
-            "the next prompt told the job that still ran as ended: {first_blocks:?}"
+            first_blocks.len() <= 1,
+            "the next prompt told more than the one job that had ended: {first_blocks:?}"
+        );
+        assert!(
+            first_blocks.len() + second_blocks.len() <= 2,
+            "a job's end was told more than once: {first_blocks:?}, then {second_blocks:?}"
         );
         for block in first_blocks.iter().chain(&second_blocks) {
             assert_eq!(
@@ -5644,14 +5653,6 @@ mod job_end_wakes_starter_rows {
                 JobEndStatus::Completed,
                 "a job that completed was told with another end: {block:?}"
             );
-        }
-        for job in [&ended, &running] {
-            let times = first_blocks
-                .iter()
-                .chain(&second_blocks)
-                .filter(|block| &block.job_id == job)
-                .count();
-            assert!(times <= 1, "job {job} was told {times} times");
         }
     }
 
@@ -5798,19 +5799,32 @@ mod job_end_wakes_starter_rows {
             1,
             "the next prompt told something else than the one end with no record: {first_blocks:?}"
         );
-        assert_ne!(
-            first_blocks[0].job_id, running,
-            "the next prompt told the job that still ran as ended"
+        // The block names the operation that ended: it is the end with no
+        // record and not the running job told as ended.
+        assert_eq!(
+            first_blocks[0].job_id,
+            operation.to_string(),
+            "the next prompt told another end than the operation's"
         );
         assert_eq!(first_blocks[0].status, JobEndStatus::Completed);
         assert!(
             !first_blocks[0].persisted,
             "the end was given as a record to act on"
         );
-        let untold_end = first_blocks[0].job_id.clone();
-        for block in second_prompt.iter().flat_map(|(_, blocks)| blocks) {
+        // At most the long job's own end, once, and not the operation's
+        // again.
+        let second_blocks: Vec<&JobBlock> = second_prompt
+            .iter()
+            .flat_map(|(_, blocks)| blocks)
+            .collect();
+        assert!(
+            second_blocks.len() <= 1,
+            "the prompt after the long job's end told more than that end: {second_blocks:?}"
+        );
+        for block in second_blocks {
             assert_ne!(
-                block.job_id, untold_end,
+                block.job_id,
+                operation.to_string(),
                 "the end with no record was told again at a later prompt"
             );
             assert_eq!(

@@ -724,9 +724,8 @@ impl crate::runtime::MemberBuildPreparer for HoldsFirstPreparation {
 #[derive(Clone, Copy, Debug)]
 enum HeldWakeEnds {
     /// The mob's wake bound ends it while the host still holds the build
-    /// preparation: a retryable failure. Once the row has read the member,
-    /// the host's held preparation is released, so the member's retried
-    /// wake is not held behind it.
+    /// preparation: a retryable failure. The same bound ends the host's
+    /// unanswered call, so nothing holds the member's retried wake.
     TimesOut,
     /// The host asks to retry the build preparation.
     BuildPreparationRefused,
@@ -854,15 +853,10 @@ async fn wired_to_a_placed_member_while_waking(
         .await
         .is_some_and(|(armed, _step)| armed);
 
-    // The member is read. The host now answers the preparation it held
-    // through the timed-out wake: one effect of a member runs at a time, so
-    // the owner's retried wake starts, and asks the host again, only after
-    // the earlier wake's step has settled. That late answer is for an
-    // attempt the wake bound has closed, and the reads above stand beside
-    // the timed-out wake alone.
-    if matches!(end, HeldWakeEnds::TimesOut) {
-        preparer.release.notify_one();
-    }
+    // The member is read. In the timed-out case the host never answered:
+    // the mob dropped its call at the wake bound, with nothing built, so
+    // the owner's retried wake asks the host again and is not held behind
+    // the first call.
 
     // Room for the owner's timers: several backoffs.
     let woken_again = tokio::time::timeout(WIRED_WHILE_WAKING_RETRY * 5, async {
@@ -1185,9 +1179,9 @@ async fn an_owed_wake_recorded_for_one_member_leaves_a_waking_members_backoff() 
     // The first member: an operator's wake held in the host's build
     // preparation, the edge recorded while it is Waking, the wake ended by
     // the mob's wake bound, and the owner's retry opening a new wake of it.
-    // The host still holds the first preparation, so the retried wake's
-    // restore waits behind that step (one effect of a member at a time):
-    // the member is Waking under the new attempt for the wake bound.
+    // The host answers none of this member's preparations, so the retried
+    // wake is held in a preparation of its own: the member is Waking under
+    // the new attempt for the wake bound.
     let attempt_of = |handle: &MobHandle| {
         handle
             .machine_state_watch_rx

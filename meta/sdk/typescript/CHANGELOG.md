@@ -64,6 +64,20 @@
   answer the member leaves the property absent, and an item that is read
   never carries it. `parseWrittenWorkGraphItem` and
   `parseWorkGraphTargetsNotRead` are exported beside the other readers.
+- `MobStanding.membersStanding` (`MobMembersStanding`: `standing`, `isIdle`,
+  `causes`, `membersRead`): the standing of the members a Console caller's
+  rules show it by the roster's own record, which a caller who is no
+  administrator reads beside the mob's word, for a mob that is loaded and
+  for one that is not, with the same answer (after a restart of the host,
+  for a mob beside the launch mob, only once the mob has been loaded; the
+  RPC reference names the limits). `busy` when one of them has
+  work of its own, `idle` when each of them was read quiet in turn,
+  `unknown` with `causes` when one could not be read. A member of which the
+  record does not say who seated it is decided closed, so a caller under a
+  deny keyed on a role, a label or an agent is not given its standing. It
+  is `null` for the host, for an administrator and for a caller shown no
+  member. A word this SDK does not list is kept as it was sent
+  and is never idle. New name: `MobMembersStanding`.
 
 - Urgent notices. `MetaRuntime.send(identity, content, { idempotencyKey,
   notice: "urgent" })` makes a keyed send the operator's urgent notice: the

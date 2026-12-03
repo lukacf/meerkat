@@ -1518,6 +1518,9 @@ next load. The limits of the hold:
   and a reload of the seating member that completes its detached unregister,
   retire the registry its reporters hold: they are held as at any other end
   of that registration, until released by name.
+- If a member is marked while waking beside a placed peer and its wake ends
+  back in Dormant with no wake owed, releasing it by name does not schedule
+  another wake. It stays dormant until a delivery or wiring wakes it.
 - If the record cannot be stored when a release ends the seating member's
   registration, the release answers the store's error, and the members are
   refused only until their sessions are next built, not across a restart.

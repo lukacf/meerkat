@@ -22149,7 +22149,7 @@ ClassifyOperationDurabilityRetainIdle(operation_id, kind) ==
     /\ UnchangedFrame_2525500016a12104
 
 
-ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present) ==
+ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source) ==
     /\ phase = "Idle"
     /\ (kind = "BackgroundToolCapacitySlot")
     /\ phase' = "Idle"
@@ -22157,19 +22157,29 @@ ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, ki
     /\ UnchangedFrame_2525500016a12104
 
 
-ClassifyRecoveredOperationRecordRetainIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present) ==
+ClassifyRecoveredOperationRecordRetainIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source) ==
     /\ phase = "Idle"
     /\ (IF ((IF (kind = "BackgroundToolOp") THEN TRUE ELSE (IF (kind = "MobMemberChild") THEN TRUE ELSE (kind = "DetachedJobWait"))) /\ (IF (status = "Completed") THEN TRUE ELSE (IF (status = "Failed") THEN TRUE ELSE (IF (status = "Aborted") THEN TRUE ELSE (IF (status = "Cancelled") THEN TRUE ELSE (IF (status = "Retired") THEN TRUE ELSE (status = "Terminated")))))) /\ (terminal_outcome_present = TRUE) /\ (terminal_payload_present = TRUE) /\ (completion_sequence_present = TRUE)) THEN TRUE ELSE ((kind = "DetachedJobWait") /\ (status = "Running") /\ (terminal_outcome_present = FALSE) /\ (terminal_payload_present = FALSE) /\ (completion_sequence_present = FALSE)))
+    /\ (IF (kind # "BackgroundToolOp") THEN TRUE ELSE (IF (source = None) THEN TRUE ELSE ((IF "value" \in DOMAIN source THEN source["value"] ELSE None).kind # "DetachedJob")))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_2525500016a12104
 
 
-ClassifyRecoveredOperationRecordDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present) ==
+ClassifyRecoveredOperationRecordDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source) ==
     /\ phase = "Idle"
     /\ (IF (status = "Absent") THEN TRUE ELSE (IF (status = "Provisioning") THEN TRUE ELSE (IF (status = "Running") THEN TRUE ELSE (status = "Retiring"))))
     /\ (IF (kind # "DetachedJobWait") THEN TRUE ELSE (status # "Running"))
     /\ ((terminal_outcome_present = FALSE) /\ (terminal_payload_present = FALSE) /\ (completion_sequence_present = FALSE))
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_2525500016a12104
+
+
+ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source) ==
+    /\ phase = "Idle"
+    /\ ((IF (status = "Completed") THEN TRUE ELSE (IF (status = "Failed") THEN TRUE ELSE (IF (status = "Aborted") THEN TRUE ELSE (IF (status = "Cancelled") THEN TRUE ELSE (IF (status = "Retired") THEN TRUE ELSE (status = "Terminated")))))) /\ (terminal_outcome_present = TRUE) /\ (terminal_payload_present = TRUE) /\ (completion_sequence_present = TRUE))
+    /\ ((kind = "BackgroundToolOp") /\ (source # None) /\ ((IF "value" \in DOMAIN source THEN source["value"] ELSE None).kind = "DetachedJob"))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_2525500016a12104
@@ -46231,9 +46241,10 @@ Next ==
     \/ (phase = "Stopped") /\ \E operation_id \in StringValues : ReleaseOperationStarterDeliveryStopped(operation_id)
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : ClassifyOperationDurabilityDiscardIdle(operation_id, kind)
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : ClassifyOperationDurabilityRetainIdle(operation_id, kind)
-    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E terminal_outcome_present \in BOOLEAN : \E terminal_payload_present \in BOOLEAN : \E completion_sequence_present \in BOOLEAN : ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
-    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E terminal_outcome_present \in BOOLEAN : \E terminal_payload_present \in BOOLEAN : \E completion_sequence_present \in BOOLEAN : ClassifyRecoveredOperationRecordRetainIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
-    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : ClassifyRecoveredOperationRecordDiscardIdle(operation_id, status, kind, FALSE, FALSE, FALSE)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E terminal_outcome_present \in BOOLEAN : \E terminal_payload_present \in BOOLEAN : \E completion_sequence_present \in BOOLEAN : \E source \in OptionOperationSourceValues : ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E terminal_outcome_present \in BOOLEAN : \E terminal_payload_present \in BOOLEAN : \E completion_sequence_present \in BOOLEAN : \E source \in OptionOperationSourceValues : ClassifyRecoveredOperationRecordRetainIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E source \in OptionOperationSourceValues : ClassifyRecoveredOperationRecordDiscardIdle(operation_id, status, kind, FALSE, FALSE, FALSE, source)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E source \in OptionOperationSourceValues : ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(operation_id, status, kind, TRUE, TRUE, TRUE, source)
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E terminal_payload \in OpTerminalPayloadValues : \E completion_sequence \in 0..2 : RecoverCompletionFeedEntryIdle(operation_id, kind, arg_terminal_outcome, terminal_payload, completion_sequence)
     \/ (phase = "Attached") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E terminal_payload \in OpTerminalPayloadValues : \E completion_sequence \in 0..2 : RecoverCompletionFeedEntryAttached(operation_id, kind, arg_terminal_outcome, terminal_payload, completion_sequence)
     \/ (phase = "Running") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E terminal_payload \in OpTerminalPayloadValues : \E completion_sequence \in 0..2 : RecoverCompletionFeedEntryRunning(operation_id, kind, arg_terminal_outcome, terminal_payload, completion_sequence)

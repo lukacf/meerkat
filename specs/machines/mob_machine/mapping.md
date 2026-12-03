@@ -32,6 +32,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `coordination-board-records-and-overlap` — record coordination work intent and resource claim, update coordination work intent and resource claim status across planned active blocked completed cancelled released expired, and observe coordination resource claim overlap with recomputed revision and event sequence
 - `spawn-work-terminal` — member spawn, ensure member, reconcile, runtime-ready observation, work submission, and terminal work closure
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
+- `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
@@ -6327,16 +6328,16 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
 - `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
 - `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
 - `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
 
 ### Effects
 - `HoldMemberRunStarts`

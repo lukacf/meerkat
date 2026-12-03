@@ -610,6 +610,15 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "RecordRecoveryDiscardedCursorInputAttached",
                     ]),
                 ),
+                machine_anchor(
+                    "meerkat_recovered_operation_a_job_record_tells",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/ops_lifecycle.rs",
+                    "the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again",
+                    CoverageClaims::none().transitions(&[
+                        "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
+                    ]),
+                ),
             ],
             &[
                 scenario(

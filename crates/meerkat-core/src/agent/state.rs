@@ -11526,8 +11526,9 @@ where
         // suspends the turn; a run that owes an answer in a required output
         // form cannot end without it, whether the run's own schema demands
         // it or the host that started this turn said so (a flow step whose
-        // output is JSON); a turn authority that records no declaration
-        // cannot end the turn by one.
+        // output is JSON); a turn that answers a prompt a person or a caller
+        // sent owes them an answer; a turn authority that records no
+        // declaration cannot end the turn by one.
         let no_action_refusal = if dispatch_results
             .iter()
             .any(|(_, _, result, _)| matches!(result, Err(error) if error.is_callback_pending()))
@@ -11535,6 +11536,8 @@ where
             Some(crate::no_action::NoActionRefusal::TurnSuspended)
         } else if self.config.output_schema.is_some() || self.turn_output_form_required {
             Some(crate::no_action::NoActionRefusal::OutputFormRequired)
+        } else if self.turn_answers_operator_prompt {
+            Some(crate::no_action::NoActionRefusal::AnswersOperatorPrompt)
         } else if !self.runtime_turn_authority()?.records_no_action() {
             Some(crate::no_action::NoActionRefusal::NotSupported)
         } else {

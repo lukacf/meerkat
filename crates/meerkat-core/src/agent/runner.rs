@@ -545,6 +545,14 @@ where
                     message: format!("invalid turn-scoped output form requirement: {error}"),
                 })?
                 .unwrap_or(false);
+            let answers_operator_prompt = dispatch_context
+                .remove(crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|error| ToolScopeStageError::Owner {
+                    message: format!("invalid turn-scoped operator prompt entry: {error}"),
+                })?
+                .unwrap_or(false);
             let allow = overlay
                 .allowed_tools
                 .map(|tools| tools.into_iter().collect::<HashSet<_>>());
@@ -561,10 +569,12 @@ where
             self.turn_tool_dispatch_metadata = dispatch_context;
             self.turn_tool_choice_plan = overlay.tool_choice_plan;
             self.turn_output_form_required = output_form_required;
+            self.turn_answers_operator_prompt = answers_operator_prompt;
         } else {
             self.turn_tool_dispatch_metadata.clear();
             self.turn_tool_choice_plan.clear();
             self.turn_output_form_required = false;
+            self.turn_answers_operator_prompt = false;
             handle.clear_turn_overlay()?;
         }
         Ok(())
@@ -3935,6 +3945,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
             turn_output_form_required: false,
+            turn_answers_operator_prompt: false,
             tools_config: self.tools_config.clone(),
             // The operation agent borrows this agent's resources; it never
             // releases them.

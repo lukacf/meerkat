@@ -1285,7 +1285,6 @@ fn mob_agent_owner_key_parts(owner_id: &str) -> Option<(&str, &str)> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use meerkat::WorkGraphStore as _;
 
     /// The sidecar mechanism itself: SQLite's `BEGIN IMMEDIATE` on one file
     /// admits exactly one holder — a second acquirer waits (busy handler)

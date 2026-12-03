@@ -9690,13 +9690,14 @@ mod tests {
     }
 
     /// The two names of the WorkGraph wait host are kept by every schedule
-    /// service from its construction, whoever made the service. A second
-    /// service over the same store, as another composition of the process
-    /// or another process on the realm holds one, keeps them as the host's
-    /// own service does: over it the host's carrier is not listed, a read
-    /// and every write of it answer byte for byte as for an id that names
-    /// nothing, and a caller's create on either name is refused. The wait's
-    /// timer stays a schedule a caller lists and reads. The host's own
+    /// service from its construction, whoever made the service, and both
+    /// as the host's own. A second service over the same store, as another
+    /// composition of the process, another process on the realm or a host
+    /// started again holds one, keeps them as the host's own service does:
+    /// over it neither a wait's timer nor its carrier is listed, a read and
+    /// every write of either answer byte for byte as for an id that names
+    /// nothing, the occurrence reads of either answer as for such an id,
+    /// and a caller's create on either name is refused. The host's own
     /// calls, through any service, are never refused.
     #[tokio::test]
     async fn every_service_keeps_the_wait_hosts_names_from_its_construction() {
@@ -9707,30 +9708,16 @@ mod tests {
         let other = ScheduleService::new(Arc::clone(&store));
         let carrier = hosts_own_schedule(&host, CARRIER).await;
         let timer = hosts_own_schedule(&host, TIMER).await;
-        assert!(
-            other.is_host_owned(&carrier),
-            "a service that was handed no name keeps the carrier's as the host's own"
-        );
-        assert!(
-            !other.is_host_owned(&timer),
-            "the timer's name is reserved, not hidden"
-        );
-        let carrier_id = carrier.schedule_id.to_string();
-        let timer_id = timer.schedule_id.to_string();
         let unknown = ScheduleId::new().to_string();
 
         let listed = handle_schedule_tools_call(&other, "meerkat_schedule_list", &json!({}))
             .await
             .expect("list");
-        assert_eq!(listed_ids(&listed), Ok(vec![timer_id.clone()]));
-        let read = handle_schedule_tools_call(
-            &other,
-            "meerkat_schedule_get",
-            &json!({ "schedule_id": timer_id }),
-        )
-        .await
-        .expect("the timer is read as an ordinary schedule");
-        assert_eq!(read["schedule_id"], json!(timer_id));
+        assert_eq!(
+            listed_ids(&listed),
+            Ok(Vec::new()),
+            "neither the wait's timer nor its carrier is listed"
+        );
 
         let calls = [
             ("meerkat_schedule_get", json!({})),
@@ -9739,26 +9726,79 @@ mod tests {
             ("meerkat_schedule_resume", json!({})),
             ("meerkat_schedule_delete", json!({})),
         ];
-        for (tool, args) in &calls {
-            let of = |id: &str| {
-                let mut args = args.clone();
-                args["schedule_id"] = json!(id);
-                args
+        for (what, own) in [("timer", &timer), ("carrier", &carrier)] {
+            assert!(
+                other.is_host_owned(own),
+                "a service that was handed no name keeps the {what}'s as the host's own"
+            );
+            let own_id = own.schedule_id.to_string();
+            for (tool, args) in &calls {
+                let of = |id: &str| {
+                    let mut args = args.clone();
+                    args["schedule_id"] = json!(id);
+                    args
+                };
+                let nothing = handle_schedule_tools_call(&other, tool, &of(&unknown))
+                    .await
+                    .expect_err("an id that names nothing");
+                assert_eq!(nothing.code, NOT_FOUND, "{tool}");
+                let hidden = handle_schedule_tools_call(&other, tool, &of(&own_id))
+                    .await
+                    .expect_err("a schedule of the wait host is not a caller's to read or write");
+                assert_eq!(wire(&hidden), wire(&nothing), "{tool} of the {what}");
+            }
+
+            // A page of its occurrences, and one occurrence of it by id.
+            let occurrences = host
+                .list_occurrences(&own.schedule_id)
+                .await
+                .expect("the occurrences of the host's schedule");
+            assert!(
+                !occurrences.is_empty(),
+                "the wait's {what} has planned occurrences"
+            );
+            let page = |id: &str| {
+                let args = json!({ "schedule_id": id });
+                let other = &other;
+                async move {
+                    handle_schedule_tools_call(other, "meerkat_schedule_occurrences", &args)
+                        .await
+                        .expect("a page of occurrences")
+                        .to_string()
+                }
             };
-            let nothing = handle_schedule_tools_call(&other, tool, &of(&unknown))
+            assert_eq!(
+                page(&own_id).await,
+                page(&unknown).await,
+                "a page of the {what}'s occurrences"
+            );
+            let occurrence_id = occurrences[0].occurrence_id.to_string();
+            let one = |id: &str| {
+                let args = json!({ "schedule_id": id, "occurrence_id": occurrence_id });
+                let other = &other;
+                async move {
+                    handle_schedule_tools_call(other, "meerkat_schedule_occurrences", &args).await
+                }
+            };
+            let nothing_of_it = one(&unknown)
                 .await
-                .expect_err("an id that names nothing");
-            assert_eq!(nothing.code, NOT_FOUND, "{tool}");
-            let hidden = handle_schedule_tools_call(&other, tool, &of(&carrier_id))
+                .expect_err("an occurrence of another schedule");
+            assert_eq!(nothing_of_it.code, NOT_FOUND);
+            let hidden_occurrence = one(&own_id)
                 .await
-                .expect_err("the host's carrier is not a caller's to read or write");
-            assert_eq!(wire(&hidden), wire(&nothing), "{tool}");
+                .expect_err("an occurrence of the wait host's schedule is not a caller's to read");
+            assert_eq!(
+                wire(&hidden_occurrence),
+                wire(&nothing_of_it),
+                "one occurrence of the {what}"
+            );
+
+            assert_eq!(
+                &host.get(&own.schedule_id).await.expect("stored"),
+                own,
+                "the wait's {what} is as it was"
+            );
         }
-        assert_eq!(
-            host.get(&carrier.schedule_id).await.expect("stored"),
-            carrier,
-            "the host's carrier is as it was"
-        );
 
         for runnable in [TIMER, CARRIER] {
             let mut request = serde_json::to_value(schedule_request()).expect("valid request");
@@ -9770,10 +9810,29 @@ mod tests {
             assert!(refused.message.contains(runnable), "{}", refused.message);
         }
 
-        other
-            .delete(&carrier.schedule_id)
-            .await
-            .expect("a host's own delete, through any service, is not refused");
+        // The host's own calls, through any service: a read, a pause, a
+        // resume and a delete of either.
+        for own in [&timer, &carrier] {
+            assert_eq!(
+                &other
+                    .get(&own.schedule_id)
+                    .await
+                    .expect("a host's own read"),
+                own
+            );
+            other
+                .pause(&own.schedule_id)
+                .await
+                .expect("a host's own pause, through any service, is not refused");
+            other
+                .resume(&own.schedule_id)
+                .await
+                .expect("a host's own resume, through any service, is not refused");
+            other
+                .delete(&own.schedule_id)
+                .await
+                .expect("a host's own delete, through any service, is not refused");
+        }
     }
 
     /// A schedule on a runnable the host keeps as its own is not a caller's
@@ -9793,15 +9852,20 @@ mod tests {
                 .map(|name| name.as_str().to_string())
                 .collect::<Vec<_>>()
         };
-        // Each class holds the name handed in beside the wait host's name
-        // every service keeps from its construction.
+        // The host's own class holds the name handed in beside the two
+        // names of the wait host, which every service keeps from its
+        // construction; the reserved class holds the name handed in alone.
         assert_eq!(
             names(service.host_owned_runnables()),
-            vec![HOST_OWNED, crate::WORKGRAPH_WAIT_CARRIER_RUNNABLE]
+            vec![
+                HOST_OWNED,
+                crate::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+                crate::WORKGRAPH_WAIT_RUNNABLE
+            ]
         );
         assert_eq!(
             names(service.reserved_host_runnables()),
-            vec![HOST_RESERVED, crate::WORKGRAPH_WAIT_RUNNABLE]
+            vec![HOST_RESERVED]
         );
         let owned = hosts_own_schedule(&service, HOST_OWNED).await;
         let reserved = hosts_own_schedule(&service, HOST_RESERVED).await;

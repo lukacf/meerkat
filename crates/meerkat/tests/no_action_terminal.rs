@@ -36,7 +36,7 @@ use meerkat_llm_core::{
 };
 use meerkat_runtime::SessionServiceRuntimeExt;
 use meerkat_runtime::completion::CompletionOutcome;
-use meerkat_runtime::input::{Input, PromptInput};
+use meerkat_runtime::input::{Input, InputOrigin, PromptInput};
 use meerkat_runtime::meerkat_machine::MeerkatMachine;
 use meerkat_session::EphemeralSessionService;
 use serde_json::{Value, json};
@@ -46,6 +46,7 @@ const ENDPOINT: &str = "https://no-action-terminal.invalid/messages";
 /// The builtin an agent calls to end its turn without acting.
 const NO_ACTION_TOOL: &str = "no_action";
 const WAKE: &str = "A nightly check woke you. Nothing has changed since the last one.";
+const ASK: &str = "What is the state of the build?";
 const FALLBACK: &str = "fallback";
 const PROSE: &str = "Nothing has changed, so there is nothing for me to do.";
 const CREDENTIAL_PUBLICATION_WAIT: Duration = Duration::from_secs(30);
@@ -197,6 +198,15 @@ impl LlmClient for ScriptedModel {
     }
 }
 
+/// A wake as a host delivers one: a prompt of the `System` origin, the
+/// origin a schedule's and a host's wake delivery stamp on theirs. It is not
+/// an operator prompt, so the turn it starts is offered `no_action`.
+fn wake_prompt() -> PromptInput {
+    let mut wake = PromptInput::new(WAKE, None);
+    wake.header.source = InputOrigin::System;
+    wake
+}
+
 /// The factory a host uses for an agent with the builtin tools and no shell.
 fn factory(root: &Path) -> AgentFactory {
     AgentFactory::new(root.join("sessions"))
@@ -291,12 +301,23 @@ impl Fixture {
     /// Admit one wake as a prompt, wait for its turn to end and read what it
     /// left.
     async fn woken_turn(&self) -> Reading {
+        self.turn_of(wake_prompt()).await
+    }
+
+    /// Admit one prompt a caller sent (an operator prompt), wait for its
+    /// turn to end and read what it left.
+    async fn asked_turn(&self) -> Reading {
+        self.turn_of(PromptInput::new(ASK, None)).await
+    }
+
+    /// Admit `prompt`, wait for its turn to end and read what it left.
+    async fn turn_of(&self, prompt: PromptInput) -> Reading {
         let mut events = self
             .service
             .subscribe_session_events(&self.session)
             .await
             .expect("the session's event stream");
-        let input = Input::Prompt(PromptInput::new(WAKE, None));
+        let input = Input::Prompt(prompt);
         let input_id = input.id().clone();
         let (accepted, completion) = self
             .machine
@@ -523,6 +544,56 @@ async fn a_declared_no_action_ends_the_turn_with_its_typed_reason() {
     })
     .await
     .expect("the turn ends in time");
+}
+
+/// A prompt a caller sent is answered: an agent that declares no action in
+/// its turn is refused, typed, and asked again, so the run's text is the
+/// agent's prose and the session keeps no record. The same agent's next
+/// turn, which a wake starts, ends by the same declaration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callers_prompt_does_not_end_by_a_declaration_and_a_wake_still_may() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![
+            declares("nothing_to_do"),
+            Answer::Text(PROSE),
+            declares("nothing_to_do"),
+            Answer::Text(FALLBACK),
+        ])
+        .await;
+        let asked = fixture.asked_turn().await;
+
+        assert_eq!(
+            (
+                asked.completion["completion_type"].clone(),
+                asked.completion["text"].clone(),
+                asked.model_requests
+            ),
+            (json!("completed"), json!(PROSE), 2),
+            "the caller is answered in prose after one refused declaration: {}",
+            asked.completion,
+        );
+        assert!(
+            asked.recorded.is_null(),
+            "a refused declaration leaves nothing on record: {}",
+            asked.recorded
+        );
+        assert_eq!(
+            asked.transcript,
+            ["user", "assistant", "tool_results", "assistant"],
+            "the declaration, its refusal and the answer"
+        );
+
+        let woken = fixture.woken_turn().await;
+        assert_eq!(
+            (woken.recorded["reason"].clone(), woken.model_requests),
+            (json!("nothing_to_do"), 3),
+            "the woken turn ends by its declaration: {}",
+            woken.completion,
+        );
+        fixture.close().await;
+    })
+    .await
+    .expect("the turns end in time");
 }
 
 /// Control: an agent that answers in prose completes as before, and neither

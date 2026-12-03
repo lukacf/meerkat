@@ -940,6 +940,7 @@ test_suite(
         "//crates/meerkat-rpc:meerkat_rpc_unit_test",
         "//crates/meerkat-rpc:member_session_fork_at_boundary_test",
         "//crates/meerkat-rpc:mob_registration_redrive_ordering_test",
+        "//crates/meerkat-rpc:mob_release_member_process_test",
         "//crates/meerkat-rpc:mob_stream_resume_test",
         "//crates/meerkat-rpc:multi_process_delivery_test",
         "//crates/meerkat-rpc:notification_sink_per_connection_test",

@@ -4744,10 +4744,28 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AgentToolDispatcher for Filtered
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
         if !self.inner.tool_catalog_capabilities().exact_catalog {
+            // The inner reports no exact catalog: the listing is the
+            // filtered tool list, as inline session entries. A tool's
+            // execution contract is the one the inner's own catalog states
+            // for that name, and the default where it states none.
+            let stated = self.inner.tool_catalog();
+            let mut contracts: std::collections::HashMap<&str, &crate::ToolExecutionContract> =
+                std::collections::HashMap::new();
+            for entry in stated.iter() {
+                contracts
+                    .entry(entry.tool.name.as_str())
+                    .or_insert(&entry.execution);
+            }
             return self
                 .tools()
                 .iter()
-                .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+                .map(|tool| {
+                    let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                    match contracts.get(tool.name.as_str()) {
+                        Some(contract) => entry.with_execution_contract((*contract).clone()),
+                        None => entry,
+                    }
+                })
                 .collect::<Vec<_>>()
                 .into();
         }
@@ -6238,6 +6256,11 @@ where
     /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
     /// with the turn's overlay: set with it, cleared with it.
     pub(crate) turn_output_form_required: bool,
+    /// Whether the runtime that started the current turn said it answers a
+    /// prompt a person or a caller sent
+    /// ([`crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_answers_operator_prompt: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to
@@ -7180,6 +7203,105 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(&outcome.result.text_content()).unwrap();
         assert_eq!(payload["owner"], "filtered-hybrid-owner");
+    }
+
+    /// A name filter over a composite that reports no exact catalog: the
+    /// owner under the composite resolves its Detached plan through the
+    /// filter, and the filter's own catalog entry, which the agent validates
+    /// that plan against, holds the contract the composite's catalog states.
+    /// A tool the composite lists with the default contract keeps it.
+    #[test]
+    fn a_name_filter_over_a_composite_without_an_exact_catalog_holds_its_owners_contract() {
+        use crate::{
+            DetachedToolExecutionPolicy, IdempotencyScope, RestartClass, RunnerIdentity,
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner, ToolExecutionContract,
+            ToolExecutionMode, ToolExecutionResolutionContext,
+        };
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        let detached = DetachedToolExecutionPolicy::new(
+            RunnerIdentity::new("filtered-nested-owner", "v1").unwrap(),
+            RestartClass::NonResumable,
+            IdempotencyScope::InteractionAndArguments,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let contract = ToolExecutionContract::new(
+            BTreeSet::from([ToolExecutionMode::Fast, ToolExecutionMode::Detached]),
+            ToolExecutionMode::Fast,
+            None,
+            Some(detached),
+        )
+        .unwrap();
+        let owner: Arc<dyn AgentToolDispatcher> = Arc::new(HybridExecutionDispatcher {
+            catalog: Arc::from([crate::ToolCatalogEntry::session_inline(
+                Arc::new(ToolDef::new(
+                    "hybrid_scan",
+                    "filtered-nested-owner catalog",
+                    json!({"type": "object"}),
+                )),
+                true,
+            )
+            .with_execution_contract(contract.clone())]),
+        });
+        let inexact: Arc<dyn AgentToolDispatcher> = Arc::new(ContextAwareToolDispatcher);
+        let composite: Arc<dyn AgentToolDispatcher> =
+            Arc::new(crate::DynamicToolComposite::new(vec![owner, inexact]));
+        assert!(
+            !composite.tool_catalog_capabilities().exact_catalog,
+            "a composite with one child that reports no exact catalog reports none"
+        );
+        let dispatcher = FilteredToolDispatcher::new(composite, ["hybrid_scan", "inspect_context"]);
+
+        let args = serde_json::value::RawValue::from_string(r#"{"run_detached":true}"#.to_string())
+            .unwrap();
+        let call = ToolCallView {
+            id: "call-nested-hybrid",
+            name: "hybrid_scan",
+            args: &args,
+        };
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![ToolDeadlineContributor::finite(
+                ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_mins(10),
+            )])
+            .unwrap(),
+        );
+
+        let plan = dispatcher
+            .resolve_execution_plan(call, &ToolDispatchContext::default(), &resolution)
+            .expect("the owner resolves its plan through the composite and the filter");
+        assert_eq!(
+            plan.mode(),
+            ToolExecutionMode::Detached,
+            "the owner selects its Detached mode"
+        );
+        let catalog = dispatcher.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "hybrid_scan")
+            .expect("the filter lists the owner's tool");
+        let validated = dispatcher.validate_resolved_execution_plan(call, &resolution, &plan);
+        assert_eq!(
+            entry.execution, contract,
+            "the filter's entry holds the contract its owner states; its validation of the \
+             Detached plan: {validated:?}"
+        );
+        assert!(
+            validated.is_ok(),
+            "the filter accepts the plan its owner resolved: {validated:?}"
+        );
+        let plain = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "inspect_context")
+            .expect("the filter lists the other child's tool");
+        assert_eq!(
+            plain.execution,
+            ToolExecutionContract::default(),
+            "a tool listed with the default contract keeps it"
+        );
+        assert!(plain.currently_callable());
     }
 
     #[test]

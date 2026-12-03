@@ -755,6 +755,7 @@ async fn a_refused_request_changes_nothing() -> TestResult {
         "meta/console/recover_send",
         "meta/console/send",
         "meta/retire_member",
+        "meta/release_member",
     ] {
         for (caller, name) in [(&bob, GONE), (&bob, SIDE), (&alice, SIDE)] {
             let answer = console_rpc_as(&app, Some(caller), method, malformed(name)).await;

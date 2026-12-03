@@ -463,6 +463,13 @@ cat notes.txt | rkat run --resume "merge these notes into the plan"
 tail -f app.log | rkat run --resume --stdin lines "watch for new incidents"
 ```
 
+The last example adds line mode to a stored session. Line mode keeps the
+session alive, and a session that stays alive needs a comms name. A session
+that was started with `--keep-alive`, `--stdin lines` or `--comms-name` has
+one. For any other session, add `--comms-name <NAME>` to the resume that adds
+line mode; without it the resume ends with
+`keep_alive requires comms_name to be set`.
+
 `SESSION_ID` accepts:
 
 - a full UUID

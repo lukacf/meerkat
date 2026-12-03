@@ -395,7 +395,85 @@ async fn member_operation_identity(
         .map_err(|error| super::identity_error_response(response_id.clone(), &error))
 }
 
-pub(super) async fn handle_send_message(
+/// `meta/send_message` on the stdio dispatch. A request whose
+/// `member_mob_id` names another mob than the served one is the host's
+/// dispatch to a member of a mob a member of the served mob made
+/// ([`send_message_to_member_of_a_member_made_mob`]); a mob the launch's
+/// members did not make is refused with the dispatch's own refusal of a
+/// mob it does not serve (`member_mob_not_served`). Every other request is
+/// a send to a member of the served mob ([`handle_send_message`]).
+pub(super) async fn handle_host_send_message(
+    mob: &MobEntryRef<'_>,
+    identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+    response_id: Value,
+    params: &Value,
+    member_mob_not_served: MobNotServed<'_>,
+) -> JsonRpcResponse {
+    let refused = |response_id: Value, error: JsonRpcError| JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: response_id,
+        result: None,
+        error: Some(error),
+    };
+    let invalid = |response_id: Value, message: String| {
+        refused(
+            response_id,
+            JsonRpcError {
+                code: -32602,
+                message,
+                data: None,
+            },
+        )
+    };
+    let member_mob = match member_mob_param(params) {
+        Ok(Some(member_mob)) if &member_mob != mob.mob_handle().mob_id() => member_mob,
+        Ok(_) => {
+            return Box::pin(handle_send_message(
+                mob,
+                identity_runtime,
+                response_id,
+                params,
+            ))
+            .await;
+        }
+        Err(error) => return refused(response_id, error),
+    };
+    let content = match extract_content(params) {
+        Ok(content) => content,
+        Err(message) => return invalid(response_id, message),
+    };
+    let handling_mode = match parse_handling_mode(params) {
+        Ok(mode) => mode,
+        Err(message) => return invalid(response_id, message.to_string()),
+    };
+    let member_id = params
+        .get("member_id")
+        .and_then(Value::as_str)
+        .filter(|member_id| !member_id.is_empty());
+    let (Some(member_id), Some(content)) = (member_id, content) else {
+        return invalid(
+            response_id,
+            "Invalid params: member_id and message (or content) required".to_string(),
+        );
+    };
+    let member_id = crate::member_comms_id::runtime_alias_str(member_id).into_owned();
+    let not_served = member_mob_not_served(member_mob.as_str());
+    send_message_to_member_of_a_member_made_mob(
+        mob,
+        response_id,
+        &member_mob,
+        &member_id,
+        content,
+        handling_mode,
+        not_served,
+    )
+    .await
+}
+
+/// `meta/send_message` to a member of the served mob. The stdio dispatch
+/// reaches it through [`handle_host_send_message`], which reads the
+/// request's `member_mob_id` first.
+async fn handle_send_message(
     mob: &MobEntryRef<'_>,
     identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
     response_id: Value,
@@ -547,7 +625,10 @@ pub(super) async fn handle_send_message(
                     content_value.clone(),
                 )
                 .await;
-            let delivery: Result<String, String> = match &target {
+            // A refusal's message, and the typed data Core gives it for a
+            // plain member's send: a host tells a member whose operation
+            // owner ended (`member_operation_owner_ended`) by that data.
+            let delivery: Result<String, (String, Option<Value>)> = match &target {
                 SendMessageTarget::MobMember => send_message_on_mob_with_interaction(
                     &mob.mob_handle(),
                     &member_id,
@@ -556,7 +637,15 @@ pub(super) async fn handle_send_message(
                     interaction,
                 )
                 .await
-                .map_err(|err| err.to_string()),
+                .map_err(|err| {
+                    let data = match &err {
+                        crate::mob_handle_runtime::MobRuntimeError::Mob(refused) => {
+                            refused.structured_data()
+                        }
+                        _ => None,
+                    };
+                    (err.to_string(), data)
+                }),
                 SendMessageTarget::Identity {
                     identity_rt,
                     identity,
@@ -602,10 +691,11 @@ pub(super) async fn handle_send_message(
                         .or_else(|| resolve_time_session_id.clone())
                         .map(|session_id| session_id.to_string())
                         .unwrap_or_default()),
-                    Err(err) => Err(err.to_string()),
+                    Err(err) => Err((err.to_string(), None)),
                 },
-                SendMessageTarget::AuthorityUnavailable { alias } => Err(format!(
-                    "generated member alias requires current identity authority: {alias}"
+                SendMessageTarget::AuthorityUnavailable { alias } => Err((
+                    format!("generated member alias requires current identity authority: {alias}"),
+                    None,
                 )),
             };
             match delivery {
@@ -634,7 +724,7 @@ pub(super) async fn handle_send_message(
                         error: None,
                     }
                 }
-                Err(err) => {
+                Err((err, data)) => {
                     console_events
                         .append(
                             &events_identity,
@@ -654,7 +744,7 @@ pub(super) async fn handle_send_message(
                         error: Some(JsonRpcError {
                             code: -32000,
                             message: format!("send_message failed: {err}"),
-                            data: None,
+                            data,
                         }),
                     }
                 }
@@ -1314,6 +1404,585 @@ pub(super) async fn handle_retire_member(
                 data: None,
             }),
         },
+    }
+}
+
+/// The member release door, on the stdio gateway and on the Console.
+pub(crate) const RELEASE_MEMBER_METHOD: &str = "meta/release_member";
+
+/// JSON-RPC code of a release asked for a long-term agent
+/// ([`release_member_long_term_agent_refusal`]): `data.kind`
+/// `release_member_long_term_agent`.
+pub(crate) const RELEASE_MEMBER_LONG_TERM_AGENT_CODE: i64 = -32602;
+
+/// The refusal of `meta/release_member` for a member that is a long-term
+/// agent. Releasing such an agent is what `meta/retire` does (it stays
+/// seated on its session, at its generation, and its next delivery wakes
+/// it), under the identity plane's own lifecycle lock and records, so the
+/// door adds no second path to it.
+pub(crate) fn release_member_long_term_agent_refusal(
+    member_id: &str,
+    identity: &crate::identity_first::AgentIdentity,
+) -> JsonRpcError {
+    JsonRpcError {
+        code: RELEASE_MEMBER_LONG_TERM_AGENT_CODE,
+        message: format!(
+            "{member_id} is a long-term agent: {RELEASE_MEMBER_METHOD} releases a plain mob \
+             member, and a long-term agent is released by meta/retire (it stays seated on its \
+             session and its next delivery wakes it)"
+        ),
+        data: Some(serde_json::json!({
+            "kind": "release_member_long_term_agent",
+            "identity": identity.as_str(),
+            "method": "meta/retire",
+            "retryable": false,
+        })),
+    }
+}
+
+/// Core's refusal of a member release, as Core's own JSON-RPC surface
+/// answers it: the refusal's wire code and its typed data, unchanged, and
+/// Core's message. A member with work in flight answers `-32002` with
+/// `data.kind = "mob_lifecycle_operation_pending"`, `retryable: true` and
+/// `authority_retained: true`. A refusal Core gives no code answers
+/// `-32602`, as Core's surface does.
+pub(crate) fn release_member_core_refusal(error: &meerkat_mob::MobError) -> JsonRpcError {
+    match crate::identity_first::runtime::mob_error_wire(error) {
+        Ok((code, data)) => JsonRpcError {
+            code,
+            message: error.to_string(),
+            data,
+        },
+        // The typed detail could not be written: no data is claimed.
+        Err(serialize_error) => JsonRpcError {
+            code: -32603,
+            message: format!("failed to serialize mob error detail: {serialize_error}"),
+            data: None,
+        },
+    }
+}
+
+/// Release the plain mob member `member` of `handle`'s mob: its live
+/// session in this process is closed while it is idle, it stays seated at
+/// the same session, generation and fence, and its next delivery wakes it.
+/// Without `expected_session_id` it is the ordinary release, of whoever
+/// holds the seat ([`meerkat_mob::MobHandle::release_member_detailed`]).
+/// With it, it is the conditioned release
+/// ([`meerkat_mob::MobHandle::release_member_at_scope_detailed`]), at the
+/// scope Meerkat's own decision names
+/// ([`meerkat_mob_mcp::MobMcpState::conditioned_release_decision`]): of the
+/// seat's occupant, only while it is on that session. While the occupant is
+/// on another session, the value is no session id, or nobody holds the seat
+/// (a retired member left it, or no member ever held the name), the call
+/// does nothing and answers `stale`. A member that holds the seat with no
+/// session binding is Meerkat's refusal.
+///
+/// Answers Core's result shape. `release` is what the call did
+/// (`released`, `nothing_to_release`, `stale`). `session_id` is the session
+/// of the member the call addressed: for the ordinary release the session
+/// the seat held both before and after the release, and none when the two
+/// reads differ; none for a stale call and for a member with no session.
+/// `reporting_members` are the members whose dispatched work reported to
+/// the released member's session when the call was made, in its own mob
+/// and in the mobs its tools made ([`members_reporting_to`], read before
+/// the release); a stale call lists nobody. Their dispatches are refused
+/// from then on, until the host releases each of them too: the release
+/// re-owns none of them. On a runtime known to keep no durable sessions a
+/// release closes nothing and the list is empty. `mob_kept` is false and
+/// there is no `keep_not_recorded`: the handle's release records no keep
+/// and owes none. Core's release by the mob set is for a member of a mob a
+/// member made ([`release_member_of_a_member_made_mob`]). A refusal is
+/// Core's ([`release_member_core_refusal`]).
+pub(crate) async fn release_plain_member(
+    runtime: &crate::mob_handle_runtime::MobRuntime,
+    handle: &meerkat_mob::MobHandle,
+    member: &meerkat_mob::AgentIdentity,
+    expected_session_id: Option<&str>,
+) -> Result<Value, JsonRpcError> {
+    use meerkat_contracts::MobReleaseOutcome;
+    use meerkat_mob::MemberReleaseDetail;
+    use meerkat_mob_mcp::ConditionedRelease;
+    let refusal = |error: meerkat_mob::MobError| match error {
+        // Core names the member by its roster id; the refusal names it as
+        // the answer would, by its name.
+        meerkat_mob::MobError::MemberNotFound(member) => release_member_core_refusal(
+            &meerkat_mob::MobError::MemberNotFound(meerkat_mob::AgentIdentity::from(
+                crate::member_comms_id::runtime_alias_str(member.as_str()).as_ref(),
+            )),
+        ),
+        error => release_member_core_refusal(&error),
+    };
+    // What a release that expects a session is to do is Meerkat's own
+    // decision, the one its release by the mob set makes
+    // ([`meerkat_mob_mcp::MobMcpState::conditioned_release_decision`]): the
+    // scope to release at, when the seat's occupant is on that session;
+    // `stale` when the occupant is on another session, when the value is no
+    // session id, and when nobody holds the seat; Meerkat's refusal for a
+    // member that holds the seat with no session binding. The door keeps
+    // no copy of that rule. It admits nothing: the release is judged again
+    // by the mob's actor when it is applied at the scope.
+    let conditioned = match expected_session_id {
+        None => None,
+        Some(expected) => Some(
+            meerkat_mob_mcp::MobMcpState::conditioned_release_decision(handle, member, expected)
+                .await
+                .map_err(&refusal)?,
+        ),
+    };
+    // The seat's occupant as an ordinary release reads it before it
+    // releases, when it has a session.
+    let occupant = match conditioned {
+        None => handle.capture_member_delivery_scope(member).await.ok(),
+        Some(_) => None,
+    };
+    let reporting = if crate::side_chat::runtime_may_fork_durably(runtime) {
+        members_reporting_to(runtime, handle, member).await
+    } else {
+        Vec::new()
+    };
+    let detail = match &conditioned {
+        // The ordinary release, of the member that holds the seat.
+        None => handle.release_member_detailed(member).await,
+        // The conditioned release, at the scope Meerkat decided on.
+        Some(ConditionedRelease::AtScope(scope)) => {
+            handle.release_member_at_scope_detailed(scope).await
+        }
+        // `stale`, or an answer this Meta does not know: nothing is done.
+        Some(_) => Ok(MemberReleaseDetail::Stale),
+    }
+    .map_err(&refusal)?;
+    let release = match detail {
+        MemberReleaseDetail::Released => MobReleaseOutcome::Released,
+        MemberReleaseDetail::NothingToRelease => MobReleaseOutcome::NothingToRelease,
+        // Not the current occupant (or an answer this Meta does not know):
+        // nothing was done.
+        _ => MobReleaseOutcome::Stale,
+    };
+    let stale = release == MobReleaseOutcome::Stale;
+    // The session of the member the call addressed, as Core's release by
+    // the mob set answers it: none for a stale call, which addressed
+    // nobody; the expected one for the conditioned release, whose scope the
+    // mob's actor checked in the step that released; and for the ordinary
+    // release, which releases whoever holds the seat when the actor handles
+    // it, the session the seat held at both reads, the one before the
+    // release and one after it, not the releasing step's own answer. A seat
+    // that changed hands between the two reads is answered without a
+    // session. It is right while a seat does not return to a session it
+    // left.
+    let session_id = match (stale, conditioned) {
+        (false, Some(ConditionedRelease::AtScope(scope))) => Some(scope.session_id().to_string()),
+        (false, None) => {
+            let before = occupant.map(|scope| scope.session_id().clone());
+            let after = handle
+                .capture_member_delivery_scope(member)
+                .await
+                .ok()
+                .map(|scope| scope.session_id().clone());
+            before
+                .filter(|before| after.as_ref() == Some(before))
+                .map(|session_id| session_id.to_string())
+        }
+        // A stale call addressed nobody.
+        _ => None,
+    };
+    serde_json::to_value(meerkat_contracts::MobReleaseMemberResult {
+        release,
+        session_id,
+        reporting_members: reporting
+            .into_iter()
+            .filter(|_| !stale)
+            .map(
+                |(mob_id, reporting)| meerkat_contracts::MobReportingMember {
+                    mob_id: mob_id.to_string(),
+                    agent_identity: crate::member_comms_id::runtime_alias_str(reporting.as_str())
+                        .into_owned(),
+                },
+            )
+            .collect(),
+        mob_id: handle.mob_id().to_string(),
+        agent_identity: crate::member_comms_id::runtime_alias_str(member.as_str()).into_owned(),
+        // The handle's release records no keep and owes none: only Core's
+        // release by the mob set does, for a member of a mob a member made.
+        mob_kept: false,
+        keep_not_recorded: None,
+    })
+    .map_err(|error| JsonRpcError {
+        code: -32603,
+        message: format!("release_member result could not be written: {error}"),
+        data: None,
+    })
+}
+
+/// The members whose dispatched work reports to the session of `member`, a
+/// member of the mob `handle` serves, as `(mob, member)`: members it seated
+/// with its own tools, in its own mob and in every mob Core's shared state
+/// of the launch's mobs has loaded
+/// ([`meerkat_mob_mcp::MobMcpState::mob_members_reporting_to`], Core's own
+/// read, the one its release answers from). On a gateway a member's tools
+/// seat members in a mob the member made, never in its own, so the list of
+/// its own mob alone would be empty exactly for the members a release
+/// leaves refused. A runtime without that state, or whose state does not
+/// answer for the mob, reads the mob's own members.
+async fn members_reporting_to(
+    runtime: &crate::mob_handle_runtime::MobRuntime,
+    handle: &meerkat_mob::MobHandle,
+    member: &meerkat_mob::AgentIdentity,
+) -> Vec<(meerkat_mob::MobId, meerkat_mob::AgentIdentity)> {
+    if let Some(state) = runtime.agent_mob_mcp_state()
+        && let Ok(reporting) = state
+            .mob_members_reporting_to(handle.mob_id(), member)
+            .await
+    {
+        return reporting;
+    }
+    let Some(session_id) = handle.resolve_bridge_session_id(member).await else {
+        return Vec::new();
+    };
+    handle
+        .members_reporting_to_session(&session_id)
+        .await
+        .into_iter()
+        .map(|reporting| (handle.mob_id().clone(), reporting))
+        .collect()
+}
+
+/// How many creation records above a mob [`made_by_a_member_of`] reads.
+const MEMBER_MOB_CREATION_BOUND: usize = 16;
+
+/// Whether `member_mob` is a mob a member of `served` made with its own
+/// tools, or a mob a member of such a mob made: its creation record, and
+/// each record above it, names the mob of the member that created it, up
+/// to `served`. A mob the host created, a mob a session created, a mob
+/// whose creation was never recorded or does not read, and a mob in
+/// another mob's line are not. `state` holds every mob of the launch, the
+/// launch mob and the mobs the host hosts beside it among them, so the
+/// mob's presence there says nothing of who made it: this is read before
+/// Core is asked for anything of the mob.
+async fn made_by_a_member_of(
+    state: &meerkat_mob_mcp::MobMcpState,
+    served: &meerkat_mob::MobId,
+    member_mob: &meerkat_mob::MobId,
+) -> bool {
+    let Ok(loaded) = state.mob_handles_snapshot().await else {
+        return false;
+    };
+    let mut mob_id = member_mob.clone();
+    for _ in 0..MEMBER_MOB_CREATION_BOUND {
+        let created = match loaded.iter().find(|(id, _)| *id == mob_id) {
+            Some((_, handle)) => handle.provenance().await.ok(),
+            // Not loaded: what the set keeps of its creation. The mob
+            // stays not loaded.
+            None => state.unloaded_mob_creation(&mob_id).await.ok().flatten(),
+        };
+        match created {
+            Some(
+                meerkat_mob::MobProvenance::Member { parent_mob_id, .. }
+                | meerkat_mob::MobProvenance::OperatorMember { parent_mob_id, .. },
+            ) => {
+                if parent_mob_id == *served {
+                    return true;
+                }
+                mob_id = parent_mob_id;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The refusal of a mob the gateway does not serve, in the form of the door
+/// a handler answers on, built from the mob the request named. The stdio
+/// dispatch hands its own form to the handlers only it calls; this file
+/// builds none.
+pub(crate) type MobNotServed<'a> = &'a (dyn Fn(&str) -> JsonRpcError + Send + Sync);
+
+/// The mob a request names for its member with `member_mob_id`: the mob
+/// the member sits in, where that is a mob a member of the served mob made
+/// with its own tools (`mob_create`). `None` for a request without the
+/// field, or with `null`: the member is one of the served mob.
+pub(crate) fn member_mob_param(params: &Value) -> Result<Option<meerkat_mob::MobId>, JsonRpcError> {
+    match params.get("member_mob_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(mob_id)) if !mob_id.trim().is_empty() => {
+            Ok(Some(meerkat_mob::MobId::from(mob_id.trim())))
+        }
+        Some(_) => Err(JsonRpcError {
+            code: -32602,
+            message: "member_mob_id must be a non-empty string".to_string(),
+            data: None,
+        }),
+    }
+}
+
+/// The session a release request expects its member to be on
+/// (`expected_session_id`). The door trims the value and refuses an empty
+/// one, or one that is no string, as invalid parameters; whether the rest
+/// is a session id is Core's release to judge (a value that is none is the
+/// session of no member). `None` for a request without the field, or with
+/// `null`: the ordinary release.
+pub(crate) fn expected_session_param(params: &Value) -> Result<Option<String>, JsonRpcError> {
+    match params.get("expected_session_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(session_id)) if !session_id.trim().is_empty() => {
+            Ok(Some(session_id.trim().to_string()))
+        }
+        Some(_) => Err(JsonRpcError {
+            code: -32602,
+            message: "expected_session_id must be a non-empty string".to_string(),
+            data: None,
+        }),
+    }
+}
+
+/// Release the member `name` of `member_mob`, a mob a member of `served`
+/// (the mob the request is served for) made: Core's release on Core's
+/// shared state of the launch's mobs
+/// ([`meerkat_mob_mcp::MobMcpState::mob_release_member_expecting_wire`]),
+/// under Core's retire scope. Answers Core's result: the member, and the
+/// members of the mobs that state holds whose work reported to it. Both
+/// doors come here, so both reach the same mobs: a mob no member of
+/// `served` made ([`made_by_a_member_of`]: the launch mob, a mob the host
+/// hosts, a mob of another mob's members), a mob that state does not hold
+/// and a runtime that keeps no such state are answered `not_served`, the
+/// door's own refusal of a mob the gateway does not serve, before Core is
+/// asked. A member of such a mob is never a long-term agent of `served`:
+/// those are released by `meta/retire`, on their own mob's door. Any other
+/// refusal is Core's
+/// ([`release_member_core_refusal`]): a member that mob does not hold
+/// among them.
+pub(crate) async fn release_member_of_a_member_made_mob(
+    runtime: &crate::mob_handle_runtime::MobRuntime,
+    served: &meerkat_mob::MobId,
+    member_mob: &meerkat_mob::MobId,
+    name: &str,
+    expected_session_id: Option<&str>,
+    not_served: JsonRpcError,
+) -> Result<Value, JsonRpcError> {
+    let Some(state) = runtime.agent_mob_mcp_state() else {
+        return Err(not_served);
+    };
+    if !made_by_a_member_of(&state, served, member_mob).await {
+        return Err(not_served);
+    }
+    let member = meerkat_mob::AgentIdentity::from(name);
+    let released = match state
+        .mob_release_member_expecting_wire(member_mob, &member, expected_session_id)
+        .await
+    {
+        Ok(released) => released,
+        Err(meerkat_mob::MobError::MobNotFound(_)) => return Err(not_served),
+        Err(error) => return Err(release_member_core_refusal(&error)),
+    };
+    serde_json::to_value(meerkat_contracts::MobReleaseMemberResult {
+        mob_id: member_mob.to_string(),
+        agent_identity: member.to_string(),
+        // Core's own facts, each as Core answers it: what the call did to
+        // the member and the session of the member it addressed; whether
+        // this release recorded that the mob stands although the session of
+        // the member that created it is archived; and, when that record was
+        // owed and this call did not make it, why.
+        release: released.release,
+        session_id: released
+            .released_session
+            .map(|session_id| session_id.to_string()),
+        mob_kept: released.mob_kept,
+        keep_not_recorded: released.keep_not_recorded,
+        reporting_members: released
+            .reporting_members
+            .into_iter()
+            .map(
+                |(mob_id, reporting)| meerkat_contracts::MobReportingMember {
+                    mob_id: mob_id.to_string(),
+                    agent_identity: reporting.to_string(),
+                },
+            )
+            .collect(),
+    })
+    .map_err(|error| JsonRpcError {
+        code: -32603,
+        message: format!("release_member result could not be written: {error}"),
+        data: None,
+    })
+}
+
+/// `meta/send_message` to the member `name` of `member_mob`, a mob a
+/// member of the served mob made: Core's member send on Core's shared state
+/// of those mobs ([`meerkat_mob_mcp::MobMcpState::mob_member_send`]). The
+/// answer names the member, its mob and the session that admitted the
+/// input. A mob no member of the served mob made
+/// ([`made_by_a_member_of`]) and a mob that state does not hold are
+/// refused as a mob the gateway does not serve (`not_served`), before Core
+/// is asked; any other refusal keeps Core's message and typed data
+/// (a member whose operation owner ended answers
+/// `member_operation_owner_ended`). The field gives no listing and no new
+/// right: the stdio caller is the host.
+async fn send_message_to_member_of_a_member_made_mob(
+    mob: &MobEntryRef<'_>,
+    response_id: Value,
+    member_mob: &meerkat_mob::MobId,
+    name: &str,
+    content: ContentInput,
+    handling_mode: meerkat_core::types::HandlingMode,
+    not_served: JsonRpcError,
+) -> JsonRpcResponse {
+    let served = mob.mob_handle().mob_id().clone();
+    let state = match mob.mob_runtime().agent_mob_mcp_state() {
+        Some(state) if made_by_a_member_of(&state, &served, member_mob).await => Some(state),
+        _ => None,
+    };
+    let sent = match state {
+        None => Err(not_served),
+        Some(state) => match state
+            .mob_member_send(
+                member_mob,
+                meerkat_mob::AgentIdentity::from(name),
+                content,
+                handling_mode,
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => Ok(receipt),
+            Err(meerkat_mob::MobError::MobNotFound(_)) => Err(not_served),
+            Err(error) => Err(JsonRpcError {
+                code: -32000,
+                message: format!("send_message failed: {error}"),
+                data: error.structured_data(),
+            }),
+        },
+    };
+    match sent {
+        Ok(receipt) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result: Some(serde_json::json!({
+                "accepted": true,
+                "member_id": name,
+                "member_mob_id": member_mob.as_str(),
+                "session_id": receipt
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.session_id.to_string())
+                    .unwrap_or_default(),
+            })),
+            error: None,
+        },
+        Err(error) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// `meta/release_member`: the host releases a plain mob member's live
+/// session. A long-term agent is refused typed
+/// ([`release_member_long_term_agent_refusal`]). With `member_mob_id` the
+/// member is one of a mob a member of the served mob made
+/// ([`release_member_of_a_member_made_mob`]); a mob the launch's members
+/// did not make is refused with the stdio dispatch's own refusal of a mob
+/// it does not serve (`member_mob_not_served`).
+pub(super) async fn handle_release_member(
+    mob: &MobEntryRef<'_>,
+    identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+    response_id: Value,
+    params: &Value,
+    member_mob_not_served: MobNotServed<'_>,
+) -> JsonRpcResponse {
+    let identity_runtime = identity_runtime.or_else(|| mob.identity_runtime_ref());
+    let answer =
+        |result: Option<Value>, error: Option<JsonRpcError>, response_id: Value| JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result,
+            error,
+        };
+    let Some(mid) = params
+        .get("member_id")
+        .and_then(Value::as_str)
+        .filter(|mid| !mid.is_empty())
+    else {
+        return answer(
+            None,
+            Some(JsonRpcError {
+                code: -32602,
+                message: "Invalid params: member_id required".to_string(),
+                data: None,
+            }),
+            response_id,
+        );
+    };
+    let mid = crate::member_comms_id::runtime_alias_str(mid).into_owned();
+    let expected_session_id = match expected_session_param(params) {
+        Ok(expected) => expected,
+        Err(error) => return answer(None, Some(error), response_id),
+    };
+    // A member of a mob a member made is no member and no identity of the
+    // served mob, whatever name it shares with one.
+    match member_mob_param(params) {
+        Ok(Some(member_mob)) if &member_mob != mob.mob_handle().mob_id() => {
+            let not_served = member_mob_not_served(member_mob.as_str());
+            return match release_member_of_a_member_made_mob(
+                mob.mob_runtime(),
+                mob.mob_runtime().mob_id(),
+                &member_mob,
+                &mid,
+                expected_session_id.as_deref(),
+                not_served,
+            )
+            .await
+            {
+                Ok(result) => answer(Some(result), None, response_id),
+                Err(error) => answer(None, Some(error), response_id),
+            };
+        }
+        Ok(_) => {}
+        Err(error) => return answer(None, Some(error), response_id),
+    }
+    if let Some(response) =
+        stale_runtime_alias_error_response(identity_runtime, &mid, response_id.clone()).await
+    {
+        return response;
+    }
+    let durable = match member_operation_identity(identity_runtime, &response_id, &mid).await {
+        Ok(durable) => durable,
+        Err(response) => return response,
+    };
+    if let Some(durable) = durable {
+        return answer(
+            None,
+            Some(release_member_long_term_agent_refusal(&mid, &durable)),
+            response_id,
+        );
+    }
+    if crate::member_comms_id::is_reserved_generated_alias(&mid) {
+        return answer(
+            None,
+            Some(JsonRpcError {
+                code: -32000,
+                message: format!(
+                    "generated member alias requires current identity authority: {mid}"
+                ),
+                data: None,
+            }),
+            response_id,
+        );
+    }
+    let handle = mob.mob_handle();
+    // Decode before encoding, as the respawn does: a caller may hand back
+    // a runtime alias.
+    let member = crate::member_comms_id::roster_member_id_for_supplied_id(&mid);
+    match release_plain_member(
+        mob.mob_runtime(),
+        &handle,
+        &member,
+        expected_session_id.as_deref(),
+    )
+    .await
+    {
+        Ok(result) => answer(Some(result), None, response_id),
+        Err(error) => answer(None, Some(error), response_id),
     }
 }
 

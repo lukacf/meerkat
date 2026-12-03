@@ -5657,6 +5657,26 @@ fn member_runtime_detachment(
     }
 }
 
+/// Say on the turn metadata of a prompt the mob builds that the prompt is
+/// host work, on which nobody waits for an answer in prose
+/// ([`meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]).
+/// The member's runtime reads the mark where it decides whether the turn
+/// answers a caller's prompt, and takes it off before the metadata is read
+/// for anything else: the prompt's origin, requester, replay identity and
+/// tools are those of the same prompt without the mark.
+pub(super) fn mark_turn_metadata_as_host_work(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    metadata
+        .turn_tool_overlay
+        .get_or_insert_with(meerkat_core::service::TurnToolOverlay::default)
+        .dispatch_context
+        .insert(
+            meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+}
+
 /// Whether `session_id`'s registration refused a run-start hold or release
 /// because it is leaving through its unregister
 /// ([`meerkat_runtime::MeerkatMachine::unregister_owed`]), or was removed
@@ -7206,6 +7226,27 @@ impl SessionBackend {
             delivery.release(delivery_outcome);
         }
         result
+    }
+
+    /// The runtime input of work the mob gives a member that is not host
+    /// human input: `runtime_input_from_turn_request` with the host-work
+    /// mark on the prompt's own turn metadata
+    /// (`mark_turn_metadata_as_host_work`). The prompt is of the operator
+    /// origin, as every prompt the mob builds is, and nobody waits on it for
+    /// an answer in prose (a schedule's fire, another agent's message,
+    /// delegated work, the mob's own orchestration), so the member's turn
+    /// may end by declaring no action, as a turn woken by a peer or an event
+    /// may. Host human input is built without the mark
+    /// (`admit_host_human_turn`) unless its host states that it is a
+    /// scheduled send.
+    fn host_work_runtime_input(req: &StartTurnRequest) -> Result<Input, MobError> {
+        let mut input = Self::runtime_input_from_turn_request(req)?;
+        if let Input::Prompt(prompt) = &mut input
+            && let Some(metadata) = prompt.turn_metadata.as_mut()
+        {
+            mark_turn_metadata_as_host_work(metadata);
+        }
+        Ok(input)
     }
 
     fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
@@ -16788,7 +16829,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req)?;
             return self
                 .execute_runtime_input(&session_id, input, req.event_tx)
                 .await;
@@ -16848,7 +16889,7 @@ impl MobProvisioner for SessionBackend {
                 session_id = %session_id,
                 "SessionBackend::admit_turn building runtime input"
             );
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),
@@ -16890,7 +16931,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req)?;
             return self
                 .admit_runtime_input(
                     &session_id,
@@ -16934,6 +16975,12 @@ impl MobProvisioner for SessionBackend {
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "admit host human turn")?;
+        // Host human input answers a person: the prompt is built without the
+        // host-work mark, so the member's runtime refuses a declaration of
+        // no action in its turn. The one exception is the host's own
+        // statement that the input is a scheduled send
+        // (`WorkSpec::as_scheduled_send`), which arrives as that mark on the
+        // request's turn metadata and stays on the prompt built from it.
         let input = Self::runtime_input_from_turn_request(&req)?;
         // The operator's notice mark is handed to the runtime here and
         // nowhere else in the mob: this is the host human input's own
@@ -17023,7 +17070,7 @@ impl MobProvisioner for SessionBackend {
                 operation_id = %operation_id,
                 "SessionBackend::admit_turn_for_operation reported member progress"
             );
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),

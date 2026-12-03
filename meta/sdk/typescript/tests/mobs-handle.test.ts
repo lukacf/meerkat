@@ -107,7 +107,8 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/mobpacks/validate
   meta/models/catalog meta/peer_pubkey meta/query_events
   meta/reconcile meta/reconcile_edges meta/rediscover
-  meta/reload_member meta/respawn_member meta/retire_member
+  meta/release_member meta/reload_member meta/respawn_member
+  meta/retire_member
   meta/routing/resolve meta/routing/routes/add meta/routing/routes/delete
   meta/routing/routes/list
   meta/run_flow
@@ -652,7 +653,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 162);
+    assert.equal(WIRE_METHODS.size, 163);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
@@ -2223,6 +2224,7 @@ describe("where a mob of the host stands", () => {
       causes: [],
       counts: { rosterTransitions: 0, runs: 0, parkedAdmission: 0, foregroundOwners: 0 },
       composed: null,
+      membersStanding: null,
     });
   });
 
@@ -2269,8 +2271,61 @@ describe("where a mob of the host stands", () => {
       causes: ["members_not_visible"],
       counts: null,
       composed: null,
+      // Shown no member, that caller reads nothing beside the word.
+      membersStanding: null,
     });
     assert.equal(sdk.MOB_UNKNOWN_CAUSES.has("members_not_visible"), true);
+
+    // Shown members, it reads beside the word the standing of those members:
+    // the word, the causes of an unknown, and how many were read. The mob's
+    // own word stays unknown and is never idle, whatever the members' is.
+    const shown = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["members_not_visible"],
+      members_standing: { standing: "idle", members_read: 2 },
+    });
+    assert.deepEqual(
+      [shown.standing, shown.isIdle, shown.causes],
+      ["unknown", false, ["members_not_visible"]],
+    );
+    assert.deepEqual(shown.membersStanding, {
+      standing: "idle",
+      isIdle: true,
+      causes: [],
+      membersRead: 2,
+    });
+    const members = (answer: unknown) =>
+      read({ mob_id: "mob-b", standing: "unknown", members_standing: answer }).membersStanding;
+    assert.deepEqual(members({ standing: "busy", members_read: 2 }), {
+      standing: "busy",
+      isIdle: false,
+      causes: [],
+      membersRead: 2,
+    });
+    assert.deepEqual(
+      members({
+        standing: "unknown",
+        causes: ["member_work_unvalidated", "a_later_cause"],
+        members_read: 1,
+      }),
+      {
+        standing: "unknown",
+        isIdle: false,
+        causes: ["member_work_unvalidated", "a_later_cause"],
+        membersRead: 1,
+      },
+    );
+    assert.deepEqual(members({ standing: "unknown", members_read: 0 }), {
+      standing: "unknown",
+      isIdle: false,
+      causes: [],
+      membersRead: 0,
+    });
+    // A word newer than this SDK is kept as its text and is never idle.
+    assert.equal(members({ standing: "resting", members_read: 1, later: 1 })?.isIdle, false);
+    // The host's answer and an administrator's carry no such member.
+    assert.deepEqual([busy.membersStanding, dormant.membersStanding], [null, null]);
 
     // An answer the host composed over the mobs the mob's members own: the
     // word, no causes, the mob's own counts, and the mark with what the mob
@@ -2402,6 +2457,46 @@ describe("where a mob of the host stands", () => {
         mob_id: "mob-b",
         standing: "idle",
         composed: { own_standing: "unknown", own_causes: ["unstable", 7] },
+      },
+    ],
+    [
+      "a standing of members that is no object",
+      { mob_id: "mob-b", standing: "unknown", members_standing: "idle" },
+    ],
+    [
+      "a standing of members without its word",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { members_read: 1 } },
+    ],
+    [
+      "a standing of members whose word is no text",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { standing: 7, members_read: 1 } },
+    ],
+    [
+      "a standing of members without its count",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { standing: "idle" } },
+    ],
+    [
+      "a standing of members whose count is text",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "idle", members_read: "1" },
+      },
+    ],
+    [
+      "a standing of members whose count is below zero",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "idle", members_read: -1 },
+      },
+    ],
+    [
+      "a standing of members whose causes are no list",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "unknown", causes: "unstable", members_read: 0 },
       },
     ],
   ] as const) {

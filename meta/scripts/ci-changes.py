@@ -286,6 +286,10 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/console_audit.rs", {"console"}),
     ("crates/meerkat-meta/tests/fixtures/application_tool_policies_init_params.json", {"python"}),
     ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python"}),
+    # The member release contract: the gateway rows and both SDK suites
+    # assert its request and answer shapes (the TypeScript suite runs on
+    # every pull request).
+    ("crates/meerkat-meta/tests/fixtures/release_member_contract_v1.json", {"python"}),
     ("crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json", {"extension_state", "python"}),
     ("crates/meerkat-meta/tests/fixtures/security_idempotency/security-head-evolution.json",
      {"voice", "extension_state"}),

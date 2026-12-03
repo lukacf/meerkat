@@ -107,8 +107,10 @@ pub struct WorkWaitTimerRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkWaitTimerArmed {
-    /// The id of the schedule that fires the deadline, as the waiter can see
-    /// it in its schedule list.
+    /// The id of the schedule that fires the deadline. A schedule host arms
+    /// it as a schedule of its own, which the schedule tools and the typed
+    /// schedule doors neither list nor read: the id names a host object,
+    /// not a schedule of the waiter's.
     pub timer_schedule_id: String,
     /// Whether this host can deliver the waiter's wake.
     pub waiter_wake: WorkWaitWakeDelivery,
@@ -238,9 +240,11 @@ impl fmt::Debug for WorkWaitTimerSlot {
     }
 }
 
-/// The answer to a wait opened with its deadline armed: the wait, the
-/// schedule that fires its deadline, and what the arming host delivers, so
-/// that no wake is promised that nobody will deliver.
+/// The answer to a wait opened with its deadline armed: the wait, the id of
+/// the schedule that fires its deadline (the arming host's own schedule,
+/// which the schedule tools and the typed schedule doors neither list nor
+/// read), and what the arming host delivers, so that no wake is promised
+/// that nobody will deliver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]

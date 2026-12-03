@@ -831,6 +831,99 @@ export function parseMemberReloadResult(raw: unknown): MemberReloadResult {
 }
 
 /**
+ * Result of `meta/release_member`: the plain mob member the release was
+ * asked for, by its mob and its member name. The call answers what it did
+ * to the member (`release`): the member's live session in the host process
+ * was released, nothing was closed, or, for a call that named an expected
+ * session the member is not on, nobody was released. A released member
+ * stays seated on its session at its generation and its next delivery wakes
+ * it. A refusal is an `RpcError` whose `data` holds the host's typed reason
+ * (see `MobHandle.releaseMember`).
+ */
+export interface MemberReleaseResult {
+  readonly mobId: string;
+  readonly agentIdentity: string;
+  /**
+   * What the call did to the member, in the host's own word, kept as it was
+   * sent: `"released"` (its live session in the host process was closed),
+   * `"nothing_to_release"` (nothing was closed: it held no live session, or
+   * the host keeps no durable sessions) or `"stale"` (a call that named
+   * `expectedSessionId` and the member is not on that session: nobody was
+   * released and nothing else was done). A word this SDK does not list is
+   * kept too. Empty when the host's answer does not carry the field.
+   */
+  readonly release: string;
+  /**
+   * The session of the member the call addressed. `null` for a stale call
+   * and when the host's answer does not carry the field.
+   */
+  readonly sessionId: string | null;
+  /**
+   * Why this release did not record that the host keeps the member's mob,
+   * when that record was owed (the member that created the mob is retired)
+   * and this call did not make it: the host's word, kept as it was sent
+   * (`"record_failed"`, `"record_outcome_unknown"`,
+   * `"lifecycle_quiesce_open"`, `"mob_not_running"`, or a later one).
+   * `mobKept` is then false. `null` in every other answer: it says what
+   * this call did not record, and nothing of what a later start of the host
+   * does with the mob.
+   */
+  readonly keepNotRecorded: string | null;
+  /**
+   * The members whose dispatched work reported to the released member's
+   * session when the call was made: members it seated with its own tools,
+   * in its own mob or in a mob it made (each entry names its mob). Work
+   * sent to each is refused from now on
+   * (`member_operation_owner_ended`) until the host releases that member
+   * too; this release released none of them. Empty when nobody reports to
+   * the member.
+   */
+  readonly reportingMembers: readonly ReportingMember[];
+  /**
+   * True when this release recorded that the member's mob stands although
+   * the member that created it was retired: without it such a mob ends at
+   * its next load, at the latest the host's next start. False otherwise (a
+   * member of the served mob, a
+   * mob whose creator still stands, a keep an earlier release already
+   * recorded), and when the host's answer does not carry this field.
+   */
+  readonly mobKept: boolean;
+}
+
+/** A member named by a release answer: its mob and its member name. */
+export interface ReportingMember {
+  readonly mobId: string;
+  readonly agentIdentity: string;
+}
+
+export function parseMemberReleaseResult(raw: unknown): MemberReleaseResult {
+  const d = asRecord(raw);
+  const reporting = Array.isArray(d.reporting_members) ? d.reporting_members : [];
+  const notRecorded =
+    typeof d.keep_not_recorded === "object" && d.keep_not_recorded !== null
+      ? asRecord(d.keep_not_recorded)
+      : null;
+  return {
+    mobId: String(d.mob_id ?? ""),
+    agentIdentity: String(d.agent_identity ?? ""),
+    release: typeof d.release === "string" ? d.release : "",
+    sessionId: typeof d.session_id === "string" ? d.session_id : null,
+    keepNotRecorded:
+      notRecorded !== null && typeof notRecorded.reason === "string"
+        ? notRecorded.reason
+        : null,
+    reportingMembers: reporting.map((entry: unknown) => {
+      const member = asRecord(entry);
+      return {
+        mobId: String(member.mob_id ?? ""),
+        agentIdentity: String(member.agent_identity ?? ""),
+      };
+    }),
+    mobKept: d.mob_kept === true,
+  };
+}
+
+/**
  * Result of `meta/member_health`: lifecycle and delivery health read
  * in-process, so it answers while the mob actor loop is stalled.
  *
@@ -6840,13 +6933,55 @@ export interface MobStandingComposed {
 }
 
 /**
+ * The standing of the members of a mob that its caller's rules show it by
+ * the roster's own record ({@link MobStanding.membersStanding}): read from
+ * those members' own sessions, one after another and once each, and from
+ * nothing else.
+ *
+ * `standing` is `busy` when one of them has work of its own (an entry
+ * waiting in its inbox, an input it accepted, a run in flight or another
+ * open operation: one fact, which the answer does not divide), `idle` when
+ * each of them was read quiet in turn, and `unknown` when one could not be
+ * read, with `causes` saying why ({@link MOB_UNKNOWN_CAUSES}); `unknown`
+ * with no cause when none of them was read. `idle` does not say that all
+ * were quiet at one instant. `membersRead` is how many of the members shown
+ * were read. Read `isIdle` to decide: it is true for the word `idle` and for
+ * no other.
+ *
+ * Nothing of any other member, of a mob those members own or of the mob's
+ * own work is part of it, and it is the same whether the mob is loaded or
+ * not, within the limits the RPC reference names (after a restart of the
+ * host a mob beside the launch mob is read for such a caller only once it
+ * has been loaded). The members are judged on the
+ * roster's record alone (identity, role, the row's labels and who seated
+ * the member): a member of which the record does not say who seated it is
+ * decided closed, so a caller under a deny keyed on a role, a label or an
+ * agent is not given its standing, and the Console's member list, which
+ * also reads what the Console holds in memory, can show a member this does
+ * not count or the reverse. A member's inbox entry counts as its work
+ * whoever sent it, so a viewer of a member learns that it has work slightly
+ * before the member's status would show the run. One answer can take two
+ * five second bounds in turn.
+ */
+export interface MobMembersStanding {
+  readonly standing: MobStandingWord | (string & {});
+  /** Whether every member shown was read quiet in turn: the word `idle`. */
+  readonly isIdle: boolean;
+  readonly causes: readonly (MobUnknownCause | (string & {}))[];
+  readonly membersRead: number;
+}
+
+/**
  * Where one mob of a host stands, as `meta/mobs/standing` answers it:
  * Meerkat's own answer for the mob, handed on by the gateway unchanged. The
  * stdio gateway this SDK starts answers its host so, and a Console an
  * administrator of its access configuration. Every other caller of a Console
  * reads, for a loaded mob, `unknown` with the one cause
  * `members_not_visible` and no counts, whatever the mob holds and whatever
- * its members are doing or own.
+ * its members are doing or own; beside the mob's word such a caller reads
+ * `membersStanding`, the standing of the members its rules show it by the
+ * roster's own record, when it is shown any, for a mob that is loaded and
+ * for one that is not.
  *
  * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
  * may send another word, which is kept as its text with `knownStanding`
@@ -6893,6 +7028,12 @@ export interface MobStanding {
   readonly counts: MobStandingCounts | null;
   /** The mark of an answer the host composed; `null` for the mob's own. */
   readonly composed: MobStandingComposed | null;
+  /**
+   * The standing of the members the caller's rules show it by the roster's
+   * own record; `null` for the host, for an administrator and for a caller
+   * shown no member.
+   */
+  readonly membersStanding: MobMembersStanding | null;
 }
 
 function standingCount(counts: Record<string, unknown>, name: string): number {
@@ -6946,6 +7087,27 @@ export function parseMobStanding(raw: unknown): MobStanding {
     }
     composed = { ownStanding: mark.own_standing, ownCauses: [...(ownCauses as string[])] };
   }
+  let membersStanding: MobMembersStanding | null = null;
+  if (answer.members_standing !== undefined && answer.members_standing !== null) {
+    const read = hostingAnswer(answer.members_standing, "MobMembersStanding");
+    if (typeof read.standing !== "string") {
+      throw new ContractMismatchError("MobMembersStanding.standing must be a string");
+    }
+    const ofTheMembers = read.causes ?? [];
+    if (!Array.isArray(ofTheMembers) || !ofTheMembers.every((cause) => typeof cause === "string")) {
+      throw new ContractMismatchError("MobMembersStanding.causes must be a list of strings");
+    }
+    const membersRead = read.members_read;
+    if (typeof membersRead !== "number" || !Number.isInteger(membersRead) || membersRead < 0) {
+      throw new ContractMismatchError("MobMembersStanding.members_read must be a whole number");
+    }
+    membersStanding = {
+      standing: read.standing,
+      isIdle: read.standing === "idle",
+      causes: [...(ofTheMembers as string[])],
+      membersRead,
+    };
+  }
   return {
     mobId: answer.mob_id,
     standing: answer.standing,
@@ -6955,6 +7117,7 @@ export function parseMobStanding(raw: unknown): MobStanding {
     causes: [...(causes as string[])],
     counts,
     composed,
+    membersStanding,
   };
 }
 

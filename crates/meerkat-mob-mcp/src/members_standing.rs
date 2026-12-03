@@ -14,7 +14,7 @@
 //! the roster as the mob's handle projects it (no command to the mob's
 //! actor, so the read does not wait behind the actor's loop), and its
 //! session is read once: the session's inbox (whether it holds an entry or
-//! an outstanding claim) and the runtime's non-waiting read of the session.
+//! an outstanding claim) and the runtime's quiescence read of the session.
 //! A name that is no member is skipped.
 //!
 //! A MEMBER THAT WAS NOT WOKEN. A mob that was loaded holds a member with
@@ -103,15 +103,17 @@
 //!   runtime's generation) also moves when a session seats or retires a
 //!   member.
 //!
-//! The runtime's read answers at once that a lock it does not wait for is
-//! held. Such an answer is asked again, [`MEMBER_READ_ASKS`] times in all.
-//! The read does not wait on a timer; it yields to the scheduler between
-//! its asks, so that a holder that is a task waiting for its turn runs
-//! and lets go before the next ask. A lock held for longer than that (a
-//! terminal transition persisting under the session's operations
-//! registry, for one) is found held at every ask, and such a session is
-//! one that could not be read: `unknown`, until a later read finds the
-//! lock free.
+//! The runtime's read waits for one lock only, the session's operations
+//! registry, and for no longer than its own stated bound: a terminal
+//! transition holds that lock across its persist, and the read waits such
+//! a write out. Past the bound, and for every other lock at once, it
+//! answers that a lock was held. Such an answer is asked again,
+//! [`MEMBER_READ_ASKS`] times in all. This read adds no timer of its own;
+//! it yields to the scheduler between its asks, so that a holder that is a
+//! task waiting for its turn runs and lets go before the next ask. A lock
+//! found held at every ask (a registry whose persist outlasts the
+//! runtime's bound each time, for one) makes the session one that could
+//! not be read: `unknown`, until a later read finds the lock free.
 //!
 //! A MOB THAT IS NOT LOADED answers the same word, from what its store
 //! holds: the stored roster's rows of the named members
@@ -154,7 +156,7 @@ use crate::tokio;
 use crate::{HostedMobIdle, MobMcpState, MobStandingWords, hosted_set};
 
 /// How many times in all one member's session is asked while the runtime
-/// answers that a lock it does not wait for is held.
+/// answers that a lock was found held.
 pub(crate) const MEMBER_READ_ASKS: usize = 3;
 
 /// How long in all the store reads of one answer may take: the reads of
@@ -280,7 +282,7 @@ enum OwnWork {
     /// The read could not say: a session whose durability is degraded, or
     /// an answer the read refuses for a reason asking again does not cure.
     Unread,
-    /// A lock the read does not wait for was held: ask again.
+    /// A lock was found held: ask again.
     LockHeld,
 }
 
@@ -304,12 +306,17 @@ fn own_work(read: &SessionQuiescenceRead) -> OwnWork {
 }
 
 /// A session's own work, asked [`MEMBER_READ_ASKS`] times at most while the
-/// answer is that a lock was held. It waits on no timer: between two asks
-/// it yields to the scheduler once, and after the last ask not at all. A
-/// session that answered so every time could not be read.
-async fn asked_own_work(mut ask: impl FnMut() -> SessionQuiescenceRead) -> OwnWork {
+/// answer is that a lock was held. It adds no timer of its own: between two
+/// asks it yields to the scheduler once, and after the last ask not at all.
+/// (The ask itself is the runtime's waiting read, which waits out a held
+/// operations registry within the runtime's bound.) A session that answered
+/// so every time could not be read.
+async fn asked_own_work<Asked>(mut ask: impl FnMut() -> Asked) -> OwnWork
+where
+    Asked: Future<Output = SessionQuiescenceRead>,
+{
     for asked in 1..=MEMBER_READ_ASKS {
-        match own_work(&ask()) {
+        match own_work(&ask().await) {
             OwnWork::LockHeld => {
                 // A holder that is a task waiting for its turn runs here,
                 // before the next ask. No timer.
@@ -593,7 +600,9 @@ impl MobMcpState {
             .await
             .ok()
             .map(|inbox| inbox.total_count != 0 || inbox.outstanding_claim.is_some());
-        let own = match asked_own_work(|| runtime.session_quiescence(session_id, &comms)).await {
+        let own = match asked_own_work(|| runtime.session_quiescence_waiting(session_id, &comms))
+            .await
+        {
             OwnWork::NotRegistered => stored_own_work(runtime, session_id, store_reads_until).await,
             held => held,
         };
@@ -642,7 +651,7 @@ mod tests {
         let mut asks = 0;
         let never = asked_own_work(|| {
             asks += 1;
-            lock_held()
+            std::future::ready(lock_held())
         })
         .await;
         println!("ROW a lock held at every ask: {never:?} after {asks} asks");
@@ -661,11 +670,11 @@ mod tests {
         let mut asks = 0;
         let at_last = asked_own_work(|| {
             asks += 1;
-            if asks < MEMBER_READ_ASKS {
+            std::future::ready(if asks < MEMBER_READ_ASKS {
                 lock_held()
             } else {
                 SessionQuiescenceRead::NotRegistered
-            }
+            })
         })
         .await;
         assert_eq!((asks, at_last), (MEMBER_READ_ASKS, OwnWork::NotRegistered));
@@ -688,11 +697,11 @@ mod tests {
         let mut asks = 0;
         let answered = asked_own_work(|| {
             asks += 1;
-            if held.load(Ordering::SeqCst) {
+            std::future::ready(if held.load(Ordering::SeqCst) {
                 lock_held()
             } else {
                 SessionQuiescenceRead::NotRegistered
-            }
+            })
         })
         .await;
         println!("ROW a lock held across the first ask: {answered:?} after {asks} asks");

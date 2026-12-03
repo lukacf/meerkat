@@ -1834,6 +1834,10 @@ pub enum SettledRunCause {
     /// later start found the run.
     RequeueExpired,
     /// The runtime refused to resume the run.
+    ///
+    /// The same cause also names the end of a run left marked resumable with
+    /// no input bound to it: nothing refused that run, there was nothing to
+    /// resume. Its terminal reads as a refused resume's.
     ResumeRefused,
     /// A stop that keeps no work ended the run before it resumed.
     Cancelled,

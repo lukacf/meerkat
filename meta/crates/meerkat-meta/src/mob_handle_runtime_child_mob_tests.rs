@@ -2619,9 +2619,11 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
         "ROW: worker-a's retire answered its caller {retired:?} {:.1} s after the ask",
         answered_after.as_secs_f64()
     );
-    let in_progress = retired
-        .as_ref()
-        .is_err_and(meerkat_mob::MobError::is_retirement_in_progress);
+    let in_progress = matches!(
+        retired,
+        Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }
+            | meerkat_mob::MobError::RetirementInProgress { .. })
+    );
     assert!(
         retired.is_ok() || (in_progress && answered_after >= callers_bound),
         "worker-a's retirement answers its caller: {retired:?} {:.1} s after the ask",

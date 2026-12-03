@@ -51,7 +51,7 @@ use crate::{
 // The verbs for a work item's targets, beside the released ones below.
 mod targets;
 
-use targets::{ItemTargetsRead, ReadTargets};
+use targets::{ItemTargetsRead, JudgedRead, ReadTargets, RowsJudgment};
 
 fn validate_execution_evidence(
     binding: &WorkExecutionBinding,
@@ -174,6 +174,7 @@ pub struct WorkGraphService {
     default_realm_id: Arc<str>,
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
+    audience: AudienceWord,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
     /// The host's start-time passes, when the host reports them
     /// (`crate::attention_start_pass`). Asked by the goal status read only.
@@ -188,6 +189,54 @@ pub struct WorkGraphService {
     /// [`Self::for_caller`] holds none. Read in one place: where the mark
     /// of an item write is built ([`Self::item_write_mark`]).
     call_session: Option<SessionId>,
+    /// What this service knows of its store's answer to
+    /// [`WorkGraphStore::audience_history`]: not asked yet, said "never
+    /// held" when first asked, or has to be judged (it has held an audience
+    /// or cannot say: neither answer can change back, so the store is not
+    /// asked again). Shared by every copy of this service.
+    store_audience_history: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// [`WorkGraphService::store_audience_history`]: the store was not asked.
+const STORE_NOT_ASKED: u8 = 0;
+/// The store said "never held" when it was first asked: a read may be made
+/// before its reader is judged, and the store is asked again after it.
+const STORE_SAID_NEVER_HELD: u8 = 1;
+/// The store has held an audience or cannot say: every reader an audience
+/// could hide something from is judged.
+const STORE_IS_JUDGED: u8 = 2;
+
+/// What the host said about audiences on one service value. It is one fact
+/// in one of three states, never two of them at once.
+#[derive(Clone)]
+enum AudienceWord {
+    /// Nothing: the host installed no membership source and set no grant.
+    /// The value belongs to no audience and sets none.
+    Nothing,
+    /// A grant the host set by hand on this value: its reader is judged by
+    /// it.
+    Grant(crate::WorkGraphAudienceGrant),
+    /// The host's membership source: the reader is judged by the source's
+    /// answer for the caller this value is bound to.
+    Source {
+        membership: Arc<dyn crate::WorkGraphAudienceMembership>,
+        bound: BoundAudience,
+    },
+}
+
+/// The membership source's answer for the caller a service value is bound
+/// to.
+#[derive(Clone)]
+enum BoundAudience {
+    /// No caller is bound: the value belongs to no audience.
+    NoCaller,
+    /// The source's answer.
+    Read(crate::WorkGraphAudienceGrant),
+    /// The source could not be read for this caller: the caller's
+    /// membership is not known. It is given the items that have no audience
+    /// and nothing of any other, its answers say so, and a write that needs
+    /// its membership is refused.
+    Unreadable,
 }
 
 /// Resolves a `Session` attention target to the mob member that owns the
@@ -245,10 +294,67 @@ impl WorkGraphService {
                 realm_id,
                 namespace: default_namespace.as_str().to_string(),
             },
+            audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
             attention_start_pass_source: None,
             attention_ledger_host: crate::AttentionLedgerHost::default(),
             call_session: None,
+            store_audience_history: Arc::default(),
+        }
+    }
+
+    /// The same service for one reader: `grant` says which audiences the
+    /// reader belongs to and which it may set on an item. It is a fact of
+    /// the host, set on the copy of its service the host hands that reader
+    /// (a signed-in person's requests, a reader the host calls the tool
+    /// entry for) and on its own. Nothing a caller types changes it.
+    ///
+    /// A copy bound to a caller ([`Self::for_caller`]) takes nothing of it,
+    /// and the agent tool surface ([`crate::WorkGraphToolSurface`]) binds
+    /// every dispatch that carries a session once its value holds a grant:
+    /// behind that surface a grant set by hand is the standing of a
+    /// dispatch with no session only, and a session is outside every
+    /// audience for its reads and its writes alike. A host that wants a
+    /// session inside an audience through its tools installs a membership
+    /// source ([`Self::with_audience_membership`]).
+    ///
+    /// What a host says about audiences is one fact in one of three states.
+    /// Nothing: a service value made with no grant and no membership source
+    /// belongs to no audience and sets none; it is given the items that
+    /// have no audience and nothing of any other, so a host that sets
+    /// nothing never opens an audience's items by opening their store. A
+    /// grant set by hand, here: the reader of this value is judged by it
+    /// (a host says [`crate::WorkGraphAudienceGrant::host`] for its own
+    /// reads of everything). A membership source
+    /// ([`Self::with_audience_membership`]): the reader is judged by the
+    /// source's answer for the caller the value is bound to. Setting a
+    /// grant takes a source installed before it off this value.
+    #[must_use]
+    pub fn with_audience_grant(mut self, grant: crate::WorkGraphAudienceGrant) -> Self {
+        self.audience = AudienceWord::Grant(grant);
+        self
+    }
+
+    /// What this service value's reader is judged by: the grant set by
+    /// hand, or the membership source's answer for the bound caller. No
+    /// audience when the host said nothing, when no caller is bound to a
+    /// value with a source, and when the source could not be read.
+    pub fn audience_grant(&self) -> &crate::WorkGraphAudienceGrant {
+        self.reader_grant()
+    }
+
+    fn reader_grant(&self) -> &crate::WorkGraphAudienceGrant {
+        match &self.audience {
+            AudienceWord::Grant(grant)
+            | AudienceWord::Source {
+                bound: BoundAudience::Read(grant),
+                ..
+            } => grant,
+            AudienceWord::Nothing
+            | AudienceWord::Source {
+                bound: BoundAudience::NoCaller | BoundAudience::Unreadable,
+                ..
+            } => &crate::audience::NO_AUDIENCE,
         }
     }
 
@@ -300,9 +406,44 @@ impl WorkGraphService {
     /// [`Self::store`] is bound to the same caller. A store with no
     /// attributed face ([`WorkGraphStore::attributed`]) has no such view:
     /// the copy then writes as before, its events are nobody's own, and it
-    /// is bound to nobody.
+    /// writes for nobody.
+    ///
+    /// Which audiences the copy's reader belongs to is the host's other
+    /// fact about `caller`, asked here of the installed membership source
+    /// ([`Self::with_audience_membership`]) and held by the copy itself. It
+    /// does not hang on the store: on a store with no attributed face the
+    /// copy is still judged by the source's answer for `caller`. A service
+    /// built on a bound copy's [`Self::store`] takes nothing of it: it is a
+    /// value of its own and belongs to no audience until the host says so.
     pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
         let mut bound = self.clone();
+        // The copy's audiences are the host's answer for this caller, asked
+        // here so that no copy is bound to a caller without it. A copy bound
+        // from a value with a grant set by hand does not keep that reach:
+        // the grant was the value's own. A source that cannot be read for
+        // this caller does not refuse the caller: its membership is then
+        // not known, it is given the items that have no audience, and its
+        // answers and its refused writes say that its membership could not
+        // be read.
+        bound.audience = match &self.audience {
+            AudienceWord::Nothing => AudienceWord::Nothing,
+            AudienceWord::Grant(_) => {
+                AudienceWord::Grant(crate::WorkGraphAudienceGrant::outside_every_audience())
+            }
+            AudienceWord::Source { membership, .. } => AudienceWord::Source {
+                membership: Arc::clone(membership),
+                bound: match membership.grant_for(&caller).await {
+                    Ok(grant) => BoundAudience::Read(grant),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "the audience membership of a workgraph caller could not be read"
+                        );
+                        BoundAudience::Unreadable
+                    }
+                },
+            },
+        };
         if let Some(attributed) = self.store.attributed() {
             bound.store = attributed.for_actor(caller);
         }
@@ -311,7 +452,7 @@ impl WorkGraphService {
         Ok(bound)
     }
 
-    /// The caller this service value is bound to, if any: the caller of the
+    /// The caller this service value writes for, if any: the caller of the
     /// store view it writes through. Set only by [`Self::for_caller`]; never
     /// read from a request.
     pub fn caller(&self) -> Option<&WorkOwnerKey> {
@@ -363,6 +504,85 @@ impl WorkGraphService {
         })
     }
 
+    /// Install the host's answer to what it grants a bound caller about
+    /// audiences ([`Self::for_caller`] asks it).
+    ///
+    /// From here on this value's audiences are the source's answer for the
+    /// caller it is bound to, and nothing else: the value itself, bound to
+    /// no caller, belongs to no audience and assigns none, whatever grant
+    /// it carried before. So a read made with no caller is given the items
+    /// without an audience and nothing of any other, and a host's own reads
+    /// of everything come from a caller the host binds and its source
+    /// answers for, never from the absence of a caller.
+    #[must_use]
+    pub fn with_audience_membership(
+        mut self,
+        membership: Arc<dyn crate::WorkGraphAudienceMembership>,
+    ) -> Self {
+        self.audience = AudienceWord::Source {
+            membership,
+            bound: BoundAudience::NoCaller,
+        };
+        self
+    }
+
+    /// Whether a membership source is installed on this value: then every
+    /// read depends on the caller it is made for.
+    pub fn audience_membership_installed(&self) -> bool {
+        matches!(self.audience, AudienceWord::Source { .. })
+    }
+
+    /// Whether the host said anything about audiences on this value, by a
+    /// grant set by hand or by a membership source. A copy of such a value
+    /// bound to a caller is judged otherwise than the value itself (a bound
+    /// caller takes nothing of a grant set by hand, and the source answers
+    /// per caller), so every call made for a caller through it is answered
+    /// from the copy bound to that caller.
+    pub(crate) fn audiences_are_judged_per_caller(&self) -> bool {
+        !matches!(self.audience, AudienceWord::Nothing)
+    }
+
+    /// This value with the membership source `host` holds, bound to no
+    /// caller, and with nothing else of what `host` says about audiences.
+    /// For a host that makes another service value over the same store for
+    /// OTHER callers than itself (another realm or namespace, as a mob's
+    /// own realm, whose members' tools run on the value): a copy of it
+    /// bound to a caller asks the host's source.
+    ///
+    /// A grant the host set by hand is never carried: it is the standing
+    /// of the value it was set on, which the host reads with, and no other
+    /// value takes it from there. A host that wants its own reach on
+    /// another value sets it there itself ([`Self::with_audience_grant`]).
+    /// From a host that holds a grant, or nothing, the new value says
+    /// nothing: it belongs to no audience.
+    #[must_use]
+    pub fn with_audience_membership_of(mut self, host: &Self) -> Self {
+        self.audience = match &host.audience {
+            AudienceWord::Nothing | AudienceWord::Grant(_) => AudienceWord::Nothing,
+            AudienceWord::Source { membership, .. } => AudienceWord::Source {
+                membership: Arc::clone(membership),
+                bound: BoundAudience::NoCaller,
+            },
+        };
+        self
+    }
+
+    /// Whether the membership source could not be read for the caller this
+    /// value is bound to. Such a caller is given the items that have no
+    /// audience and nothing of any other; an answer made for it should say
+    /// that its view may be incomplete, whether or not anything was
+    /// withheld. The tool entry adds `audience_membership: "unreadable"` to
+    /// each of its answers.
+    pub fn audience_membership_unreadable(&self) -> bool {
+        matches!(
+            self.audience,
+            AudienceWord::Source {
+                bound: BoundAudience::Unreadable,
+                ..
+            }
+        )
+    }
+
     pub fn with_namespace_grant(
         store: Arc<dyn WorkGraphStore>,
         namespace_grant: WorkGraphNamespaceGrant,
@@ -376,10 +596,12 @@ impl WorkGraphService {
             default_realm_id: Arc::<str>::from(namespace_grant.realm_id.clone()),
             default_namespace,
             namespace_grant,
+            audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
             attention_start_pass_source: None,
             attention_ledger_host: crate::AttentionLedgerHost::default(),
             call_session: None,
+            store_audience_history: Arc::default(),
         })
     }
 
@@ -436,6 +658,107 @@ impl WorkGraphService {
         self.store.insert_item(item, event).await
     }
 
+    /// [`Self::create`] for an item that is confidential to `audience` from
+    /// its first stored row: no row and no event of it exists without its
+    /// audience. Refused unless the host authorized this service value to
+    /// set `audience` ([`crate::WorkGraphAudienceGrant::assigning`]); a name
+    /// a caller supplies restricts who is given the item and grants the
+    /// caller nothing.
+    pub async fn create_with_audience(
+        &self,
+        request: CreateWorkItemRequest,
+        audience: crate::WorkAudience,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.require_assignable(&audience)?;
+        self.require_a_store_that_keeps_audiences()?;
+        let now = self.store.get_store_time_utc().await?;
+        validate_completion_policy(&request.completion_policy)?;
+        match WorkGraphMachine::classify_create_completion_policy_admission(
+            &request.completion_policy,
+        )? {
+            wg_dsl::WorkCreateCompletionPolicyAdmissionKind::Admitted => {}
+            wg_dsl::WorkCreateCompletionPolicyAdmissionKind::DeniedNonSelfAttest => {
+                return Err(WorkGraphError::InvalidInput(
+                    "non-goal work items must use self_attest completion policy".to_string(),
+                ));
+            }
+        }
+        reject_reserved_evidence_refs(&request.evidence_refs)?;
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let (item, event) = WorkGraphMachine::create_item_in_audience(
+            request, realm_id, namespace, now, &audience,
+        )?;
+        self.store.insert_item(item, event).await
+    }
+
+    /// Set or clear the audience of an item, bound to the revision the
+    /// writer read. Refused unless the host authorized this service value
+    /// to set the audience named, and, where the item already has one, to
+    /// set that one too: a writer never takes an item out of an audience it
+    /// may not assign. An item the writer is not given is not found.
+    pub async fn set_audience(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        id: WorkItemId,
+        expected_revision: u64,
+        audience: Option<crate::WorkAudience>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        if let Some(audience) = audience.as_ref() {
+            self.require_assignable(audience)?;
+            self.require_a_store_that_keeps_audiences()?;
+        }
+        let now = self.store.get_store_time_utc().await?;
+        let item = self.get(realm_id, namespace, id).await?;
+        if let Some(current) = item.audience()? {
+            self.require_assignable(&current)?;
+        }
+        let expected_previous_revision = item.revision;
+        let (item, event) =
+            WorkGraphMachine::set_audience(item, expected_revision, audience.as_ref(), now)?;
+        self.store
+            .update_item_cas(item, expected_previous_revision, event)
+            .await
+    }
+
+    /// An item with an audience is written only to a store an older build
+    /// cannot take the audience from ([`WorkGraphStore::keeps_audiences`]).
+    /// Any other store is refused as a backend that does not support the
+    /// operation, before the store is read or written. It is a fact of the
+    /// kind of store: the refusal is the same whatever the store holds.
+    fn require_a_store_that_keeps_audiences(&self) -> Result<(), WorkGraphError> {
+        if self.store.keeps_audiences() {
+            Ok(())
+        } else {
+            Err(WorkGraphError::UnsupportedBackend(
+                self.store.kind().to_string(),
+            ))
+        }
+    }
+
+    /// Refuse an audience the host did not authorize this service value to
+    /// set. The refusal names the audience the caller named and nothing of
+    /// any item.
+    fn require_assignable(&self, audience: &crate::WorkAudience) -> Result<(), WorkGraphError> {
+        // A write that needs the caller's membership is refused as what it
+        // is when the membership could not be read: the host's source is
+        // not available. It is not a "not authorized": nobody decided that.
+        if self.audience_membership_unreadable() {
+            return Err(WorkGraphError::BackingStoreUnavailable {
+                backend: "audience membership".to_string(),
+                reason: "the caller's audience membership could not be read".to_string(),
+            });
+        }
+        if self.reader_grant().may_assign(audience) {
+            Ok(())
+        } else {
+            Err(WorkGraphError::InvalidInput(format!(
+                "this caller is not authorized by its host to set the audience '{audience}'"
+            )))
+        }
+    }
+
     /// Create a work item exactly once under `admission_key`.
     ///
     /// Within the resolved realm and namespace the key admits one item. The
@@ -471,6 +794,15 @@ impl WorkGraphService {
     /// fence writes and reveals nothing. Replay versus conflict is still
     /// classified by `WorkItemAdmissionMachine`. Stores without fence support
     /// return a typed `UnsupportedBackend` refusal.
+    ///
+    /// For a caller a named audience could hide something from, an existing
+    /// item with no audience of its own is judged by reads made after the
+    /// fenced call. They are never answered: the replay answers the item as
+    /// the fence read it when those reads show it unchanged (for another
+    /// request under the same key, the conflict outcome names it), and the
+    /// refusal of a key that is already used, with no item and no id, is
+    /// answered when it changed in between. That is so in every store: the
+    /// fenced create does not ask [`WorkGraphStore::audience_history`].
     pub async fn create_idempotent_with_fence(
         &self,
         admission_key: WorkAdmissionKey,
@@ -500,6 +832,12 @@ impl WorkGraphService {
             .observe_item_admission(&realm_id, &namespace, &admission_key)
             .await?
         else {
+            return Ok(None);
+        };
+        // An admitted item this caller is not given answers as a key that
+        // is not admitted: the answer of an absence, which this observation
+        // already is for a key nobody used.
+        let Some(existing) = self.existing_item_as_given(existing, false).await? else {
             return Ok(None);
         };
         classify_existing_admission(
@@ -542,6 +880,7 @@ impl WorkGraphService {
             now,
             Some((&admission_key, request_digest.as_str())),
         )?;
+        let fenced = fence.is_some();
         let inserted = match fence {
             Some(fence) => {
                 self.store
@@ -559,12 +898,23 @@ impl WorkGraphService {
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
-            } => classify_existing_admission(
-                existing,
-                &existing_admission,
-                admission_key,
-                &request_digest,
-            ),
+            } => {
+                // The key is taken by an item this caller is not given.
+                // Nothing was created, and neither the item nor its id is
+                // answered: the caller learns only that the key it named is
+                // not free, which no answer could keep from it.
+                let Some(existing) = self.existing_item_as_given(existing, fenced).await? else {
+                    return Err(WorkGraphError::Conflict(format!(
+                        "work item admission key `{admission_key}` is already used"
+                    )));
+                };
+                classify_existing_admission(
+                    existing,
+                    &existing_admission,
+                    admission_key,
+                    &request_digest,
+                )
+            }
         }
     }
 
@@ -711,16 +1061,12 @@ impl WorkGraphService {
         self.validate_attention_target_realm(&request.target, &realm_id)
             .await?;
         let item = self
-            .store
-            .get_item(&realm_id, &namespace, &request.item_id)
-            .await?
-            .ok_or_else(|| {
-                WorkGraphError::not_found(
-                    realm_id.clone(),
-                    namespace.clone(),
-                    request.item_id.clone(),
-                )
-            })?;
+            .get(
+                Some(realm_id.clone()),
+                Some(namespace.clone()),
+                request.item_id.clone(),
+            )
+            .await?;
         let attention = WorkAttentionBinding {
             binding_id: WorkAttentionBindingId::generated(),
             work_ref: WorkItemRef {
@@ -785,6 +1131,9 @@ impl WorkGraphService {
         request: GoalStatusRequest,
         targets: ItemTargetsRead,
     ) -> Result<(GoalStatusResult, WorkItemTargets), WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let binding_id = request.binding_id.clone();
         let attention = self
             .attention_binding(AttentionBindingRequest {
                 binding_id: request.binding_id,
@@ -793,14 +1142,34 @@ impl WorkGraphService {
             })
             .await?
             .attention;
-        let (item, targets) = self
+        let read = self
             .read_item(
                 Some(attention.work_ref.realm_id.clone()),
                 Some(attention.work_ref.namespace.clone()),
                 attention.work_ref.item_id.clone(),
                 targets,
             )
-            .await?;
+            .await;
+        // The binding was judged by its item a moment ago. A reader an
+        // audience could hide something from that is not given the item
+        // now (it was hidden in between) is answered as for a binding of
+        // an item it was never given: the binding's own "names nothing",
+        // not the item's, whose shape would say the binding was read.
+        // Where no audience hides anything from the reader (its grant
+        // reads every audience, or the realm and namespace never held one)
+        // an item that is not there is answered as the item read answers
+        // it.
+        let (item, targets) = match read {
+            Err(error @ WorkGraphError::NotFound { .. }) => {
+                if self.an_audience_could_hide(&attention.work_ref).await? {
+                    return Err(WorkGraphError::attention_not_found(
+                        realm_id, namespace, binding_id,
+                    ));
+                }
+                return Err(error);
+            }
+            read => read?,
+        };
         Ok((GoalStatusResult { item, attention }, targets))
     }
 
@@ -818,6 +1187,9 @@ impl WorkGraphService {
         &self,
         request: GoalStatusRequest,
     ) -> Result<GoalAttentionStatus, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let binding_id = request.binding_id.clone();
         let (GoalStatusResult { item, attention }, targets) = self
             .read_goal_status(request, ItemTargetsRead::WithItems)
             .await?;
@@ -861,6 +1233,21 @@ impl WorkGraphService {
             }
             None => AttentionStartPass::Unanswered,
         };
+        // The ledger's record and the host's pass are of the binding's item:
+        // the record names who marked a write of it, and its receipts name
+        // who reconciled it and why. A reader an audience could hide
+        // something from was given the item before they were read and is
+        // decided again now, so what is answered of them was read between
+        // two decisions that both give the item. A reader that is not given
+        // the item now is answered as for a binding id that names nothing.
+        if !self
+            .reader_is_given_after_reading(&attention.work_ref)
+            .await?
+        {
+            return Err(WorkGraphError::attention_not_found(
+                realm_id, namespace, binding_id,
+            ));
+        }
         Ok(GoalAttentionStatus::new(
             WorkItemView::new(item, targets),
             attention,
@@ -883,17 +1270,25 @@ impl WorkGraphService {
         request: AttentionBindingRequest,
     ) -> Result<AttentionBindingResult, WorkGraphError> {
         let (realm_id, namespace) = self.scope(request.realm_id, request.namespace)?;
+        // A binding of an item the reader is not given answers exactly as
+        // a binding id that names nothing. The binding answered is one
+        // read between two decisions that both give its item.
         let attention = self
-            .store
-            .get_attention(&realm_id, &namespace, &request.binding_id)
-            .await?
-            .ok_or_else(|| {
-                WorkGraphError::attention_not_found(
-                    realm_id.clone(),
-                    namespace.clone(),
-                    request.binding_id.clone(),
-                )
-            })?;
+            .read_row_judged_by_its_item(
+                || {
+                    self.store
+                        .get_attention(&realm_id, &namespace, &request.binding_id)
+                },
+                |attention: &WorkAttentionBinding| &attention.work_ref,
+            )
+            .await?;
+        let Some(attention) = attention else {
+            return Err(WorkGraphError::attention_not_found(
+                realm_id,
+                namespace,
+                request.binding_id,
+            ));
+        };
         Ok(AttentionBindingResult { attention })
     }
 
@@ -907,18 +1302,114 @@ impl WorkGraphService {
     /// nothing. Unlike the goal status read it does not hide a failed
     /// read: an operator's list that cannot be read is an error, never an
     /// empty list.
+    ///
+    /// A reader an audience could hide something from is answered the
+    /// records of the items it is given, and nothing of any other: not the
+    /// record, not its binding, not that there is one. What the answer says
+    /// of the ledger itself (that the store has none, its version, its
+    /// epoch) is the same for every reader.
     pub async fn attention_incomplete_ends(
         &self,
         realm_id: Option<String>,
         namespace: Option<WorkNamespace>,
     ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        // As every list of rows: read as a reader of every audience reads
+        // it where the store then says that it never held an audience, and
+        // judged otherwise.
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let (realm_id, namespace) = (realm_id.clone(), namespace.clone());
+                async move {
+                    every
+                        .attention_incomplete_ends_judged(realm_id, namespace)
+                        .await
+                }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => {
+                self.attention_incomplete_ends_judged(realm_id, namespace)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::attention_incomplete_ends`] for the reader this service's
+    /// grant names.
+    async fn attention_incomplete_ends_judged(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
         let (realm_id, namespace) = self.scope(realm_id, namespace)?;
-        self.store
+        // The reader's records are those of the items it is given on an
+        // observation of the namespace made before the ledger is read and
+        // on one made after, as its bindings are.
+        let reader = self.reader_observation(&realm_id, &namespace).await?;
+        let mut view = self
+            .store
             .read_attention_incomplete_ends(&realm_id, &namespace)
-            .await
+            .await?;
+        let Some((items, edges)) = &reader else {
+            return Ok(view);
+        };
+        if let AttentionIncompleteEndsView::Read {
+            records,
+            unreadable_rows,
+            ..
+        } = &mut view
+        {
+            // A row that cannot be read names no item of its own. Its
+            // binding does: the row is named to this reader only when its
+            // binding stands and names an item the reader is given.
+            let mut named = Vec::with_capacity(unreadable_rows.len());
+            for row in unreadable_rows.iter() {
+                let Ok(binding_id) = WorkAttentionBindingId::new(row.clone()) else {
+                    continue;
+                };
+                if let Some(binding) = self
+                    .store
+                    .get_attention(&realm_id, &namespace, &binding_id)
+                    .await?
+                {
+                    named.push((row.clone(), binding.work_ref.item_id));
+                }
+            }
+            let later =
+                crate::audience::reader_graph(self.store.as_ref(), &realm_id, &namespace).await?;
+            let reader = RowsJudgment::new(self.reader_grant(), items, edges, Some(&later));
+            records.retain(|record| reader.reads(&record.item_id));
+            *unreadable_rows = named
+                .into_iter()
+                .filter(|(_, item_id)| reader.reads(item_id))
+                .map(|(row, _)| row)
+                .collect();
+        }
+        Ok(view)
     }
 
     pub async fn list_attention(
+        &self,
+        request: AttentionListRequest,
+    ) -> Result<AttentionListResult, WorkGraphError> {
+        // A reader an audience could hide something from reads as a reader
+        // of every audience does where the store then says that it never
+        // held an audience, and is judged otherwise.
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let request = request.clone();
+                async move { every.list_attention_judged(request).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.list_attention_judged(request).await,
+        }
+    }
+
+    /// [`Self::list_attention`] for the reader this service's grant names.
+    async fn list_attention_judged(
         &self,
         request: AttentionListRequest,
     ) -> Result<AttentionListResult, WorkGraphError> {
@@ -930,12 +1421,57 @@ impl WorkGraphService {
             filter.namespace = Some(self.default_namespace.clone());
         }
         self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
+        let reader_scope = (
+            filter
+                .realm_id
+                .clone()
+                .unwrap_or_else(|| self.default_realm_id.to_string()),
+            filter
+                .namespace
+                .clone()
+                .unwrap_or_else(|| self.default_namespace.clone()),
+        );
         let status_filter = filter.status.clone();
         let now = self.store.get_store_time_utc().await?;
-        let attention = self
-            .store
-            .list_attention_matching_bounded(filter, now, MAX_COLLECTION_LIMIT.saturating_add(1))
+        // The reader's bindings are those of the items it is given, and
+        // they are taken before anything is counted or refused: a row the
+        // reader is not given neither fills its limit nor names itself in a
+        // refusal. The store is asked for one row more than the limit, as
+        // for a reader no audience hides anything from. Only when rows of
+        // that read were withheld from the reader and the store may hold
+        // more is it asked again, for twice as many, until it has answered
+        // every matching row or the reader's own rows pass the limit: the
+        // answer is that of a read with no bound, and a namespace that
+        // withholds nothing from its reader costs one bounded read.
+        let reader = self
+            .reader_observation(&reader_scope.0, &reader_scope.1)
             .await?;
+        let mut bound = MAX_COLLECTION_LIMIT.saturating_add(1);
+        let attention = loop {
+            let mut read = self
+                .store
+                .list_attention_matching_bounded(filter.clone(), now, bound)
+                .await?;
+            let Some((items, edges)) = &reader else {
+                break read;
+            };
+            let answered_every_row = read.len() < bound;
+            // The reader is judged on the observation made before the
+            // bindings were read and on one made after: a binding written
+            // for an item hidden between the two is not among its rows.
+            let later = crate::audience::reader_graph(
+                self.store.as_ref(),
+                &reader_scope.0,
+                &reader_scope.1,
+            )
+            .await?;
+            let reader = RowsJudgment::new(self.reader_grant(), items, edges, Some(&later));
+            read.retain(|binding| reader.reads(&binding.work_ref.item_id));
+            if answered_every_row || read.len() > MAX_COLLECTION_LIMIT {
+                break read;
+            }
+            bound = bound.saturating_mul(2);
+        };
         if let Some(status) = status_filter.as_ref() {
             for binding in &attention {
                 if !WorkAttentionMachine::matches_status_filter_at(binding, status, now)? {
@@ -1253,27 +1789,43 @@ impl WorkGraphService {
                 item.id
             )));
         }
-        let edges = self
+        // The parents a projection names are the parents this reader is
+        // given: an edge to a parent it is not given is left out with the
+        // parent, its ref, its state and its text.
+        let mut parent_edges = Vec::new();
+        for edge in self
             .store
             .list_edges(&item.realm_id, &item.namespace)
-            .await?;
-        let parent_items = if attention.projection_policy.include_parent_context {
-            self.store
-                .list_items(WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                })
+            .await?
+            .into_iter()
+            .filter(|edge| edge.kind == WorkEdgeKind::Parent && edge.from_id == item.id)
+        {
+            if self
+                .reader_is_given_id(&edge.realm_id, &edge.namespace, &edge.to_id)
                 .await?
-                .into_iter()
-                .map(|item| (item.id.clone(), item))
-                .collect::<BTreeMap<_, _>>()
-        } else {
-            BTreeMap::new()
-        };
+            {
+                parent_edges.push(edge);
+            }
+        }
+        let mut parent_items = BTreeMap::new();
+        if attention.projection_policy.include_parent_context {
+            for edge in &parent_edges {
+                if let Some(parent) = self
+                    .store
+                    .get_item(&edge.realm_id, &edge.namespace, &edge.to_id)
+                    .await?
+                {
+                    parent_items.insert(parent.id.clone(), parent);
+                }
+            }
+        }
         Ok(AttentionProjectionResult {
-            projection: build_attention_projection(&attention, &item, &edges, &parent_items)?,
+            projection: build_attention_projection(
+                &attention,
+                &item,
+                &parent_edges,
+                &parent_items,
+            )?,
         })
     }
 
@@ -1415,7 +1967,10 @@ impl WorkGraphService {
     }
 
     /// The body of [`Self::get`]: the item and, when `targets` asks for them,
-    /// its targets from the same store read.
+    /// its targets from the same store read. A reader an audience could
+    /// hide something from reads as a reader of every audience does where
+    /// the store then says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     async fn read_item(
         &self,
         realm_id: Option<String>,
@@ -1423,7 +1978,44 @@ impl WorkGraphService {
         id: WorkItemId,
         targets: ItemTargetsRead,
     ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let (realm_id, namespace, id) = (realm_id.clone(), namespace.clone(), id.clone());
+                async move {
+                    every
+                        .read_item_judged(realm_id, namespace, id, targets)
+                        .await
+                }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => {
+                self.read_item_judged(realm_id, namespace, id, targets)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::read_item`] for the reader this service's grant names.
+    async fn read_item_judged(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        id: WorkItemId,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
         let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        // The reader is judged before the read and after it. Before: the
+        // store decides from the id, and an item the reader is not given is
+        // refused with nothing read of it. An item with no audience of its
+        // own carries nothing to judge it by as it was read, so a judgment
+        // made only afterwards would answer an item rewritten and then
+        // shown, between the read and that judgment, as it was read while
+        // hidden.
+        if !self.reader_is_given_id(&realm_id, &namespace, &id).await? {
+            return Err(WorkGraphError::not_found(realm_id, namespace, id));
+        }
         let read = match targets {
             ItemTargetsRead::Unread => self
                 .store
@@ -1436,7 +2028,31 @@ impl WorkGraphService {
                     .await?
             }
         };
-        read.ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, id))
+        // An item the reader is not given answers exactly as an id that
+        // names nothing: the same error, built from what the caller named.
+        // After the read the item it answered is judged: by its own
+        // audience where it has one, else by the store again from its id.
+        // A target is answered only beside an item the reader is given:
+        // one hidden between the first judgment and the read is withheld
+        // with the targets the read held. A store
+        // that reads an item and then its targets answered an item that
+        // may be older than its targets, so there the store decides again,
+        // from the item's id, after both were read: an item hidden between
+        // the two is not given.
+        let Some((item, held)) = read else {
+            return Err(WorkGraphError::not_found(realm_id, namespace, id));
+        };
+        let given = self.reader_is_given(&item).await?
+            && (!self.judged_on_a_later_read(targets)
+                || matches!(item.audience(), Ok(None))
+                || self
+                    .reader_is_given_id(&item.realm_id, &item.namespace, &item.id)
+                    .await?);
+        if given {
+            Ok((item, held))
+        } else {
+            Err(WorkGraphError::not_found(realm_id, namespace, id))
+        }
     }
 
     /// The items `filter` selects, most recently updated first, cut at its
@@ -1461,8 +2077,29 @@ impl WorkGraphService {
 
     /// The body of [`Self::list_page`]: the page and, when `targets` asks for
     /// them, the targets of its items from the same store read, one per item
-    /// in the page's order.
+    /// in the page's order. A reader an audience could hide something from
+    /// reads the store's own list, as a reader of every audience does,
+    /// where the store then says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     async fn read_list_page(
+        &self,
+        filter: WorkItemFilter,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphItemsResponse, Vec<WorkItemTargets>), WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.read_list_page_judged(filter, targets).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.read_list_page_judged(filter, targets).await,
+        }
+    }
+
+    /// [`Self::read_list_page`] for the reader this service's grant names.
+    async fn read_list_page_judged(
         &self,
         filter: WorkItemFilter,
         targets: ItemTargetsRead,
@@ -1482,15 +2119,46 @@ impl WorkGraphService {
             Some(cursor) => cursor.anchor,
             None => self.ledger_high_water_mark(&realm_id, &namespace).await?,
         };
-        let (mut items, read_targets) = match targets {
-            ItemTargetsRead::Unread => {
-                (self.store.list_items(filter).await?, ReadTargets::default())
+        // The reader's rows, before any total, cut or cursor: an item that
+        // is not in the reader's observation is not given. A reader an
+        // audience could hide something from is judged over the namespace's
+        // items and parent edges, and its rows, and their targets when they
+        // are asked for, are selected from that same observation, so the
+        // namespace is read once and a row, its judgment and its targets
+        // are of one moment. Where the store did not read the targets with
+        // the items at once, a row is the reader's only when a read made
+        // after the targets gives it too. A reader no audience hides
+        // anything from reads the store's own list, as before.
+        let (mut items, read_targets) = if self.reader_grant().reads_every_audience() {
+            match targets {
+                ItemTargetsRead::Unread => {
+                    (self.store.list_items(filter).await?, ReadTargets::default())
+                }
+                ItemTargetsRead::WithItems => {
+                    let (items, targets) = self.store.list_items_with_targets(filter).await?;
+                    let read_targets = ReadTargets::beside(&items, targets);
+                    (items, read_targets)
+                }
             }
-            ItemTargetsRead::WithItems => {
-                let (items, targets) = self.store.list_items_with_targets(filter).await?;
-                let read_targets = ReadTargets::beside(&items, targets);
-                (items, read_targets)
-            }
+        } else {
+            let read = self
+                .reader_observation_with_targets(&realm_id, &namespace, targets)
+                .await?;
+            let reader = RowsJudgment::new(
+                self.reader_grant(),
+                &read.items,
+                &read.edges,
+                read.later.as_ref(),
+            );
+            let items: Vec<WorkItem> = read
+                .items
+                .iter()
+                .filter(|item| {
+                    crate::store::item_matches_filter(item, &filter) && reader.reads(&item.id)
+                })
+                .cloned()
+                .collect();
+            (items, read.targets)
         };
         items.sort_by(read_page::updated_order);
         let bounds = PageBounds::new(
@@ -1585,13 +2253,23 @@ impl WorkGraphService {
             }
         };
         let graph = NamespaceGraphIndex::new(&all_items, &edges);
+        // The reader's rows are judged on this observation and, for a store
+        // that read its items and then their targets, on one made after
+        // that as well.
+        let later = self
+            .judgment_read_after_targets(&realm_id, &namespace, targets)
+            .await?;
+        let reader = RowsJudgment::new(self.reader_grant(), &all_items, &edges, later.as_ref());
         let labels = filter.labels;
         let mut ready = Vec::new();
         // Terminal items are never ready: only the live set is classified.
         // The ready items stay references into the observation until the
-        // cut, so only the page is cloned.
+        // cut, so only the page is cloned. Readiness is classified against
+        // the whole namespace; the reader is given only its own rows of it.
         for item in all_items.iter().filter(|item| {
-            !is_terminal_item(item) && labels.iter().all(|label| item.labels.contains(label))
+            !is_terminal_item(item)
+                && labels.iter().all(|label| item.labels.contains(label))
+                && reader.reads(&item.id)
         }) {
             if graph.is_ready(item, now)? {
                 ready.push(item);
@@ -1714,6 +2392,14 @@ impl WorkGraphService {
             .namespace
             .clone()
             .unwrap_or_else(|| self.default_namespace.clone());
+        // The mark a reader sees is the highest sequence of an event it is
+        // given. It is read before the rows, so a change the rows hold and
+        // the mark misses is past the anchor.
+        let reader_mark = if self.reader_grant().reads_every_audience() {
+            None
+        } else {
+            Some(self.ledger_high_water_mark(&realm_id, &namespace).await?)
+        };
         let (read, read_targets) = match targets {
             ItemTargetsRead::Unread => (
                 self.store
@@ -1732,7 +2418,23 @@ impl WorkGraphService {
         };
         // The observation's own high-water mark is atomic with its rows, so
         // a first page anchors the walk on it.
-        let anchor = cursor.map_or(read.event_high_water_mark, |cursor| cursor.anchor);
+        let high_water_mark = reader_mark.unwrap_or(read.event_high_water_mark);
+        let anchor = cursor.map_or(high_water_mark, |cursor| cursor.anchor);
+        // The reader's rows of this observation. Every row below (the
+        // items, and through them the edges, the attention bindings and the
+        // ready ids) is taken from the items the reader is given, before
+        // any total, cut or cursor. For a store that read its items and
+        // then their targets a row is the reader's only when a read made
+        // after the targets gives it too.
+        let later = self
+            .judgment_read_after_targets(&realm_id, &namespace, targets)
+            .await?;
+        let reader = RowsJudgment::new(
+            self.reader_grant(),
+            &read.items,
+            &read.edges,
+            later.as_ref(),
+        );
         let mut matching = read
             .items
             .iter()
@@ -1744,6 +2446,7 @@ impl WorkGraphService {
                         .all(|label| item.labels.contains(label))
                     && (filter.include_terminal
                         || !WorkGraphMachine::classify_terminality(item).unwrap_or(true))
+                    && reader.reads(&item.id)
             })
             .collect::<Vec<_>>();
         matching.sort_by(|left, right| read_page::updated_order(left, right));
@@ -1807,7 +2510,7 @@ impl WorkGraphService {
                 namespace: Some(namespace),
                 all_namespaces: false,
                 captured_at: read.captured_at,
-                event_high_water_mark: read.event_high_water_mark,
+                event_high_water_mark: high_water_mark,
                 items,
                 edges,
                 attention,
@@ -1816,7 +2519,7 @@ impl WorkGraphService {
                 truncated: Some(bounds.truncated()),
                 next_cursor,
                 anchor_event_seq: anchor,
-                changed_since_anchor: Some(read.event_high_water_mark > anchor),
+                changed_since_anchor: Some(high_water_mark > anchor),
             },
             targets,
         ))
@@ -1839,6 +2542,16 @@ impl WorkGraphService {
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let item_id = request.id.clone();
         let expected_revision = request.expected_revision;
+        // The claim goes to the store by id. An item the caller is not
+        // given answers first, as an id that names nothing.
+        if !self.reader_grant().reads_every_audience() {
+            self.get(
+                Some(realm_id.clone()),
+                Some(namespace.clone()),
+                item_id.clone(),
+            )
+            .await?;
+        }
         let claimed = match self
             .item_write_mark(&realm_id, &namespace, &item_id, now)
             .await
@@ -1875,6 +2588,16 @@ impl WorkGraphService {
 
     /// The edges that start or end at `item_id`, in the store's order. One
     /// read of the store's edges by the item's id: no item is read.
+    ///
+    /// A reader an audience could hide something from is answered only the
+    /// edges whose other item it is given: an edge names that item, so an
+    /// edge to an item outside the reader's audience is neither answered
+    /// nor counted. An edge carries no audience and its other item is known
+    /// only once the edges were read, so they are read, the store decides
+    /// from each other item's id, they are read again and the store decides
+    /// again: the answer is of the second read, and holds the edges whose
+    /// other item both decisions give. Where the store says that the realm
+    /// and namespace never held an audience, the first read is the answer.
     pub(crate) async fn item_edges(
         &self,
         realm_id: &str,
@@ -1883,9 +2606,64 @@ impl WorkGraphService {
     ) -> Result<Vec<WorkEdge>, WorkGraphError> {
         let (realm_id, namespace) =
             self.scope(Some(realm_id.to_string()), Some(namespace.clone()))?;
-        self.store
+        let first = self
+            .store
             .list_edges_touching(&realm_id, &namespace, std::slice::from_ref(item_id))
-            .await
+            .await?;
+        if self.reader_grant().reads_every_audience()
+            || first.is_empty()
+            || self.store_never_held_an_audience().await?
+        {
+            return Ok(first);
+        }
+        let other_end = |edge: &WorkEdge| {
+            if edge.from_id == *item_id {
+                edge.to_id.clone()
+            } else {
+                edge.from_id.clone()
+            }
+        };
+        let mut given_before = BTreeSet::new();
+        let mut decided = BTreeSet::new();
+        for edge in &first {
+            let other = other_end(edge);
+            if decided.insert(other.clone())
+                && self
+                    .reader_is_given_id(&realm_id, &namespace, &other)
+                    .await?
+            {
+                given_before.insert(other);
+            }
+        }
+        if given_before.is_empty() {
+            return Ok(Vec::new());
+        }
+        let second = self
+            .store
+            .list_edges_touching(&realm_id, &namespace, std::slice::from_ref(item_id))
+            .await?;
+        let mut given_after = BTreeMap::<WorkItemId, bool>::new();
+        let mut edges = Vec::with_capacity(second.len());
+        for edge in second {
+            let other = other_end(&edge);
+            if !given_before.contains(&other) {
+                continue;
+            }
+            let given = match given_after.get(&other) {
+                Some(given) => *given,
+                None => {
+                    let given = self
+                        .reader_is_given_id(&realm_id, &namespace, &other)
+                        .await?;
+                    given_after.insert(other, given);
+                    given
+                }
+            };
+            if given {
+                edges.push(edge);
+            }
+        }
+        Ok(edges)
     }
 
     /// The item at the other end of each of `edges`, which are edges of
@@ -2069,10 +2847,12 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let item = self
-            .store
-            .get_item(&realm_id, &namespace, &request.id)
-            .await?
-            .ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, request.id.clone()))?;
+            .get(
+                Some(realm_id.clone()),
+                Some(namespace.clone()),
+                request.id.clone(),
+            )
+            .await?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
         match self.clock_of_a_named_write().await? {
@@ -2142,12 +2922,18 @@ impl WorkGraphService {
     /// condition, or when `deadline_at` passes first. WorkGraph records the
     /// wait and starts no timer; a host that offers this arms the deadline
     /// and reports it through [`Self::observe_wait_deadline`].
+    ///
+    /// A wait is opened on an item its caller is given. An item the caller
+    /// is not given answers as an id that names nothing, whatever state it
+    /// is in.
     pub async fn open_wait(
         &self,
         request: crate::wait::OpenWorkWaitRequest,
     ) -> Result<crate::wait::WorkWait, WorkGraphError> {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        self.require_the_waited_item_is_given(&realm_id, &namespace, &request.id)
+            .await?;
         let now = self.store.get_store_time_utc().await?;
         if request.deadline_at <= now {
             return Err(WorkGraphError::InvalidInput(
@@ -2165,6 +2951,28 @@ impl WorkGraphService {
             created_at: now,
         })?;
         self.store.insert_wait(wait).await
+    }
+
+    /// A wait is opened by its item's id. An item the caller is not given
+    /// answers here, before anything else of the request is judged, exactly
+    /// as an id that names nothing: the refusal of the judged read of one
+    /// item. A reader of every audience is not asked.
+    async fn require_the_waited_item_is_given(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+    ) -> Result<(), WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(());
+        }
+        self.get(
+            Some(realm_id.to_string()),
+            Some(namespace.clone()),
+            item_id.clone(),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Where the store behind this service keeps the timer a host lends to
@@ -2199,6 +3007,8 @@ impl WorkGraphService {
         };
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        self.require_the_waited_item_is_given(&realm_id, &namespace, &request.id)
+            .await?;
         let now = self.store.get_store_time_utc().await?;
         if request.deadline_at <= now {
             return Err(WorkGraphError::InvalidInput(
@@ -2344,7 +3154,32 @@ impl WorkGraphService {
     /// refusal. Without a `wait_id` the answer lists, newest first, the
     /// waits that are still waiting and the waits that owe a wake; a wait
     /// that ended and owes nothing is read by its id.
+    ///
+    /// A wait says how its item stands. A reader an audience could hide
+    /// something from is answered the waits of the items it is given: a
+    /// wait of any other item is answered, by its id, exactly as a wait
+    /// that does not exist, and is not in the list.
     pub async fn wait_status(
+        &self,
+        request: crate::wait_status::WorkWaitStatusRequest,
+    ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
+        // As every list of rows: read as a reader of every audience reads
+        // it where the store then says that it never held an audience, and
+        // judged otherwise.
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let request = request.clone();
+                async move { every.wait_status_judged(request).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.wait_status_judged(request).await,
+        }
+    }
+
+    /// [`Self::wait_status`] for the reader this service's grant names.
+    async fn wait_status_judged(
         &self,
         request: crate::wait_status::WorkWaitStatusRequest,
     ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
@@ -2354,16 +3189,31 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         if let Some(wait_id) = &request.wait_id {
+            // The wait is a row that names its item: it is read between two
+            // decisions that both give that item, as a binding is. A wait
+            // of another waiter is no row of this read at all.
+            let (realm, scope_namespace, waiter) = (&realm_id, &namespace, request.waiter.as_ref());
             let wait = self
-                .store
-                .get_wait(&realm_id, &namespace, wait_id)
+                .read_row_judged_by_its_item(
+                    || async move {
+                        Ok(self
+                            .store
+                            .get_wait(realm, scope_namespace, wait_id)
+                            .await?
+                            .filter(|wait| waiter.is_none_or(|waiter| &wait.waiter == waiter))
+                            .map(|wait| {
+                                let item = WorkItemRef {
+                                    realm_id: wait.realm_id.clone(),
+                                    namespace: wait.namespace.clone(),
+                                    item_id: wait.item_id.clone(),
+                                };
+                                (wait, item)
+                            }))
+                    },
+                    |row: &(crate::wait::WorkWait, WorkItemRef)| &row.1,
+                )
                 .await?
-                .filter(|wait| {
-                    request
-                        .waiter
-                        .as_ref()
-                        .is_none_or(|waiter| &wait.waiter == waiter)
-                })
+                .map(|(wait, _)| wait)
                 .ok_or_else(|| unknown_wait(wait_id, &realm_id, &namespace))?;
             let waits = if request.asks_for(&wait) {
                 vec![WorkWaitStatusRow::of(&wait)]
@@ -2375,19 +3225,44 @@ impl WorkGraphService {
                 truncated: false,
             });
         }
-        let waiting = self
-            .store
-            .list_waiting_waits(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
-            .await?;
-        let owing = self
-            .store
-            .list_waits_with_undelivered_wakes(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
-            .await?;
-        let looked_at_every_wait = waiting.len() < WORK_WAIT_STATUS_SCAN_LIMIT
-            && owing.len() < WORK_WAIT_STATUS_SCAN_LIMIT;
+        // The reader's waits are those of the items it is given on an
+        // observation of the namespace made before the waits are read and
+        // on one made after. For such a reader the store is asked until it
+        // has answered every wait, so that `truncated` is made from the
+        // reader's own rows and says nothing of the waits it is not given.
+        let reader = self.reader_observation(&realm_id, &namespace).await?;
+        let mut bound = WORK_WAIT_STATUS_SCAN_LIMIT;
+        let (waiting, owing, looked_at_every_wait) = loop {
+            let waiting = self
+                .store
+                .list_waiting_waits(&realm_id, &namespace, bound)
+                .await?;
+            let owing = self
+                .store
+                .list_waits_with_undelivered_wakes(&realm_id, &namespace, bound)
+                .await?;
+            let looked_at_every_wait = waiting.len() < bound && owing.len() < bound;
+            if reader.is_none() || looked_at_every_wait {
+                break (waiting, owing, looked_at_every_wait);
+            }
+            bound = bound.saturating_mul(2);
+        };
+        let later = match &reader {
+            Some(_) => Some(
+                crate::audience::reader_graph(self.store.as_ref(), &realm_id, &namespace).await?,
+            ),
+            None => None,
+        };
+        let judgment = reader.as_ref().map(|(items, edges)| {
+            RowsJudgment::new(self.reader_grant(), items, edges, later.as_ref())
+        });
         let mut asked_for = BTreeMap::new();
         for wait in waiting.into_iter().chain(owing) {
-            if request.asks_for(&wait) {
+            if request.asks_for(&wait)
+                && judgment
+                    .as_ref()
+                    .is_none_or(|judgment| judgment.reads(&wait.item_id))
+            {
                 asked_for.insert(wait.wait_id.clone(), wait);
             }
         }
@@ -2638,6 +3513,66 @@ impl WorkGraphService {
             to_id: request.to_id,
             created_at: now,
         };
+        // The edge goes to the store by its two ids. For a reader that is
+        // judged, the machine first validates the link over the ends that
+        // reader is given, each read by its key: an end it is not given is
+        // then exactly an end that does not exist, and the refusal is the
+        // machine's own for a missing end. What the whole namespace decides
+        // (a second edge of the same kind, a loop) stays the store's check.
+        if !self.reader_grant().reads_every_audience() {
+            let mut given_ends = Vec::new();
+            for id in [&edge.from_id, &edge.to_id] {
+                if given_ends.iter().any(|item: &WorkItem| &item.id == id) {
+                    continue;
+                }
+                if let Some(item) = self
+                    .store
+                    .get_item(&edge.realm_id, &edge.namespace, id)
+                    .await?
+                    && self.reader_is_given(&item).await?
+                {
+                    given_ends.push(item);
+                }
+            }
+            WorkGraphMachine::validate_link(&edge, &given_ends, &[])?;
+        }
+        // A parent edge decides who is given the child: a child with no
+        // audience of its own reads its parents'. So putting such an item
+        // under a parent is setting, for it, every audience that decides
+        // the parent, and it needs what setting an audience needs: the
+        // host's word that this value may set each of them. A child with
+        // an audience of its own is decided by that one and moves nowhere.
+        if edge.kind == WorkEdgeKind::Parent {
+            let child = self
+                .store
+                .get_item(&edge.realm_id, &edge.namespace, &edge.from_id)
+                .await?;
+            if child.is_some_and(|child| matches!(child.audience(), Ok(None))) {
+                match self
+                    .store
+                    .item_audiences(&edge.realm_id, &edge.namespace, &edge.to_id)
+                    .await?
+                {
+                    Some(audiences) => {
+                        for audience in &audiences {
+                            self.require_assignable(audience)?;
+                        }
+                    }
+                    // A parent whose audiences cannot be decided is given
+                    // to no reader an audience could hide something from,
+                    // and such a reader's link was refused above as a
+                    // missing end. A value no audience hides anything from
+                    // goes on to the store, which refuses an end that does
+                    // not exist.
+                    None if self.reader_grant().reads_every_audience() => {}
+                    None => {
+                        return Err(WorkGraphError::InvalidInput(
+                            "the audience of the parent item cannot be decided".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
         let event = WorkGraphEvent::graph(
             edge.realm_id.clone(),
             edge.namespace.clone(),
@@ -2881,9 +3816,17 @@ impl WorkGraphService {
         binding_id: WorkExecutionBindingId,
     ) -> Result<Option<WorkExecutionBinding>, WorkGraphError> {
         let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        // A binding of an item the reader is not given is no binding. The
+        // binding answered is one read between two decisions that both
+        // give its item.
         let binding = self
-            .store
-            .get_execution_binding(&realm_id, &namespace, &binding_id)
+            .read_row_judged_by_its_item(
+                || {
+                    self.store
+                        .get_execution_binding(&realm_id, &namespace, &binding_id)
+                },
+                |binding: &WorkExecutionBinding| &binding.work_ref,
+            )
             .await?;
         if let Some(binding) = binding.as_ref() {
             binding.validate()?;
@@ -2899,14 +3842,23 @@ impl WorkGraphService {
         binding_id: WorkExecutionBindingId,
     ) -> Result<WorkExecutionBinding, WorkGraphError> {
         let (realm_id, namespace) = self.scope(realm_id, namespace)?;
-        let binding = self.store
-            .get_execution_binding(&realm_id, &namespace, &binding_id)
-            .await?
-            .ok_or_else(|| {
-                WorkGraphError::Conflict(format!(
-                    "work execution binding {binding_id} not found in realm '{realm_id}' namespace '{namespace}'"
-                ))
-            })?;
+        // A binding of an item the reader is not given answers exactly as
+        // a binding id that names nothing. The binding answered is one
+        // read between two decisions that both give its item.
+        let binding = self
+            .read_row_judged_by_its_item(
+                || {
+                    self.store
+                        .get_execution_binding(&realm_id, &namespace, &binding_id)
+                },
+                |binding: &WorkExecutionBinding| &binding.work_ref,
+            )
+            .await?;
+        let Some(binding) = binding else {
+            return Err(WorkGraphError::Conflict(format!(
+                "work execution binding {binding_id} not found in realm '{realm_id}' namespace '{namespace}'"
+            )));
+        };
         binding.validate()?;
         WorkExecutionMachine::validate_projection(&binding)?;
         Ok(binding)
@@ -2918,14 +3870,24 @@ impl WorkGraphService {
         &self,
         run_id: &str,
     ) -> Result<Option<WorkExecutionBinding>, WorkGraphError> {
+        // The binding of the run within this service's namespace grant, read
+        // between two decisions that both give its item.
         let binding = self
-            .store
-            .get_execution_binding_by_target_run(&self.default_realm_id, run_id)
+            .read_row_judged_by_its_item(
+                || async {
+                    Ok(self
+                        .store
+                        .get_execution_binding_by_target_run(&self.default_realm_id, run_id)
+                        .await?
+                        .filter(|binding| {
+                            binding.work_ref.realm_id == self.namespace_grant.realm_id
+                                && binding.work_ref.namespace.as_str()
+                                    == self.namespace_grant.namespace.as_str()
+                        }))
+                },
+                |binding: &WorkExecutionBinding| &binding.work_ref,
+            )
             .await?;
-        let binding = binding.filter(|binding| {
-            binding.work_ref.realm_id == self.namespace_grant.realm_id
-                && binding.work_ref.namespace.as_str() == self.namespace_grant.namespace.as_str()
-        });
         if let Some(binding) = binding.as_ref() {
             binding.validate()?;
             WorkExecutionMachine::validate_projection(binding)?;
@@ -2935,13 +3897,49 @@ impl WorkGraphService {
 
     pub async fn execution_bindings(
         &self,
+        filter: WorkExecutionBindingFilter,
+    ) -> Result<Vec<WorkExecutionBinding>, WorkGraphError> {
+        // A reader an audience could hide something from reads as a reader
+        // of every audience does where the store then says that it never
+        // held an audience, and is judged otherwise.
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.execution_bindings_judged(filter).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.execution_bindings_judged(filter).await,
+        }
+    }
+
+    /// [`Self::execution_bindings`] for the reader this service's grant
+    /// names.
+    async fn execution_bindings_judged(
+        &self,
         mut filter: WorkExecutionBindingFilter,
     ) -> Result<Vec<WorkExecutionBinding>, WorkGraphError> {
         let (realm_id, namespace) = self.scope(filter.realm_id, filter.namespace)?;
-        filter.realm_id = Some(realm_id);
-        filter.namespace = Some(namespace);
-        filter.limit = Some(bounded_collection_limit(filter.limit)?);
-        let bindings = self.store.list_execution_bindings(filter).await?;
+        let limit = bounded_collection_limit(filter.limit)?;
+        // The reader's bindings, before the cut: for a reader an audience
+        // hides something from, the store's rows are cut only after the
+        // rows it is not given are left out. Such a reader is judged on an
+        // observation made before the bindings are read and on one made
+        // after: a binding written for an item hidden between the two is
+        // not among its rows.
+        let reader = self.reader_observation(&realm_id, &namespace).await?;
+        filter.realm_id = Some(realm_id.clone());
+        filter.namespace = Some(namespace.clone());
+        filter.limit = if reader.is_some() { None } else { Some(limit) };
+        let mut bindings = self.store.list_execution_bindings(filter).await?;
+        if let Some((items, edges)) = reader.as_ref() {
+            let later =
+                crate::audience::reader_graph(self.store.as_ref(), &realm_id, &namespace).await?;
+            let reader = RowsJudgment::new(self.reader_grant(), items, edges, Some(&later));
+            bindings.retain(|binding| reader.reads(&binding.work_ref.item_id));
+            bindings.truncate(limit);
+        }
         for binding in &bindings {
             binding.validate()?;
             WorkExecutionMachine::validate_projection(binding)?;
@@ -3009,7 +4007,9 @@ impl WorkGraphService {
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
         let filter = self.normalize_event_filter(filter)?;
-        self.store.list_public_events(filter).await
+        self.store
+            .list_public_events_for_reader(filter, self.reader_grant())
+            .await
     }
 
     /// One page of [`Self::events`] with `truncated`, the `next_after_seq`
@@ -3025,7 +4025,10 @@ impl WorkGraphService {
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
         filter.limit = Some(limit.saturating_add(1));
-        let mut events = self.store.list_public_events(filter).await?;
+        let mut events = self
+            .store
+            .list_public_events_for_reader(filter, self.reader_grant())
+            .await?;
         let truncated = events.len() > limit;
         events.truncate(limit);
         let next_after_seq = if truncated {
@@ -3100,12 +4103,20 @@ impl WorkGraphService {
         let mut kept: Vec<WorkGraphEventRecord> = Vec::new();
         let mut after_seq = filter.after_seq;
         loop {
+            // The reader is part of the store's read, as in `events_page`:
+            // the records are those of the events this service's reader is
+            // given, so the feed filters below keep or drop nothing of an
+            // item the reader is not given, and the page's cut and its
+            // continuation are of what the reader is given.
             let read = attributed
-                .list_public_event_records(WorkGraphEventFilter {
-                    after_seq,
-                    limit: Some(batch),
-                    ..filter.clone()
-                })
+                .list_public_event_records_for_reader(
+                    WorkGraphEventFilter {
+                        after_seq,
+                        limit: Some(batch),
+                        ..filter.clone()
+                    },
+                    self.reader_grant(),
+                )
                 .await?;
             let exhausted = read.len() < batch;
             let last_seq = read.last().and_then(|record| record.event.seq);
@@ -3147,20 +4158,440 @@ impl WorkGraphService {
     /// The event ledger's highest sequence in one realm and namespace,
     /// internal execution events included. A list or ready walk anchors on
     /// it, and a page reports whether the ledger has moved past the anchor.
+    /// For a reader an audience hides something from, it is the highest
+    /// sequence of an event the reader is given: the mark does not move for
+    /// an event the reader is not given.
     async fn ledger_high_water_mark(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<Option<i64>, WorkGraphError> {
         self.store
-            .latest_event_seq(WorkGraphEventFilter {
-                realm_id: Some(realm_id.to_string()),
-                namespace: Some(namespace.clone()),
-                all_namespaces: false,
-                after_seq: None,
-                limit: None,
-            })
+            .latest_event_seq_for_reader(
+                WorkGraphEventFilter {
+                    realm_id: Some(realm_id.to_string()),
+                    namespace: Some(namespace.clone()),
+                    all_namespaces: false,
+                    after_seq: None,
+                    limit: None,
+                },
+                self.reader_grant(),
+            )
             .await
+    }
+
+    /// This service as a reader of every audience: how a call reads before
+    /// it asks its store whether it ever held an audience.
+    fn as_a_reader_of_every_audience(&self) -> Self {
+        let mut every = self.clone();
+        every.audience = AudienceWord::Grant(crate::WorkGraphAudienceGrant::host());
+        every
+    }
+
+    /// Whether this service's store says that the realm and namespace this
+    /// service serves never held an item with an audience
+    /// ([`WorkGraphStore::audience_history`]): then nothing in it is hidden
+    /// from any reader, and what a call read there without judging its
+    /// reader is what the judged path would answer.
+    ///
+    /// It is asked AFTER the read it clears, never before. The answer never
+    /// goes back and changes no later than the commit of the first write of
+    /// an audience there, so a read that finished before "never held" was
+    /// answered saw no audience in it; asked before the read, a first
+    /// audience written in between would be read unjudged. "Has held" and
+    /// "cannot say" are remembered for the store, since neither changes
+    /// back; "never held" is asked again on every call. The answer clears
+    /// only what is of this realm and namespace
+    /// ([`Self::serves_the_scope_of`]).
+    async fn store_never_held_an_audience(&self) -> Result<bool, WorkGraphError> {
+        use std::sync::atomic::Ordering;
+        if self.store_audience_history.load(Ordering::Relaxed) == STORE_IS_JUDGED {
+            return Ok(false);
+        }
+        match self
+            .store
+            .audience_history(&self.default_realm_id, &self.default_namespace)
+            .await?
+        {
+            crate::store::WorkGraphAudienceHistory::NeverHeld => {
+                // Never lower "is judged": another copy may have set it.
+                let _ = self.store_audience_history.compare_exchange(
+                    STORE_NOT_ASKED,
+                    STORE_SAID_NEVER_HELD,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                Ok(true)
+            }
+            _ => {
+                self.store_audience_history
+                    .store(STORE_IS_JUDGED, Ordering::Relaxed);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether `realm_id` and `namespace` are the ones this service serves.
+    /// The store's answer about audiences is asked for those alone, so a
+    /// row or an item value of another realm or namespace is never cleared
+    /// by it: its reader is judged.
+    fn serves_the_scope_of(&self, realm_id: &str, namespace: &WorkNamespace) -> bool {
+        realm_id == &*self.default_realm_id && *namespace == self.default_namespace
+    }
+
+    /// `read`, made as a reader of every audience makes it, where this
+    /// service's store then says that it never held an audience; `None`
+    /// where the reader has to be judged (its grant reads every audience
+    /// anyway, the store has held an audience or cannot say), and then
+    /// what was read is dropped. This is what a reader an audience could
+    /// hide something from pays in a store that holds nothing to hide: the
+    /// read of a reader of every audience and one question.
+    ///
+    /// A service that has not asked its store yet asks it once before its
+    /// first such read, only to learn whether the store can say "never
+    /// held" at all: a store that cannot is judged from then on and no read
+    /// is made to be dropped. That first answer clears nothing; the one
+    /// asked after the read does.
+    async fn read_unjudged_first<T, Read, Reading>(
+        &self,
+        read: Read,
+    ) -> Result<Option<Result<T, WorkGraphError>>, WorkGraphError>
+    where
+        Read: FnOnce(Self) -> Reading,
+        Reading: std::future::Future<Output = Result<T, WorkGraphError>>,
+    {
+        use std::sync::atomic::Ordering;
+        if self.reader_grant().reads_every_audience() {
+            return Ok(None);
+        }
+        match self.store_audience_history.load(Ordering::Relaxed) {
+            STORE_IS_JUDGED => return Ok(None),
+            STORE_SAID_NEVER_HELD => {}
+            _ => {
+                if !self.store_never_held_an_audience().await? {
+                    return Ok(None);
+                }
+            }
+        }
+        let answer = read(self.as_a_reader_of_every_audience()).await;
+        Ok(self.store_never_held_an_audience().await?.then_some(answer))
+    }
+
+    /// The items and parent edges this service's reader is judged over, or
+    /// `None` when no audience hides anything from it (the host's own
+    /// reach): then no row is read for the judgment and none is left out.
+    async fn reader_observation(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<Option<(Vec<WorkItem>, Vec<WorkEdge>)>, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(None);
+        }
+        crate::audience::reader_graph(self.store.as_ref(), realm_id, namespace)
+            .await
+            .map(Some)
+    }
+
+    /// Whether a read that answers items with their targets has to be judged
+    /// on a later read as well. It has to when all three hold: the read
+    /// asks for targets, its reader is one a named audience could hide
+    /// something from, and the store does not say that it answers items
+    /// and their targets from one read
+    /// ([`WorkGraphStore::reads_items_with_their_targets_at_once`]). Such
+    /// a store reads the items and then their targets, and an item hidden
+    /// between the two would be judged as it stood at the first and
+    /// answered with the target of the second. Judged also on a read made
+    /// after the targets were read, that item is not given, and its target
+    /// with it. The judgment of the read that answered the rows stays: an
+    /// item shown only after it is not given what that read held of it.
+    /// The built-in stores read once and are judged on that read.
+    fn judged_on_a_later_read(&self, targets: ItemTargetsRead) -> bool {
+        matches!(targets, ItemTargetsRead::WithItems)
+            && !self.reader_grant().reads_every_audience()
+            && !self.store.reads_items_with_their_targets_at_once()
+    }
+
+    /// The items and parent edges a read with targets is judged over as
+    /// well when it has to be judged on a later read
+    /// ([`Self::judged_on_a_later_read`]), read now, which is after that
+    /// read answered its targets; `None` when the read is judged on what
+    /// it read itself alone.
+    async fn judgment_read_after_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        targets: ItemTargetsRead,
+    ) -> Result<Option<(Vec<WorkItem>, Vec<WorkEdge>)>, WorkGraphError> {
+        if !self.judged_on_a_later_read(targets) {
+            return Ok(None);
+        }
+        crate::audience::reader_graph(self.store.as_ref(), realm_id, namespace)
+            .await
+            .map(Some)
+    }
+
+    /// The observation a reader an audience could hide something from is
+    /// judged over ([`crate::audience::reader_graph`]) and, when `targets`
+    /// asks for them, the targets of its items.
+    ///
+    /// A store that answers items and their targets from one read gives
+    /// all three from its read of the namespace with targets: a row, its
+    /// judgment and its targets are of one moment. Any other store has no
+    /// one read for them. Its targets are read after its items (by its
+    /// read of the namespace with targets, or for the items of its lists
+    /// where it gives no observation of a namespace), and the items and
+    /// edges are then read again: the reader is judged over both reads
+    /// ([`RowsJudgment`]), so an item hidden before its targets were read
+    /// is not among the reader's rows, and neither is one shown only after
+    /// its row was read.
+    async fn reader_observation_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        targets: ItemTargetsRead,
+    ) -> Result<JudgedRead, WorkGraphError> {
+        if matches!(targets, ItemTargetsRead::Unread) {
+            let (items, edges) =
+                crate::audience::reader_graph(self.store.as_ref(), realm_id, namespace).await?;
+            return Ok(JudgedRead {
+                items,
+                edges,
+                targets: ReadTargets::default(),
+                later: None,
+            });
+        }
+        let with_targets = match self
+            .store
+            .read_namespace_graph_with_targets(realm_id, namespace)
+            .await
+        {
+            Ok((_, items, targets, edges)) => Some((items, targets, edges)),
+            Err(WorkGraphError::UnsupportedBackend(_)) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some((items, targets, edges)) = with_targets {
+            let targets = ReadTargets::beside(&items, targets);
+            let later = self
+                .judgment_read_after_targets(realm_id, namespace, ItemTargetsRead::WithItems)
+                .await?;
+            return Ok(JudgedRead {
+                items,
+                edges,
+                targets,
+                later,
+            });
+        }
+        // No observation of a namespace: the store's lists, then the
+        // targets of the items they hold, and then the lists again. These
+        // are two reads whatever the store says of its four reads with
+        // targets, so the later read is always made.
+        let (items, edges) =
+            crate::audience::reader_graph(self.store.as_ref(), realm_id, namespace).await?;
+        let refs: Vec<WorkItemRef> = items
+            .iter()
+            .map(|item| WorkItemRef {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                item_id: item.id.clone(),
+            })
+            .collect();
+        let targets = self.store.read_item_targets(&refs).await?;
+        let targets = ReadTargets::beside(&items, targets);
+        let later = crate::audience::reader_graph(self.store.as_ref(), realm_id, namespace).await?;
+        Ok(JudgedRead {
+            items,
+            edges,
+            targets,
+            later: Some(later),
+        })
+    }
+
+    /// Whether this service's reader is given `item`. An item with an
+    /// audience of its own is decided by that audience; one with none reads
+    /// its parents', over one observation of its namespace. What cannot be
+    /// decided is not given.
+    async fn reader_is_given(&self, item: &WorkItem) -> Result<bool, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(true);
+        }
+        match item.audience() {
+            Ok(Some(audience)) => return Ok(self.reader_grant().includes(&audience)),
+            Ok(None) => {}
+            Err(_) => return Ok(false),
+        }
+        self.reader_is_given_id(&item.realm_id, &item.namespace, &item.id)
+            .await
+    }
+
+    /// A row that names its item (an attention binding, an execution
+    /// binding), read for a reader that is judged by that item. The row
+    /// carries no audience and its item is known only once it was read, so
+    /// the row is read, the store decides from the item's id, the row is
+    /// read again and the store decides again: the answer is the second
+    /// read, made between two decisions that both give the item. A row
+    /// rewritten while its item was hidden is then not answered as it stood
+    /// then, whichever of the two the reader's call met first. `None` is a
+    /// row the store does not hold and a row of an item the reader is not
+    /// given. A reader that reads every audience is answered the one read.
+    async fn read_row_judged_by_its_item<T, Read, Reading>(
+        &self,
+        read: Read,
+        item_of: impl Fn(&T) -> &WorkItemRef,
+    ) -> Result<Option<T>, WorkGraphError>
+    where
+        Read: Fn() -> Reading,
+        Reading: std::future::Future<Output = Result<Option<T>, WorkGraphError>>,
+    {
+        let Some(first) = read().await? else {
+            return Ok(None);
+        };
+        if self.reader_grant().reads_every_audience() {
+            return Ok(Some(first));
+        }
+        // Asked after the first read: a realm and namespace that never held
+        // an audience hides nothing, and what was read is the answer.
+        let item = item_of(&first);
+        if self.serves_the_scope_of(&item.realm_id, &item.namespace)
+            && self.store_never_held_an_audience().await?
+        {
+            return Ok(Some(first));
+        }
+        let item = item_of(&first);
+        if !self
+            .reader_is_given_id(&item.realm_id, &item.namespace, &item.item_id)
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(second) = read().await? else {
+            return Ok(None);
+        };
+        // A row names one item for as long as it stands; one that names
+        // another now was judged by the wrong item and is not answered.
+        if item_of(&second) != item {
+            return Ok(None);
+        }
+        if !self
+            .reader_is_given_id(&item.realm_id, &item.namespace, &item.item_id)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(second))
+    }
+
+    /// The item a keyed create found under its key, as this caller may be
+    /// answered it; `None` when the caller is not given it. An item with an
+    /// audience of its own is judged by it as it was found. One with none
+    /// takes its parents' and carries nothing to judge it by: the store
+    /// decides from its id, the item is read again, and it is judged again.
+    /// What is answered was read between two decisions that both give the
+    /// item.
+    ///
+    /// With no fence that is the second read. With a fence (`fenced`) the
+    /// item answered is the one the store read inside the fence, which gates
+    /// the disclosure of a replay: the second read, made after the fenced
+    /// call, only judges the item and shows whether it changed. Unchanged,
+    /// the fenced read's item is what stood between the two decisions and is
+    /// answered. Changed, nothing is: the fenced read may be older than the
+    /// first decision and the second read was made outside the fence.
+    async fn existing_item_as_given(
+        &self,
+        existing: WorkItem,
+        fenced: bool,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(Some(existing));
+        }
+        // With no fence, asked after the read that found the item: a realm
+        // and namespace that never held an audience hides nothing, and the
+        // item as found is the answer. Under a fence the store is not
+        // asked: the item is judged in every store.
+        if !fenced
+            && self.serves_the_scope_of(&existing.realm_id, &existing.namespace)
+            && self.store_never_held_an_audience().await?
+        {
+            return Ok(Some(existing));
+        }
+        match existing.audience() {
+            Ok(Some(audience)) => {
+                return Ok(self.reader_grant().includes(&audience).then_some(existing));
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        if !self
+            .reader_is_given_id(&existing.realm_id, &existing.namespace, &existing.id)
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(again) = self
+            .store
+            .get_item(&existing.realm_id, &existing.namespace, &existing.id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !self.reader_is_given(&again).await? {
+            return Ok(None);
+        }
+        if !fenced {
+            return Ok(Some(again));
+        }
+        Ok((again.revision == existing.revision).then_some(existing))
+    }
+
+    /// [`Self::reader_is_given`] for an item named by its id: an id that
+    /// names nothing is not given. The store decides it in one observation,
+    /// from the item and the parents its judgment names.
+    async fn reader_is_given_id(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<bool, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(true);
+        }
+        self.store
+            .reader_is_given_item(realm_id, namespace, id, self.reader_grant())
+            .await
+    }
+
+    /// Whether this service's reader is given the item `of` now, asked
+    /// after something of that item was read for it (a ledger record, a
+    /// wait). A reader of every audience is; so is every reader where the
+    /// store then says that the realm and namespace never held an audience,
+    /// which is asked after the read as everywhere. Any other reader is
+    /// decided by the store from the item's id.
+    async fn reader_is_given_after_reading(
+        &self,
+        of: &WorkItemRef,
+    ) -> Result<bool, WorkGraphError> {
+        if !self.an_audience_could_hide(of).await? {
+            return Ok(true);
+        }
+        self.reader_is_given_id(&of.realm_id, &of.namespace, &of.item_id)
+            .await
+    }
+
+    /// Whether an audience could hide the item `of` from this service's
+    /// reader: its grant does not read every audience, and the store does
+    /// not say that the item's realm and namespace never held one. Asked
+    /// after the read it speaks for, as [`Self::store_never_held_an_audience`]
+    /// is everywhere.
+    async fn an_audience_could_hide(&self, of: &WorkItemRef) -> Result<bool, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(false);
+        }
+        if self.serves_the_scope_of(&of.realm_id, &of.namespace)
+            && self.store_never_held_an_audience().await?
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// The sequence of the event that the write which left `item` at its
@@ -4237,6 +5668,10 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use serde_json::json;
 
+    use crate::attention_weighing_view::{
+        AttentionIncompleteEndRecordView, AttentionIncompleteEndsView, AttentionMarkedByView,
+        AttentionWeighingReading, AttentionWeighingRecordValue,
+    };
     use crate::store::WorkGraphEventFilter;
     use crate::types::{
         AttentionListRequest, ClaimWorkItemRequest, LinkWorkItemsRequest, ObserveReadinessRequest,
@@ -4709,6 +6144,15 @@ mod tests {
     struct RefreshConflictStore {
         inner: Arc<dyn WorkGraphStore>,
         fail_updated_events: AtomicUsize,
+        /// How many times a caller of this store read a whole namespace of
+        /// it: its item list, its edge list or its graph.
+        namespace_reads: AtomicUsize,
+        /// The bound of each attention read a caller asked of this store,
+        /// in order.
+        attention_bounds: std::sync::Mutex<Vec<usize>>,
+        /// An item another writer commits just before this store's next
+        /// read of its events.
+        written_before_next_event_read: std::sync::Mutex<Option<(WorkItem, WorkGraphEvent)>>,
         /// Armed by a row: once a write of an item with its bindings is
         /// committed, every read of a binding fails.
         fail_binding_reads_after_a_close: AtomicBool,
@@ -4733,14 +6177,25 @@ mod tests {
     impl RefreshConflictStore {
         fn new() -> Self {
             Self {
-                inner: Arc::new(MemoryWorkGraphStore::new()),
+                // Opted into named audiences: some rows over this store
+                // write an item with an audience.
+                inner: Arc::new(MemoryWorkGraphStore::opted_into_named_audiences()),
                 fail_updated_events: AtomicUsize::new(0),
+                namespace_reads: AtomicUsize::new(0),
+                attention_bounds: std::sync::Mutex::new(Vec::new()),
+                written_before_next_event_read: std::sync::Mutex::new(None),
                 fail_binding_reads_after_a_close: AtomicBool::new(false),
                 close_committed: AtomicBool::new(false),
                 binding_reads_after_a_close: AtomicUsize::new(0),
                 mark_not_made_naming: Arc::new(std::sync::Mutex::new(None)),
                 binding_reads_fail: Arc::new(AtomicBool::new(false)),
                 actor: None,
+            }
+        }
+
+        fn write_before_next_event_read(&self, item: WorkItem, event: WorkGraphEvent) {
+            if let Ok(mut slot) = self.written_before_next_event_read.lock() {
+                *slot = Some((item, event));
             }
         }
 
@@ -4774,6 +6229,18 @@ mod tests {
             self.fail_updated_events.fetch_add(1, Ordering::SeqCst);
         }
 
+        fn namespace_reads(&self) -> usize {
+            self.namespace_reads.load(Ordering::SeqCst)
+        }
+
+        /// The bounds asked since the last call of this, in order.
+        fn take_attention_bounds(&self) -> Vec<usize> {
+            self.attention_bounds
+                .lock()
+                .map(|mut bounds| std::mem::take(&mut *bounds))
+                .unwrap_or_default()
+        }
+
         fn fail_binding_reads_after_a_close(&self) {
             self.fail_binding_reads_after_a_close
                 .store(true, Ordering::SeqCst);
@@ -4802,6 +6269,11 @@ mod tests {
     impl WorkGraphStore for RefreshConflictStore {
         fn kind(&self) -> WorkGraphStoreKind {
             WorkGraphStoreKind::Custom
+        }
+
+        // It wraps the memory store and answers what that store answers.
+        fn keeps_audiences(&self) -> bool {
+            self.inner.keeps_audiences()
         }
 
         async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, crate::WorkGraphError> {
@@ -4916,6 +6388,7 @@ mod tests {
             &self,
             filter: WorkItemFilter,
         ) -> Result<Vec<WorkItem>, crate::WorkGraphError> {
+            self.namespace_reads.fetch_add(1, Ordering::SeqCst);
             self.inner.list_items(filter).await
         }
 
@@ -4924,7 +6397,20 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
         ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), crate::WorkGraphError> {
+            self.namespace_reads.fetch_add(1, Ordering::SeqCst);
             self.inner.read_namespace_graph(realm_id, namespace).await
+        }
+
+        async fn reader_is_given_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &WorkItemId,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<bool, crate::WorkGraphError> {
+            self.inner
+                .reader_is_given_item(realm_id, namespace, id, reader)
+                .await
         }
 
         async fn read_namespace_snapshot(
@@ -4999,6 +6485,9 @@ mod tests {
             observed_at: chrono::DateTime<chrono::Utc>,
             limit: usize,
         ) -> Result<Vec<WorkAttentionBinding>, crate::WorkGraphError> {
+            if let Ok(mut bounds) = self.attention_bounds.lock() {
+                bounds.push(limit);
+            }
             self.inner
                 .list_attention_matching_bounded(filter, observed_at, limit)
                 .await
@@ -5025,6 +6514,7 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
         ) -> Result<Vec<WorkEdge>, crate::WorkGraphError> {
+            self.namespace_reads.fetch_add(1, Ordering::SeqCst);
             self.inner.list_edges(realm_id, namespace).await
         }
 
@@ -5032,6 +6522,14 @@ mod tests {
             &self,
             filter: WorkGraphEventFilter,
         ) -> Result<Vec<WorkGraphEvent>, crate::WorkGraphError> {
+            let meanwhile = self
+                .written_before_next_event_read
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some((item, event)) = meanwhile {
+                self.inner.insert_item(item, event).await?;
+            }
             self.inner.list_events(filter).await
         }
 
@@ -5144,6 +6642,9 @@ mod tests {
             Arc::new(Self {
                 inner,
                 fail_updated_events: AtomicUsize::new(0),
+                namespace_reads: AtomicUsize::new(0),
+                attention_bounds: std::sync::Mutex::new(Vec::new()),
+                written_before_next_event_read: std::sync::Mutex::new(None),
                 fail_binding_reads_after_a_close: AtomicBool::new(false),
                 close_committed: AtomicBool::new(false),
                 binding_reads_after_a_close: AtomicUsize::new(0),
@@ -5167,6 +6668,2710 @@ mod tests {
                 .list_public_event_records(filter)
                 .await
         }
+
+        async fn list_public_event_records_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<Vec<crate::feed::WorkGraphEventRecord>, crate::WorkGraphError> {
+            self.inner
+                .attributed()
+                .expect("the wrapped store has a view for a caller")
+                .list_public_event_records_for_reader(filter, reader)
+                .await
+        }
+    }
+
+    type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+    /// Where another writer's writes land in a reader's call: before or
+    /// after the nth read the store below counts in it, after the store
+    /// answered whether it ever held an audience, or before the store reads
+    /// its attention weighing ledger.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Lands {
+        Before(usize),
+        After(usize),
+        AfterTheQuestion,
+        BeforeTheLedger,
+    }
+
+    /// A built-in store with two things added: writes of another writer
+    /// that land at a chosen place among the reads the rows below drive,
+    /// and the name of every call a caller made of it, in order. It counts,
+    /// for the place of those writes, a binding read by its id or by its
+    /// run, a list of bindings, an admission read by its key, a keyed
+    /// insert, a read of one item, a list of items and a read of targets.
+    /// What a reader is judged by (the store's decision from an item's id,
+    /// the namespace's graph) is named and not counted. It wraps its store
+    /// and answers what that store answers, but for the records of
+    /// incomplete ends a row gave it to answer.
+    struct WritesAmongReads {
+        inner: Arc<dyn WorkGraphStore>,
+        reads: AtomicUsize,
+        meanwhile: tokio::sync::Mutex<Option<(Lands, Meanwhile)>>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+        incomplete_ends: std::sync::Mutex<Option<AttentionIncompleteEndsView>>,
+    }
+
+    impl WritesAmongReads {
+        fn over(inner: Arc<dyn WorkGraphStore>) -> Self {
+            Self {
+                inner,
+                reads: AtomicUsize::new(0),
+                meanwhile: tokio::sync::Mutex::new(None),
+                calls: std::sync::Mutex::new(Vec::new()),
+                incomplete_ends: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// The ledger's records of incomplete ends, as this store answers
+        /// them from now on.
+        fn answer_incomplete_ends(&self, view: AttentionIncompleteEndsView) {
+            if let Ok(mut slot) = self.incomplete_ends.lock() {
+                *slot = Some(view);
+            }
+        }
+
+        /// Sets the writes to land at `lands`, counted from this call on.
+        async fn set(&self, lands: Lands, writes: Meanwhile) {
+            self.reads.store(0, Ordering::SeqCst);
+            *self.meanwhile.lock().await = Some((lands, writes));
+        }
+
+        async fn landed(&self) -> bool {
+            self.meanwhile.lock().await.is_none()
+        }
+
+        /// The calls made since the last call of this, in order.
+        fn take_calls(&self) -> Vec<&'static str> {
+            self.calls
+                .lock()
+                .map(|mut calls| std::mem::take(&mut *calls))
+                .unwrap_or_default()
+        }
+
+        fn note(&self, call: &'static str) {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(call);
+            }
+        }
+
+        async fn land(&self, now: Lands) {
+            let due = {
+                let mut slot = self.meanwhile.lock().await;
+                if slot.as_ref().is_some_and(|(lands, _)| *lands == now) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, writes)) = due {
+                writes.await;
+            }
+        }
+
+        async fn counted<T>(
+            &self,
+            call: &'static str,
+            read: impl std::future::Future<Output = Result<T, crate::WorkGraphError>> + Send,
+        ) -> Result<T, crate::WorkGraphError> {
+            self.note(call);
+            let nth = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            self.land(Lands::Before(nth)).await;
+            let answer = read.await;
+            self.land(Lands::After(nth)).await;
+            answer
+        }
+    }
+
+    #[async_trait]
+    impl WorkGraphStore for WritesAmongReads {
+        fn kind(&self) -> WorkGraphStoreKind {
+            WorkGraphStoreKind::Custom
+        }
+
+        fn keeps_audiences(&self) -> bool {
+            self.inner.keeps_audiences()
+        }
+
+        fn keeps_item_targets(&self) -> bool {
+            self.inner.keeps_item_targets()
+        }
+
+        fn reads_items_with_their_targets_at_once(&self) -> bool {
+            self.inner.reads_items_with_their_targets_at_once()
+        }
+
+        async fn opt_into_named_audiences(&self) -> Result<(), crate::WorkGraphError> {
+            self.inner.opt_into_named_audiences().await
+        }
+
+        async fn audience_history(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<crate::store::WorkGraphAudienceHistory, crate::WorkGraphError> {
+            self.note("audience_history");
+            let answer = self.inner.audience_history(realm_id, namespace).await;
+            self.land(Lands::AfterTheQuestion).await;
+            answer
+        }
+
+        async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, crate::WorkGraphError> {
+            self.inner.get_store_time_utc().await
+        }
+
+        async fn insert_item(
+            &self,
+            item: WorkItem,
+            event: WorkGraphEvent,
+        ) -> Result<WorkItem, crate::WorkGraphError> {
+            self.inner.insert_item(item, event).await
+        }
+
+        async fn insert_item_admitted(
+            &self,
+            item: WorkItem,
+            event: WorkGraphEvent,
+            admission: crate::types::WorkItemAdmissionState,
+        ) -> Result<crate::store::WorkItemAdmissionInsert, crate::WorkGraphError> {
+            self.counted(
+                "insert_item_admitted",
+                self.inner.insert_item_admitted(item, event, admission),
+            )
+            .await
+        }
+
+        async fn insert_item_admitted_with_fence(
+            &self,
+            item: WorkItem,
+            event: WorkGraphEvent,
+            admission: crate::types::WorkItemAdmissionState,
+            fence: Arc<dyn crate::store::WorkGraphAdmissionFence>,
+        ) -> Result<crate::store::WorkItemAdmissionInsert, crate::WorkGraphError> {
+            self.counted(
+                "insert_item_admitted_with_fence",
+                self.inner
+                    .insert_item_admitted_with_fence(item, event, admission, fence),
+            )
+            .await
+        }
+
+        async fn observe_item_admission(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            admission_key: &crate::WorkAdmissionKey,
+        ) -> Result<Option<(WorkItem, crate::types::WorkItemAdmissionState)>, crate::WorkGraphError>
+        {
+            self.counted(
+                "observe_item_admission",
+                self.inner
+                    .observe_item_admission(realm_id, namespace, admission_key),
+            )
+            .await
+        }
+
+        async fn update_item_cas(
+            &self,
+            item: WorkItem,
+            expected_previous_revision: u64,
+            event: WorkGraphEvent,
+        ) -> Result<WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_cas(item, expected_previous_revision, event)
+                .await
+        }
+
+        async fn update_item_and_attention_cas(
+            &self,
+            item: WorkItem,
+            expected_previous_revision: u64,
+            item_event: WorkGraphEvent,
+            attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        ) -> Result<WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_and_attention_cas(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                )
+                .await
+        }
+
+        async fn get_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &WorkItemId,
+        ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
+            self.counted("get_item", self.inner.get_item(realm_id, namespace, id))
+                .await
+        }
+
+        async fn get_item_with_targets(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &WorkItemId,
+        ) -> Result<Option<(WorkItem, crate::targets::WorkItemTargets)>, crate::WorkGraphError>
+        {
+            self.counted(
+                "get_item_with_targets",
+                self.inner.get_item_with_targets(realm_id, namespace, id),
+            )
+            .await
+        }
+
+        async fn list_items(
+            &self,
+            filter: WorkItemFilter,
+        ) -> Result<Vec<WorkItem>, crate::WorkGraphError> {
+            self.counted("list_items", self.inner.list_items(filter))
+                .await
+        }
+
+        async fn read_item_targets(
+            &self,
+            items: &[WorkItemRef],
+        ) -> Result<Vec<crate::targets::WorkItemTargets>, crate::WorkGraphError> {
+            self.counted("read_item_targets", self.inner.read_item_targets(items))
+                .await
+        }
+
+        async fn read_namespace_graph(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), crate::WorkGraphError> {
+            self.note("read_namespace_graph");
+            self.inner.read_namespace_graph(realm_id, namespace).await
+        }
+
+        async fn reader_is_given_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &WorkItemId,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<bool, crate::WorkGraphError> {
+            self.note("reader_is_given_item");
+            self.inner
+                .reader_is_given_item(realm_id, namespace, id, reader)
+                .await
+        }
+
+        async fn latest_event_seq_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<Option<i64>, crate::WorkGraphError> {
+            self.note("latest_event_seq_for_reader");
+            self.inner.latest_event_seq_for_reader(filter, reader).await
+        }
+
+        async fn get_attention(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            binding_id: &WorkAttentionBindingId,
+        ) -> Result<Option<WorkAttentionBinding>, crate::WorkGraphError> {
+            self.counted(
+                "get_attention",
+                self.inner.get_attention(realm_id, namespace, binding_id),
+            )
+            .await
+        }
+
+        async fn read_attention_weighing(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            binding_id: &WorkAttentionBindingId,
+            turn_starts_enabled: bool,
+        ) -> Result<AttentionWeighingReading, crate::WorkGraphError> {
+            self.note("read_attention_weighing");
+            self.land(Lands::BeforeTheLedger).await;
+            self.inner
+                .read_attention_weighing(realm_id, namespace, binding_id, turn_starts_enabled)
+                .await
+        }
+
+        async fn read_attention_incomplete_ends(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<AttentionIncompleteEndsView, crate::WorkGraphError> {
+            self.note("read_attention_incomplete_ends");
+            self.land(Lands::BeforeTheLedger).await;
+            let given = self
+                .incomplete_ends
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            match given {
+                Some(view) => Ok(view),
+                None => {
+                    self.inner
+                        .read_attention_incomplete_ends(realm_id, namespace)
+                        .await
+                }
+            }
+        }
+
+        async fn list_attention_matching_bounded(
+            &self,
+            filter: AttentionListRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+            limit: usize,
+        ) -> Result<Vec<WorkAttentionBinding>, crate::WorkGraphError> {
+            self.counted(
+                "list_attention_matching_bounded",
+                self.inner
+                    .list_attention_matching_bounded(filter, observed_at, limit),
+            )
+            .await
+        }
+
+        async fn get_execution_binding(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            binding_id: &WorkExecutionBindingId,
+        ) -> Result<Option<WorkExecutionBinding>, crate::WorkGraphError> {
+            self.counted(
+                "get_execution_binding",
+                self.inner
+                    .get_execution_binding(realm_id, namespace, binding_id),
+            )
+            .await
+        }
+
+        async fn get_execution_binding_by_target_run(
+            &self,
+            realm_id: &str,
+            run_id: &str,
+        ) -> Result<Option<WorkExecutionBinding>, crate::WorkGraphError> {
+            self.counted(
+                "get_execution_binding_by_target_run",
+                self.inner
+                    .get_execution_binding_by_target_run(realm_id, run_id),
+            )
+            .await
+        }
+
+        async fn list_execution_bindings(
+            &self,
+            filter: crate::types::WorkExecutionBindingFilter,
+        ) -> Result<Vec<WorkExecutionBinding>, crate::WorkGraphError> {
+            self.counted(
+                "list_execution_bindings",
+                self.inner.list_execution_bindings(filter),
+            )
+            .await
+        }
+
+        async fn insert_edge(
+            &self,
+            edge: WorkEdge,
+            event: WorkGraphEvent,
+        ) -> Result<WorkEdge, crate::WorkGraphError> {
+            self.inner.insert_edge(edge, event).await
+        }
+
+        async fn list_edges(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<Vec<WorkEdge>, crate::WorkGraphError> {
+            self.note("list_edges");
+            self.inner.list_edges(realm_id, namespace).await
+        }
+
+        async fn list_events(
+            &self,
+            filter: WorkGraphEventFilter,
+        ) -> Result<Vec<WorkGraphEvent>, crate::WorkGraphError> {
+            self.note("list_events");
+            self.inner.list_events(filter).await
+        }
+    }
+
+    const WRITTEN_HIDDEN: &str = "written while its reader was not given it";
+
+    fn finance_and_ops() -> (crate::WorkAudience, crate::WorkAudience) {
+        (
+            crate::WorkAudience::new("finance").expect("an audience name"),
+            crate::WorkAudience::new("ops").expect("an audience name"),
+        )
+    }
+
+    /// The host of the scenes below over `inner`, and a reader in "ops"
+    /// over a store among whose reads the host's writes land.
+    fn a_host_and_a_reader_in_ops(
+        inner: &Arc<dyn WorkGraphStore>,
+    ) -> (WorkGraphService, Arc<WritesAmongReads>, WorkGraphService) {
+        let (finance, ops) = finance_and_ops();
+        let host =
+            WorkGraphService::with_scope(Arc::clone(inner), "realm", WorkNamespace::default())
+                .with_audience_grant(
+                    crate::WorkGraphAudienceGrant::host().assigning([finance, ops.clone()]),
+                );
+        let store = Arc::new(WritesAmongReads::over(Arc::clone(inner)));
+        let reader = WorkGraphService::with_scope(
+            Arc::clone(&store) as Arc<dyn WorkGraphStore>,
+            "realm",
+            WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::member_of([ops]));
+        (host, store, reader)
+    }
+
+    /// The reader of a service whose host said nothing of audiences, over
+    /// `store`.
+    fn the_default_reader(store: &Arc<WritesAmongReads>) -> WorkGraphService {
+        WorkGraphService::with_scope(
+            Arc::clone(store) as Arc<dyn WorkGraphStore>,
+            "realm",
+            WorkNamespace::default(),
+        )
+    }
+
+    /// A memory store its host opted into named audiences: the scenes
+    /// below write items with an audience.
+    fn a_memory_store() -> Arc<dyn WorkGraphStore> {
+        Arc::new(MemoryWorkGraphStore::opted_into_named_audiences())
+    }
+
+    async fn moved_into(host: &WorkGraphService, id: &WorkItemId, into: crate::WorkAudience) {
+        let now = host
+            .get(None, None, id.clone())
+            .await
+            .expect("the item, as it stands");
+        host.set_audience(None, None, now.id.clone(), now.revision, Some(into))
+            .await
+            .expect("the item, moved");
+    }
+
+    /// A row that names its item, as one of the service's readers answers it.
+    #[derive(Clone, Copy, Debug)]
+    enum RowRead {
+        Attention,
+        ExecutionFound,
+        Execution,
+        ExecutionForRun,
+        AttentionList,
+        ExecutionList,
+    }
+
+    /// A goal with its attention binding and an execution binding on its
+    /// item; the host; and a reader in "ops".
+    struct RowScene {
+        host: WorkGraphService,
+        store: Arc<WritesAmongReads>,
+        reader: WorkGraphService,
+        item: WorkItem,
+        attention: WorkAttentionBinding,
+        execution: WorkExecutionBinding,
+    }
+
+    /// The scene, with the goal's item in "ops" (`shown`) or in "finance".
+    async fn a_goal_with_its_rows(shown: bool) -> RowScene {
+        a_goal_with_its_rows_in(a_memory_store(), Some(shown)).await
+    }
+
+    /// The scene in `inner`, with the goal's item in "ops" (`Some(true)`),
+    /// in "finance" (`Some(false)`), or with no audience at all (`None`: a
+    /// store that never held one).
+    async fn a_goal_with_its_rows_in(
+        inner: Arc<dyn WorkGraphStore>,
+        shown: Option<bool>,
+    ) -> RowScene {
+        let (finance, ops) = finance_and_ops();
+        let (host, store, reader) = a_host_and_a_reader_in_ops(&inner);
+        let goal = host
+            .create_goal(
+                serde_json::from_value(json!({
+                    "title": "a goal",
+                    "target": {
+                        "kind": "session",
+                        "session_id": "019e63c2-0000-7000-8000-0000000000c1",
+                    },
+                    "mode": "review",
+                    "completion_policy": { "kind": "self_attest" },
+                    "delegated_authority": "add_evidence",
+                    "projection_policy": { "max_text_chars": 4096 },
+                }))
+                .expect("a goal request"),
+            )
+            .await
+            .expect("the goal");
+        let binding_id = WorkExecutionBindingId::new("execution_between").expect("binding id");
+        let target = WorkExecutionTarget::mob_flow(
+            "mob-test",
+            "flow-test",
+            format!("sha256:{}", "a".repeat(64)),
+            "8a0737ff-b72d-57cd-91c7-feb396c79e7f",
+            crate::WorkExecutionAuthority::TargetOwner,
+            json!({"input": "value"}),
+        )
+        .expect("target");
+        let (machine_state, _) =
+            WorkExecutionMachine::bind(&binding_id, target.run_id()).expect("machine bind");
+        let execution = host
+            .bind_execution(
+                WorkExecutionBinding {
+                    binding_id,
+                    work_ref: WorkItemRef {
+                        realm_id: goal.item.realm_id.clone(),
+                        namespace: goal.item.namespace.clone(),
+                        item_id: goal.item.id.clone(),
+                    },
+                    target,
+                    idempotency_key: "attempt-1".to_string(),
+                    correlation_id: "74a2790d-a684-5211-98b6-b16e6496ae63".to_string(),
+                    supersedes: None,
+                    machine_state,
+                    created_at: Utc::now(),
+                },
+                goal.item.revision,
+            )
+            .await
+            .expect("the execution binding")
+            .binding;
+        if let Some(shown) = shown {
+            moved_into(&host, &goal.item.id, if shown { ops } else { finance }).await;
+        }
+        let item = host
+            .get(None, None, goal.item.id.clone())
+            .await
+            .expect("the goal's item");
+        RowScene {
+            host,
+            store,
+            reader,
+            item,
+            attention: goal.attention,
+            execution,
+        }
+    }
+
+    /// The row as `service` answers it through `read`: `None` for a refusal
+    /// and for a list that does not hold it.
+    async fn row_as_read(
+        read: RowRead,
+        service: &WorkGraphService,
+        scene: &RowScene,
+    ) -> Option<serde_json::Value> {
+        fn as_text<T: serde::Serialize>(row: &T) -> serde_json::Value {
+            serde_json::to_value(row).expect("a row as text")
+        }
+        let attention_id = scene.attention.binding_id.clone();
+        let execution_id = scene.execution.binding_id.clone();
+        match read {
+            RowRead::Attention => service
+                .attention_binding(crate::types::AttentionBindingRequest {
+                    binding_id: attention_id,
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .ok()
+                .map(|answer| as_text(&answer.attention)),
+            RowRead::AttentionList => service
+                .list_attention(AttentionListRequest::default())
+                .await
+                .expect("the attention list")
+                .attention
+                .iter()
+                .find(|binding| binding.binding_id == attention_id)
+                .map(as_text),
+            RowRead::ExecutionFound => service
+                .find_execution_binding(None, None, execution_id)
+                .await
+                .expect("the execution binding, if any")
+                .as_ref()
+                .map(as_text),
+            RowRead::Execution => service
+                .execution_binding(None, None, execution_id)
+                .await
+                .ok()
+                .as_ref()
+                .map(as_text),
+            RowRead::ExecutionForRun => service
+                .execution_binding_for_target_run(scene.execution.target.run_id())
+                .await
+                .expect("the execution binding of the run, if any")
+                .as_ref()
+                .map(as_text),
+            RowRead::ExecutionList => service
+                .execution_bindings(crate::types::WorkExecutionBindingFilter::default())
+                .await
+                .expect("the execution bindings")
+                .iter()
+                .find(|binding| binding.binding_id == execution_id)
+                .map(as_text),
+        }
+    }
+
+    /// The host's writes of a scene: the row `read` answers is rewritten
+    /// (the attention binding is paused, or the execution's flow is seen
+    /// running) and the item is moved into `into`. `hides`: the item is
+    /// moved first, so the row is rewritten while it is hidden; else the
+    /// row is rewritten first and the item then shown.
+    fn the_hosts_writes(
+        scene: &RowScene,
+        read: RowRead,
+        into: crate::WorkAudience,
+        hides: bool,
+    ) -> Meanwhile {
+        let host = scene.host.clone();
+        let item_id = scene.item.id.clone();
+        let attention = scene.attention.clone();
+        let execution = scene.execution.clone();
+        Box::pin(async move {
+            if hides {
+                moved_into(&host, &item_id, into.clone()).await;
+            }
+            match read {
+                RowRead::Attention | RowRead::AttentionList => {
+                    host.pause_attention(crate::types::AttentionPauseRequest {
+                        binding_id: attention.binding_id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: attention.machine_state.revision,
+                        until: None,
+                    })
+                    .await
+                    .expect("the binding, paused");
+                }
+                RowRead::ExecutionFound
+                | RowRead::Execution
+                | RowRead::ExecutionForRun
+                | RowRead::ExecutionList => {
+                    host.observe_execution(
+                        None,
+                        None,
+                        execution.binding_id.clone(),
+                        execution.machine_state.revision,
+                        WorkExecutionObservation::FlowRunning,
+                    )
+                    .await
+                    .expect("the execution, running");
+                }
+            }
+            if !hides {
+                moved_into(&host, &item_id, into).await;
+            }
+        })
+    }
+
+    /// The item is hidden from the reader; among the reads of its call the
+    /// host rewrites the row and then shows the item. The reader is
+    /// refused, or it is answered the row as the host reads it afterwards:
+    /// never the row as it stood while its item was hidden.
+    async fn a_row_of_an_item_shown_during_its_read(read: RowRead, lands: Lands) {
+        let (_, ops) = finance_and_ops();
+        let scene = a_goal_with_its_rows(false).await;
+        scene
+            .store
+            .set(lands, the_hosts_writes(&scene, read, ops, false))
+            .await;
+        let answered = row_as_read(read, &scene.reader, &scene).await;
+        let landed = scene.store.landed().await;
+        if let Some(row) = answered {
+            assert!(
+                landed,
+                "{read:?}, {lands:?}: a row of an item its reader was never given: {row}"
+            );
+            assert_eq!(
+                Some(row),
+                row_as_read(read, &scene.host, &scene).await,
+                "{read:?}, {lands:?}: answered the row as it stood while its item was hidden"
+            );
+        }
+        if lands == Lands::After(1) {
+            assert!(
+                landed,
+                "{read:?}, {lands:?}: the host's writes did not land"
+            );
+        }
+    }
+
+    /// The item is in the reader's audience; among the reads of its call
+    /// the host hides the item and then rewrites the row. The reader is
+    /// answered no row.
+    async fn a_row_of_an_item_hidden_during_its_read(read: RowRead, lands: Lands) {
+        let (finance, _) = finance_and_ops();
+        let scene = a_goal_with_its_rows(true).await;
+        scene
+            .store
+            .set(lands, the_hosts_writes(&scene, read, finance, true))
+            .await;
+        let answered = row_as_read(read, &scene.reader, &scene).await;
+        assert!(
+            scene.store.landed().await,
+            "{read:?}, {lands:?}: the item was not hidden during the read"
+        );
+        assert_eq!(
+            answered, None,
+            "{read:?}, {lands:?}: answered a row written while its item was hidden"
+        );
+    }
+
+    /// A ROW THAT NAMES ITS ITEM IS READ BETWEEN TWO DECISIONS OF THAT ITEM.
+    /// A binding carries no audience: its reader is judged by the item it
+    /// names, which is known only once the binding was read. The service
+    /// reads the row, has the store decide from the item's id, reads the row
+    /// again and has the store decide again; the reader is answered the
+    /// second read. Three scenes for each of the four readers: the host
+    /// rewrites the row and shows its item after the first read (the reader
+    /// is answered the rewritten row); the same after the second read (the
+    /// first decision refuses); the host hides the item and rewrites the
+    /// row before the second read (the second decision refuses).
+    async fn a_row_is_read_between_two_decisions_of_its_item(read: RowRead) {
+        a_row_of_an_item_shown_during_its_read(read, Lands::After(1)).await;
+        a_row_of_an_item_shown_during_its_read(read, Lands::After(2)).await;
+        a_row_of_an_item_hidden_during_its_read(read, Lands::Before(2)).await;
+    }
+
+    #[tokio::test]
+    async fn an_attention_binding_is_read_between_two_decisions_of_its_item() {
+        a_row_is_read_between_two_decisions_of_its_item(RowRead::Attention).await;
+    }
+
+    #[tokio::test]
+    async fn a_found_execution_binding_is_read_between_two_decisions_of_its_item() {
+        a_row_is_read_between_two_decisions_of_its_item(RowRead::ExecutionFound).await;
+    }
+
+    #[tokio::test]
+    async fn an_execution_binding_is_read_between_two_decisions_of_its_item() {
+        a_row_is_read_between_two_decisions_of_its_item(RowRead::Execution).await;
+    }
+
+    #[tokio::test]
+    async fn an_execution_binding_of_a_run_is_read_between_two_decisions_of_its_item() {
+        a_row_is_read_between_two_decisions_of_its_item(RowRead::ExecutionForRun).await;
+    }
+
+    /// A LIST OF BINDINGS IS JUDGED BEFORE ITS READ AND AFTER IT. The
+    /// reader's rows are those of the items it is given on an observation
+    /// of the namespace made before the bindings are read and on one made
+    /// after. Two scenes for each list: the host hides an item and rewrites
+    /// its row before the list is read (the later observation withholds the
+    /// row); the host rewrites the row and shows its item after the list
+    /// was read (the earlier observation withholds it).
+    async fn a_list_of_rows_is_judged_before_and_after_its_read(read: RowRead) {
+        a_row_of_an_item_hidden_during_its_read(read, Lands::Before(1)).await;
+        a_row_of_an_item_shown_during_its_read(read, Lands::After(1)).await;
+    }
+
+    #[tokio::test]
+    async fn an_attention_list_is_judged_before_and_after_its_read() {
+        a_list_of_rows_is_judged_before_and_after_its_read(RowRead::AttentionList).await;
+    }
+
+    #[tokio::test]
+    async fn a_list_of_execution_bindings_is_judged_before_and_after_its_read() {
+        a_list_of_rows_is_judged_before_and_after_its_read(RowRead::ExecutionList).await;
+    }
+
+    /// The goal attention status of `binding_id` as `service` answers it.
+    async fn attention_status_of(
+        service: &WorkGraphService,
+        binding_id: &WorkAttentionBindingId,
+    ) -> Result<serde_json::Value, crate::WorkGraphError> {
+        service
+            .goal_attention_status(crate::types::GoalStatusRequest {
+                binding_id: binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .map(|status| serde_json::to_value(&status).expect("a status as text"))
+    }
+
+    /// A refusal's text with the id it names taken out, so that the
+    /// refusals of two ids compare.
+    fn without_the_id(refusal: &crate::WorkGraphError, id: &str) -> String {
+        refusal.to_string().replace(id, "<id>")
+    }
+
+    /// THE GOAL ATTENTION STATUS IS ANSWERED BETWEEN DECISIONS OF ITS ITEM.
+    /// The status holds the attention weighing ledger's record of the
+    /// goal's binding: who marked a write of the item, and who reconciled
+    /// it and why. A reader that is not given the goal's item is refused as
+    /// for a binding id that names nothing, and the ledger is not read for
+    /// it. So is a reader whose item is hidden after its binding and item
+    /// were read and before the ledger is: the item is decided again after
+    /// the ledger was read. A reader that is given the item throughout is
+    /// answered what the host is.
+    #[tokio::test]
+    async fn a_goal_attention_status_is_answered_between_decisions_of_its_item() {
+        let (finance, _) = finance_and_ops();
+        let names_nothing =
+            WorkAttentionBindingId::new("attention_that_names_nothing").expect("a binding id");
+
+        let hidden = a_goal_with_its_rows(false).await;
+        let unknown = attention_status_of(&hidden.reader, &names_nothing)
+            .await
+            .expect_err("a binding id that names nothing");
+        let unknown = without_the_id(&unknown, names_nothing.as_str());
+        let refused = attention_status_of(&hidden.reader, &hidden.attention.binding_id)
+            .await
+            .expect_err("the status of a goal its reader is not given");
+        assert_eq!(
+            without_the_id(&refused, hidden.attention.binding_id.as_str()),
+            unknown,
+            "a goal its reader is not given is refused as a binding id that names nothing"
+        );
+        assert!(
+            !hidden
+                .store
+                .take_calls()
+                .contains(&"read_attention_weighing"),
+            "the ledger was read for a reader that is not given the goal's item"
+        );
+
+        let shown = a_goal_with_its_rows(true).await;
+        assert_eq!(
+            attention_status_of(&shown.reader, &shown.attention.binding_id)
+                .await
+                .expect("the status of a goal its reader is given"),
+            attention_status_of(&shown.host, &shown.attention.binding_id)
+                .await
+                .expect("the status, as the host reads it"),
+            "a reader that is given the goal's item is answered what the host is"
+        );
+
+        let scene = a_goal_with_its_rows(true).await;
+        let (host, item_id) = (scene.host.clone(), scene.item.id.clone());
+        scene
+            .store
+            .set(
+                Lands::BeforeTheLedger,
+                Box::pin(async move { moved_into(&host, &item_id, finance).await }),
+            )
+            .await;
+        let answered = attention_status_of(&scene.reader, &scene.attention.binding_id).await;
+        assert!(
+            scene.store.landed().await,
+            "the item was not hidden before the ledger was read"
+        );
+        let refused = answered.expect_err("the status of a goal hidden while its ledger was read");
+        assert_eq!(
+            without_the_id(&refused, scene.attention.binding_id.as_str()),
+            unknown,
+            "a goal hidden while its ledger was read is refused as a binding id that names nothing"
+        );
+    }
+
+    /// A record of an incomplete end, as the ledger would list it for
+    /// `binding`: marked by the host's operator.
+    fn an_incomplete_end_of(binding: &WorkAttentionBinding) -> AttentionIncompleteEndRecordView {
+        AttentionIncompleteEndRecordView {
+            binding_id: binding.binding_id.clone(),
+            item_id: binding.work_ref.item_id.clone(),
+            record: AttentionWeighingRecordValue::EndedIncomplete,
+            starts: 1,
+            item_revision: 1,
+            incomplete_end_starts: 1,
+            marked_item_revision: 2,
+            marked_by: AttentionMarkedByView::HostOperator {
+                principal: "operator".to_string(),
+            },
+            record_epoch: 1,
+        }
+    }
+
+    /// The records of incomplete ends a store lists for the bindings named:
+    /// a record of each, and each named once more as a row that cannot be
+    /// read, beside a row whose binding id no binding has.
+    fn incomplete_ends_of(bindings: &[&WorkAttentionBinding]) -> AttentionIncompleteEndsView {
+        AttentionIncompleteEndsView::Read {
+            ledger_epoch: 1,
+            records: bindings
+                .iter()
+                .map(|binding| an_incomplete_end_of(binding))
+                .collect(),
+            unreadable_rows: bindings
+                .iter()
+                .map(|binding| binding.binding_id.to_string())
+                .chain(["attention_no_binding_has".to_string()])
+                .collect(),
+        }
+    }
+
+    /// THE RECORDS OF INCOMPLETE ENDS ARE THOSE OF THE ITEMS THEIR READER IS
+    /// GIVEN. The list names a binding, its item and who marked a write of
+    /// it. The store lists two records, of a goal in "ops" and of a goal in
+    /// "finance", and names three rows it cannot read: one of each binding
+    /// and one whose binding id no binding has. The host is answered all of
+    /// it. The reader in "ops" is answered the record of its goal and the
+    /// one unreadable row whose binding names that goal: nothing of the
+    /// other goal, and not the row that names no item. When its goal is
+    /// hidden while the ledger is read, it is answered no record and no
+    /// row. In a realm and namespace that never held an audience a reader
+    /// is answered what the host is.
+    #[tokio::test]
+    async fn a_readers_incomplete_ends_are_those_of_the_items_it_is_given() {
+        let (finance, _) = finance_and_ops();
+        let scene = a_goal_with_its_rows(true).await;
+        let other = scene
+            .host
+            .create_goal(
+                serde_json::from_value(json!({
+                    "title": "a goal in finance",
+                    "target": {
+                        "kind": "session",
+                        "session_id": "019e63c2-0000-7000-8000-0000000000c2",
+                    },
+                    "mode": "review",
+                    "completion_policy": { "kind": "self_attest" },
+                    "delegated_authority": "add_evidence",
+                    "projection_policy": { "max_text_chars": 4096 },
+                }))
+                .expect("a goal request"),
+            )
+            .await
+            .expect("the second goal");
+        moved_into(&scene.host, &other.item.id, finance.clone()).await;
+        let whole = incomplete_ends_of(&[&scene.attention, &other.attention]);
+        scene.store.answer_incomplete_ends(whole.clone());
+
+        let host = WorkGraphService::with_scope(
+            Arc::clone(&scene.store) as Arc<dyn WorkGraphStore>,
+            "realm",
+            WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host());
+        assert_eq!(
+            host.attention_incomplete_ends(None, None)
+                .await
+                .expect("the host's records"),
+            whole,
+            "a reader of every audience is answered every record and row"
+        );
+
+        assert_eq!(
+            scene
+                .reader
+                .attention_incomplete_ends(None, None)
+                .await
+                .expect("the reader's records"),
+            AttentionIncompleteEndsView::Read {
+                ledger_epoch: 1,
+                records: vec![an_incomplete_end_of(&scene.attention)],
+                unreadable_rows: vec![scene.attention.binding_id.to_string()],
+            },
+            "the reader is answered the record and the row of the goal it is given, and nothing else"
+        );
+
+        let (mover, item_id) = (scene.host.clone(), scene.item.id.clone());
+        scene
+            .store
+            .set(
+                Lands::BeforeTheLedger,
+                Box::pin(async move { moved_into(&mover, &item_id, finance).await }),
+            )
+            .await;
+        let answered = scene
+            .reader
+            .attention_incomplete_ends(None, None)
+            .await
+            .expect("the reader's records, its goal hidden meanwhile");
+        assert!(
+            scene.store.landed().await,
+            "the goal was not hidden before the ledger was read"
+        );
+        assert_eq!(
+            answered,
+            AttentionIncompleteEndsView::Read {
+                ledger_epoch: 1,
+                records: Vec::new(),
+                unreadable_rows: Vec::new(),
+            },
+            "a goal hidden while the ledger was read is not among its reader's records"
+        );
+
+        let never = a_goal_with_its_rows_in(a_memory_store(), None).await;
+        let whole = incomplete_ends_of(&[&never.attention]);
+        never.store.answer_incomplete_ends(whole.clone());
+        assert_eq!(
+            the_default_reader(&never.store)
+                .attention_incomplete_ends(None, None)
+                .await
+                .expect("the records of a namespace that never held an audience"),
+            whole,
+            "where no audience was ever held a reader is answered what the host is"
+        );
+    }
+
+    /// A keyed create's read of the item that owns its key.
+    #[derive(Clone, Copy, Debug)]
+    enum KeyedRead {
+        Observe,
+        Create,
+        CreateFenced,
+    }
+
+    /// A fence whose authority is current: it runs the operation once.
+    struct CurrentAuthority;
+
+    impl crate::store::WorkGraphAdmissionFence for CurrentAuthority {
+        fn execute_if_current(
+            &self,
+            _realm_id: &str,
+            _namespace: &WorkNamespace,
+            _admission: &crate::types::WorkAdmission,
+            operation: Box<dyn FnOnce() -> Result<(), crate::WorkGraphError> + '_>,
+        ) -> Result<(), crate::WorkGraphError> {
+            operation()
+        }
+    }
+
+    /// A parent, and under it a child with no audience of its own that the
+    /// host made under a key; the host; and a reader in "ops".
+    struct KeyedScene {
+        host: WorkGraphService,
+        store: Arc<WritesAmongReads>,
+        reader: WorkGraphService,
+        child: WorkItem,
+        parent: WorkItem,
+        key: crate::WorkAdmissionKey,
+    }
+
+    async fn described(host: &WorkGraphService, id: &WorkItemId, description: &str) {
+        let now = host
+            .get(None, None, id.clone())
+            .await
+            .expect("the item, as it stands");
+        host.update(
+            serde_json::from_value::<UpdateWorkItemRequest>(json!({
+                "id": now.id,
+                "expected_revision": now.revision,
+                "description": description,
+            }))
+            .expect("an update request"),
+        )
+        .await
+        .expect("the item, described");
+    }
+
+    /// The scene, with the parent in "ops" (`shown`) or in "finance"; the
+    /// child of a hidden parent holds a description written there.
+    async fn a_keyed_child_under_a_parent(shown: bool) -> KeyedScene {
+        a_keyed_child_under_a_parent_in(a_memory_store(), Some(shown)).await
+    }
+
+    /// The scene in `inner`, with the parent in "ops" (`Some(true)`), in
+    /// "finance" (`Some(false)`), or with no audience at all (`None`: a
+    /// store that never held one).
+    async fn a_keyed_child_under_a_parent_in(
+        inner: Arc<dyn WorkGraphStore>,
+        shown: Option<bool>,
+    ) -> KeyedScene {
+        let (finance, ops) = finance_and_ops();
+        let (host, store, reader) = a_host_and_a_reader_in_ops(&inner);
+        let key: crate::WorkAdmissionKey =
+            serde_json::from_value(json!("a-key")).expect("an admission key");
+        let child = host
+            .create_idempotent(key.clone(), create_req("a keyed child"))
+            .await
+            .expect("the keyed create")
+            .item()
+            .cloned()
+            .expect("the child");
+        let parent = match shown {
+            Some(shown) => host
+                .create_with_audience(create_req("a parent"), if shown { ops } else { finance })
+                .await
+                .expect("the parent"),
+            None => host
+                .create(create_req("a parent"))
+                .await
+                .expect("the parent"),
+        };
+        host.link(LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: WorkEdgeKind::Parent,
+            from_id: child.id.clone(),
+            to_id: parent.id.clone(),
+        })
+        .await
+        .expect("the child's parent edge");
+        if shown == Some(false) {
+            described(&host, &child.id, WRITTEN_HIDDEN).await;
+        }
+        KeyedScene {
+            host,
+            store,
+            reader,
+            child,
+            parent,
+            key,
+        }
+    }
+
+    async fn keyed_answer(read: KeyedRead, scene: &KeyedScene) -> String {
+        let request = create_req("a keyed child");
+        match read {
+            KeyedRead::Observe => format!(
+                "{:?}",
+                scene
+                    .reader
+                    .observe_admission(scene.key.clone(), request)
+                    .await
+            ),
+            KeyedRead::Create => format!(
+                "{:?}",
+                scene
+                    .reader
+                    .create_idempotent(scene.key.clone(), request)
+                    .await
+            ),
+            KeyedRead::CreateFenced => format!(
+                "{:?}",
+                scene
+                    .reader
+                    .create_idempotent_with_fence(
+                        scene.key.clone(),
+                        request,
+                        Arc::new(CurrentAuthority)
+                    )
+                    .await
+            ),
+        }
+    }
+
+    const WRITTEN_AFTER_THE_FENCE: &str = "written after the fenced read";
+
+    /// UNDER A FENCE THE ITEM ANSWERED IS THE ONE THE FENCE READ. The fence
+    /// gates the disclosure of a replay: what the store read of the existing
+    /// item inside it is what may be answered. For a caller that is judged
+    /// and an item with no audience of its own the item is read again, after
+    /// the fenced call, only to judge it and to see whether it changed. A
+    /// write that lands between the two is not answered: the caller gets
+    /// the refusal of a key that is already used, with no item.
+    #[tokio::test]
+    async fn a_write_after_the_fenced_read_of_a_keyed_item_is_not_answered() {
+        let scene = a_keyed_child_under_a_parent(true).await;
+        let (host, child) = (scene.host.clone(), scene.child.id.clone());
+        scene
+            .store
+            .set(
+                Lands::After(1),
+                Box::pin(async move {
+                    described(&host, &child, WRITTEN_AFTER_THE_FENCE).await;
+                }),
+            )
+            .await;
+        let answer = keyed_answer(KeyedRead::CreateFenced, &scene).await;
+        assert!(
+            scene.store.landed().await,
+            "the write did not land after the fenced read"
+        );
+        assert!(
+            !answer.contains(WRITTEN_AFTER_THE_FENCE),
+            "the fenced create answered a write made after its fenced read: {answer}"
+        );
+        assert!(
+            answer.contains("is already used") && !answer.contains(scene.child.id.as_str()),
+            "the fenced create of an item written after its fenced read: {answer}"
+        );
+    }
+
+    /// With no write in between, the fenced create answers the replay with
+    /// the item as the fence read it, and the create with no fence and the
+    /// observation of the key answer the same item.
+    #[tokio::test]
+    async fn an_unchanged_keyed_item_is_answered_as_the_fence_read_it() {
+        let scene = a_keyed_child_under_a_parent(true).await;
+        let as_it_stands = scene
+            .host
+            .get(None, None, scene.child.id.clone())
+            .await
+            .expect("the child, as it stands");
+        let replayed = format!(
+            "{:?}",
+            Ok::<_, crate::WorkGraphError>(crate::types::WorkAdmissionOutcome::Replayed(
+                as_it_stands
+            ))
+        );
+        assert_eq!(
+            keyed_answer(KeyedRead::CreateFenced, &scene).await,
+            replayed
+        );
+        assert_eq!(keyed_answer(KeyedRead::Create, &scene).await, replayed);
+    }
+
+    /// The parent is hidden from the reader; among the reads of the keyed
+    /// call the host rewrites the child and then shows the parent. The
+    /// reader is answered nothing the child held while it was hidden.
+    async fn a_keyed_child_shown_during_its_read(read: KeyedRead, lands: Lands) {
+        let (_, ops) = finance_and_ops();
+        let scene = a_keyed_child_under_a_parent(false).await;
+        let (host, child, parent) = (
+            scene.host.clone(),
+            scene.child.id.clone(),
+            scene.parent.id.clone(),
+        );
+        scene
+            .store
+            .set(
+                lands,
+                Box::pin(async move {
+                    described(&host, &child, "rewritten, and then shown").await;
+                    moved_into(&host, &parent, ops).await;
+                }),
+            )
+            .await;
+        let answer = keyed_answer(read, &scene).await;
+        assert!(
+            !answer.contains(WRITTEN_HIDDEN),
+            "{read:?}, {lands:?}: answered the item as it was found while hidden: {answer}"
+        );
+        if lands == Lands::After(1) {
+            assert!(
+                scene.store.landed().await,
+                "{read:?}, {lands:?}: the host's writes did not land"
+            );
+        }
+    }
+
+    /// The parent is in the reader's audience; among the reads of the keyed
+    /// call the host hides the parent and then rewrites the child. The
+    /// reader is answered neither the child nor its id.
+    async fn a_keyed_child_hidden_during_its_read(read: KeyedRead, lands: Lands) {
+        let (finance, _) = finance_and_ops();
+        let scene = a_keyed_child_under_a_parent(true).await;
+        let (host, child, parent) = (
+            scene.host.clone(),
+            scene.child.id.clone(),
+            scene.parent.id.clone(),
+        );
+        scene
+            .store
+            .set(
+                lands,
+                Box::pin(async move {
+                    moved_into(&host, &parent, finance).await;
+                    described(&host, &child, WRITTEN_HIDDEN).await;
+                }),
+            )
+            .await;
+        let answer = keyed_answer(read, &scene).await;
+        assert!(
+            scene.store.landed().await,
+            "{read:?}, {lands:?}: the item was not hidden during the read"
+        );
+        assert!(
+            !answer.contains(WRITTEN_HIDDEN) && !answer.contains(scene.child.id.as_str()),
+            "{read:?}, {lands:?}: answered an item hidden during the read: {answer}"
+        );
+    }
+
+    /// THE ITEM A KEYED CREATE FINDS IS READ BETWEEN TWO DECISIONS. An item
+    /// with an audience of its own is judged by it as it was found. One with
+    /// none (it takes its parents') carries nothing to judge it by: the
+    /// store decides from its id, the item is read again, the store decides
+    /// again, and the caller is answered the second read. The three scenes
+    /// of a binding read, for the observation of a key and for the create.
+    async fn a_keyed_item_is_read_between_two_decisions(read: KeyedRead) {
+        a_keyed_child_shown_during_its_read(read, Lands::After(1)).await;
+        a_keyed_child_shown_during_its_read(read, Lands::After(2)).await;
+        a_keyed_child_hidden_during_its_read(read, Lands::Before(2)).await;
+    }
+
+    #[tokio::test]
+    async fn the_item_an_observed_key_names_is_read_between_two_decisions() {
+        a_keyed_item_is_read_between_two_decisions(KeyedRead::Observe).await;
+    }
+
+    #[tokio::test]
+    async fn the_item_a_keyed_create_finds_is_read_between_two_decisions() {
+        a_keyed_item_is_read_between_two_decisions(KeyedRead::Create).await;
+    }
+
+    #[tokio::test]
+    async fn the_item_a_fenced_keyed_create_finds_is_read_between_two_decisions() {
+        a_keyed_item_is_read_between_two_decisions(KeyedRead::CreateFenced).await;
+    }
+
+    /// A temporary SQLite store, with the directory that holds its file.
+    fn a_sqlite_store() -> (tempfile::TempDir, Arc<dyn WorkGraphStore>) {
+        let dir = tempfile::tempdir().expect("a directory for the store");
+        let store = crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+            .expect("the store");
+        (dir, Arc::new(store))
+    }
+
+    /// One read of the service, as the count rows drive it.
+    #[derive(Clone, Copy, Debug)]
+    enum CountedRead {
+        Get,
+        GetView,
+        AttentionBinding,
+        AttentionList,
+        ExecutionBinding,
+        ExecutionBindings,
+        ObservedKey,
+        FencedKeyedCreate,
+        HeldItemView,
+        ListPage,
+    }
+
+    const COUNTED_READS: [CountedRead; 10] = [
+        CountedRead::Get,
+        CountedRead::GetView,
+        CountedRead::AttentionBinding,
+        CountedRead::AttentionList,
+        CountedRead::ExecutionBinding,
+        CountedRead::ExecutionBindings,
+        CountedRead::ObservedKey,
+        CountedRead::FencedKeyedCreate,
+        CountedRead::HeldItemView,
+        CountedRead::ListPage,
+    ];
+
+    /// The store calls `service` makes for one `read`, by name, in order.
+    async fn store_calls_of(
+        read: CountedRead,
+        service: &WorkGraphService,
+        scene: &RowScene,
+        key: &crate::WorkAdmissionKey,
+    ) -> Vec<&'static str> {
+        scene.store.take_calls();
+        let item = scene.item.id.clone();
+        match read {
+            CountedRead::Get => {
+                service.get(None, None, item).await.expect("the item");
+            }
+            CountedRead::GetView => {
+                service
+                    .get_view(None, None, item)
+                    .await
+                    .expect("the item's view");
+            }
+            CountedRead::AttentionBinding => {
+                service
+                    .attention_binding(crate::types::AttentionBindingRequest {
+                        binding_id: scene.attention.binding_id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                    })
+                    .await
+                    .expect("the attention binding");
+            }
+            CountedRead::AttentionList => {
+                service
+                    .list_attention(AttentionListRequest::default())
+                    .await
+                    .expect("the attention list");
+            }
+            CountedRead::ExecutionBinding => {
+                service
+                    .execution_binding(None, None, scene.execution.binding_id.clone())
+                    .await
+                    .expect("the execution binding");
+            }
+            CountedRead::ExecutionBindings => {
+                service
+                    .execution_bindings(crate::types::WorkExecutionBindingFilter::default())
+                    .await
+                    .expect("the execution bindings");
+            }
+            CountedRead::ObservedKey => {
+                service
+                    .observe_admission(key.clone(), create_req("a keyed item"))
+                    .await
+                    .expect("the observation of the key")
+                    .expect("the key's item");
+            }
+            CountedRead::FencedKeyedCreate => {
+                service
+                    .create_idempotent_with_fence(
+                        key.clone(),
+                        create_req("a keyed item"),
+                        Arc::new(CurrentAuthority),
+                    )
+                    .await
+                    .expect("the fenced keyed create");
+            }
+            CountedRead::HeldItemView => {
+                service
+                    .item_view(scene.item.clone())
+                    .await
+                    .expect("the held item's view");
+            }
+            CountedRead::ListPage => {
+                service
+                    .list_page(WorkItemFilter::default())
+                    .await
+                    .expect("the list page");
+            }
+        }
+        scene.store.take_calls()
+    }
+
+    /// A store that never held an audience, with what the count rows and
+    /// the order rows read in it: a goal with its attention binding and an
+    /// execution binding, a target on the goal's item, and an item made
+    /// under a key. With them a reader of every audience and the reader of
+    /// a service whose host said nothing, both over the counting store.
+    /// The default reader has made one read: the first read of a service
+    /// asks its store once more than the later ones, to learn whether the
+    /// store can say "never held" at all.
+    struct NeverHeld {
+        scene: RowScene,
+        key: crate::WorkAdmissionKey,
+        keyed: WorkItem,
+        every: WorkGraphService,
+        default: WorkGraphService,
+    }
+
+    async fn a_store_that_never_held_an_audience(inner: Arc<dyn WorkGraphStore>) -> NeverHeld {
+        let mut scene = a_goal_with_its_rows_in(inner, None).await;
+        let key: crate::WorkAdmissionKey =
+            serde_json::from_value(json!("a-counted-key")).expect("an admission key");
+        let keyed = scene
+            .host
+            .create_idempotent(key.clone(), create_req("a keyed item"))
+            .await
+            .expect("the keyed create")
+            .item()
+            .cloned()
+            .expect("the keyed item");
+        scene.item = scene
+            .host
+            .update_with_targets(
+                serde_json::from_value::<UpdateWorkItemRequest>(json!({
+                    "id": scene.item.id,
+                    "expected_revision": scene.item.revision,
+                    "description": "has a finish-by target",
+                }))
+                .expect("an update request"),
+                serde_json::from_value(
+                    json!({ "finish_by": { "op": "set", "value": "2032-08-09T10:11:12Z" } }),
+                )
+                .expect("a target update"),
+            )
+            .await
+            .expect("the item's target")
+            .into_parts()
+            .0;
+        let every = WorkGraphService::with_scope(
+            Arc::clone(&scene.store) as Arc<dyn WorkGraphStore>,
+            "realm",
+            WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host());
+        let default = the_default_reader(&scene.store);
+        default
+            .get(None, None, scene.item.id.clone())
+            .await
+            .expect("the default reader's first read");
+        NeverHeld {
+            scene,
+            key,
+            keyed,
+            every,
+            default,
+        }
+    }
+
+    /// WHAT A READ COSTS THE READER OF A SERVICE WHOSE HOST SAID NOTHING.
+    /// That reader is one an audience could hide something from. In a store
+    /// that never held an item with an audience nothing can be hidden from
+    /// it: each of its reads makes the store calls a reader of every
+    /// audience makes and then asks the store once whether it ever held an
+    /// audience. Once the store has held one, the question is asked once
+    /// more, remembered, and every read takes its judged path. The keyed
+    /// create under a fence is the one read that never asks: it is judged
+    /// in every store, and makes the same store calls before the first
+    /// audience and after it. The row prints the calls of each read for
+    /// both readers, before and after the first audience.
+    async fn the_default_readers_reads_are_counted(inner: Arc<dyn WorkGraphStore>, name: &str) {
+        let (finance, _) = finance_and_ops();
+        let NeverHeld {
+            scene,
+            key,
+            every,
+            default,
+            ..
+        } = a_store_that_never_held_an_audience(inner).await;
+
+        let mut fenced_before = Vec::new();
+        for read in COUNTED_READS {
+            let of_every = store_calls_of(read, &every, &scene, &key).await;
+            let of_default = store_calls_of(read, &default, &scene, &key).await;
+            println!(
+                "{name}, never held an audience, {read:?}: a reader of every audience {} \
+                 {of_every:?}; the default reader {} {of_default:?}",
+                of_every.len(),
+                of_default.len(),
+            );
+            if matches!(read, CountedRead::FencedKeyedCreate) {
+                assert!(
+                    !of_default.contains(&"audience_history") && of_default.len() > of_every.len(),
+                    "{name}, never held an audience, {read:?}: the default reader's fenced \
+                     create asked the store or was not judged: {of_default:?}"
+                );
+                fenced_before = of_default;
+                continue;
+            }
+            let mut expected = of_every.clone();
+            expected.push("audience_history");
+            assert_eq!(
+                of_default, expected,
+                "{name}, never held an audience, {read:?}: the default reader's store calls \
+                 are not those of a reader of every audience and one question"
+            );
+        }
+
+        // The SQLite store keeps audiences from its host's opt-in; the
+        // memory store keeps them without it.
+        scene
+            .host
+            .store()
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        scene
+            .host
+            .create_with_audience(create_req("the first item with an audience"), finance)
+            .await
+            .expect("the first audience");
+        let mut questions = 0;
+        for read in COUNTED_READS {
+            let of_every = store_calls_of(read, &every, &scene, &key).await;
+            let of_default = store_calls_of(read, &default, &scene, &key).await;
+            println!(
+                "{name}, has held an audience, {read:?}: a reader of every audience {} \
+                 {of_every:?}; the default reader {} {of_default:?}",
+                of_every.len(),
+                of_default.len(),
+            );
+            questions += of_default
+                .iter()
+                .filter(|call| **call == "audience_history")
+                .count();
+            let judged: Vec<&str> = of_default
+                .iter()
+                .copied()
+                .filter(|call| *call != "audience_history")
+                .collect();
+            assert!(
+                judged.len() > of_every.len()
+                    || judged
+                        .iter()
+                        .any(|call| *call == "read_namespace_graph" || *call == "list_edges"),
+                "{name}, has held an audience, {read:?}: the default reader was not judged: \
+                 {of_default:?}"
+            );
+            if matches!(read, CountedRead::FencedKeyedCreate) {
+                assert_eq!(
+                    of_default, fenced_before,
+                    "{name}: the default reader's fenced create makes other store calls once \
+                     the store has held an audience"
+                );
+            }
+        }
+        assert_eq!(
+            questions, 1,
+            "{name}: a store that has held an audience is asked once and remembered"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_readers_reads_are_counted_in_the_memory_store() {
+        the_default_readers_reads_are_counted(a_memory_store(), "memory store").await;
+    }
+
+    #[tokio::test]
+    async fn the_default_readers_reads_are_counted_in_the_sqlite_store() {
+        let (_dir, store) = a_sqlite_store();
+        the_default_readers_reads_are_counted(store, "SQLite store").await;
+    }
+
+    /// What `service` is answered for `read` of the scene's item, binding
+    /// or key: `None` for a refusal, an absence, a list that does not hold
+    /// the row, and no target.
+    async fn answered(
+        read: CountedRead,
+        service: &WorkGraphService,
+        held: &NeverHeld,
+    ) -> Option<serde_json::Value> {
+        fn as_text<T: serde::Serialize>(row: &T) -> serde_json::Value {
+            serde_json::to_value(row).expect("an answer as text")
+        }
+        let scene = &held.scene;
+        let item = scene.item.id.clone();
+        match read {
+            CountedRead::Get => service
+                .get(None, None, item)
+                .await
+                .ok()
+                .as_ref()
+                .map(as_text),
+            CountedRead::GetView => service
+                .get_view(None, None, item)
+                .await
+                .ok()
+                .as_ref()
+                .map(as_text),
+            CountedRead::AttentionBinding => service
+                .attention_binding(crate::types::AttentionBindingRequest {
+                    binding_id: scene.attention.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .ok()
+                .map(|answer| as_text(&answer.attention)),
+            CountedRead::AttentionList => service
+                .list_attention(AttentionListRequest::default())
+                .await
+                .expect("the attention list")
+                .attention
+                .iter()
+                .find(|binding| binding.binding_id == scene.attention.binding_id)
+                .map(as_text),
+            CountedRead::ExecutionBinding => service
+                .execution_binding(None, None, scene.execution.binding_id.clone())
+                .await
+                .ok()
+                .as_ref()
+                .map(as_text),
+            CountedRead::ExecutionBindings => service
+                .execution_bindings(crate::types::WorkExecutionBindingFilter::default())
+                .await
+                .expect("the execution bindings")
+                .iter()
+                .find(|binding| binding.binding_id == scene.execution.binding_id)
+                .map(as_text),
+            CountedRead::ObservedKey => service
+                .observe_admission(held.key.clone(), create_req("a keyed item"))
+                .await
+                .expect("the observation of the key")
+                .map(|outcome| json!(format!("{outcome:?}"))),
+            CountedRead::FencedKeyedCreate => service
+                .create_idempotent_with_fence(
+                    held.key.clone(),
+                    create_req("a keyed item"),
+                    Arc::new(CurrentAuthority),
+                )
+                .await
+                .ok()
+                .map(|outcome| json!(format!("{outcome:?}"))),
+            CountedRead::HeldItemView => {
+                let view = service
+                    .item_view(scene.item.clone())
+                    .await
+                    .expect("the held item's view");
+                (!view.targets.is_none()).then(|| as_text(&view.targets))
+            }
+            CountedRead::ListPage => service
+                .list_page(WorkItemFilter::default())
+                .await
+                .expect("the list page")
+                .items
+                .iter()
+                .find(|listed| listed.id == item)
+                .map(as_text),
+        }
+    }
+
+    /// The host writes the store's first audience and, behind it, what a
+    /// reader outside it must not be answered: the goal's item and the
+    /// keyed item go into "finance"; then the item is rewritten and given
+    /// another target, the keyed item is rewritten, the attention binding
+    /// is paused and the execution is seen running.
+    fn the_first_audience_and_what_is_written_behind_it(held: &NeverHeld) -> Meanwhile {
+        let (finance, _) = finance_and_ops();
+        let host = held.scene.host.clone();
+        let item = held.scene.item.id.clone();
+        let keyed = held.keyed.id.clone();
+        let attention = held.scene.attention.clone();
+        let execution = held.scene.execution.clone();
+        Box::pin(async move {
+            moved_into(&host, &item, finance.clone()).await;
+            moved_into(&host, &keyed, finance).await;
+            let now = host
+                .get(None, None, item.clone())
+                .await
+                .expect("the item, hidden");
+            host.update_with_targets(
+                serde_json::from_value::<UpdateWorkItemRequest>(json!({
+                    "id": now.id,
+                    "expected_revision": now.revision,
+                    "description": WRITTEN_HIDDEN,
+                }))
+                .expect("an update request"),
+                serde_json::from_value(
+                    json!({ "finish_by": { "op": "set", "value": "2031-07-04T05:06:07Z" } }),
+                )
+                .expect("a target update"),
+            )
+            .await
+            .expect("the hidden item, rewritten");
+            described(&host, &keyed, WRITTEN_HIDDEN).await;
+            host.pause_attention(crate::types::AttentionPauseRequest {
+                binding_id: attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: attention.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("the binding, paused");
+            host.observe_execution(
+                None,
+                None,
+                execution.binding_id.clone(),
+                execution.machine_state.revision,
+                WorkExecutionObservation::FlowRunning,
+            )
+            .await
+            .expect("the execution, running");
+        })
+    }
+
+    /// The first two places of `the_first_audience_written_during_a_read`:
+    /// the store's first audience, and behind it what the reader must not
+    /// be answered, written before the read's first store call and right
+    /// after it. The reader is answered nothing of it.
+    async fn the_first_audience_written_before_or_inside_a_read(read: CountedRead) {
+        for lands in [Lands::Before(1), Lands::After(1)] {
+            let held = a_store_that_never_held_an_audience(a_memory_store()).await;
+            held.scene
+                .store
+                .set(
+                    lands,
+                    the_first_audience_and_what_is_written_behind_it(&held),
+                )
+                .await;
+            let answer = answered(read, &held.default, &held).await;
+            assert!(
+                held.scene.store.landed().await,
+                "{read:?}, {lands:?}: the first audience was not written during the read"
+            );
+            assert_eq!(
+                answer, None,
+                "{read:?}, {lands:?}: answered what was read of an item behind the store's \
+                 first audience"
+            );
+        }
+    }
+
+    /// THE STORE IS ASKED AFTER THE READ, NEVER BEFORE IT. A reader an
+    /// audience could hide something from reads a store that never held an
+    /// audience as a reader of every audience does, and the store is asked
+    /// whether that is still so once the read has its answer. The host
+    /// writes the store's first audience, and behind it what the reader
+    /// must not be answered, at three places of the reader's call:
+    /// before the read (asked before the read, the store would have said
+    /// "never" and the hidden rows would be answered: asked after, it says
+    /// "has held" and the reader is judged); between the read and the
+    /// question (the same); and after the question (the reader is answered
+    /// what it read, which was read before the first audience and holds
+    /// nothing written behind it; its next read is judged).
+    async fn the_first_audience_written_during_a_read(read: CountedRead) {
+        the_first_audience_written_before_or_inside_a_read(read).await;
+        let held = a_store_that_never_held_an_audience(a_memory_store()).await;
+        let before = answered(read, &held.every, &held).await;
+        assert!(before.is_some(), "{read:?}: nothing to read before");
+        held.scene
+            .store
+            .set(
+                Lands::AfterTheQuestion,
+                the_first_audience_and_what_is_written_behind_it(&held),
+            )
+            .await;
+        let answer = answered(read, &held.default, &held).await;
+        assert!(
+            held.scene.store.landed().await,
+            "{read:?}: the first audience was not written after the question"
+        );
+        assert_eq!(
+            answer, before,
+            "{read:?}: a read its store cleared is the one made before the first audience"
+        );
+        assert_eq!(
+            answered(read, &held.default, &held).await,
+            None,
+            "{read:?}: the next read, after the first audience, is not judged"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_audience_written_during_an_item_or_list_read_is_judged() {
+        for read in [
+            CountedRead::Get,
+            CountedRead::GetView,
+            CountedRead::ListPage,
+            CountedRead::AttentionList,
+            CountedRead::ExecutionBindings,
+        ] {
+            the_first_audience_written_during_a_read(read).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_audience_written_during_a_binding_read_is_judged() {
+        for read in [CountedRead::AttentionBinding, CountedRead::ExecutionBinding] {
+            the_first_audience_written_during_a_read(read).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_audience_written_during_a_held_item_or_keyed_read_is_judged() {
+        for read in [CountedRead::HeldItemView, CountedRead::ObservedKey] {
+            the_first_audience_written_during_a_read(read).await;
+        }
+    }
+
+    /// The keyed create under a fence asks its store nothing, so the place
+    /// after the question is not one of its call: the store's first
+    /// audience written before its fenced call, and right after it, is
+    /// judged, and nothing behind that audience is answered.
+    #[tokio::test]
+    async fn the_first_audience_written_during_a_fenced_keyed_create_is_judged() {
+        the_first_audience_written_before_or_inside_a_read(CountedRead::FencedKeyedCreate).await;
+    }
+
+    const WRITTEN_AFTER_THE_FENCE_AGAIN: &str = "written after the fenced read, again";
+
+    /// UNDER A FENCE THE KEYED CREATE IS JUDGED IN A STORE THAT NEVER HELD
+    /// AN AUDIENCE AS IN ANY OTHER. The reader of a service whose host said
+    /// nothing is one an audience could hide something from. Its fenced
+    /// create does not ask the store whether it ever held an audience: the
+    /// item the fence read is read again and judged. Unchanged, the reader
+    /// is answered what a reader of every audience is: the replay, or, for
+    /// another request under the same key, the conflict outcome that names
+    /// the item. Written between the fenced read and that second read, it
+    /// is answered the refusal of a key that is already used, with no item
+    /// and no id, for either request; the same call made again answers as
+    /// before. On both stores.
+    async fn a_fenced_keyed_create_is_judged_in_a_store_that_never_held_an_audience(
+        inner: Arc<dyn WorkGraphStore>,
+        name: &str,
+    ) {
+        const SAME: &str = "a keyed item";
+        const ANOTHER: &str = "another request under the same key";
+        let held = a_store_that_never_held_an_audience(inner).await;
+        let fenced_create = |service: &WorkGraphService, title: &'static str| {
+            let (service, key) = (service.clone(), held.key.clone());
+            async move {
+                format!(
+                    "{:?}",
+                    service
+                        .create_idempotent_with_fence(
+                            key,
+                            create_req(title),
+                            Arc::new(CurrentAuthority),
+                        )
+                        .await
+                )
+            }
+        };
+        let replay_of = |item: WorkItem| {
+            format!(
+                "{:?}",
+                Ok::<_, crate::WorkGraphError>(crate::types::WorkAdmissionOutcome::Replayed(item))
+            )
+        };
+        let id = held.keyed.id.as_str();
+
+        // Unchanged: both requests answer as for a reader of every audience,
+        // and the store was not asked for its history.
+        let replayed = replay_of(held.keyed.clone());
+        assert_eq!(fenced_create(&held.every, SAME).await, replayed, "{name}");
+        let outcome = fenced_create(&held.every, ANOTHER).await;
+        assert!(
+            outcome.starts_with("Ok(Conflict") && outcome.contains(id),
+            "{name}: another request under the same key, for a reader of every audience: \
+             {outcome}"
+        );
+        held.scene.store.take_calls();
+        assert_eq!(fenced_create(&held.default, SAME).await, replayed, "{name}");
+        let calls = held.scene.store.take_calls();
+        assert!(
+            !calls.contains(&"audience_history") && calls.contains(&"get_item"),
+            "{name}: the default reader's fenced create asked the store for its history, or \
+             did not read the item again: {calls:?}"
+        );
+        assert_eq!(
+            fenced_create(&held.default, ANOTHER).await,
+            outcome,
+            "{name}"
+        );
+
+        // Written right after the fenced read: the refusal, for either
+        // request, and the same call again answers as before.
+        for (title, written) in [
+            (SAME, WRITTEN_AFTER_THE_FENCE),
+            (ANOTHER, WRITTEN_AFTER_THE_FENCE_AGAIN),
+        ] {
+            let (host, keyed) = (held.scene.host.clone(), held.keyed.id.clone());
+            held.scene
+                .store
+                .set(
+                    Lands::After(1),
+                    Box::pin(async move {
+                        described(&host, &keyed, written).await;
+                    }),
+                )
+                .await;
+            held.scene.store.take_calls();
+            let answer = fenced_create(&held.default, title).await;
+            let calls = held.scene.store.take_calls();
+            assert!(
+                held.scene.store.landed().await,
+                "{name}, {title}: the write did not land after the fenced read"
+            );
+            assert!(
+                answer.starts_with("Err(")
+                    && answer.contains("is already used")
+                    && !answer.contains(id)
+                    && !answer.contains(written),
+                "{name}, {title}: the fenced create of an item written after its fenced read: \
+                 {answer}"
+            );
+            assert!(
+                !calls.contains(&"audience_history"),
+                "{name}, {title}: the fenced create asked the store for its history: {calls:?}"
+            );
+            let again = fenced_create(&held.default, title).await;
+            if title == SAME {
+                let as_it_stands = held
+                    .scene
+                    .host
+                    .get(None, None, held.keyed.id.clone())
+                    .await
+                    .expect("the keyed item, as it stands");
+                assert_eq!(
+                    again,
+                    replay_of(as_it_stands),
+                    "{name}, {title}: made again"
+                );
+            } else {
+                assert_eq!(again, outcome, "{name}, {title}: made again");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fenced_keyed_create_is_judged_in_a_memory_store_that_never_held_an_audience() {
+        a_fenced_keyed_create_is_judged_in_a_store_that_never_held_an_audience(
+            a_memory_store(),
+            "memory store",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fenced_keyed_create_is_judged_in_a_sqlite_store_that_never_held_an_audience() {
+        let (_dir, store) = a_sqlite_store();
+        a_fenced_keyed_create_is_judged_in_a_store_that_never_held_an_audience(
+            store,
+            "SQLite store",
+        )
+        .await;
+    }
+
+    use crate::store::WorkGraphAudienceHistory;
+
+    /// What `store` answers for one realm and the default namespace.
+    async fn history_of(store: &Arc<dyn WorkGraphStore>, realm: &str) -> WorkGraphAudienceHistory {
+        store
+            .audience_history(realm, &WorkNamespace::default())
+            .await
+            .expect("the store's answer")
+    }
+
+    fn another_namespace() -> WorkNamespace {
+        WorkNamespace::new("another-namespace".to_string()).expect("a namespace")
+    }
+
+    /// THE SQLITE STORE KEEPS AUDIENCES FROM ITS HOST'S OPT-IN, AND ANSWERS
+    /// ITS AUDIENCE HISTORY FROM IT. Before the opt-in the store does not
+    /// keep audiences: an item with an audience is refused as an
+    /// unsupported backend, nothing of it is written, and the answer is
+    /// "never held", also with items in the store. The opt-in is the host's
+    /// one act: every handle on the file sees it, it can be made again, and
+    /// from it the store keeps audiences and cannot say for any realm and
+    /// namespace, whether or not an item with an audience was written, and
+    /// still when every audience is cleared.
+    #[tokio::test]
+    async fn the_sqlite_store_answers_its_audience_history_from_its_hosts_opt_in() {
+        let (finance, _) = finance_and_ops();
+        let dir = tempfile::tempdir().expect("a directory for the store");
+        let path = dir.path().join("workgraph.sqlite3");
+        let first: Arc<dyn WorkGraphStore> =
+            Arc::new(crate::SqliteWorkGraphStore::open(&path).expect("the store"));
+        let second: Arc<dyn WorkGraphStore> =
+            Arc::new(crate::SqliteWorkGraphStore::open(&path).expect("a second handle"));
+        assert_eq!(
+            history_of(&first, "realm").await,
+            WorkGraphAudienceHistory::NeverHeld
+        );
+        let host =
+            WorkGraphService::with_scope(Arc::clone(&second), "realm", WorkNamespace::default())
+                .with_audience_grant(
+                    crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+                );
+        let plain = host.create(create_req("an item")).await.expect("an item");
+
+        // Not opted in: the store keeps no audience and writes none.
+        assert!(!first.keeps_audiences() && !second.keeps_audiences());
+        for refused in [
+            format!(
+                "{:?}",
+                host.set_audience(
+                    None,
+                    None,
+                    plain.id.clone(),
+                    plain.revision,
+                    Some(finance.clone())
+                )
+                .await
+            ),
+            format!(
+                "{:?}",
+                host.create_with_audience(create_req("a hidden item"), finance.clone())
+                    .await
+            ),
+        ] {
+            assert!(
+                refused.starts_with("Err(UnsupportedBackend("),
+                "an audience written to a store that is not opted in: {refused}"
+            );
+        }
+        let unchanged = host
+            .get(None, None, plain.id.clone())
+            .await
+            .expect("the item, as it was");
+        assert_eq!(
+            (unchanged.revision, unchanged.audience().expect("a name")),
+            (plain.revision, None)
+        );
+        assert_eq!(
+            host.list(WorkItemFilter::default())
+                .await
+                .expect("the list")
+                .len(),
+            1,
+            "a refused item with an audience was written"
+        );
+        assert_eq!(
+            history_of(&first, "realm").await,
+            WorkGraphAudienceHistory::NeverHeld
+        );
+
+        // The opt-in, through one handle, made twice: no item has an
+        // audience, and both handles keep audiences and cannot say.
+        for _ in 0..2 {
+            second
+                .opt_into_named_audiences()
+                .await
+                .expect("the host's opt-in");
+        }
+        assert!(first.keeps_audiences() && second.keeps_audiences());
+        for store in [&first, &second] {
+            assert_eq!(
+                history_of(store, "realm").await,
+                WorkGraphAudienceHistory::NotKnown
+            );
+            assert_eq!(
+                history_of(store, "another-realm").await,
+                WorkGraphAudienceHistory::NotKnown
+            );
+        }
+
+        let hidden = host
+            .set_audience(None, None, plain.id.clone(), plain.revision, Some(finance))
+            .await
+            .expect("the first audience, after the opt-in");
+        assert_eq!(
+            history_of(&first, "realm").await,
+            WorkGraphAudienceHistory::NotKnown
+        );
+        host.set_audience(None, None, hidden.id.clone(), hidden.revision, None)
+            .await
+            .expect("the audience, cleared");
+        assert_eq!(
+            history_of(&first, "realm").await,
+            WorkGraphAudienceHistory::NotKnown
+        );
+    }
+
+    /// "NEVER HELD" IS ASKED AGAIN ON EVERY CALL. A service whose store
+    /// said "never held" does not remember it: another handle on the same
+    /// file opts the store in and writes its first audience, and the
+    /// service's next read is judged.
+    #[tokio::test]
+    async fn a_service_asks_its_store_again_while_it_says_never_held() {
+        let (finance, _) = finance_and_ops();
+        let dir = tempfile::tempdir().expect("a directory for the store");
+        let path = dir.path().join("workgraph.sqlite3");
+        let first: Arc<dyn WorkGraphStore> =
+            Arc::new(crate::SqliteWorkGraphStore::open(&path).expect("the store"));
+        let held = a_store_that_never_held_an_audience(first).await;
+        let item = held.scene.item.id.clone();
+        for _ in 0..2 {
+            held.default
+                .get(None, None, item.clone())
+                .await
+                .expect("the item, in a store that never held an audience");
+        }
+        let second: Arc<dyn WorkGraphStore> =
+            Arc::new(crate::SqliteWorkGraphStore::open(&path).expect("a second handle"));
+        second
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in, through the second handle");
+        let other_host = WorkGraphService::with_scope(second, "realm", WorkNamespace::default())
+            .with_audience_grant(
+                crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+            );
+        moved_into(&other_host, &item, finance).await;
+        described(&other_host, &item, WRITTEN_HIDDEN).await;
+        let answer = format!("{:?}", held.default.get(None, None, item.clone()).await);
+        assert!(
+            !answer.contains(WRITTEN_HIDDEN) && answer.starts_with("Err("),
+            "the read after another handle's first audience: {answer}"
+        );
+    }
+
+    /// THE MEMORY STORE MARKS THE REALM AND NAMESPACE OF AN AUDIENCE IN THE
+    /// WRITE THAT FIRST STORES ONE THERE. Never held with items and no
+    /// audience; has held from the write that first stores an item with an
+    /// audience, on a create and on an update alike; still has held once
+    /// every audience is cleared; and all the while another namespace of
+    /// the same realm, and the same namespace of another realm, never held
+    /// one.
+    #[tokio::test]
+    async fn the_memory_store_marks_its_first_audience_in_that_write() {
+        let (finance, _) = finance_and_ops();
+        for by_update in [false, true] {
+            let store = a_memory_store();
+            let host =
+                WorkGraphService::with_scope(Arc::clone(&store), "realm", WorkNamespace::default())
+                    .with_audience_grant(
+                        crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+                    );
+            let plain = host.create(create_req("an item")).await.expect("an item");
+            assert_eq!(
+                history_of(&store, "realm").await,
+                WorkGraphAudienceHistory::NeverHeld
+            );
+            let hidden = if by_update {
+                host.set_audience(
+                    None,
+                    None,
+                    plain.id.clone(),
+                    plain.revision,
+                    Some(finance.clone()),
+                )
+                .await
+                .expect("the first audience, by an update")
+            } else {
+                host.create_with_audience(create_req("a hidden item"), finance.clone())
+                    .await
+                    .expect("the first audience, by a create")
+            };
+            assert_eq!(
+                history_of(&store, "realm").await,
+                WorkGraphAudienceHistory::Held,
+                "by an update: {by_update}"
+            );
+            host.set_audience(None, None, hidden.id.clone(), hidden.revision, None)
+                .await
+                .expect("the audience, cleared");
+            assert_eq!(
+                history_of(&store, "realm").await,
+                WorkGraphAudienceHistory::Held,
+                "cleared, by an update: {by_update}"
+            );
+            assert_eq!(
+                history_of(&store, "another-realm").await,
+                WorkGraphAudienceHistory::NeverHeld,
+                "the same namespace of another realm, by an update: {by_update}"
+            );
+            assert_eq!(
+                store
+                    .audience_history("realm", &another_namespace())
+                    .await
+                    .expect("the store's answer"),
+                WorkGraphAudienceHistory::NeverHeld,
+                "another namespace of the same realm, by an update: {by_update}"
+            );
+        }
+    }
+
+    /// A STORE THAT DOES NOT SAY IS JUDGED. A host's own store leaves the
+    /// method as provided and answers "not known"; so does a store that
+    /// wraps a built-in store and does not forward the answer. A store that
+    /// forwards it answers what the wrapped store answers. The opt-in of a
+    /// store that leaves it as provided is refused.
+    #[tokio::test]
+    async fn a_store_that_does_not_say_its_audience_history_is_not_known() {
+        let own = LedgerOnlyStore { events: Vec::new() };
+        assert_eq!(
+            own.audience_history("realm", &WorkNamespace::default())
+                .await
+                .expect("a host's own store"),
+            WorkGraphAudienceHistory::NotKnown
+        );
+        let refused = format!("{:?}", own.opt_into_named_audiences().await);
+        assert!(
+            refused.starts_with("Err(UnsupportedBackend("),
+            "the opt-in of a store that does not keep audiences: {refused}"
+        );
+        assert_eq!(
+            RefreshConflictStore::new()
+                .audience_history("realm", &WorkNamespace::default())
+                .await
+                .expect("a wrapper that does not forward"),
+            WorkGraphAudienceHistory::NotKnown
+        );
+        assert_eq!(
+            WritesAmongReads::over(a_memory_store())
+                .audience_history("realm", &WorkNamespace::default())
+                .await
+                .expect("a wrapper that forwards"),
+            WorkGraphAudienceHistory::NeverHeld
+        );
+    }
+
+    /// AN AUDIENCE IN ANOTHER REALM OR NAMESPACE OF THE STORE CHANGES NOTHING
+    /// HERE. The store's answer is of one realm and namespace. An item with
+    /// an audience is written in another namespace of the reader's realm and
+    /// in the reader's namespace of another realm: each of the reader's
+    /// reads makes the store calls it made before, and its realm and
+    /// namespace still never held an audience.
+    #[tokio::test]
+    async fn an_audience_elsewhere_in_the_store_changes_no_read_of_this_realm_and_namespace() {
+        let (finance, _) = finance_and_ops();
+        let NeverHeld {
+            scene,
+            key,
+            default,
+            ..
+        } = a_store_that_never_held_an_audience(a_memory_store()).await;
+        let inner = Arc::clone(scene.host.store());
+        let mut before = Vec::new();
+        for read in COUNTED_READS {
+            before.push(store_calls_of(read, &default, &scene, &key).await);
+        }
+        for (realm, namespace) in [
+            ("realm", another_namespace()),
+            ("another-realm", WorkNamespace::default()),
+        ] {
+            let elsewhere =
+                WorkGraphService::with_scope(Arc::clone(&inner), realm, namespace.clone())
+                    .with_audience_grant(
+                        crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+                    );
+            elsewhere
+                .create_with_audience(create_req("hidden elsewhere"), finance.clone())
+                .await
+                .expect("an item with an audience, elsewhere");
+            assert_eq!(
+                inner
+                    .audience_history(realm, &namespace)
+                    .await
+                    .expect("the store's answer"),
+                WorkGraphAudienceHistory::Held,
+                "{realm}, {namespace:?}"
+            );
+        }
+        assert_eq!(
+            history_of(&inner, "realm").await,
+            WorkGraphAudienceHistory::NeverHeld
+        );
+        for (read, before) in COUNTED_READS.into_iter().zip(before) {
+            assert_eq!(
+                store_calls_of(read, &default, &scene, &key).await,
+                before,
+                "{read:?}: an audience elsewhere in the store changed this read's store calls"
+            );
+        }
+    }
+
+    /// AN ITEM VALUE OF ANOTHER NAMESPACE IS NOT CLEARED BY THIS NAMESPACE'S
+    /// ANSWER. The store is asked for the realm and namespace the service
+    /// serves. A caller hands in the value of an item of another namespace,
+    /// where the item is hidden from it and has a target: the caller's own
+    /// namespace never held an audience, the value is judged where it
+    /// lives, and no target is answered.
+    #[tokio::test]
+    async fn an_item_value_of_another_namespace_is_judged_where_it_lives() {
+        let (finance, _) = finance_and_ops();
+        let store = a_memory_store();
+        let elsewhere =
+            WorkGraphService::with_scope(Arc::clone(&store), "realm", another_namespace())
+                .with_audience_grant(
+                    crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+                );
+        let hidden = elsewhere
+            .create_with_audience(create_req("hidden elsewhere"), finance)
+            .await
+            .expect("an item with an audience, elsewhere");
+        let hidden = elsewhere
+            .update_with_targets(
+                serde_json::from_value::<UpdateWorkItemRequest>(json!({
+                    "id": hidden.id,
+                    "expected_revision": hidden.revision,
+                    "description": "has a finish-by target",
+                }))
+                .expect("an update request"),
+                serde_json::from_value(
+                    json!({ "finish_by": { "op": "set", "value": "2032-08-09T10:11:12Z" } }),
+                )
+                .expect("a target update"),
+            )
+            .await
+            .expect("the hidden item's target")
+            .into_parts()
+            .0;
+        assert!(
+            !elsewhere
+                .item_view(hidden.clone())
+                .await
+                .expect("the host's view")
+                .targets
+                .is_none(),
+            "the scene holds no target"
+        );
+        let here =
+            WorkGraphService::with_scope(Arc::clone(&store), "realm", WorkNamespace::default());
+        here.create(create_req("an item here"))
+            .await
+            .expect("an item of the reader's own namespace");
+        assert_eq!(
+            history_of(&store, "realm").await,
+            WorkGraphAudienceHistory::NeverHeld
+        );
+        let view = here
+            .item_view(hidden)
+            .await
+            .expect("the view of a value of another namespace");
+        assert!(
+            view.targets.is_none(),
+            "answered the target of an item hidden in another namespace: {:?}",
+            view.targets
+        );
+    }
+
+    /// AN EVENT OF AN ITEM CREATED WHILE A READER'S PAGE IS READ IS GIVEN. A
+    /// store that keeps the trait's own event read for a reader reads its
+    /// events and the namespace it judges them by in two reads. Another
+    /// writer creates an item between them. The namespace is read after the
+    /// events, so it holds every item an event of the page names: the new
+    /// item's event is on the reader's page. Read the other way round the
+    /// item would be absent, its event not given, and the reader's next
+    /// position past it for good.
+    #[tokio::test]
+    async fn an_event_of_an_item_created_during_a_readers_page_read_is_given() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
+                .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience());
+        service.create(create_req("first")).await.expect("first");
+        let (item, event) = crate::WorkGraphMachine::create_item(
+            create_req("written meanwhile"),
+            "realm".to_string(),
+            WorkNamespace::default(),
+            Utc::now(),
+        )
+        .expect("the item another writer creates");
+        let meanwhile = item.id.clone();
+        store.write_before_next_event_read(item, event);
+
+        let page = service
+            .events_page(WorkGraphEventFilter {
+                realm_id: None,
+                namespace: None,
+                all_namespaces: false,
+                after_seq: None,
+                limit: None,
+            })
+            .await
+            .expect("the reader's page");
+        let named = page
+            .events
+            .iter()
+            .filter_map(|event| event.item_id.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            named.contains(&meanwhile),
+            "the event of the item created during the read is not on the page: {named:?}"
+        );
+        assert_eq!(page.events.len(), 2);
+    }
+
+    /// A READ OR A WRITE OF ONE ITEM READS NO NAMESPACE. The reader here
+    /// belongs to no audience, so each of its reads is judged: an item with
+    /// no audience of its own is given where every parent is.
+    /// That judgment is the store's, over the item and the parents it
+    /// names: a get, and the first read of an update, read no item list, no
+    /// edge list and no graph of the namespace, whatever the namespace
+    /// holds. The child here has a parent, so the judgment walks an edge.
+    #[tokio::test]
+    async fn a_read_or_a_write_of_one_item_reads_no_namespace() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
+                .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience());
+        assert!(
+            !service
+                .audience_grant()
+                .includes(&crate::WorkAudience::new("finance").expect("an audience name")),
+            "the row's reader is one an audience could hide something from"
+        );
+        let parent = service.create(create_req("parent")).await.expect("parent");
+        let child = service.create(create_req("child")).await.expect("child");
+        service
+            .link(LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: WorkEdgeKind::Parent,
+                from_id: child.id.clone(),
+                to_id: parent.id.clone(),
+            })
+            .await
+            .expect("the child's parent edge");
+
+        let before = store.namespace_reads();
+        let read = service
+            .get(None, None, child.id.clone())
+            .await
+            .expect("the child is given");
+        assert_eq!(
+            store.namespace_reads(),
+            before,
+            "a get of one item read a namespace"
+        );
+        service
+            .update(UpdateWorkItemRequest {
+                id: read.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: read.revision,
+                title: Some("child, updated".to_string()),
+                description: None,
+                priority: None,
+                completion_policy: None,
+                labels: None,
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+            })
+            .await
+            .expect("the update");
+        assert_eq!(
+            store.namespace_reads(),
+            before,
+            "an update of one item read a namespace"
+        );
+    }
+
+    /// A READER'S LIST PAGE READS ITS NAMESPACE ONCE FOR ITS ROWS. A reader
+    /// an audience could hide something from is judged over the namespace's
+    /// items and parent edges. Its rows are selected from that same
+    /// observation: beyond the page's two marks, the page costs one read of
+    /// the namespace, not the store's list and then the graph it is judged
+    /// over. The filter still selects among the reader's rows (a closed
+    /// item is listed only when terminal items are asked for), the totals
+    /// count what the reader is given, and the host's own list reads the
+    /// store's list once, as before.
+    #[tokio::test]
+    async fn a_readers_list_page_reads_its_namespace_once() {
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        let store = Arc::new(RefreshConflictStore::new());
+        let host = WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
+            .with_audience_grant(
+                crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+            );
+        let reader = host
+            .clone()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience());
+        let public = host.create(create_req("public")).await.expect("public");
+        let closed = host
+            .create(create_req("public, closed"))
+            .await
+            .expect("the item to close");
+        let closed = close_completed(&host, closed).await;
+        let confidential = host
+            .create_with_audience(create_req("confidential"), finance)
+            .await
+            .expect("the confidential item");
+        let ids = |page: &super::WorkGraphItemsResponse| {
+            let mut ids = page
+                .items
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        let sorted = |mut ids: Vec<WorkItemId>| {
+            ids.sort();
+            ids
+        };
+
+        // What one mark of the reader costs on this store, which keeps the
+        // trait's own body for it (the built-in stores read a mark by key):
+        // a page reads two, its anchor and its change since.
+        let before = store.namespace_reads();
+        reader
+            .ledger_high_water_mark("realm", &WorkNamespace::default())
+            .await
+            .expect("the reader's mark");
+        let mark = store.namespace_reads() - before;
+
+        let before = store.namespace_reads();
+        let page = reader
+            .list_page(WorkItemFilter::default())
+            .await
+            .expect("the reader's page");
+        assert_eq!(
+            store.namespace_reads(),
+            before + 2 * mark + 1,
+            "beyond its two marks, a reader's list page read its namespace more than once"
+        );
+        assert_eq!(ids(&page), vec![public.id.clone()]);
+        assert_eq!(page.total_items, Some(1));
+
+        let before = store.namespace_reads();
+        let page = reader
+            .list_page(WorkItemFilter {
+                include_terminal: true,
+                ..WorkItemFilter::default()
+            })
+            .await
+            .expect("the reader's page with terminal items");
+        assert_eq!(store.namespace_reads(), before + 2 * mark + 1);
+        assert_eq!(
+            ids(&page),
+            sorted(vec![public.id.clone(), closed.id.clone()])
+        );
+        assert_eq!(page.total_items, Some(2));
+
+        let before = store.namespace_reads();
+        let page = host
+            .list_page(WorkItemFilter::default())
+            .await
+            .expect("the host's page");
+        assert_eq!(store.namespace_reads(), before + 1);
+        assert_eq!(ids(&page), sorted(vec![public.id, confidential.id]));
+    }
+
+    /// A READER'S ATTENTION LIST ASKS ITS STORE FOR A BOUNDED READ. A reader
+    /// an audience could hide something from is given the bindings of the
+    /// items it is given, taken before anything is counted. Where nothing
+    /// is withheld from it the store is asked once, for one row more than
+    /// the limit, as for the host's own read. Where a bounded read holds
+    /// rows the reader is not given and the store may hold more, the store
+    /// is asked again for twice as many, until it has answered every row:
+    /// here more bindings are withheld than one bounded read holds, with a
+    /// binding of the reader's own on each side of them, and the reader is
+    /// given both.
+    #[tokio::test]
+    async fn a_readers_attention_list_asks_its_store_for_a_bounded_read() {
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        let store = Arc::new(RefreshConflictStore::new());
+        let host = WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
+            .with_audience_grant(
+                crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+            );
+        let reader = host
+            .clone()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience());
+        // Each goal is bound to a session of its own: a target holds one
+        // active binding.
+        let goal = |title: String, session: usize| {
+            let host = &host;
+            async move {
+                host.create_goal(
+                    serde_json::from_value(serde_json::json!({
+                        "title": title,
+                        "target": {
+                            "kind": "session",
+                            "session_id": format!("019e63c2-0000-7000-8000-{session:012x}"),
+                        },
+                        "mode": "pursue",
+                        "completion_policy": { "kind": "self_attest" },
+                        "delegated_authority": "add_evidence",
+                        "projection_policy": {
+                            "max_text_chars": 4096,
+                            "include_parent_context": true,
+                        },
+                    }))
+                    .expect("a goal request"),
+                )
+                .await
+                .expect("the goal")
+            }
+        };
+        let everything = || AttentionListRequest {
+            realm_id: None,
+            namespace: None,
+            target: None,
+            status: None,
+        };
+        let bound = super::MAX_COLLECTION_LIMIT + 1;
+
+        // Nothing is withheld: one read, bounded as the host's own.
+        let first = goal("the reader's first".to_string(), bound).await;
+        store.take_attention_bounds();
+        let listed = reader
+            .list_attention(everything())
+            .await
+            .expect("the reader's bindings");
+        assert_eq!(store.take_attention_bounds(), vec![bound]);
+        assert_eq!(listed.attention.len(), 1);
+        host.list_attention(everything())
+            .await
+            .expect("the host's bindings");
+        assert_eq!(store.take_attention_bounds(), vec![bound]);
+
+        // More bindings are withheld than one bounded read holds, and one
+        // more of the reader's own follows them.
+        for n in 0..bound {
+            let hidden = goal(format!("confidential {n}"), n).await;
+            host.set_audience(
+                None,
+                None,
+                hidden.item.id.clone(),
+                hidden.item.revision,
+                Some(finance.clone()),
+            )
+            .await
+            .expect("the goal in finance");
+        }
+        let last = goal("the reader's last".to_string(), bound + 1).await;
+        store.take_attention_bounds();
+        let listed = reader
+            .list_attention(everything())
+            .await
+            .expect("the reader's bindings");
+        assert_eq!(store.take_attention_bounds(), vec![bound, 2 * bound]);
+        assert_eq!(
+            listed
+                .attention
+                .iter()
+                .map(|binding| binding.binding_id.clone())
+                .collect::<Vec<_>>(),
+            vec![first.attention.binding_id, last.attention.binding_id]
+        );
     }
 
     async fn close_completed(service: &WorkGraphService, item: WorkItem) -> WorkItem {
@@ -6205,11 +10410,15 @@ mod tests {
             event
         })
         .collect();
+        // The store holds a ledger and nothing else, so no reader can be
+        // judged over it: the row reads as the host's own value, which no
+        // audience hides anything from, and pins the default paging.
         let service = WorkGraphService::with_scope(
             Arc::new(LedgerOnlyStore { events }),
             "realm",
             WorkNamespace::default(),
-        );
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host());
 
         let first = tool_page(&service, "workgraph_events", json!({ "limit": 2 })).await;
         let seqs = |page: &serde_json::Value| {

@@ -17188,6 +17188,163 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(page["truncated"], json!(false), "{page}");
     }
 
+    /// `GET /workgraph/events` gives its reader none of the events of an
+    /// item the reader is not given. The route reads with the server's own
+    /// service value, which the host put in no audience. Nothing of a
+    /// confidential item is in any member of the answer, the page's cut and
+    /// its mark are of what the reader is given, and the answer is byte for
+    /// byte the same when the confidential item has one event and when it
+    /// has ten.
+    ///
+    /// The residual, stated as its own assertion at the end: an event's
+    /// sequence is its place in the one ledger of the store, so the
+    /// sequences of two events the reader is given are apart by the places
+    /// it was not given.
+    #[tokio::test]
+    async fn rest_workgraph_events_give_a_reader_outside_an_audience_none_of_its_events() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        const MORE_CONFIDENTIAL_EVENTS: usize = 9;
+        const CONFIDENTIAL_TITLE: &str = "the acquisition's price";
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        // The host's own value over the same store: it writes the items.
+        let host = state.workgraph_service.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        // The host opts its store into named audiences before it writes one.
+        meerkat::WorkGraphStore::opt_into_named_audiences(host.store().as_ref())
+            .await
+            .expect("the host's opt-in");
+        let app = router(state);
+        let retitled = |item: meerkat::WorkItem, title: String| {
+            let host = host.clone();
+            async move {
+                let request: meerkat::UpdateWorkItemRequest = serde_json::from_value(json!({
+                    "id": item.id,
+                    "expected_revision": item.revision,
+                    "title": title,
+                }))
+                .expect("update request");
+                host.update(request).await.expect("the write")
+            }
+        };
+        let read = |query: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("GET")
+                            .uri(format!("/workgraph/events{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let seqs = |page: &serde_json::Value| -> Vec<i64> {
+            page["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .map(|event| event["seq"].as_i64().expect("a sequence"))
+                .collect()
+        };
+
+        let public = host
+            .create(meerkat::CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the public item");
+        let mut confidential = host
+            .create_with_audience(
+                meerkat::CreateWorkItemRequest {
+                    title: CONFIDENTIAL_TITLE.to_string(),
+                    labels: std::collections::BTreeSet::from(["price-sensitive".to_string()]),
+                    ..Default::default()
+                },
+                finance,
+            )
+            .await
+            .expect("the confidential item");
+
+        // One confidential event, then ten: the same answer, byte for byte.
+        let with_one = read(String::new()).await;
+        for n in 0..MORE_CONFIDENTIAL_EVENTS {
+            confidential =
+                retitled(confidential, format!("{CONFIDENTIAL_TITLE}, revision {n}")).await;
+        }
+        let with_ten = read(String::new()).await;
+        assert_eq!(with_one.to_string(), with_ten.to_string());
+
+        // None of the item's events, and nothing of the item in any member.
+        let own = seqs(&with_ten);
+        assert_eq!(own.len(), 1, "{with_ten}");
+        assert_eq!(
+            with_ten["events"][0]["item_id"],
+            json!(public.id),
+            "{with_ten}"
+        );
+        let answer = with_ten.to_string();
+        for told in [
+            confidential.id.as_str(),
+            CONFIDENTIAL_TITLE,
+            "price-sensitive",
+            "finance",
+        ] {
+            assert!(
+                !answer.contains(told),
+                "the answer holds {told:?}: {answer}"
+            );
+        }
+        // Count, cut and mark are of what the reader is given.
+        assert_eq!(with_ten["truncated"], json!(false), "{with_ten}");
+        assert!(with_ten.get("next_after_seq").is_none(), "{with_ten}");
+        assert_eq!(
+            with_ten["event_high_water_mark"],
+            json!(own[0]),
+            "{with_ten}"
+        );
+
+        // The reader's next event: its page is cut and continued over its
+        // own events alone.
+        retitled(public, "the quarter's plan, revised".to_string()).await;
+        let first = read("?limit=1".to_string()).await;
+        assert_eq!(seqs(&first), vec![own[0]], "{first}");
+        assert_eq!(first["truncated"], json!(true), "{first}");
+        assert_eq!(first["next_after_seq"], json!(own[0]), "{first}");
+        let second = read(format!("?after_seq={}&limit=1", own[0])).await;
+        let later = seqs(&second);
+        assert_eq!(later.len(), 1, "{second}");
+        assert_eq!(second["truncated"], json!(false), "{second}");
+        assert_eq!(second["event_high_water_mark"], json!(later[0]), "{second}");
+        assert!(
+            !second.to_string().contains(confidential.id.as_str()),
+            "{second}"
+        );
+
+        // THE RESIDUAL. The reader's two events are apart by the places of
+        // the events it was not given: one confidential create and the
+        // writes after it. This is what a sequence still tells; a feed that
+        // gives a reader no place in the ledger turns exactly this
+        // assertion.
+        let withheld = i64::try_from(1 + MORE_CONFIDENTIAL_EVENTS).expect("a count");
+        assert_eq!(later[0] - own[0] - 1, withheld);
+    }
+
     #[tokio::test]
     async fn test_workgraph_rest_routes_are_read_only() {
         use axum::body::Body;

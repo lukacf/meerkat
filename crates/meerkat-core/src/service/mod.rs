@@ -445,6 +445,121 @@ impl SessionCredentialAccountRouteFailure {
     }
 }
 
+/// What the account behind a session's route states about a model it does
+/// not serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "jsonschema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SessionAccountModelRefusalReason {
+    /// The account's model list does not name the model.
+    NotOffered,
+    /// The account lists the model with a policy state that is not
+    /// `enabled`.
+    PolicyNotEnabled,
+    /// The account lists the model with an empty endpoint list.
+    NoEndpoints,
+    /// The account offers the model only on endpoints Meerkat does not
+    /// speak.
+    UnsupportedEndpoints,
+}
+
+impl SessionAccountModelRefusalReason {
+    /// The reason's wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotOffered => "not_offered",
+            Self::PolicyNotEnabled => "policy_not_enabled",
+            Self::NoEndpoints => "no_endpoints",
+            Self::UnsupportedEndpoints => "unsupported_endpoints",
+        }
+    }
+}
+
+/// Stable structured cause carried when a session cannot be built because
+/// the account behind its route does not serve the model the caller named.
+///
+/// The caller chose the model, so surfaces answer the invalid-params class
+/// and the refusal is not retryable as sent: another model, or a change on
+/// the account, is needed. `available` holds the ids the account offers
+/// when it does not name the model, and `policy_state` the state the
+/// account states when its policy for the model is not `enabled`. No
+/// credential material and none of the provider's own words are carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "jsonschema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct SessionAccountModelRefusal {
+    pub reason: SessionAccountModelRefusalReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm_id: Option<crate::RealmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<crate::BindingId>,
+}
+
+impl SessionAccountModelRefusal {
+    /// A refusal of `model` for `reason`, naming nothing else.
+    pub fn new(reason: SessionAccountModelRefusalReason, model: impl Into<String>) -> Self {
+        Self {
+            reason,
+            provider: None,
+            model: model.into(),
+            available: Vec::new(),
+            policy_state: None,
+            realm_id: None,
+            binding_id: None,
+        }
+    }
+
+    /// The provider family of the route that was asked.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// The model ids the account offers.
+    #[must_use]
+    pub fn with_available(mut self, available: Vec<String>) -> Self {
+        self.available = available;
+        self
+    }
+
+    /// The policy state the account states for the model.
+    #[must_use]
+    pub fn with_policy_state(mut self, state: impl Into<String>) -> Self {
+        self.policy_state = Some(state.into());
+        self
+    }
+
+    /// The binding of the route that was asked.
+    #[must_use]
+    pub fn with_binding(mut self, realm_id: crate::RealmId, binding_id: crate::BindingId) -> Self {
+        self.realm_id = Some(realm_id);
+        self.binding_id = Some(binding_id);
+        self
+    }
+
+    /// Stable secret-free payload for session, RPC, REST, MCP and CLI
+    /// surfaces: the kind, `retryable` false, and the refusal itself. It
+    /// stays a build failure of the model identity
+    /// ([`SessionError::is_build_llm_identity_unresolvable`]).
+    pub fn structured_data(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": SessionError::ACCOUNT_MODEL_REFUSED_KIND,
+            "retryable": false,
+            (SessionError::ACCOUNT_MODEL_REFUSAL_KEY): self,
+            (SessionError::AGENT_BUILD_FAILURE_CAUSE_KEY): SessionError::LLM_IDENTITY_UNRESOLVABLE_CAUSE,
+        })
+    }
+}
+
 impl SessionError {
     /// The original failure, independent of tool settlement diagnostics.
     #[must_use]
@@ -894,6 +1009,53 @@ impl SessionError {
                 if data.get("kind").and_then(serde_json::Value::as_str)
                     == Some(Self::MOB_MEMBER_SESSION_ADDRESSED_BY_ID_KIND)
         )
+    }
+
+    /// Structured-data `kind` of [`Self::account_model_refused`].
+    pub const ACCOUNT_MODEL_REFUSED_KIND: &'static str = "account_model_refused";
+
+    /// Structured-data key of the typed refusal
+    /// ([`SessionAccountModelRefusal`]) beside
+    /// [`Self::ACCOUNT_MODEL_REFUSED_KIND`].
+    pub const ACCOUNT_MODEL_REFUSAL_KEY: &'static str = "account_model_refusal";
+
+    /// A session build refused because the account behind its route does
+    /// not serve the model the caller named. Nothing was built and nothing
+    /// was sent. `message` is the account's statement as text; the data is
+    /// the typed refusal ([`SessionAccountModelRefusal::structured_data`]).
+    /// Surfaces answer the invalid-params class, and it stays an
+    /// [`Self::is_build_llm_identity_unresolvable`] build failure.
+    pub fn account_model_refused(
+        refusal: SessionAccountModelRefusal,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::FailedWithData {
+            message: message.into(),
+            data: refusal.structured_data(),
+        }
+    }
+
+    /// Whether this error is a [`Self::account_model_refused`].
+    pub fn is_account_model_refused(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if data.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(Self::ACCOUNT_MODEL_REFUSED_KIND)
+        )
+    }
+
+    /// Read the typed refusal of a [`Self::account_model_refused`], if this
+    /// session error carries one. Other data, malformed data and a reason
+    /// this build does not know fail closed as `None`.
+    pub fn account_model_refusal_data(&self) -> Option<SessionAccountModelRefusal> {
+        if !self.is_account_model_refused() {
+            return None;
+        }
+        let Self::FailedWithData { data, .. } = self.primary_error() else {
+            return None;
+        };
+        serde_json::from_value(data.get(Self::ACCOUNT_MODEL_REFUSAL_KEY)?.clone()).ok()
     }
 
     /// Structured-data `kind` of a [`Self::ServedElsewhere`] refusal on the
@@ -4789,6 +4951,107 @@ impl dyn SessionService {
 )]
 mod tests {
     use super::*;
+
+    fn refused_account_model() -> SessionAccountModelRefusal {
+        SessionAccountModelRefusal::new(
+            SessionAccountModelRefusalReason::NotOffered,
+            "gpt-5.4-mini",
+        )
+        .with_provider(Provider::OpenAI)
+        .with_available(vec!["gpt-5.5".to_string(), "gpt-5.6-luna".to_string()])
+        .with_binding(
+            crate::RealmId::parse("global").unwrap(),
+            crate::BindingId::parse("copilot_openai").unwrap(),
+        )
+    }
+
+    /// The session error of a model the account does not serve carries the
+    /// typed kind, `retryable` false and the refusal; it stays a build
+    /// failure of the model identity, and its text is the one it was given.
+    #[test]
+    fn an_account_model_refusal_carries_its_kind_and_its_typed_statement() {
+        let refusal = refused_account_model();
+        let error = SessionError::account_model_refused(
+            refusal.clone(),
+            "account model refused: it offers: gpt-5.5, gpt-5.6-luna",
+        );
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {
+                    "reason": "not_offered",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "available": ["gpt-5.5", "gpt-5.6-luna"],
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                },
+                "agent_build_failure_cause": "LlmIdentityUnresolvable",
+            }))
+        );
+        assert!(error.is_account_model_refused());
+        assert!(error.is_build_llm_identity_unresolvable());
+        assert_eq!(error.account_model_refusal_data(), Some(refusal));
+        assert_eq!(
+            error.to_string(),
+            "account model refused: it offers: gpt-5.5, gpt-5.6-luna"
+        );
+        assert_eq!(error.provider_auth_failure_data(), None);
+    }
+
+    /// Each reason has one wire word, the word its serialized form holds,
+    /// and a refusal that names nothing optional serializes none of it.
+    #[test]
+    fn an_account_model_refusal_reason_has_one_wire_word() {
+        use SessionAccountModelRefusalReason as Reason;
+        for (reason, word) in [
+            (Reason::NotOffered, "not_offered"),
+            (Reason::PolicyNotEnabled, "policy_not_enabled"),
+            (Reason::NoEndpoints, "no_endpoints"),
+            (Reason::UnsupportedEndpoints, "unsupported_endpoints"),
+        ] {
+            assert_eq!(reason.as_str(), word);
+            assert_eq!(
+                serde_json::to_value(SessionAccountModelRefusal::new(reason, "m")).unwrap(),
+                serde_json::json!({"reason": word, "model": "m"})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(
+                SessionAccountModelRefusal::new(Reason::PolicyNotEnabled, "m")
+                    .with_policy_state("disabled")
+            )
+            .unwrap(),
+            serde_json::json!({
+                "reason": "policy_not_enabled",
+                "model": "m",
+                "policy_state": "disabled",
+            })
+        );
+    }
+
+    /// Only the typed kind makes a session error an account model refusal:
+    /// another build failure is none, and data with the kind but a reason
+    /// this build does not know is read as no typed refusal.
+    #[test]
+    fn only_the_typed_kind_is_read_as_an_account_model_refusal() {
+        let other = SessionError::build_llm_identity_unresolvable("provider client build failed");
+        assert!(!other.is_account_model_refused());
+        assert_eq!(other.account_model_refusal_data(), None);
+
+        let newer = SessionError::FailedWithData {
+            message: "account model refused".to_string(),
+            data: serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {"reason": "a_later_reason", "model": "m"},
+            }),
+        };
+        assert!(newer.is_account_model_refused());
+        assert_eq!(newer.account_model_refusal_data(), None);
+    }
 
     /// A visibility owner holding one fixed projection.
     struct FixedVisibilityOwner(crate::SessionToolVisibilityState);

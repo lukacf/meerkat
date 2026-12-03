@@ -3689,9 +3689,9 @@ pub async fn handle_tools_call_with_notifier(
             ToolCallError::method_not_found(format!("Unknown tool: {tool_name}")),
         ),
         name if name.starts_with("workgraph_") => {
-            meerkat::handle_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
+            meerkat::answer_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
                 .await
-                .map_err(map_workgraph_tool_error)
+                .map_err(map_workgraph_tool_refusal)
                 .and_then(|payload| wrap_tool_payload(payload).map_err(ToolCallError::internal))
         }
         #[cfg(feature = "mob")]
@@ -4783,6 +4783,19 @@ fn map_workgraph_tool_error(error: meerkat::WorkGraphToolError) -> ToolCallError
         }
     };
     ToolCallError::new(code, error.message, None)
+}
+
+/// A refused WorkGraph tool call: the error's code and message as
+/// [`map_workgraph_tool_error`] maps them, and in `data` what the refusal
+/// says of its caller, under the member name a successful answer carries it
+/// by. A refusal that says nothing of its caller has no `data`, as before.
+fn map_workgraph_tool_refusal(refusal: meerkat::WorkGraphToolRefusal) -> ToolCallError {
+    let audience_membership = refusal.audience_membership;
+    let mut error = map_workgraph_tool_error(refusal.error);
+    if let Some(marker) = audience_membership {
+        error.data = Some(json!({ meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER: marker }));
+    }
+    error
 }
 
 async fn apply_patch_preview(
@@ -19355,6 +19368,74 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             .expect("tool payload text");
         let payload: Value = serde_json::from_str(text).expect("json payload");
         assert_eq!(payload["items"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A refused WorkGraph tool call says of its caller what an answer says.
+    /// For a caller whose audience membership the host could not read, an
+    /// answer carries `audience_membership: "unreadable"`; a refusal carries
+    /// the same member, typed, in the error's `data`, with the code and the
+    /// message it has for every other caller. A refusal made on a service
+    /// value with no membership source has no `data`.
+    #[tokio::test]
+    async fn test_handle_tools_call_workgraph_refusal_says_of_its_caller_what_an_answer_says() {
+        struct NotReadable;
+
+        #[async_trait::async_trait]
+        impl meerkat::WorkGraphAudienceMembership for NotReadable {
+            async fn grant_for(
+                &self,
+                _caller: &meerkat::WorkOwnerKey,
+            ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+                Err(meerkat::WorkGraphError::Store(
+                    "the host's membership source is not readable".to_string(),
+                ))
+            }
+        }
+
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let mut state = MeerkatMcpState::new_with_store(store).await;
+        let absent = json!({ "id": "item_that_names_nothing" });
+
+        let plain = Box::pin(handle_tools_call(&state, "workgraph_get", &absent))
+            .await
+            .expect_err("an id that names nothing");
+        assert_eq!(plain.code, -32601);
+        assert_eq!(plain.data, None, "{plain:?}");
+
+        state.workgraph_service = state
+            .workgraph_service
+            .clone()
+            .with_audience_membership(Arc::new(NotReadable))
+            .for_caller(
+                meerkat::WorkOwnerKey::session("a-session-the-host-cannot-answer-for")
+                    .expect("a caller key"),
+            )
+            .await
+            .expect("a copy bound to the caller");
+
+        let refused = Box::pin(handle_tools_call(&state, "workgraph_get", &absent))
+            .await
+            .expect_err("an id that names nothing");
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (plain.code, plain.message.as_str())
+        );
+        assert_eq!(
+            refused.data,
+            Some(json!({ "audience_membership": "unreadable" })),
+            "{refused:?}"
+        );
+
+        let listed = Box::pin(handle_tools_call(&state, "workgraph_list", &json!({})))
+            .await
+            .expect("the list");
+        let payload: Value = serde_json::from_str(
+            listed["content"][0]["text"]
+                .as_str()
+                .expect("tool payload text"),
+        )
+        .expect("json payload");
+        assert_eq!(payload["audience_membership"], "unreadable", "{payload}");
     }
 
     /// The MCP server's WorkGraph and schedule tools answer a write as

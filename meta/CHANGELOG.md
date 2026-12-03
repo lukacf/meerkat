@@ -735,6 +735,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   because they wait fifteen and a half minutes of real time, hold the
   expired case. Not shown by a row: a restart across the end of a
   process, and a respawn of a member with a turn in flight.
+- The Console's member lists (`meta/list_members`, `meta/find_members`,
+  `meta/console/list_identities` and `GET /console/identities`) decide a
+  member whose spawn facts cannot be told for the request as the access
+  records decide such an agent. A request cannot tell them for the members
+  of a mob whose member lifecycle journal it could not read to its head.
+  Such a member was decided as a member no spawn registered anything for: by
+  its own row alone. It is now decided by its own row with every rule keyed
+  on a label the row does not carry, or on another agent, decided closed:
+  such a deny applies and such an allow does not reach it. An administrator,
+  and a caller no such rule concerns, see the member as before. The lists of
+  a mob whose journal is read are unchanged.
 - A launch of `meta_gateway` with `--resume-from-registry` is answered by a
   running gateway only where three more launch settings agree: the scoped
   tool grants' maximum lifetime (`tool_grants`), the mob announcement

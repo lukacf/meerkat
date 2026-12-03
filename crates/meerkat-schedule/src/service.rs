@@ -261,7 +261,8 @@ const EXPIRY_TELLING_RETRY: chrono::Duration = chrono::Duration::seconds(30);
 /// What a refill visit did about the telling of a schedule's expiry.
 enum ExpiryTelling {
     /// The schedule owes none, no live host is attached to tell, or the
-    /// host that was asked stated that there is nobody to tell.
+    /// host that was asked stated that there is nobody to tell or that it
+    /// cannot tell.
     NotOwed,
     /// The host took the telling and the schedule authority recorded it.
     Told,
@@ -962,7 +963,7 @@ impl ScheduleService {
     /// record is committed with no next refill, so nothing visits the
     /// schedule again. A schedule that owes none, one for which no live
     /// host is attached, and one whose host states that there is nobody to
-    /// tell are left as they are.
+    /// tell or that it cannot tell are left as they are.
     async fn tell_owed_expiry(
         &self,
         schedule: &Schedule,
@@ -982,6 +983,18 @@ impl ScheduleService {
                     schedule_id = %schedule.schedule_id,
                     reason = %not_told,
                     "a schedule's expiry has nobody to tell; it stays recorded and untold"
+                );
+                return Ok(ExpiryTelling::NotOwed);
+            }
+            if not_told.is_host_cannot_tell() {
+                // The host states that it does not deliver this telling.
+                // That is a statement, not a failed delivery: it is said
+                // here once, and no later visit is kept to hear it again.
+                tracing::warn!(
+                    schedule_id = %schedule.schedule_id,
+                    reason = %not_told,
+                    "the host cannot tell a schedule's expiry; it stays recorded and untold, \
+                     and the telling is not asked for again"
                 );
                 return Ok(ExpiryTelling::NotOwed);
             }

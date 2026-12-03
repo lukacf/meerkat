@@ -792,9 +792,13 @@ its own sessions with `SharedScheduleTargetAdapter::with_expiry_fallback`:
 that session is then woken in the target's place. It is the host's own
 configuration; no schedule, tool argument or agent names it. Either way the
 telling is recorded with the schedule, so it is made once, also across a
-restart; a host that does not take it now is asked again thirty seconds
-later. Every stock host (`rkat`, `rkat-rpc`, `rkat-rest`, the MCP server)
-composes the default and attaches no expiry host of its own.
+restart; a host whose delivery fails now is asked again thirty seconds
+later. A host that states it does not deliver the wake is not asked again:
+an embedder's session host that delivers no wake outside a fired occurrence,
+and a stock host for a target session it does not find, are asked once, and
+the expiry stays recorded with nobody told. Every stock host (`rkat`,
+`rkat-rpc`, `rkat-rest`, the MCP server) composes the default and attaches
+no expiry host of its own.
 
 The RPC methods `schedule/create` and `schedule/update` and the REST create
 and update take `read_at_wake`, `condition` and `successor` as optional

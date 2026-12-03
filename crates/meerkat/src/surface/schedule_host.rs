@@ -616,7 +616,10 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
     /// for again under its key.
     ///
     /// The default refuses: a session host that delivers no such wake leaves
-    /// each one owed.
+    /// each wake of a wait owed. The telling of a schedule's expiry reads
+    /// the refusal as the host's statement that it cannot tell: it is asked
+    /// once, the expiry stays recorded with nobody told, and it is not
+    /// asked again.
     async fn deliver_wake_prompt(
         &self,
         session_id: &SessionId,
@@ -1178,13 +1181,21 @@ async fn deliver_expiry_wake(
     };
     // Told only where the wake's input was admitted. A host that does not
     // deliver the wake to this session admitted nothing: the telling stays
-    // owed and is asked for again.
+    // owed and is asked for again. A host that refuses the wake as one it
+    // does not deliver (the answer the trait itself gives for a wake
+    // outside a fired occurrence, and the one the stock hosts give for a
+    // session they do not find or one that is archived; read by its
+    // variant, as the wait host reads it) states that it cannot tell: it
+    // is not asked again.
     match session_host
         .deliver_wake_prompt(session_id, &identity, dispatch)
         .await
     {
         Ok(WakePromptDelivery::Admitted(_)) => Ok(()),
         Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => Err(not_told(detail)),
+        Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
+            meerkat_schedule::ScheduleExpiryNotTold::host_cannot_tell(detail),
+        ),
         Err(error) => Err(not_told(error.to_string())),
     }
 }

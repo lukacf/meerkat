@@ -694,6 +694,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- A candidate launch no longer resumes a stopped launch mob. A launch that
+  does not speak for the composition (a candidate), started over a state
+  directory whose launch mob reads Stopped, which is what a graceful
+  shutdown of the authoritative launch leaves, lifted that mob as one of
+  its own launch steps: the mob's journal gained a resume, and because a
+  candidate's shutdown stops nothing, the store was handed back running. A
+  candidate now stages no lift and carries none out. It serves the stopped
+  mob as stopped: its reads answer, its writes are refused as every
+  candidate's are, and after its shutdown the mob's journal holds what it
+  held before. The authoritative launch lifts the mob as before. A
+  candidate beside a running authoritative launch is unchanged (the mob
+  reads Running there and no lift is staged). 0.9.19 has the lift. Shown
+  by two rows over a persistent store an authoritative launch created and
+  shut down: a candidate's activation without an identity context, and a
+  candidate's identity bootstrap over a stored roster of two members; the
+  first also shows the authoritative launch that follows lifting the mob
+  and journaling one resume.
 
 ### Security
 

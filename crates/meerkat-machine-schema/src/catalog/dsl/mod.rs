@@ -3767,6 +3767,10 @@ runtime_internal_inputs!(
         // through the peer-interaction handle. No caller can ask for either.
         PeerSendRecorded,
         PeerSendStateObserved,
+        // A registration's input recovery records an input of the stored
+        // run cursor that it discarded while the cursor's run was marked
+        // resumable. No caller can ask for it.
+        RecordRecoveryDiscardedCursorInput,
     ]
 );
 

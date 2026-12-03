@@ -7727,6 +7727,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// Runs store-owned durable-tail recovery, additionally returning the
     /// verified committed WholeBlob snapshot an aligned outcome was decoded
     /// from so the caller can reuse it instead of decoding it again.
+    ///
+    /// With a runtime owner the drive is told what that owner's registration
+    /// of the session discarded of the stored run cursor's inputs, so a run
+    /// the runtime keeps marked to continue on the inputs it kept is
+    /// answered as the open run it is, here as under a hosting claim, and is
+    /// never committed as interrupted under its mark.
     async fn store_owned_durable_tail_recovery_outcome(
         &self,
         id: &SessionId,
@@ -7737,12 +7743,24 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         ),
         SessionError,
     > {
-        meerkat_runtime::recovery::recover_durable_tail_retaining_committed_whole_blob(
-            self.runtime_store.as_ref(),
-            id,
-        )
-        .await
-        .map_err(|error| Self::store_owned_durable_tail_recovery_error(id, error))
+        let outcome = match self.runtime_owner() {
+            Some(owner) => {
+                meerkat_runtime::recovery::recover_durable_tail_retaining_committed_whole_blob_under_owner(
+                    self.runtime_store.as_ref(),
+                    id,
+                    &owner,
+                )
+                .await
+            }
+            None => {
+                meerkat_runtime::recovery::recover_durable_tail_retaining_committed_whole_blob(
+                    self.runtime_store.as_ref(),
+                    id,
+                )
+                .await
+            }
+        };
+        outcome.map_err(|error| Self::store_owned_durable_tail_recovery_error(id, error))
     }
 
     /// This service's runtime owner, if a machine hosts its sessions.
@@ -23995,22 +24013,38 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "resumed run {run_id} of session {id} has no live actor checkpointer"
                 )))
             })?;
-        let continuation = meerkat_runtime::recovery::observe_open_run_continuation(
-            self.runtime_store.as_ref(),
-            id,
-        )
-        .await
-        .map_err(|error| {
-            SessionError::Agent(AgentError::InternalError(format!(
-                "resumed run {run_id} of session {id} cannot read its provisional tail: {error}"
-            )))
-        })?
-        .filter(|continuation| continuation.run_id == *run_id)
-        .ok_or_else(|| {
-            SessionError::Agent(AgentError::InternalError(format!(
-                "resumed run {run_id} of session {id} has no provisional tail to continue from"
-            )))
-        })?;
+        // The runtime owner says which inputs of the stored cursor its
+        // registration discarded: a run it continued after a restart on the
+        // inputs it kept resumes here on those same inputs.
+        let observed = match self.runtime_owner() {
+            Some(owner) => {
+                meerkat_runtime::recovery::observe_open_run_continuation_under_owner(
+                    self.runtime_store.as_ref(),
+                    id,
+                    &owner,
+                )
+                .await
+            }
+            None => {
+                meerkat_runtime::recovery::observe_open_run_continuation(
+                    self.runtime_store.as_ref(),
+                    id,
+                )
+                .await
+            }
+        };
+        let continuation = observed
+            .map_err(|error| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "resumed run {run_id} of session {id} cannot read its provisional tail: {error}"
+                )))
+            })?
+            .filter(|continuation| continuation.run_id == *run_id)
+            .ok_or_else(|| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "resumed run {run_id} of session {id} has no provisional tail to continue from"
+                )))
+            })?;
         self.inner
             .abort_uncommitted_compaction_projections(id)
             .await?;
@@ -64439,6 +64473,359 @@ mod tests {
             assert!(
                 matches!(settled, crate::OwedCompactionSettlement::Settled { .. }),
                 "the settle finalizes the owed batch: {settled:?}"
+            );
+        }
+    }
+
+    /// This service's own store-owned tail recovery for a run whose stored
+    /// cursor names an input a restart discards beside a durable one, over
+    /// the in-memory runtime store. The runtime owner bound to the service is
+    /// the machine whose registration of the session discarded that input.
+    mod mixed_run_tail_recovery_service {
+        use super::*;
+
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+        /// Holds every run it is asked for open: it reports the run and
+        /// never answers.
+        struct HoldingExecutor {
+            asked: tokio::sync::mpsc::UnboundedSender<RunId>,
+        }
+
+        #[async_trait::async_trait]
+        impl meerkat_core::lifecycle::CoreExecutor for HoldingExecutor {
+            async fn apply(
+                &mut self,
+                run_id: RunId,
+                _primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+            ) -> Result<
+                meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+                meerkat_core::lifecycle::CoreExecutorError,
+            > {
+                let _ = self.asked.send(run_id);
+                std::future::pending().await
+            }
+
+            async fn cancel_after_boundary(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+
+            async fn stop_runtime_executor(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+        }
+
+        /// A peer's input, as the comms bridge admits it.
+        fn peer_input(
+            durability: meerkat_runtime::input::InputDurability,
+            convention: meerkat_runtime::input::PeerConvention,
+            handling_mode: Option<meerkat_core::types::HandlingMode>,
+            content: &str,
+        ) -> meerkat_runtime::input::Input {
+            let header = meerkat_runtime::input::InputHeader {
+                source: meerkat_runtime::input::InputOrigin::Peer {
+                    peer_id: "11111111-1111-4111-8111-111111111111".into(),
+                    display_identity: Some("analyst-rt".into()),
+                    runtime_id: None,
+                },
+                durability,
+                ..meerkat_runtime::PromptInput::new("unused", None).header
+            };
+            meerkat_runtime::input::Input::Peer(meerkat_runtime::input::PeerInput {
+                directed_interaction_id: None,
+                objective_id: None,
+                system_prompts: Vec::new(),
+                injected_context: Vec::new(),
+                sender_taint: None,
+                header,
+                convention: Some(convention),
+                content: content.into(),
+                payload: None,
+                handling_mode,
+                in_reply_to: None,
+            })
+        }
+
+        /// How a tail recovery answered, and for a continued run the inputs
+        /// the handed tail's cursor names.
+        fn answer(
+            outcome: &meerkat_runtime::recovery::DurableTailRecoveryOutcome,
+        ) -> (&'static str, Option<Vec<InputId>>) {
+            use meerkat_runtime::recovery::DurableTailRecoveryOutcome as Outcome;
+            match outcome {
+                Outcome::Committed { .. } => ("committed", None),
+                Outcome::AlreadyAligned { .. } => ("already aligned", None),
+                Outcome::Held => ("held", None),
+                Outcome::Refused => ("refused", None),
+                Outcome::Continue { candidate, .. } => (
+                    "continue",
+                    candidate
+                        .try_run_cursor()
+                        .expect("the continued tail's cursor reads")
+                        .map(|cursor| cursor.bound_input_ids),
+                ),
+            }
+        }
+
+        /// An input's stored phase and the run it is bound to.
+        async fn stored(
+            runtime_store: &Arc<dyn RuntimeStore>,
+            runtime_id: &LogicalRuntimeId,
+            input: &InputId,
+        ) -> Option<(InputLifecycleState, Option<RunId>)> {
+            runtime_store
+                .load_input_state(runtime_id, input)
+                .await
+                .expect("the input's stored row reads")
+                .map(|row| (row.seed.phase, row.seed.last_run_id))
+        }
+
+        /// The run whose provisional tail stands in the store, if any.
+        async fn standing_tail(
+            runtime_store: &Arc<dyn RuntimeStore>,
+            runtime_id: &LogicalRuntimeId,
+        ) -> Option<RunId> {
+            runtime_store
+                .load_whole_blob_provisional_tail(runtime_id)
+                .await
+                .expect("the store reads its provisional tail")
+                .map(|tail| tail.authority().run_id().clone())
+        }
+
+        /// A first process starts one run with a waiting response progress
+        /// and a durable peer steer, the run's round commit stands as the
+        /// provisional tail with a cursor that names both, and the process
+        /// dies. The next process registers the session: its runtime owner
+        /// keeps the run for the steer and discards the progress.
+        ///
+        /// This service's own tail recovery, the one it runs outside a
+        /// hosting claim (before a tool application settles, and for a live
+        /// session's ended turn), is then asked twice: while the run is still
+        /// marked resumable, and once the runtime loop has resumed it and it
+        /// is the current run, before any round commit of its own. Both
+        /// times it reads the run as the open run it is: it answers a tail
+        /// that names the steer alone, and the tail stays in the store. Read
+        /// without the owner's record, the stored cursor names an input that
+        /// is bound to nothing, and the recovery would commit the open run as
+        /// interrupted under its mark, or under its feet.
+        #[tokio::test]
+        async fn the_services_own_tail_recovery_continues_a_mixed_run_its_runtime_owner_keeps() {
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+            let id = SessionId::new();
+            let runtime_id = PersistentSessionService::<DummyBuilder>::runtime_id_for_session(&id);
+
+            // The first process: one run starts with both inputs.
+            let first = Arc::new(
+                MeerkatMachine::persistent(Arc::clone(&runtime_store), memory_blob_store())
+                    .expect("the first process's runtime"),
+            );
+            first
+                .prepare_bindings(id.clone())
+                .await
+                .expect("the first process registers the session");
+            let (asked, mut runs) = tokio::sync::mpsc::unbounded_channel();
+            first
+                .ensure_session_with_executor(id.clone(), Box::new(HoldingExecutor { asked }))
+                .await
+                .expect("the first process attaches its executor");
+            let progress = peer_input(
+                meerkat_runtime::input::InputDurability::Ephemeral,
+                meerkat_runtime::input::PeerConvention::ResponseProgress {
+                    request_id: "22222222-2222-4222-8222-222222222222".into(),
+                    phase: meerkat_runtime::input::ResponseProgressPhase::InProgress,
+                },
+                None,
+                "the peer is working on it",
+            );
+            let progress_id = progress.id().clone();
+            let steer = peer_input(
+                meerkat_runtime::input::InputDurability::Durable,
+                meerkat_runtime::input::PeerConvention::Message,
+                Some(meerkat_core::types::HandlingMode::Steer),
+                "a word from the peer",
+            );
+            let steer_id = steer.id().clone();
+            for input in [progress, steer] {
+                let (accepted, _waiter) = first
+                    .accept_input_with_completion(&id, input)
+                    .await
+                    .expect("the runtime admits the input");
+                assert!(
+                    accepted.is_accepted(),
+                    "the input is admitted: {accepted:?}"
+                );
+            }
+            let run = tokio::time::timeout(BOUND, runs.recv())
+                .await
+                .expect("a run starts")
+                .expect("the executor reports the run");
+
+            // The run's round commit: a committed base and, on it, the run's
+            // provisional tail, whose cursor names both inputs.
+            let mut session = Session::with_id(id.clone());
+            session.push(meerkat_core::types::Message::User(
+                meerkat_core::types::UserMessage::text("an earlier turn".to_string()),
+            ));
+            runtime_store
+                .commit_session_snapshot(
+                    &runtime_id,
+                    SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&session)
+                            .expect("serialize the committed base")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("the session's committed base");
+            let base = runtime_store
+                .load_whole_blob_store_authority(&runtime_id)
+                .await
+                .expect("read the committed base")
+                .expect("a committed base");
+            session
+                .set_run_cursor(&meerkat_core::SessionRunCursor::new(
+                    run.clone(),
+                    vec![progress_id.clone(), steer_id.clone()],
+                    0,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                ))
+                .expect("the run cursor is recorded");
+            runtime_store
+                .write_prepared_whole_blob_provisional_tail(
+                    &runtime_id,
+                    PreparedWholeBlobProvisionalTail::prepare_from_session(
+                        base,
+                        run.clone(),
+                        1,
+                        &session,
+                    )
+                    .expect("the round's candidate"),
+                )
+                .await
+                .expect("the round commit's tail");
+            assert_eq!(
+                (
+                    stored(&runtime_store, &runtime_id, &progress_id).await,
+                    stored(&runtime_store, &runtime_id, &steer_id).await,
+                ),
+                (
+                    Some((InputLifecycleState::Queued, None)),
+                    Some((InputLifecycleState::Staged, Some(run.clone()))),
+                ),
+                "the store holds the progress as its queued admission row and the steer bound to \
+                 the run"
+            );
+            // The first process is never driven again, as when it dies with
+            // the run open.
+            std::mem::forget(first);
+
+            // The next process: its runtime owner registers the session.
+            let next = Arc::new(
+                MeerkatMachine::persistent(Arc::clone(&runtime_store), memory_blob_store())
+                    .expect("the next process's runtime"),
+            );
+            let session_store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                session_store,
+                Arc::clone(&runtime_store),
+                memory_blob_store(),
+            )
+            .with_canonical_runtime_adapter(Arc::clone(&next));
+            next.prepare_bindings(id.clone())
+                .await
+                .expect("the next process registers the session");
+            assert_eq!(
+                (
+                    next.resumable_run_id(&id).await,
+                    stored(&runtime_store, &runtime_id, &progress_id).await,
+                    stored(&runtime_store, &runtime_id, &steer_id).await,
+                ),
+                (
+                    Some(run.clone()),
+                    None,
+                    Some((InputLifecycleState::Staged, Some(run.clone()))),
+                ),
+                "the registration keeps the run marked for the steer and discards the progress"
+            );
+
+            // While the run is marked.
+            let (while_marked, _) = service
+                .store_owned_durable_tail_recovery_outcome(&id)
+                .await
+                .expect("the service's tail recovery answers while the run is marked");
+            assert_eq!(
+                (
+                    answer(&while_marked),
+                    standing_tail(&runtime_store, &runtime_id).await,
+                    next.resumable_run_id(&id).await,
+                ),
+                (
+                    ("continue", Some(vec![steer_id.clone()])),
+                    Some(run.clone()),
+                    Some(run.clone()),
+                ),
+                "while the run is marked the service's tail recovery continues it on the steer \
+                 alone and writes nothing"
+            );
+
+            // The start's tail recovery under the session's hosting claim,
+            // then the loop resumes the run: it is the current run now.
+            let claim = service
+                .grant_session_hosting(&id)
+                .expect("this owner hosts the session");
+            let (hosted, _) = meerkat_runtime::recovery::recover_durable_tail_under_hosting_claim(
+                runtime_store.as_ref(),
+                &id,
+                &next,
+                &claim,
+                meerkat_runtime::recovery::DurableTailDriveRole::Host,
+            )
+            .await
+            .expect("the start's tail recovery answers");
+            assert_eq!(
+                answer(&hosted),
+                ("continue", Some(vec![steer_id.clone()])),
+                "the start's tail recovery continues the run"
+            );
+            let (asked, mut resumed) = tokio::sync::mpsc::unbounded_channel();
+            next.ensure_session_with_executor(id.clone(), Box::new(HoldingExecutor { asked }))
+                .await
+                .expect("the next process attaches its executor");
+            let resumed_run = tokio::time::timeout(BOUND, resumed.recv())
+                .await
+                .expect("the loop resumes the run")
+                .expect("the executor reports the run");
+            assert_eq!(
+                (resumed_run, next.resumable_run_id(&id).await),
+                (run.clone(), None),
+                "the same run is asked for again, and its mark is gone: it is the current run"
+            );
+            let (while_current, _) = service
+                .store_owned_durable_tail_recovery_outcome(&id)
+                .await
+                .expect("the service's tail recovery answers while the run is current");
+            assert_eq!(
+                (
+                    answer(&while_current),
+                    standing_tail(&runtime_store, &runtime_id).await,
+                    stored(&runtime_store, &runtime_id, &steer_id).await,
+                ),
+                (
+                    ("continue", Some(vec![steer_id.clone()])),
+                    Some(run.clone()),
+                    Some((InputLifecycleState::Staged, Some(run.clone()))),
+                ),
+                "while the continued run is current and before its own round commit, the \
+                 service's tail recovery commits nothing: the tail stands and the steer stays \
+                 bound to the run"
             );
         }
     }

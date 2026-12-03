@@ -599,6 +599,17 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ])
                         .effects(&["CompletionNoticeOwedClassified"]),
                 ),
+                machine_anchor(
+                    "recovery_discarded_cursor_record",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/driver/ephemeral.rs",
+                    "the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)",
+                    CoverageClaims::none().transitions(&[
+                        "RecordRecoveryDiscardedCursorInputInitializing",
+                        "RecordRecoveryDiscardedCursorInputIdle",
+                        "RecordRecoveryDiscardedCursorInputAttached",
+                    ]),
+                ),
             ],
             &[
                 scenario(

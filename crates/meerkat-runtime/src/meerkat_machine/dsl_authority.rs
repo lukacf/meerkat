@@ -163,6 +163,32 @@ pub(crate) fn resumable_run_id_from_authority(
         .and_then(current_run_id_from_dsl)
 }
 
+/// The inputs of the stored run cursor that the live authority's
+/// registration discarded at its input recovery (the machine's
+/// `recovery_discarded_cursor_inputs`).
+pub(crate) fn recovery_discarded_cursor_inputs_from_authority(
+    authority: &mm_dsl::MeerkatMachineAuthority,
+) -> std::collections::HashSet<meerkat_core::lifecycle::InputId> {
+    authority
+        .state()
+        .recovery_discarded_cursor_inputs
+        .iter()
+        .filter_map(|key| match uuid::Uuid::parse_str(key) {
+            Ok(uuid) => Some(meerkat_core::lifecycle::InputId::from_uuid(uuid)),
+            Err(error) => {
+                // The machine keys the record by an input id's own text;
+                // a key that is no input id names no input of any cursor.
+                tracing::warn!(
+                    %key,
+                    %error,
+                    "a recorded discarded cursor input is not an input id; it is not read"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn pre_run_phase_from_authority(
     authority: &mm_dsl::MeerkatMachineAuthority,
 ) -> Option<RuntimeState> {

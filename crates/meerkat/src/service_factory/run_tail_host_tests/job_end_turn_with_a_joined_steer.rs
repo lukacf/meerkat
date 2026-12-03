@@ -11,18 +11,18 @@
 //!
 //! The store then holds a run whose tail names two inputs: the job-end
 //! continuation, which recovery discards, and the peer's durable steer,
-//! which it keeps. A cursor that names an input recovery does not keep is
-//! not continued: the next host closes the run as an interrupted one, with
-//! every committed row kept.
+//! which it keeps. The run goes on without the discarded input, whose
+//! content already stands in a committed round: the next host continues it
+//! on the steer, from its last committed round, with every committed row
+//! kept.
 //!
 //! What the row is for is the durable input. Its content reached the
 //! transcript in a committed round, once; the restart must neither lose it
 //! nor deliver it a second time.
 //!
-//! What stays open, and the row asserts it as it is: the turn that would
-//! have answered the steer is closed with the cut. The steer's row ends
-//! consumed, its text stands in the transcript, and nothing answers it
-//! until another input gives the agent a turn.
+//! The turn that answers the steer is the continued run: the next host
+//! asks the model for the request the cut interrupted, runs no committed
+//! call again, and the steer's row ends consumed with that run's end.
 
 use super::*;
 use meerkat_runtime::input::{
@@ -203,9 +203,9 @@ async fn a_durable_steer_in_a_job_end_turn_is_delivered_once_across_a_power_cut(
     let after_the_cut = TempDir::new().expect("temp");
     let restarted = stores.power_cut_copy(&after_the_cut);
     let resumed_client = Arc::new(ScriptedModel::new());
-    // One answer is ready: a run that started by itself would take it, the
-    // later prompt takes it otherwise.
-    resumed_client.push(Step::Text("answer to the later prompt"));
+    // The continued run takes this answer: the request the cut interrupted
+    // is asked again by the next host.
+    resumed_client.push(Step::Text("answer to the steer"));
     let second = restarted.open(&after_the_cut, &resumed_client);
     let steer_left = stored_row(&second, &id, &joined)
         .await
@@ -247,10 +247,11 @@ async fn a_durable_steer_in_a_job_end_turn_is_delivered_once_across_a_power_cut(
             after.tool_runs,
             after.peer_notices,
         ),
-        (true, None, None, false, 0, 0, 1),
-        "the next host opens the session, marks no run, closes the tail, discards the job-end \
-         continuation, runs nothing by itself, and the transcript holds the steer's notice once: \
-         {after:?}; rows {rows:?}"
+        (true, None, None, false, 1, 0, 1),
+        "the next host opens the session, discards the job-end continuation and continues the \
+         run on the steer: the model is asked for the interrupted request, no committed call \
+         runs again, the run ends with no tail left and no run marked, and the transcript holds \
+         the steer's notice once: {after:?}; rows {rows:?}"
     );
     assert_eq!(
         (&after.steer_phase, &after.steer_terminal),
@@ -258,7 +259,7 @@ async fn a_durable_steer_in_a_job_end_turn_is_delivered_once_across_a_power_cut(
             &InputLifecycleState::Consumed,
             &Some(meerkat_runtime::InputTerminalOutcome::Consumed)
         ),
-        "the steer is consumed with the commit that closes the run: its content reached the \
+        "the steer is consumed with the end of the continued run: its content reached the \
          transcript in a committed round, so it is neither left bound to a run that is over nor \
          delivered again: {after:?}"
     );
@@ -271,14 +272,14 @@ async fn a_durable_steer_in_a_job_end_turn_is_delivered_once_across_a_power_cut(
             "notice Comms".to_string(),
             "assistant tool use".to_string(),
             "tool results".to_string(),
-            "notice Generic".to_string(),
+            "assistant answer to the steer".to_string(),
         ],
-        "every committed row of the killed turn is kept, once: the job's record, the first tool \
-         round, the steer's notice, the steer's tool round, then the notice that closes the \
-         interrupted run"
+        "every committed row of the cut turn is kept, once: the job's record, the first tool \
+         round, the steer's notice, the steer's tool round, then the continued run's answer"
     );
 
     // A later prompt runs once, and the steer's notice is still there once.
+    resumed_client.push(Step::Text("answer to the later prompt"));
     let later = turn(&second, &id, "a later prompt").await;
     let rows = committed_rows(&second, &id).await;
     println!("OBS the later prompt: {later:?}; committed rows: {rows:?}");
@@ -289,9 +290,9 @@ async fn a_durable_steer_in_a_job_end_turn_is_delivered_once_across_a_power_cut(
             resumed_client.requests.load(Ordering::SeqCst),
             second.machine.resumable_run_id(&id).await,
         ),
-        (1, 1, None),
+        (1, 2, None),
         "after the later turn the transcript holds the steer's notice once, the model was asked \
-         once (for the later prompt), and no run is marked: {rows:?}"
+         for the continued run and for the later prompt, and no run is marked: {rows:?}"
     );
 }
 

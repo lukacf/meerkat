@@ -2,9 +2,9 @@ use crate::{
     CreateScheduleRequest, DeliveryReceipt, MisfirePolicy, MissingTargetPolicy, MobTargetBinding,
     Occurrence, OccurrenceFailureClass, OccurrenceFilter, OccurrenceId, OccurrenceOrdinal,
     OccurrencePhase, OverlapPolicy, RuntimeDeliveryOutcome, Schedule, ScheduleConfig,
-    ScheduleDomainError, ScheduleId, SchedulePhase, ScheduleRevision, ScheduleService,
-    ScheduleStoreError, ScheduledMobAction, ScheduledSessionAction, SessionTargetBinding,
-    TargetBinding, TriggerSpec, UpdateScheduleRequest,
+    ScheduleDomainError, ScheduleEnded, ScheduleId, SchedulePhase, ScheduleRevision,
+    ScheduleService, ScheduleStoreError, ScheduledMobAction, ScheduledSessionAction,
+    SessionTargetBinding, TargetBinding, TriggerSpec, UpdateScheduleRequest,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -179,7 +179,26 @@ pub fn schedule_tool_names() -> &'static [&'static str] {
     ]
 }
 
+/// The schedule tools as a caller with no schedule service in hand lists
+/// them. The create and the update schema name no `condition` here: a
+/// condition can be named only where a host registered one, which a
+/// dispatcher over that host's service knows and offers
+/// ([`ScheduleToolDispatcher`], [`crate::ScheduleToolSurface`]).
 pub fn schedule_tools_list() -> Vec<Value> {
+    schedule_tools_list_offering(false)
+}
+
+/// The schedule tools. `condition` says whether the create and the update
+/// schema offer the `condition` member: only where a host answers for
+/// conditions, since everywhere else the service refuses each name.
+fn schedule_tools_list_offering(condition: bool) -> Vec<Value> {
+    let write_schema = |schema: Value| {
+        if condition {
+            offering_a_condition(schema)
+        } else {
+            schema
+        }
+    };
     vec![
         tool_descriptor(
             "meerkat_schedule_create",
@@ -190,7 +209,7 @@ pub fn schedule_tools_list() -> Vec<Value> {
                 "companion skill when available.",
                 " Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and target: the kind and ids of the target as it is stored, which can differ in form from the one written) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
             ),
-            create_schedule_schema(),
+            write_schema(create_schedule_schema()),
         ),
         tool_descriptor(
             "meerkat_schedule_get",
@@ -207,7 +226,8 @@ pub fn schedule_tools_list() -> Vec<Value> {
                 "name, phase, revision, trigger (only its type and timezone when it is very large), ",
                 "the target's kind and ids (each cut to 200 characters), the first 160 characters ",
                 "of the action text (action_head; action_chars is the text's full length) and the ",
-                "created and updated times. Read a schedule's full action, policies and options with ",
+                "created and updated times, and ended (its reason and time) for a schedule that ",
+                "has ended. Read a schedule's full action, policies and options with ",
                 "meerkat_schedule_get. limit sets the page size (default 50, at most 200: a larger limit ",
                 "returns 200); pass the reply's opaque page.next_cursor as cursor to continue after its ",
                 "last row. phase (active or paused) and target_id (an id the schedule's target ",
@@ -218,8 +238,8 @@ pub fn schedule_tools_list() -> Vec<Value> {
         ),
         tool_descriptor(
             "meerkat_schedule_update",
-            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule's revision goes up by one only when the update changes the stored trigger, target, misfire_policy, overlap_policy or missing_target_policy; an update of only the name, the description, the labels or the planning horizon keeps the revision, and so do a pause and a resume. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and, when the update sets the target, target: the kind and ids of the target as it is stored) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
-            update_schedule_schema(),
+            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule's revision goes up by one only when the update changes the stored trigger, target, misfire_policy, overlap_policy, missing_target_policy, expires_at_utc or overdue; an update of only the name, the description, the labels, the planning horizon, read_at_wake, condition or successor keeps the revision, and so do a pause and a resume. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and, when the update sets the target, target: the kind and ids of the target as it is stored) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
+            write_schema(update_schedule_schema()),
         ),
         tool_descriptor(
             "meerkat_schedule_pause",
@@ -261,31 +281,70 @@ pub fn schedule_tools_list() -> Vec<Value> {
     ]
 }
 
+/// The two forms of the schedule tool list a dispatcher over a schedule
+/// service serves: without the `condition` member, and with it for as long
+/// as a host answers for conditions on that service.
+pub(crate) struct OfferedScheduleTools {
+    plain: Arc<[Arc<ToolDef>]>,
+    with_condition: Arc<[Arc<ToolDef>]>,
+}
+
+impl OfferedScheduleTools {
+    pub(crate) fn new() -> Self {
+        let tool_defs = |condition: bool| -> Arc<[Arc<ToolDef>]> {
+            schedule_tools_list_offering(condition)
+                .into_iter()
+                .map(|tool| {
+                    Arc::new(ToolDef {
+                        audience: Default::default(),
+                        name: tool["name"].as_str().unwrap_or_default().into(),
+                        description: tool["description"].as_str().unwrap_or_default().to_string(),
+                        input_schema: tool["inputSchema"].clone(),
+                        provenance: Some(ToolProvenance {
+                            kind: ToolSourceKind::Schedule,
+                            source_id: "schedule".into(),
+                            artifact: None,
+                        }),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        Self {
+            plain: tool_defs(false),
+            with_condition: tool_defs(true),
+        }
+    }
+
+    /// The list `service` offers now. Read at each call: a host attaches
+    /// its conditions after the tools were built, and the service holds it
+    /// only for as long as the host lives.
+    pub(crate) fn offered_by(&self, service: &ScheduleService) -> &Arc<[Arc<ToolDef>]> {
+        if service.condition_host().is_some() {
+            &self.with_condition
+        } else {
+            &self.plain
+        }
+    }
+
+    /// Whether `name` is a schedule tool. The two forms hold the same
+    /// names.
+    pub(crate) fn names(&self, name: &str) -> bool {
+        self.plain.iter().any(|tool| tool.name == name)
+    }
+}
+
 pub struct ScheduleToolDispatcher {
     service: ScheduleService,
-    tool_defs: Arc<[Arc<ToolDef>]>,
+    tool_defs: OfferedScheduleTools,
 }
 
 impl ScheduleToolDispatcher {
     pub fn new(service: ScheduleService) -> Self {
-        let tool_defs: Arc<[Arc<ToolDef>]> = schedule_tools_list()
-            .into_iter()
-            .map(|tool| {
-                Arc::new(ToolDef {
-                    audience: Default::default(),
-                    name: tool["name"].as_str().unwrap_or_default().into(),
-                    description: tool["description"].as_str().unwrap_or_default().to_string(),
-                    input_schema: tool["inputSchema"].clone(),
-                    provenance: Some(ToolProvenance {
-                        kind: ToolSourceKind::Schedule,
-                        source_id: "schedule".into(),
-                        artifact: None,
-                    }),
-                })
-            })
-            .collect::<Vec<_>>()
-            .into();
-        Self { service, tool_defs }
+        Self {
+            service,
+            tool_defs: OfferedScheduleTools::new(),
+        }
     }
 }
 
@@ -293,7 +352,7 @@ impl ScheduleToolDispatcher {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for ScheduleToolDispatcher {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        Arc::clone(&self.tool_defs)
+        Arc::clone(self.tool_defs.offered_by(&self.service))
     }
 
     fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
@@ -313,7 +372,7 @@ impl AgentToolDispatcher for ScheduleToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        if !self.tool_defs.iter().any(|tool| tool.name == call.name) {
+        if !self.tool_defs.names(call.name) {
             return Err(ToolError::not_found(call.name));
         }
 
@@ -1205,6 +1264,136 @@ impl ScheduleToolFailure {
     }
 }
 
+/// The `expires_at_utc` member of a create or an update call. It is not a
+/// member of the request the call decodes, so it is read here, typed: left
+/// out, the schedule keeps what it has; `null` removes the expiry; a UTC
+/// time sets it. Anything else is refused, never dropped.
+fn expiry_argument(
+    name: &str,
+    arguments: &Value,
+) -> Result<crate::ScheduleExpiryChange, ScheduleToolError> {
+    match arguments.get("expires_at_utc") {
+        None => Ok(crate::ScheduleExpiryChange::Keep),
+        Some(Value::Null) => Ok(crate::ScheduleExpiryChange::Clear),
+        Some(value) => serde_json::from_value::<DateTime<Utc>>(value.clone())
+            .map(crate::ScheduleExpiryChange::Set)
+            .map_err(|error| {
+                ScheduleToolError::invalid_arguments(format!(
+                    "{name}: expires_at_utc is not an RFC 3339 UTC time: {error}"
+                ))
+            }),
+    }
+}
+
+/// The `overdue` member of a create or an update call, beside the misfire
+/// policy: which overdue occurrences fire. Like the expiry it is not a
+/// member of the request the call decodes, so it is read here, typed: left
+/// out or `null`, the call names no choice, as on the RPC and REST surfaces;
+/// `"each"` or `"latest_only"` names one. Anything else is refused, never
+/// dropped.
+fn overdue_argument(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<crate::OverdueCatchUp>, ScheduleToolError> {
+    arguments
+        .get("overdue")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value::<crate::OverdueCatchUp>(value.clone()).map_err(|error| {
+                ScheduleToolError::invalid_arguments(format!(
+                    "{name}: overdue is \"each\" or \"latest_only\": {error}"
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// The `read_at_wake` member of a create or an update call: what the
+/// schedule's wakes read for the turn they wake. Read here, typed, like the
+/// expiry: left out, the call names no list (an update keeps the list the
+/// schedule has); `null` or an empty array removes it; an array replaces
+/// it. Anything else is refused, never dropped. Which kinds a schedule can
+/// hold and how many is the service's to refuse.
+fn read_at_wake_argument(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<Vec<crate::ScheduleWakeReference>>, ScheduleToolError> {
+    match arguments.get("read_at_wake") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Vec::new())),
+        Some(value) => serde_json::from_value::<Vec<crate::ScheduleWakeReference>>(value.clone())
+            .map(Some)
+            .map_err(|error| {
+                ScheduleToolError::invalid_arguments(format!(
+                    "{name}: read_at_wake is a list of references, each \
+                     {{\"kind\":\"work_item\",\"id\":...}} or \
+                     {{\"kind\":\"file\",\"path\":...}}: {error}"
+                ))
+            }),
+    }
+}
+
+/// The `condition` member of a create or an update call: the name of a
+/// condition the host registered. Left out, the schedule keeps what it
+/// has; `null` removes it; a name sets it. Anything else is refused, never
+/// dropped. Whether the host registered the name is the service's to
+/// refuse.
+fn condition_argument(
+    name: &str,
+    arguments: &Value,
+) -> Result<crate::ScheduleConditionChange, ScheduleToolError> {
+    match arguments.get("condition") {
+        None => Ok(crate::ScheduleConditionChange::Keep),
+        Some(Value::Null) => Ok(crate::ScheduleConditionChange::Clear),
+        Some(Value::String(condition)) => Ok(crate::ScheduleConditionChange::Set(
+            crate::ScheduleConditionName::new(condition.clone()),
+        )),
+        Some(_) => Err(ScheduleToolError::invalid_arguments(format!(
+            "{name}: condition is the name of a condition the host registered, or null"
+        ))),
+    }
+}
+
+/// The `successor` member of a create or an update call: the id of the
+/// schedule that takes this one's place once it has expired. Left out, the
+/// schedule keeps what it names; `null` removes it; a schedule id sets it.
+/// Anything else is refused, never dropped. Whether the store holds that
+/// schedule is the service's to refuse.
+fn successor_argument(
+    name: &str,
+    arguments: &Value,
+) -> Result<crate::ScheduleSuccessorChange, ScheduleToolError> {
+    match arguments.get("successor") {
+        None => Ok(crate::ScheduleSuccessorChange::Keep),
+        Some(Value::Null) => Ok(crate::ScheduleSuccessorChange::Clear),
+        Some(Value::String(successor)) => {
+            parse_schedule_id(successor).map(crate::ScheduleSuccessorChange::Set)
+        }
+        Some(_) => Err(ScheduleToolError::invalid_arguments(format!(
+            "{name}: successor is a schedule_id, or null"
+        ))),
+    }
+}
+
+/// The members of a create or an update call that the request it decodes
+/// does not hold, as the one options value the service takes beside it.
+fn definition_options(
+    name: &str,
+    arguments: &Value,
+) -> Result<crate::ScheduleDefinitionOptions, ScheduleToolError> {
+    let mut options = crate::ScheduleDefinitionOptions::default()
+        .with_expiry(expiry_argument(name, arguments)?)
+        .with_condition(condition_argument(name, arguments)?)
+        .with_successor(successor_argument(name, arguments)?);
+    if let Some(overdue) = overdue_argument(name, arguments)? {
+        options = options.with_overdue(overdue);
+    }
+    if let Some(references) = read_at_wake_argument(name, arguments)? {
+        options = options.with_read_at_wake(references);
+    }
+    Ok(options)
+}
+
 /// Run one schedule tool. `unnamed` is the answer a write gives a call that
 /// names none: the surface's own, a receipt on an agent's tool dispatch and
 /// the whole schedule on a host's direct call. A call's `answer` argument
@@ -1228,14 +1417,15 @@ pub(crate) async fn run_schedule_tools_call(
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let request: CreateScheduleRequest = parse_args(name, arguments)?;
             refuse_reserved_host_runnable(service, &request.target)?;
-            let schedule = service.create(request).await?;
+            let options = definition_options(name, arguments)?;
+            let schedule = service.create_with_options(request, &options).await?;
             mutation_answer(name, answer, &schedule, ScheduleChange::Created)
         }
         "meerkat_schedule_get" => {
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
             let schedule = service.get_at_callers_door(&schedule_id).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            Ok(encode(name, ScheduleDetail::read(&schedule))?)
         }
         "meerkat_schedule_list" => {
             let args: ListArgs = parse_args(name, arguments)?;
@@ -1245,12 +1435,13 @@ pub(crate) async fn run_schedule_tools_call(
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let args: UpdateScheduleArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
-            let changed = ScheduleChange::updated(&args.update);
+            let options = definition_options(name, arguments)?;
+            let changed = ScheduleChange::updated(&args.update).with_options_named(arguments);
             if let Some(target) = &args.update.target {
                 refuse_reserved_host_runnable(service, target)?;
             }
             let schedule = service
-                .update_at_callers_door(&schedule_id, args.update)
+                .update_with_options_at_callers_door(&schedule_id, args.update, &options)
                 .await?;
             mutation_answer(name, answer, &schedule, changed)
         }
@@ -1370,18 +1561,48 @@ fn decode_cursor(prefix: &str, raw: &str) -> Option<String> {
 }
 
 /// The public shape of one schedule in a tool reply: the fields of the
-/// `schedule/*` RPC projection (`meerkat_contracts::wire::Schedule`, which a
-/// contracts row keeps equal to it). The persistence serializer also writes
+/// `schedule/*` RPC answer (`meerkat_contracts::wire::ScheduleAnswer`: the
+/// released projection `wire::Schedule` and the keys beside it; contracts
+/// rows keep the two equal). The
+/// persistence serializer also writes
 /// the machine state, which repeats the trigger, the whole target and the
 /// superseded acks as escaped keys; that is the store's, not the caller's.
+///
+/// `ended` is the read's ([`Self::read`], `meerkat_schedule_get`): why the
+/// schedule has ended and when, present only for an ended schedule. The
+/// replies of the tools that write a schedule ([`Self::of`]) do not carry
+/// it.
 #[derive(Serialize)]
 struct ScheduleDetail<'a> {
     schedule_id: &'a ScheduleId,
     phase: SchedulePhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<ScheduleEnded>,
+    /// The expiry the schedule carries, part of its definition: present in
+    /// every reply for a schedule that has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_utc: Option<DateTime<Utc>>,
     revision: ScheduleRevision,
     trigger: &'a TriggerSpec,
     target: &'a TargetBinding,
     misfire_policy: &'a MisfirePolicy,
+    /// Which overdue occurrences fire, part of the definition beside the
+    /// misfire policy: present in every reply for a schedule that fires
+    /// the newest only, left out for one that fires each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overdue: Option<crate::OverdueCatchUp>,
+    /// What the schedule's wakes read for the turn they wake: present in
+    /// every reply for a schedule that holds references.
+    #[serde(skip_serializing_if = "<[crate::ScheduleWakeReference]>::is_empty")]
+    read_at_wake: &'a [crate::ScheduleWakeReference],
+    /// The condition the host checks before each occurrence fires: present
+    /// in every reply for a schedule that names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    condition: Option<&'a crate::ScheduleConditionName>,
+    /// The schedule that takes this one's place once it has expired:
+    /// present in every reply for a schedule that names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    successor: Option<&'a ScheduleId>,
     overlap_policy: &'a OverlapPolicy,
     missing_target_policy: &'a MissingTargetPolicy,
     next_occurrence_ordinal: OccurrenceOrdinal,
@@ -1394,14 +1615,29 @@ struct ScheduleDetail<'a> {
 }
 
 impl<'a> ScheduleDetail<'a> {
+    /// The schedule as a read answers it: [`Self::of`] and, for an ended
+    /// schedule, its end.
+    fn read(schedule: &'a Schedule) -> Self {
+        Self {
+            ended: schedule.ended(),
+            ..Self::of(schedule)
+        }
+    }
+
     fn of(schedule: &'a Schedule) -> Self {
         Self {
             schedule_id: &schedule.schedule_id,
             phase: schedule.phase,
+            ended: None,
+            expires_at_utc: schedule.expires_at_utc(),
             revision: schedule.revision,
             trigger: &schedule.trigger,
             target: &schedule.target,
             misfire_policy: &schedule.misfire_policy,
+            overdue: Some(schedule.overdue()).filter(|overdue| overdue.is_latest_only()),
+            read_at_wake: schedule.read_at_wake(),
+            condition: schedule.condition(),
+            successor: schedule.successor(),
             overlap_policy: &schedule.overlap_policy,
             missing_target_policy: &schedule.missing_target_policy,
             next_occurrence_ordinal: schedule.next_occurrence_ordinal,
@@ -1491,6 +1727,29 @@ impl ScheduleChange {
                 .collect(),
         }
     }
+
+    /// An update's change with the members of the definition the call
+    /// named beside its request ([`definition_options`]), by their
+    /// argument names, after the request's own. A member the call left out
+    /// is not named; `overdue` is named only where the call states a
+    /// choice, since a `null` there names none.
+    fn with_options_named(mut self, arguments: &Value) -> Self {
+        if let Self::Updated { fields } = &mut self {
+            for member in ["expires_at_utc", "read_at_wake", "condition", "successor"] {
+                if arguments.get(member).is_some() {
+                    fields.push(member);
+                }
+            }
+            if arguments
+                .get("overdue")
+                .is_some_and(|value| !value.is_null())
+            {
+                fields.push("overdue");
+            }
+        }
+        self
+    }
+
     /// Whether the write stated a target: a create always does, an update
     /// does when it set one.
     fn states_target(&self) -> bool {
@@ -1612,6 +1871,14 @@ struct OccurrenceDetail<'a> {
     completed_at_utc: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     superseded_by_revision: Option<ScheduleRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by_occurrence: Option<OccurrenceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missed_due_times: Option<u64>,
+    /// Present, and true, for an occurrence that ended skipped because its
+    /// schedule's condition was not met when it was due to fire.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    condition_not_met: bool,
 }
 
 impl<'a> OccurrenceDetail<'a> {
@@ -1641,6 +1908,9 @@ impl<'a> OccurrenceDetail<'a> {
             dispatched_at_utc: occurrence.dispatched_at_utc,
             completed_at_utc: occurrence.completed_at_utc,
             superseded_by_revision: occurrence.superseded_by_revision,
+            superseded_by_occurrence: occurrence.superseded_by_occurrence(),
+            missed_due_times: occurrence.missed_due_times(),
+            condition_not_met: occurrence.condition_not_met(),
         }
     }
 }
@@ -1781,7 +2051,7 @@ impl SchedulePageKey {
 /// phase and revision, when it fires, which target it names, and a bounded
 /// head of its action text, enough to find a schedule and to avoid creating
 /// a duplicate. Its action, policies, materialization spec, helper options
-/// and params are `meerkat_schedule_get`'s.
+/// and params, and what its wakes read, are `meerkat_schedule_get`'s.
 fn schedule_summary(schedule: &Schedule) -> Result<Value, ScheduleToolError> {
     let target = summary_target(&encode("meerkat_schedule_list", &schedule.target)?);
     let trigger = summary_trigger(encode("meerkat_schedule_list", &schedule.trigger)?);
@@ -1794,6 +2064,18 @@ fn schedule_summary(schedule: &Schedule) -> Result<Value, ScheduleToolError> {
         "created_at_utc": schedule.config.created_at_utc,
         "updated_at_utc": schedule.config.updated_at_utc,
     });
+    if let Some(ended) = schedule.ended() {
+        row["ended"] = encode("meerkat_schedule_list", ended)?;
+    }
+    if let Some(expires_at_utc) = schedule.expires_at_utc() {
+        row["expires_at_utc"] = json!(expires_at_utc);
+    }
+    if let Some(condition) = schedule.condition() {
+        row["condition"] = json!(condition);
+    }
+    if let Some(successor) = schedule.successor() {
+        row["successor"] = json!(successor);
+    }
     if let Some(name) = &schedule.config.name {
         row["name"] = json!(bounded_head(name, SUMMARY_NAME_CHARS));
     }
@@ -2115,6 +2397,8 @@ fn occurrence_summary(occurrence: &Occurrence) -> Result<Value, ScheduleToolErro
         "dispatched_at_utc": occurrence.dispatched_at_utc,
         "completed_at_utc": occurrence.completed_at_utc,
         "superseded_by_revision": occurrence.superseded_by_revision,
+        "superseded_by_occurrence": occurrence.superseded_by_occurrence(),
+        "missed_due_times": occurrence.missed_due_times(),
         "last_receipt": last_receipt,
         "runtime_outcome": runtime_outcome,
         "failure_class": occurrence.failure_class,
@@ -2122,6 +2406,9 @@ fn occurrence_summary(occurrence: &Occurrence) -> Result<Value, ScheduleToolErro
     });
     if let Some(detail) = occurrence.failure_detail.as_deref() {
         row["failure_detail_head"] = json!(bounded_head(detail, DETAIL_HEAD_CHARS));
+    }
+    if occurrence.condition_not_met() {
+        row["condition_not_met"] = json!(true);
     }
     encode("meerkat_schedule_occurrences", row)
 }
@@ -2490,6 +2777,82 @@ fn schedule_id_schema(description: &'static str) -> Value {
     })
 }
 
+/// The one shape of the expiry member, on create and on update.
+fn expiry_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "format": "date-time",
+        "description": "Optional expiry, an RFC 3339 UTC time. No due time after it fires, and once it has passed and nothing due before it is left to plan the schedule reads ended with the reason \"expired\". On create, leave it out for a schedule that does not expire. On update, a time sets or moves the expiry and null removes it (either is a new revision: pending occurrences are superseded and planned again inside the new bound); left out, the schedule keeps the expiry it has."
+    })
+}
+
+/// The one shape of the overdue member, on create and on update.
+fn overdue_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["each", "latest_only"],
+        "description": "Optional, beside a catch_up_within misfire_policy only. Which overdue occurrences are delivered when several are due at once inside the catch-up window, as after downtime: \"each\" (default) delivers every one; \"latest_only\" delivers only the newest, each older pending one then ends superseded and names the occurrence that replaced it, and the delivered one says how many due times it stands for. Refused beside the skip policy. On update: leave it out to keep the choice."
+    })
+}
+
+/// The one shape of the wake reads member, on create and on update.
+fn read_at_wake_schema() -> Value {
+    json!({
+        "type": ["array", "null"],
+        "maxItems": crate::SCHEDULE_READ_AT_WAKE_MAX_REFERENCES,
+        "items": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "work_item" },
+                        "id": { "type": "string", "description": "The work item's id." }
+                    },
+                    "required": ["kind", "id"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "file" },
+                        "path": { "type": "string", "description": "The file's path, as the woken agent will open it." }
+                    },
+                    "required": ["kind", "path"],
+                    "additionalProperties": false
+                }
+            ]
+        },
+        "description": "Optional. What each wake of this schedule reads for the turn it wakes; the prompt is not changed. A work_item entry is read when the wake is delivered, as the woken target itself would read it, and the turn's context holds the item as it is then with an outcome (current, missing, refused, unavailable). A file entry names a file and does not carry it: the path reaches the turn as written and the woken agent opens it with its own tools. On update: an array replaces the list, null or an empty array removes it, left out keeps it; changing it is no new revision."
+    })
+}
+
+/// The one shape of the condition member, on create and on update, where
+/// it is offered ([`offering_a_condition`]).
+fn condition_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "maxLength": crate::SCHEDULE_CONDITION_NAME_MAX_BYTES,
+        "description": "Optional. The name of a condition this host registered. The host checks it before each occurrence fires: an occurrence whose condition is not met ends skipped and never fires. Only a registered name is taken; no condition text is evaluated. On update: a name sets it, null removes it, left out keeps it; changing it is no new revision."
+    })
+}
+
+/// A create or an update schema with the `condition` member, as a
+/// dispatcher offers it where a host answers for conditions.
+fn offering_a_condition(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("condition".to_string(), condition_schema());
+    }
+    schema
+}
+
+/// The one shape of the successor member, on create and on update.
+fn successor_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "description": "Optional. The schedule_id of the schedule that takes this one's place once this one has expired: the expired schedule's `ended` then names it. It must be another schedule of this store that is not deleted. Naming it starts, resumes and changes nothing on that schedule. On update: an id sets it, null removes it, left out keeps it; changing it is no new revision."
+    })
+}
+
 /// What a tool that writes a schedule answers: the option's schema.
 fn answer_schema() -> Value {
     json!({
@@ -2539,6 +2902,10 @@ fn create_schedule_schema() -> Value {
                 "type": "integer",
                 "minimum": 1
             },
+            "expires_at_utc": expiry_schema(),
+            "overdue": overdue_schema(),
+            "read_at_wake": read_at_wake_schema(),
+            "successor": successor_schema(),
             "answer": answer_schema()
         },
         "required": ["trigger", "target", "misfire_policy", "overlap_policy", "missing_target_policy"],
@@ -2581,6 +2948,10 @@ fn update_schedule_schema() -> Value {
                 "type": "integer",
                 "minimum": 1
             },
+            "expires_at_utc": expiry_schema(),
+            "overdue": overdue_schema(),
+            "read_at_wake": read_at_wake_schema(),
+            "successor": successor_schema(),
             "answer": answer_schema()
         },
         "required": ["schedule_id"],
@@ -3279,6 +3650,304 @@ mod tests {
             },
         });
         request
+    }
+
+    /// A condition host for the tool rows: it registered one name.
+    struct OneCondition;
+
+    #[async_trait]
+    impl crate::ScheduleConditionHost for OneCondition {
+        fn is_registered(&self, name: &crate::ScheduleConditionName) -> bool {
+            name.as_str() == "business-hours"
+        }
+
+        async fn check(
+            &self,
+            _name: &crate::ScheduleConditionName,
+            _occurrence: &crate::Occurrence,
+        ) -> crate::ScheduleConditionVerdict {
+            crate::ScheduleConditionVerdict::Met
+        }
+    }
+
+    /// The schedule tools take what a schedule's wakes read, its condition
+    /// and its successor on a create and on an update, and answer them: a
+    /// create that names them reads them back from the write, the read and
+    /// the list; an update that sets each to null removes it and is no new
+    /// revision; an update that leaves them out keeps them.
+    #[tokio::test]
+    async fn the_schedule_tools_take_and_answer_the_wake_reads_the_condition_and_the_successor()
+    -> Result<(), String> {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let host: Arc<dyn crate::ScheduleConditionHost> = Arc::new(OneCondition);
+        service.attach_condition_host(&host);
+        let call = |name: &'static str, arguments: Value| {
+            let service = service.clone();
+            async move {
+                handle_schedule_tools_call(&service, name, &arguments)
+                    .await
+                    .map_err(|error| format!("{name}: {error:?}"))
+            }
+        };
+        let request =
+            serde_json::to_value(schedule_request()).map_err(|error| error.to_string())?;
+        let successor = call("meerkat_schedule_create", request.clone()).await?;
+        let successor_id = successor["schedule_id"].clone();
+        for absent in ["read_at_wake", "condition", "successor"] {
+            assert!(
+                successor.get(absent).is_none(),
+                "a schedule that names none of them answers the released keys: {successor}"
+            );
+        }
+
+        let references = json!([
+            { "kind": "work_item", "id": "item-1" },
+            { "kind": "file", "path": "notes/plan.md" }
+        ]);
+        let mut naming_all = request.clone();
+        naming_all["read_at_wake"] = references.clone();
+        naming_all["condition"] = json!("business-hours");
+        naming_all["successor"] = successor_id.clone();
+        let created = call("meerkat_schedule_create", naming_all).await?;
+        let schedule_id = created["schedule_id"].clone();
+        let read = call(
+            "meerkat_schedule_get",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await?;
+        for answer in [&created, &read] {
+            assert_eq!(answer["read_at_wake"], references, "{answer}");
+            assert_eq!(answer["condition"], "business-hours", "{answer}");
+            assert_eq!(answer["successor"], successor_id, "{answer}");
+        }
+        let listed = call("meerkat_schedule_list", json!({})).await?;
+        let row = listed["schedules"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["schedule_id"] == schedule_id))
+            .cloned()
+            .ok_or_else(|| format!("the list holds the schedule: {listed}"))?;
+        assert_eq!(row["condition"], "business-hours", "{row}");
+        assert_eq!(row["successor"], successor_id, "{row}");
+
+        // An update that leaves the three out keeps them.
+        let kept = call(
+            "meerkat_schedule_update",
+            json!({ "schedule_id": schedule_id, "description": "kept" }),
+        )
+        .await?;
+        assert_eq!(kept["read_at_wake"], references, "{kept}");
+        assert_eq!(kept["condition"], "business-hours", "{kept}");
+        assert_eq!(kept["successor"], successor_id, "{kept}");
+
+        // Null removes each, and none of it is a redefinition.
+        let cleared = call(
+            "meerkat_schedule_update",
+            json!({
+                "schedule_id": schedule_id,
+                "read_at_wake": null,
+                "condition": null,
+                "successor": null
+            }),
+        )
+        .await?;
+        for absent in ["read_at_wake", "condition", "successor"] {
+            assert!(
+                cleared.get(absent).is_none(),
+                "{absent} is removed: {cleared}"
+            );
+        }
+        assert_eq!(
+            cleared["revision"], created["revision"],
+            "none of the three is a redefinition"
+        );
+        Ok(())
+    }
+
+    /// A write that names what no schedule can hold is refused, never
+    /// dropped: a reference of an unknown kind, a condition that is no
+    /// name or that the host did not register, and a successor that is no
+    /// id or names no schedule of the store. The refused write leaves the
+    /// schedule as it was.
+    #[tokio::test]
+    async fn the_schedule_tools_refuse_wake_reads_a_condition_or_a_successor_they_cannot_hold()
+    -> Result<(), String> {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let host: Arc<dyn crate::ScheduleConditionHost> = Arc::new(OneCondition);
+        service.attach_condition_host(&host);
+        let request =
+            serde_json::to_value(schedule_request()).map_err(|error| error.to_string())?;
+        let created = handle_schedule_tools_call(&service, "meerkat_schedule_create", &request)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let schedule_id = created["schedule_id"].clone();
+        let unknown_schedule = crate::ScheduleId::new().to_string();
+        let refused = [
+            (
+                "read_at_wake",
+                json!([{ "kind": "memory", "key": "notes" }]),
+            ),
+            ("read_at_wake", json!("item-1")),
+            ("condition", json!(7)),
+            ("condition", json!("weekends")),
+            ("successor", json!(7)),
+            ("successor", json!("not-a-schedule-id")),
+            ("successor", json!(unknown_schedule)),
+        ];
+        for (member, value) in refused {
+            let mut on_create = request.clone();
+            on_create[member] = value.clone();
+            let mut on_update = json!({ "schedule_id": schedule_id });
+            on_update[member] = value.clone();
+            for (tool, arguments) in [
+                ("meerkat_schedule_create", on_create),
+                ("meerkat_schedule_update", on_update),
+            ] {
+                let answer = handle_schedule_tools_call(&service, tool, &arguments).await;
+                assert!(
+                    answer.is_err(),
+                    "{tool} refuses {member} = {value}: {answer:?}"
+                );
+            }
+        }
+        let after = handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_get",
+            &json!({ "schedule_id": schedule_id }),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            after, created,
+            "a refused write leaves the schedule as it was"
+        );
+        let listed = handle_schedule_tools_call(&service, "meerkat_schedule_list", &json!({}))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            listed["schedules"].as_array().map(Vec::len),
+            Some(1),
+            "a refused create writes no schedule: {listed}"
+        );
+        Ok(())
+    }
+
+    /// The create and the update schema of `tools`, in that order.
+    fn write_schemas(tools: &[Arc<ToolDef>]) -> Vec<Value> {
+        ["meerkat_schedule_create", "meerkat_schedule_update"]
+            .into_iter()
+            .map(|name| {
+                tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .expect("the create and the update tool are schedule tools")
+                    .input_schema
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// The schedule tools offer `condition` only where a host answers for
+    /// conditions. With none attached to the service, the create and the
+    /// update schema name no `condition`: through the dispatcher, through
+    /// the dispatcher a session's tools wrap it in, through the tool
+    /// surface and in the static list; a call that names one all the same
+    /// is refused by the service. Once a host attaches, the same dispatcher
+    /// and surface offer it, read at each tools read; once that host is
+    /// gone they offer it no longer. The static list knows no service and
+    /// never offers it.
+    #[tokio::test]
+    async fn the_schedule_tools_offer_a_condition_only_where_a_host_registers_one() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let dispatcher = Arc::new(ScheduleToolDispatcher::new(service.clone()));
+        let scoped = CurrentSessionScheduleToolDispatcher::new(
+            Arc::clone(&dispatcher) as Arc<dyn AgentToolDispatcher>,
+            SessionId::new(),
+        );
+        let surface = crate::ScheduleToolSurface::new(service.clone());
+        let static_list: Vec<Arc<ToolDef>> = schedule_tools_list()
+            .into_iter()
+            .map(|tool| {
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: tool["name"].as_str().expect("tool name").into(),
+                    description: String::new(),
+                    input_schema: tool["inputSchema"].clone(),
+                    provenance: None,
+                })
+            })
+            .collect();
+        let offered = |through: &str, tools: &[Arc<ToolDef>], wanted: bool| {
+            for schema in write_schemas(tools) {
+                assert_eq!(
+                    schema["properties"].get("condition").is_some(),
+                    wanted,
+                    "condition offered through {through}: {schema}"
+                );
+                for member in ["read_at_wake", "successor"] {
+                    assert!(
+                        schema["properties"][member].is_object(),
+                        "{member} stays in the schema through {through}: {schema}"
+                    );
+                }
+            }
+        };
+
+        offered("the dispatcher, no host", &dispatcher.tools(), false);
+        offered("a session's dispatcher, no host", &scoped.tools(), false);
+        offered("the tool surface, no host", &surface.tools(), false);
+        offered("the static list", &static_list, false);
+        let mut request = serde_json::to_value(schedule_request()).expect("request");
+        request["condition"] = json!("business-hours");
+        let refused = handle_schedule_tools_call(&service, "meerkat_schedule_create", &request)
+            .await
+            .expect_err("no host answers for conditions, so none can be named");
+        assert!(
+            format!("{refused:?}").contains("no host of this surface registers conditions"),
+            "{refused:?}"
+        );
+
+        let host: Arc<dyn crate::ScheduleConditionHost> = Arc::new(OneCondition);
+        service.attach_condition_host(&host);
+        offered("the dispatcher, a host", &dispatcher.tools(), true);
+        offered("a session's dispatcher, a host", &scoped.tools(), true);
+        offered("the tool surface, a host", &surface.tools(), true);
+        offered("the static list", &static_list, false);
+
+        drop(host);
+        offered("the dispatcher, its host gone", &dispatcher.tools(), false);
+        offered(
+            "a session's dispatcher, its host gone",
+            &scoped.tools(),
+            false,
+        );
+        offered("the tool surface, its host gone", &surface.tools(), false);
+    }
+
+    /// The create and the update schema name what a wake reads and the
+    /// successor, so a model that sees only one of the two tools reads
+    /// their shapes; where a host answers for conditions they name the
+    /// condition too.
+    #[test]
+    fn the_schedule_schemas_name_the_wake_reads_the_condition_and_the_successor() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let host: Arc<dyn crate::ScheduleConditionHost> = Arc::new(OneCondition);
+        service.attach_condition_host(&host);
+        let dispatcher = ScheduleToolDispatcher::new(service);
+        for schema in write_schemas(&dispatcher.tools()) {
+            for member in ["read_at_wake", "condition", "successor"] {
+                assert!(
+                    schema["properties"][member].is_object(),
+                    "{member} is in the schema: {schema}"
+                );
+            }
+            let kinds: Vec<&str> = schema["properties"]["read_at_wake"]["items"]["oneOf"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
+                .collect();
+            assert_eq!(kinds, vec!["work_item", "file"], "{schema}");
+        }
     }
 
     #[tokio::test]
@@ -6538,7 +7207,9 @@ mod tests {
     /// planning horizon keeps the revision, and so do an update that sets the
     /// trigger, the target and the three policies to what the schedule
     /// holds, a pause and a resume. An update that changes the trigger, the
-    /// target or one of the three policies moves it up by one, each of them.
+    /// target or one of the three policies moves it up by one, each of them,
+    /// and so do an update that sets an expiry and one that names another
+    /// overdue choice; an update of what a wake reads keeps it.
     #[tokio::test]
     async fn an_update_moves_the_revision_only_when_it_changes_the_trigger_the_target_or_a_policy()
     -> Result<(), String> {
@@ -6666,6 +7337,49 @@ mod tests {
                 "{what} moves the revision up by one: {receipt}"
             );
         }
+
+        // The members beside the released request, as the description names
+        // them: an expiry and another overdue choice move the revision, each
+        // by one (the misfire policy catches up since the row above), and
+        // what a wake reads keeps it.
+        let stated = |member: &str, value: Value| {
+            let mut arguments = by_id.clone();
+            arguments[member] = value;
+            arguments
+        };
+        for (what, arguments) in [
+            (
+                "an expiry",
+                stated("expires_at_utc", json!("2099-01-01T00:00:00Z")),
+            ),
+            (
+                "another overdue choice",
+                stated("overdue", json!("latest_only")),
+            ),
+        ] {
+            let (receipt, _) =
+                dispatched(&dispatcher, "meerkat_schedule_update", &arguments).await?;
+            revision += 1;
+            assert_eq!(
+                revision_of(&receipt)?,
+                revision,
+                "{what} moves the revision up by one: {receipt}"
+            );
+        }
+        let (receipt, _) = dispatched(
+            &dispatcher,
+            "meerkat_schedule_update",
+            &stated(
+                "read_at_wake",
+                json!([{ "kind": "file", "path": "notes.md" }]),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            revision_of(&receipt)?,
+            revision,
+            "what a wake reads keeps the revision: {receipt}"
+        );
         Ok(())
     }
 

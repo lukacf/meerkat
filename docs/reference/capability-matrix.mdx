@@ -291,6 +291,7 @@ not treat an agent's ability to call a model-visible tool as an operator API.
 | Domain | CLI | REST | JSON-RPC | MCP server |
 |--------|-----|------|----------|------------|
 | Session lifecycle and history | Yes | Yes | Yes | Yes |
+| No-action record of a session | `session no-action-record` | `GET /sessions/{id}/no_action_record` | `session/no_action_record` | `meerkat_no_action_record` |
 | Live session events | Stream output | SSE | Subscriptions | Open/read/close stream tools |
 | Durable event replay | ATIF export | No | `events/latest_cursor`, `events/list_since`, `events/snapshot` | No |
 | Blob fetch | `blob get` | No | `blob/get` | `meerkat_blob_get` |

@@ -397,14 +397,202 @@ pub(crate) fn claim_occurrence(
     request: &ClaimDueRequest,
     at_utc: DateTime<Utc>,
     admission_evidence: AdmissionEvidence,
+    replaced_due_times: Option<u64>,
 ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
-    occurrence.apply(OccurrenceLifecycleInput::Claim {
-        owner_id: request.owner_id.clone(),
+    occurrence.claim_standing_for(
+        request.owner_id.clone(),
         at_utc,
-        lease_expires_at_utc: at_utc + request.lease_duration,
-        claim_token: Uuid::now_v7(),
+        at_utc + request.lease_duration,
+        Uuid::now_v7(),
         admission_evidence,
-    })
+        replaced_due_times,
+    )
+}
+
+/// Latest wins among overdue occurrences: the occurrences the first claim
+/// of `claimed` ends for it, oldest first. They are the occurrences of its
+/// schedule revision that are due before it, still pending and never
+/// claimed. A store's claim scan may meet the newest occurrence before an
+/// older one (its order need not be the due order, and it reads in pages),
+/// so the scan ends them in the claim's own write, before it counts what
+/// the wake replaces: for each one the occurrence authority classifies
+/// claim eligible it offers `claimed` as the later one
+/// ([`Occurrence::supersede_for_later_due`]); one past its window is left
+/// to misfire. Empty for an occurrence whose schedule fires each overdue
+/// one and for one that was claimed before.
+pub fn older_never_claimed<'a>(
+    claimed: &Occurrence,
+    occurrences: impl IntoIterator<Item = &'a Occurrence>,
+) -> Vec<&'a Occurrence> {
+    if !claimed.overdue().is_latest_only() || claimed.attempt_count != 0 {
+        return Vec::new();
+    }
+    let mut older: Vec<&Occurrence> = occurrences
+        .into_iter()
+        .filter(|occurrence| {
+            occurrence.schedule_id == claimed.schedule_id
+                && occurrence.schedule_revision == claimed.schedule_revision
+                && occurrence.phase == OccurrencePhase::Pending
+                && occurrence.attempt_count == 0
+                && occurrence.due_at_utc < claimed.due_at_utc
+        })
+        .collect();
+    older.sort_by_key(|occurrence| occurrence.due_at_utc);
+    older
+}
+
+impl LaterDueOccurrence {
+    /// `occurrence` as the later due one an older occurrence is offered.
+    #[must_use]
+    pub fn of(occurrence: &Occurrence) -> Self {
+        Self {
+            occurrence_id: occurrence.occurrence_id.clone(),
+            schedule_id: occurrence.schedule_id.clone(),
+            schedule_revision: occurrence.schedule_revision,
+            due_at_utc: occurrence.due_at_utc,
+        }
+    }
+}
+
+/// Latest wins among overdue occurrences: how many due times the wake of
+/// `claimed` replaces, for the claim that fires it
+/// ([`Occurrence::claim_standing_for`]). It is the number of due times
+/// before it that were never planned (what it was planned with), plus one
+/// for each occurrence that ended for it and what that occurrence stood
+/// for, followed by name: an occurrence that ended for a later one names
+/// it ([`Occurrence::superseded_by_occurrence`]), so an occurrence that
+/// ended for one that itself ended for `claimed` is counted too, and each
+/// is counted once.
+///
+/// A store's claim scan calls this inside the claim's own transaction, with
+/// the occurrences of the claimed one's schedule that ended superseded
+/// (others are passed over), so every end the scan wrote before the claim
+/// is counted. `None` for an occurrence whose schedule fires each overdue
+/// one, for one that was claimed before (the occurrence authority admits
+/// the number with the first claim only), and when the wake replaces none.
+pub fn replaced_due_times<'a>(
+    claimed: &Occurrence,
+    ended: impl IntoIterator<Item = &'a Occurrence>,
+) -> Option<u64> {
+    if !claimed.overdue().is_latest_only() || claimed.attempt_count != 0 {
+        return None;
+    }
+    let mut ended_for: BTreeMap<OccurrenceId, Vec<&Occurrence>> = BTreeMap::new();
+    for occurrence in ended {
+        if occurrence.schedule_id != claimed.schedule_id
+            || occurrence.schedule_revision != claimed.schedule_revision
+        {
+            continue;
+        }
+        if let Some(later) = occurrence.superseded_by_occurrence() {
+            ended_for.entry(later).or_default().push(occurrence);
+        }
+    }
+    let mut total = claimed.missed_due_times().unwrap_or(0);
+    let mut open = vec![claimed.occurrence_id.clone()];
+    while let Some(later) = open.pop() {
+        // Taken out as it is read, so each occurrence is counted once.
+        for older in ended_for.remove(&later).into_iter().flatten() {
+            total = total
+                .saturating_add(1)
+                .saturating_add(older.missed_due_times().unwrap_or(0));
+            open.push(older.occurrence_id.clone());
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// What a claim scan observes for latest wins among overdue occurrences: for
+/// each schedule revision, the newest occurrence the scan classified claim
+/// eligible. A store fills it from its own rows inside the scan and offers an
+/// older occurrence the one this names; the occurrence authority decides
+/// whether the older one ends for it
+/// ([`Occurrence::supersede_for_later_due`]). Every store's scan
+/// uses this one index, so the choice means the same on each.
+///
+/// It also holds which schedules' planning was owed when the scan began
+/// ([`NewestDueIndex::observe_planning_owed`]). The newest due time that has
+/// passed is planned by the schedule's refill, so while that refill is owed
+/// the newest PLANNED occurrence can be a stale one: the scan leaves every
+/// occurrence of such a schedule for the scan after its refill
+/// ([`NewestDueIndex::holds_for_planning`]).
+#[derive(Debug, Default)]
+pub struct NewestDueIndex {
+    newest: BTreeMap<(ScheduleId, ScheduleRevision), (DateTime<Utc>, OccurrenceId)>,
+    planning_owed: BTreeSet<ScheduleId>,
+}
+
+/// The later due occurrence a claim scan offers an older one: the facts of
+/// that occurrence's own row, which the occurrence authority compares with
+/// the older occurrence's schedule, revision and due time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterDueOccurrence {
+    pub occurrence_id: OccurrenceId,
+    pub schedule_id: ScheduleId,
+    pub schedule_revision: ScheduleRevision,
+    pub due_at_utc: DateTime<Utc>,
+}
+
+impl NewestDueIndex {
+    /// Note a schedule whose planning was owed when the scan began: its
+    /// refill time had come and no refill of it had completed since. A
+    /// store reads this before the scan's own writes, because an occurrence
+    /// the scan itself ends or claims makes its schedule's refill due again.
+    pub fn observe_planning_owed(&mut self, schedule_id: &ScheduleId) {
+        self.planning_owed.insert(schedule_id.clone());
+    }
+
+    /// Whether the scan leaves `occurrence` as it is, neither claimed nor
+    /// ended for a later one: its schedule catches up for the latest only
+    /// and its planning was owed when the scan began. The occurrence is
+    /// looked at again by the scan that follows the schedule's refill. Never
+    /// true for a schedule that fires each overdue occurrence.
+    pub fn holds_for_planning(&self, occurrence: &Occurrence) -> bool {
+        occurrence.overdue().is_latest_only()
+            && self.planning_owed.contains(&occurrence.schedule_id)
+    }
+
+    /// Note an occurrence the scan classified claim eligible. Only a pending
+    /// occurrence of a schedule that catches up for the latest only is kept.
+    pub fn observe_claim_eligible(&mut self, occurrence: &Occurrence) {
+        if occurrence.phase != OccurrencePhase::Pending || !occurrence.overdue().is_latest_only() {
+            return;
+        }
+        let key = (occurrence.schedule_id.clone(), occurrence.schedule_revision);
+        let newer = self
+            .newest
+            .get(&key)
+            .is_none_or(|(due_at_utc, _)| *due_at_utc < occurrence.due_at_utc);
+        if newer {
+            self.newest.insert(
+                key,
+                (occurrence.due_at_utc, occurrence.occurrence_id.clone()),
+            );
+        }
+    }
+
+    /// The later due occurrence to offer `occurrence`, if the scan saw one.
+    /// None for an occurrence that is itself the newest, was claimed before,
+    /// is not pending, or whose schedule fires each overdue occurrence.
+    pub fn later_due_for(&self, occurrence: &Occurrence) -> Option<LaterDueOccurrence> {
+        if occurrence.phase != OccurrencePhase::Pending
+            || occurrence.attempt_count != 0
+            || !occurrence.overdue().is_latest_only()
+        {
+            return None;
+        }
+        let ((schedule_id, schedule_revision), (due_at_utc, occurrence_id)) = self
+            .newest
+            .get_key_value(&(occurrence.schedule_id.clone(), occurrence.schedule_revision))?;
+        (*due_at_utc > occurrence.due_at_utc && *occurrence_id != occurrence.occurrence_id).then(
+            || LaterDueOccurrence {
+                occurrence_id: occurrence_id.clone(),
+                schedule_id: schedule_id.clone(),
+                schedule_revision: *schedule_revision,
+                due_at_utc: *due_at_utc,
+            },
+        )
+    }
 }
 
 /// What `occurrence`'s receipt history in the memory store proves about its
@@ -720,6 +908,35 @@ pub trait ScheduleStore: Send + Sync {
         transition: OccurrenceLifecycleInput,
         runtime_outcome: Option<RuntimeDeliveryOutcome>,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError>;
+
+    /// End the claimed occurrence `occurrence_id` because the condition its
+    /// schedule names was not met when the host checked it: the occurrence
+    /// authority's skip ([`Occurrence::skip_for_condition`]) and its skip
+    /// receipt in one write, gated on the claim evidence matching the
+    /// durable row as [`Self::transition_occurrence_with_receipt_if_current`]
+    /// is. Returns `None` when the claim evidence is stale.
+    ///
+    /// The default answers that the backend does not support it. A driver
+    /// over such a store never fires an occurrence of a schedule that
+    /// names a condition: it cannot record the skip, so it gives the claim
+    /// back and reports the refusal.
+    async fn skip_occurrence_for_condition_if_current(
+        &self,
+        occurrence_id: &OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<Uuid>,
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
+        let _ = (
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            detail,
+            at_utc,
+        );
+        Err(unsupported(self.kind()))
+    }
 }
 
 #[derive(Default)]
@@ -1060,7 +1277,26 @@ fn memory_resolve_due_terminal(
             },
         )
     };
-    let mut mutator = match existing.clone().apply(resolution) {
+    memory_commit_terminal_resolution(
+        state,
+        existing,
+        stage,
+        existing.clone().apply(resolution),
+        store_now_utc,
+    )
+}
+
+/// Apply a terminal resolution the claim scan decided on to a row and commit
+/// it with its canonical receipt. A machine refusal is the row's typed fault
+/// (`Ok(Err(fault))`) and nothing is written for the row.
+fn memory_commit_terminal_resolution(
+    state: &mut MemoryScheduleState,
+    existing: &Occurrence,
+    stage: &str,
+    resolved: Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError>,
+    store_now_utc: DateTime<Utc>,
+) -> Result<Result<OccurrenceTransitionCommit, ScheduleStoreRowFault>, ScheduleStoreError> {
+    let mut mutator = match resolved {
         Ok(mutator) => mutator,
         Err(error) => {
             return Ok(Err(memory_due_classification_fault(
@@ -1796,6 +2032,34 @@ impl ScheduleStore for MemoryScheduleStore {
             .collect();
         occurrence_order.sort_by_key(|(key, _)| *key);
 
+        // Latest wins among overdue occurrences: what this scan observes as
+        // the newest claim-eligible occurrence of each schedule revision.
+        let mut newest_due = NewestDueIndex::default();
+        // Plan before claim, per schedule: the schedules whose refill time
+        // had come when this scan began. Read here, before any write of the
+        // scan, since a departure from Pending makes a refill due again.
+        for (refill_at_utc, schedule_id) in &state.refill_queue {
+            if *refill_at_utc > store_now_utc {
+                break;
+            }
+            newest_due.observe_planning_owed(schedule_id);
+        }
+        for (_, occurrence_id) in &occurrence_order {
+            let Some(candidate) = state.occurrences.get(occurrence_id) else {
+                continue;
+            };
+            if !candidate.overdue().is_latest_only() || newest_due.holds_for_planning(candidate) {
+                continue;
+            }
+            let admission_evidence = memory_admission_evidence(&state, candidate);
+            if matches!(
+                candidate.classify_due_action(store_now_utc, admission_evidence),
+                Ok(Some(OccurrenceDueAction::ClaimEligible))
+            ) {
+                newest_due.observe_claim_eligible(candidate);
+            }
+        }
+
         let mut transitions = Vec::new();
         let mut claimed_count = 0usize;
         let mut row_faults = Vec::new();
@@ -1840,14 +2104,89 @@ impl ScheduleStore for MemoryScheduleStore {
                     }
                 }
                 Some(OccurrenceDueAction::ClaimEligible) => {
+                    // Latest only, and the schedule's planning is owed: the
+                    // newest passed due time may not be planned yet, so
+                    // nothing of the schedule is claimed or ended by this
+                    // scan. The scan after its refill takes it up.
+                    if newest_due.holds_for_planning(&existing) {
+                        continue;
+                    }
+                    // A later occurrence of the same schedule revision is due
+                    // too: the occurrence authority ends this one for it
+                    // where the schedule catches up for the latest only. It
+                    // is not a claim, so the scan's limit does not count it.
+                    if let Some(later) = newest_due.later_due_for(&existing) {
+                        match memory_commit_terminal_resolution(
+                            &mut state,
+                            &existing,
+                            "latest wins",
+                            existing
+                                .clone()
+                                .supersede_for_later_due(&later, store_now_utc),
+                            store_now_utc,
+                        )? {
+                            Ok(commit) => transitions.push(commit),
+                            Err(fault) => row_faults.push(fault),
+                        }
+                        continue;
+                    }
                     if claimed_count >= request.limit {
                         continue;
                     }
+                    // The first claim of an occurrence under latest only
+                    // ends every older never-claimed occurrence of its
+                    // revision that is still claim eligible, whatever the
+                    // scan's order, and then states every due time its
+                    // wake replaces. An older one that cannot be judged
+                    // or ended leaves the number unknown: the newest is
+                    // not claimed by this scan.
+                    let older: Vec<Occurrence> =
+                        older_never_claimed(&existing, state.occurrences.values())
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    let later = LaterDueOccurrence::of(&existing);
+                    let mut every_older_ended = true;
+                    for stale in older {
+                        match stale.classify_due_action(store_now_utc, AdmissionEvidence::None) {
+                            Ok(Some(OccurrenceDueAction::ClaimEligible)) => {}
+                            // Past its window, or not due: the scan's own
+                            // visit of the row resolves it.
+                            Ok(_) => continue,
+                            Err(error) => {
+                                row_faults.push(memory_due_classification_fault(
+                                    &stale,
+                                    "due classification",
+                                    &error,
+                                ));
+                                every_older_ended = false;
+                                continue;
+                            }
+                        }
+                        match memory_commit_terminal_resolution(
+                            &mut state,
+                            &stale,
+                            "latest wins",
+                            stale.clone().supersede_for_later_due(&later, store_now_utc),
+                            store_now_utc,
+                        )? {
+                            Ok(commit) => transitions.push(commit),
+                            Err(fault) => {
+                                row_faults.push(fault);
+                                every_older_ended = false;
+                            }
+                        }
+                    }
+                    if !every_older_ended {
+                        continue;
+                    }
+                    let replaced = replaced_due_times(&existing, state.occurrences.values());
                     let write = claim_occurrence(
                         existing.clone(),
                         &request,
                         store_now_utc,
                         admission_evidence,
+                        replaced,
                     )
                     .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?
                     .into_authorized_write();
@@ -1900,6 +2239,8 @@ impl ScheduleStore for MemoryScheduleStore {
                         &request,
                         store_now_utc,
                         admission_evidence,
+                        // A reclaim is no first claim: the count stays.
+                        None,
                     ) {
                         Ok(updated) => updated,
                         Err(error) => {
@@ -2052,6 +2393,46 @@ impl ScheduleStore for MemoryScheduleStore {
             .absorb_followup(receipt_mutator)
             .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
         let write = mutator.into_authorized_write();
+        let updated = write.occurrence().clone();
+        let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
+            ScheduleStoreError::Concurrency(
+                "generated occurrence authority did not produce a receipt".to_string(),
+            )
+        })?;
+        state
+            .receipts
+            .entry(updated.occurrence_id.clone())
+            .or_default()
+            .push(canonical_receipt);
+        memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
+        state
+            .occurrences
+            .insert(updated.occurrence_id.clone(), updated);
+        Ok(Some(write.into_transition_commit_after_store_commit()))
+    }
+
+    async fn skip_occurrence_for_condition_if_current(
+        &self,
+        occurrence_id: &OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<Uuid>,
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
+        let mut state = self.inner.write().await;
+        let Some(current) = state.occurrences.get(occurrence_id).cloned() else {
+            return Ok(None);
+        };
+        if current.attempt_count != expected_attempt
+            || current.claim_token() != expected_claim_token
+        {
+            return Ok(None);
+        }
+        let write = current
+            .clone()
+            .skip_for_condition(detail, at_utc)
+            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?
+            .into_authorized_write();
         let updated = write.occurrence().clone();
         let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
             ScheduleStoreError::Concurrency(

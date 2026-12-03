@@ -80702,6 +80702,239 @@ async fn test_mcp_send_request_response_terminal_steer_is_visible_to_requester()
         .expect("stop after MCP peer response assertion");
 }
 
+/// The request-only context of a scheduled wake's rows.
+fn scheduled_wake_row_context() -> meerkat_core::lifecycle::run_primitive::TurnRequestContext {
+    meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(
+        "Scheduled wake: {\"row\":\"the host's line\"}",
+    )
+    .expect("a request context")
+}
+
+/// A scheduled wake carries its request-only context to a turn-driven
+/// member: the turn the runtime applies holds the context the host
+/// composed, and the send says it was carried.
+#[tokio::test]
+async fn a_scheduled_wake_carries_its_context_to_a_turn_driven_member() {
+    let _serial = lock_real_comms_tests();
+    let (handle, service) =
+        create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+    let member_id = AgentIdentity::from("scheduled-wake-turn-driven");
+    let session_id = handle
+        .spawn_with_options(
+            ProfileName::from("lead"),
+            member_id.clone(),
+            None,
+            Some(crate::MobRuntimeMode::TurnDriven),
+            None,
+        )
+        .await
+        .expect("spawn turn-driven worker")
+        .bridge_session_id()
+        .expect("runtime-backed member")
+        .clone();
+    handle
+        .wait_for_ready(Some(Duration::from_secs(2)))
+        .await
+        .expect("startup should settle");
+    let baseline = service
+        .applied_runtime_turn_metadata(&session_id)
+        .await
+        .len();
+    let identity = crate::MobDeliveryIdentity::new(
+        "schedule:wake-row:turn-driven:occurrence:1",
+        "019fdcda-836e-70b4-9d89-78e629a77c41",
+    )
+    .expect("valid delivery identity");
+
+    let carried = handle
+        .member(&member_id)
+        .await
+        .expect("member handle")
+        .send_scheduled_wake(
+            ContentInput::Text("scheduled prompt".into()),
+            None,
+            identity,
+            scheduled_wake_row_context(),
+        )
+        .await
+        .expect("the wake is admitted");
+    assert_eq!(carried, crate::ScheduledWakeContext::Carried);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service
+            .applied_runtime_turn_metadata(&session_id)
+            .await
+            .len()
+            < baseline + 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wake reaches the runtime executor");
+    let applied = service.applied_runtime_turn_metadata(&session_id).await;
+    assert_eq!(
+        applied
+            .last()
+            .and_then(|metadata| metadata.as_ref())
+            .and_then(|metadata| metadata.transient_turn_context.as_ref()),
+        Some(&scheduled_wake_row_context()),
+        "the turn holds the context the host composed: {applied:?}"
+    );
+}
+
+/// Only the actor's refusal of a turn's request-only context on an
+/// autonomous member's lane is answered as one: the refusal that names the
+/// context among the fields the lane cannot carry. Another refusal of an
+/// autonomous member, the same words for a member of another mode and an
+/// error of another kind answer false, so a caller sends again without the
+/// context only where nothing was admitted for that cause.
+#[test]
+fn only_the_refusal_of_a_turn_context_on_an_autonomous_lane_is_answered_as_one() {
+    let refusal = |mode: crate::MobRuntimeMode, reason: &str| MobError::UnsupportedForMode {
+        mode,
+        reason: reason.to_string(),
+    };
+    let context_alone = "turn metadata fields are not representable on this member delivery path: transient_turn_context";
+    let context_among_others = "turn metadata fields are not representable on this member delivery path: skill_references, transient_turn_context";
+    let another_field =
+        "turn metadata fields are not representable on this member delivery path: skill_references";
+    assert!(crate::turn_context_refused_on_autonomous_lane(&refusal(
+        crate::MobRuntimeMode::AutonomousHost,
+        context_alone
+    )));
+    assert!(crate::turn_context_refused_on_autonomous_lane(&refusal(
+        crate::MobRuntimeMode::AutonomousHost,
+        context_among_others
+    )));
+    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
+        crate::MobRuntimeMode::AutonomousHost,
+        another_field
+    )));
+    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
+        crate::MobRuntimeMode::AutonomousHost,
+        "transient turn context requires a queued executor turn"
+    )));
+    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
+        crate::MobRuntimeMode::TurnDriven,
+        context_alone
+    )));
+    assert!(!crate::turn_context_refused_on_autonomous_lane(
+        &MobError::Internal("another kind of error".to_string())
+    ));
+}
+
+/// A scheduled wake reaches an autonomous member as the released delivery,
+/// exactly once. The member's inbox delivery carries no request-only
+/// context, so the send says the context was not carried, the member's
+/// one turn holds the authored prompt and no context, and the same wake
+/// sent again under its identity starts no second turn.
+#[tokio::test]
+async fn a_scheduled_wake_reaches_an_autonomous_member_as_the_released_delivery_once() {
+    let _serial = lock_real_comms_tests();
+    let (handle, service) =
+        create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+    service.set_keep_alive_turns_complete_immediately(true);
+    let member_id = AgentIdentity::from("scheduled-wake-autonomous");
+    let session_id = handle
+        .spawn_with_options(
+            ProfileName::from("lead"),
+            member_id.clone(),
+            None,
+            Some(crate::MobRuntimeMode::AutonomousHost),
+            None,
+        )
+        .await
+        .expect("spawn autonomous worker")
+        .bridge_session_id()
+        .expect("runtime-backed member")
+        .clone();
+    handle
+        .wait_for_ready(Some(Duration::from_secs(2)))
+        .await
+        .expect("startup should settle");
+    handle
+        .wait_for_members_kickoff_complete(
+            std::slice::from_ref(&member_id),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("autonomous kickoff should settle before the wake");
+    let baseline = service
+        .applied_runtime_contributing_input_ids(&session_id)
+        .await
+        .len();
+    let identity = crate::MobDeliveryIdentity::new(
+        "schedule:wake-row:autonomous:occurrence:1",
+        "019fdcda-836e-70b4-9d89-78e629a77c42",
+    )
+    .expect("valid delivery identity");
+    let member = handle.member(&member_id).await.expect("member handle");
+
+    let carried = member
+        .send_scheduled_wake(
+            ContentInput::Text("scheduled prompt".into()),
+            None,
+            identity.clone(),
+            scheduled_wake_row_context(),
+        )
+        .await
+        .expect("an autonomous member takes the released delivery");
+    assert_eq!(carried, crate::ScheduledWakeContext::NotCarried);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service
+            .applied_runtime_contributing_input_ids(&session_id)
+            .await
+            .len()
+            < baseline + 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wake reaches the runtime executor");
+    // An inbox delivery renders the authored content as an external event
+    // (the released delivery's own form).
+    let prompts = service.applied_runtime_prompts(&session_id).await;
+    let turn = prompts
+        .last()
+        .map(ContentInput::text_content)
+        .unwrap_or_default();
+    assert!(
+        turn.starts_with("scheduled prompt") && !turn.contains("Scheduled wake:"),
+        "the member's turn holds the authored content and nothing of the host's context: {prompts:?}"
+    );
+    let applied = service.applied_runtime_turn_metadata(&session_id).await;
+    assert!(
+        applied.iter().all(|metadata| metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.transient_turn_context.is_none())),
+        "no turn of the member holds a request-only context: {applied:?}"
+    );
+
+    // The same wake again, as a redelivery would send it.
+    let again = member
+        .send_scheduled_wake(
+            ContentInput::Text("scheduled prompt".into()),
+            None,
+            identity,
+            scheduled_wake_row_context(),
+        )
+        .await
+        .expect("the redelivery is taken");
+    assert_eq!(again, crate::ScheduledWakeContext::NotCarried);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        service
+            .applied_runtime_contributing_input_ids(&session_id)
+            .await
+            .len(),
+        baseline + 1,
+        "the wake starts one turn, however often it is sent under its identity"
+    );
+}
+
 #[tokio::test]
 async fn test_runtime_backed_turn_driven_send_preserves_render_metadata() {
     let mut definition = sample_definition();

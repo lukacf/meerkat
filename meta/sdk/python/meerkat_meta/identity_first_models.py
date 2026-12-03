@@ -315,9 +315,13 @@ class FirstBootPendingRow:
 @dataclass(frozen=True)
 class DeferredIdentity:
     """A roster identity a candidate launch left to the authoritative launch:
-    waking it would change the stored roster.
+    waking it would change the stored roster, or the stored mob reads stopped
+    and the roster was not weighed against it.
 
-    ``reason`` is ``"create_member"`` (the store holds no member for it),
+    ``reason`` is ``"mob_stopped"`` for every identity of a candidate launch
+    whose stored mob reads stopped (a candidate lifts no stopped mob; the
+    authoritative launch lifts it and applies the roster). Otherwise it is
+    ``"create_member"`` (the store holds no member for it),
     ``"move_role"`` (its stored member moves to another role),
     ``"fresh_session"`` (its stored session is gone),
     ``"first_boot_fresh"`` (a pending fresh first-boot row) or

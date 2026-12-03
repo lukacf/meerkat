@@ -746,6 +746,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   such a deny applies and such an allow does not reach it. An administrator,
   and a caller no such rule concerns, see the member as before. The lists of
   a mob whose journal is read are unchanged.
+- A launch of `meta_gateway` with `--resume-from-registry` is answered by a
+  running gateway only where three more launch settings agree: the scoped
+  tool grants' maximum lifetime (`tool_grants`), the mob announcement
+  settings (`mob_announcements`) and the identity substrate switch
+  (`identity_first`). They were no part of the registry's resume key, so
+  such a launch was answered `resumed` with the running gateway's values in
+  force and its own dropped. The effective values are compared: naming a
+  default is the same as leaving it out, and a launch that sets none of the
+  three keeps its key. Of the announcement declarations only a sidecar
+  file's path joins the key, never their content, which
+  `meta/mob_announcements/declarations/apply` changes after launch. A
+  launch that is not answered goes on to its own start; where it keeps its
+  state in the directory the running gateway holds, that start is refused
+  (`-32014`). Stop the running gateway first.
 
 ### Security
 

@@ -3609,10 +3609,22 @@ fn the_roster_record_decides_each_kind_of_seat() {
     let mob_id = MobId::from("record-rows");
     let other_mob = MobId::from("record-rows-elsewhere");
     let generation = |of: u64| meerkat_mob::Generation::new(of);
+    // The session each member of these rosters sits on, by its name.
+    let sessions: std::collections::BTreeMap<&str, meerkat_core::SessionId> =
+        ["desk", "lead", "by-lead", "by-desk", "front-desk", "open"]
+            .into_iter()
+            .map(|name| (name, meerkat_core::SessionId::new()))
+            .collect();
     let member =
         |name: &str, role: &str, labels: &[(&str, &str)], seated_by: SeatedBy| RecordedMember {
             member: meerkat_mob::AgentIdentity::from(name),
             generation: generation(1),
+            session: Some(
+                sessions
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(meerkat_core::SessionId::new),
+            ),
             role: role.to_string(),
             labels: labels
                 .iter()
@@ -3622,10 +3634,18 @@ fn the_roster_record_decides_each_kind_of_seat() {
             fork_source: None,
             seated_by,
         };
+    // A seat made by the member `name` of `mob` at the generation `at`, on
+    // the session the rosters here hold that member on (a session of its
+    // own for a member of another mob).
     let seated_by = |name: &str, at: u64, mob: &MobId| SeatedBy::Member {
         mob_id: mob.clone(),
         member: meerkat_mob::AgentIdentity::from(name),
         generation: generation(at),
+        session: sessions
+            .get(name)
+            .filter(|_| mob == &mob_id)
+            .cloned()
+            .unwrap_or_else(meerkat_core::SessionId::new),
     };
     let allows = |id: &str, roles: &[&str]| AccessRule {
         id: id.to_string(),
@@ -3687,7 +3707,21 @@ fn the_roster_record_decides_each_kind_of_seat() {
             &[],
             seated_by("desk", 7, &mob_id),
         ),
-        member("rt:keeper:3", "worker", &[], SeatedBy::Nobody),
+        // The seat names `desk` at the generation the roster holds it at,
+        // on a session the roster's `desk` does not sit on: another member
+        // held the name then.
+        member(
+            "by-another-holder-of-the-name",
+            "worker",
+            &[],
+            SeatedBy::Member {
+                mob_id: mob_id.clone(),
+                member: meerkat_mob::AgentIdentity::from("desk"),
+                generation: generation(1),
+                session: meerkat_core::SessionId::new(),
+            },
+        ),
+        member("rt:desk:3", "worker", &[], SeatedBy::Nobody),
     ];
     assert_eq!(
         shown(
@@ -3698,7 +3732,10 @@ fn the_roster_record_decides_each_kind_of_seat() {
         "a caller denied one agent by its name"
     );
 
-    // Allowed one role alone.
+    // Allowed one role alone. A copy whose spawner only the journal names
+    // is not followed to the member under that name now.
+    let mut named_by_the_journal = member("named-by-the-journal", "worker", &[], SeatedBy::NotTold);
+    named_by_the_journal.spawned_by = Some(meerkat_mob::AgentIdentity::from("front-desk"));
     let roster = [
         member("front-desk", "front", &[], SeatedBy::Nobody),
         member(
@@ -3709,6 +3746,7 @@ fn the_roster_record_decides_each_kind_of_seat() {
         ),
         member("a-worker", "worker", &[], SeatedBy::Nobody),
         member("unsaid", "worker", &[], SeatedBy::NotTold),
+        named_by_the_journal,
     ];
     assert_eq!(
         shown(vec![allows("views-front", &["front"])], &roster),

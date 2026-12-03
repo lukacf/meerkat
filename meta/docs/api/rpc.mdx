@@ -1247,8 +1247,10 @@ them, and who seated it as the mob's journal records it. A loaded mob and
 the store of a mob that is not loaded answer the same record, so
 `members_standing` is the same whether the mob is loaded or not, before a
 restart of the host and after it: a caller cannot tell from it that the
-host unloaded an idle mob. Each member is read from its own session, one
-after another and once:
+host unloaded an idle mob (two limits are named below: a mob beside the
+launch mob whose owner the Console has not read since it started, and a
+load or unload that lasts longer than five seconds). Each member is read
+from its own session, one after another and once:
 
 | `members_standing.standing` | Meaning |
 |---|---|
@@ -1270,13 +1272,17 @@ Which members the record shows a caller:
 
 - A member the host itself seated (a long-term agent of the roster), the
   mob's definition seated or a schedule seated is decided by its own
-  identity, role and labels.
+  identity, role and labels. An identity's member is the host's whoever
+  asked for the identity, and a member the host adopted as an identity is
+  the host's from then on.
 - A member another member of the same mob spawned (`spawn_member`,
   `spawn_many_members`, `fork_off`) follows that member, as in every agent
-  check: a deny on the spawner keeps it from the caller, and an allow on
-  the spawner shows it. A side chat follows its source. For such a member a
-  deny keyed on a label its own row does not carry also applies: a label
-  that only its spawn call carried is not in the record.
+  check, while the roster holds the spawner as it was then (on the same
+  session, at the same generation): a deny on the spawner keeps it from the
+  caller, and an allow on the spawner shows it. A side chat follows its
+  source. For such a member a deny keyed on a label its own row does not
+  carry also applies: a label that only its spawn call carried is not in
+  the record.
 - A member an agent of another mob seated (`mob_spawn_member` into a mob
   the agent created, `delegate`) follows that agent by its name alone, the
   name the Console gives it from that mob (`<mob id>/<name>`): the other
@@ -1284,9 +1290,11 @@ Which members the record shows a caller:
   member too; a deny keyed on a role, a label or another agent applies to
   it, and an allow by the creator's role or labels does not reach it.
 - Of every other member the record does not say who seated it: a member the
-  host spawned with `meta/spawn_member` or `meta/spawn_helper`, a member
-  whose spawner was respawned or rotated since, and a member whose seat
-  row holds no record of who seated it (a row an earlier release wrote).
+  host spawned with `meta/spawn_member` or `meta/spawn_helper`; a member
+  whose spawner left, or was respawned or rotated, since (a name is never
+  followed by itself: another member may hold it now); a copy whose spawner
+  only the mob's journal names, by name; and a member whose seat record
+  proves no seater.
   Such a member is decided closed, as a member
   whose spawn facts are not told is everywhere (see
   [Spawn-lineage inheritance](/concepts/access-control#spawn-lineage-inheritance)):
@@ -1301,13 +1309,24 @@ same mob, and of no member the host spawned with `meta/spawn_member`. A
 caller under allows only reads every member an allow matches by its own
 identity, role or labels, and the members those spawned in the same mob.
 
+Who a member is private to is read as the member list reads it. A member's
+own row says it, and a member of a mob beside the launch mob that has no
+private owner of its own takes its mob's: the person a mob is private to
+owns every member of it. A mob whose owner the Console cannot tell (its
+record of whom each mob is private to has not read the mob since the host
+started, or the mob's creation leaves it undecided) is withheld from
+everyone but an administrator: such a caller reads no `members_standing` of
+it until the record has read the mob, which a load of the mob brings about.
+This is the one fact beside the roster's record that the read takes from
+the Console, and a case in which the answer can differ after a restart of
+the host.
+
 This is not always the member list. `meta/list_members` also reads what the
 Console holds in memory: its spawn registry (who spawned a member with a
-spawn tool, and the labels the spawn call carried), whether a generated
-runtime alias is current, and who a member is private to where only the
-owner record says it. A member the list hides by such a fact is not among
-the members read here. The two can differ the other way too for a member an
-agent spawned: the list follows the Console's spawn registry (see
+spawn tool, and the labels the spawn call carried) and whether a generated
+runtime alias is current. A member the list hides by such a fact is not
+among the members read here. The two can differ the other way too for a
+member an agent spawned: the list follows the Console's spawn registry (see
 [Spawn-lineage inheritance](/concepts/access-control#spawn-lineage-inheritance)),
 and this read follows the seat record, so `members_read` can count a member
 the list does not show.
@@ -1317,11 +1336,14 @@ What it does tell, beyond what the member list shows the same caller:
 - A member's waiting inbox entry counts as its work, whoever sent it. A
   viewer of a member so learns that it has work slightly before
   `meta/member_status` would show the run.
+- A load or an unload of the mob that lasts longer than five seconds shows
+  as an answer without `members_standing`.
 
 The answer has no `members_standing` for the host, for an administrator
 (both read the mob's verdict), for a caller the record shows no member of
 the mob, for a mob that is quarantined or held, and where the mob's record
-could not be read within five seconds or the host refused the read. A read
+or the members it names could not be read within five seconds or the host
+refused the read. A read
 that meets the mob while it is being loaded or unloaded waits for that to
 end, within the same five seconds. The read of the record and the read of
 the members each have that bound, so one answer can take two of them in

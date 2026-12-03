@@ -174,6 +174,10 @@ pub(crate) struct RecordedMember {
     pub(crate) member: AgentIdentity,
     /// The generation of the incarnation the roster holds seated.
     pub(crate) generation: meerkat_mob::Generation,
+    /// The member's bridge session as the roster records it; none for a
+    /// member the roster records no session of (one placed on another
+    /// host).
+    pub(crate) session: Option<meerkat_core::SessionId>,
     /// The profile the member was seated under.
     pub(crate) role: String,
     /// The labels of the member's roster entry.
@@ -201,12 +205,15 @@ pub(crate) enum SeatedBy {
     /// schedule's fire seated it.
     Nobody,
     /// A member's own call seated it, or the host seated it for that
-    /// member's session: the member, the generation it sat at then, and
-    /// the mob it sat in.
+    /// member's session: the member, the generation it sat at and the
+    /// session it sat on then, and the mob it sat in. A name is never
+    /// followed by itself: the member a roster holds under `member` now is
+    /// that member only where it sits on `session` at `generation`.
     Member {
         mob_id: MobId,
         member: AgentIdentity,
         generation: meerkat_mob::Generation,
+        session: meerkat_core::SessionId,
     },
 }
 
@@ -224,6 +231,7 @@ impl SeatedBy {
                 mob_id: recorded.parent_mob_id.clone(),
                 member: recorded.creator_identity.clone(),
                 generation: recorded.creator_generation,
+                session: recorded.owner_session.clone(),
             },
             _ => Self::NotTold,
         }
@@ -1073,6 +1081,7 @@ impl HostOfMobs {
                     let seat = handle.member_seat(&entry.agent_identity).await;
                     members.push(RecordedMember {
                         seated_by: SeatedBy::of(seat.as_ref()),
+                        session: entry.bridge_session_id().cloned(),
                         member: entry.agent_identity,
                         generation: entry.generation,
                         role: entry.role.as_str().to_string(),
@@ -1089,6 +1098,7 @@ impl HostOfMobs {
                         rows.into_iter()
                             .map(|row| RecordedMember {
                                 seated_by: SeatedBy::of(row.seat.as_ref()),
+                                session: row.member.bridge_session_id,
                                 member: row.member.agent_identity,
                                 generation: row.member.generation,
                                 role: row.member.role.as_str().to_string(),
@@ -1143,11 +1153,21 @@ impl HostOfMobs {
     /// of a standing's answer; the set's read of the members has its own
     /// bound after that.
     ///
+    /// A member of a mob beside the launch mob is judged with its mob's
+    /// owner where its own row names none, as the Console's listing judges
+    /// it (`PrivateOwners::give_mob_owner`): the launch's record of whom
+    /// each mob is private to is the one thing read beside the roster's
+    /// record. A mob whose owner that record cannot tell (it has not read
+    /// the mob, or the mob's creation leaves it undecided) is withheld from
+    /// every caller but an administrator, so such a caller is shown no
+    /// member of it until the record has read it.
+    ///
     /// `None`, and the answer then has no such member, when the door shows
-    /// the caller no member of the mob, when the mob's record could not be
-    /// read within the bound (a mob that is quarantined, held or gone, a
-    /// store that cannot be read, a load or unload that outlasts the
-    /// bound), and when the set refused the read. Nothing is loaded.
+    /// the caller no member of the mob, when the mob's record or the named
+    /// members could not be read within the bound (a mob that is
+    /// quarantined, held or gone, a store that cannot be read, a load or
+    /// unload that outlasts the bound), and when the set refused the read.
+    /// Nothing is loaded.
     async fn standing_of_the_members_shown(
         &self,
         mob_id: &MobId,
@@ -1155,9 +1175,20 @@ impl HostOfMobs {
     ) -> Option<meerkat_mob_mcp::MembersStandingView> {
         let until = tokio::time::Instant::now() + meerkat_mob_mcp::MOB_STANDING_ANSWER_BOUND;
         loop {
-            let roster = tokio::time::timeout_at(until, self.recorded_members(mob_id))
+            let mut roster = tokio::time::timeout_at(until, self.recorded_members(mob_id))
                 .await
                 .ok()??;
+            // A member of a mob beside the launch mob that has no private
+            // owner of its own takes its mob's, as the Console's listing
+            // gives it: the person the mob is private to owns every member
+            // of it, and a mob whose owner the launch's record cannot tell
+            // is withheld from everyone but an administrator.
+            if *mob_id != self.default_mob {
+                for member in &mut roster {
+                    self.owners
+                        .give_mob_owner(mob_id.as_str(), false, &mut member.labels);
+                }
+            }
             let members = shown.members_shown(mob_id, &roster)?;
             if members.is_empty() {
                 return None;
@@ -1165,17 +1196,21 @@ impl HostOfMobs {
             let read = self.set.members_standing(mob_id, &members).await.ok()?;
             // The set answers that it read no named member where the mob's
             // store may not be read now: a load or an unload that began
-            // after the record was read. That is not the members' word.
+            // after the record was read. That is not the members' word: the
+            // read is made again while the bound lasts, and after it the
+            // answer has no such member, as where the record could not be
+            // read.
             let read_none = read.members_read == 0
                 && matches!(read.standing, meerkat_contracts::WireMobStanding::Unknown);
             if read_none
-                && tokio::time::Instant::now() < until
                 && self.loaded_handle(mob_id).await.is_none()
                 && matches!(self.set.stored_members(mob_id).await, Ok(None))
-                && self.roster_stands(mob_id).await
             {
-                tokio::time::sleep(ROSTER_READ_PAUSE).await;
-                continue;
+                if tokio::time::Instant::now() < until && self.roster_stands(mob_id).await {
+                    tokio::time::sleep(ROSTER_READ_PAUSE).await;
+                    continue;
+                }
+                return None;
             }
             return a_word_of_the_named_members(read);
         }

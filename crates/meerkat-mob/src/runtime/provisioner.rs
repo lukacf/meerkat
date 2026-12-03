@@ -6212,6 +6212,13 @@ impl SessionBackend {
                                 .registration_is_current_without_runtime_owner(&registration)
                                 .await
                         {
+                            if own_live != OwnLiveAttachment::Release {
+                                self.set_aside_reporters_for_registration_rebuild(
+                                    adapter,
+                                    &registration,
+                                )
+                                .await;
+                            }
                             let released = match own_live.requeue_for_rebuild() {
                                 None => {
                                     adapter
@@ -6264,6 +6271,16 @@ impl SessionBackend {
                     "exact attachment for '{session_id}' changed before explicit-resume takeover"
                 ))
             })?;
+
+            if own_live != OwnLiveAttachment::Release
+                && let Some(registration) = adapter
+                    .current_session_registration_witness(session_id)
+                    .await
+            {
+                // The retirement lease pins this exact attachment and registration.
+                self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+                    .await;
+            }
 
             // The retirement lease retains exact M. Release B before the
             // process-owned teardown reacquires B for post-stop cleanup.
@@ -6908,6 +6925,25 @@ impl SessionBackend {
         self.runtime_sessions.read().await.get(session_id).cloned()
     }
 
+    /// This registration is being replaced for a member that stays seated,
+    /// not released for good. A reporter on an older registration of the
+    /// same member must not follow it.
+    async fn set_aside_reporters_for_registration_rebuild(
+        &self,
+        adapter: &MeerkatMachine,
+        registration: &meerkat_runtime::RuntimeSessionRegistrationWitness,
+    ) {
+        if let Some(registry) = adapter
+            .ops_lifecycle_registry_if_current_registration(registration)
+            .await
+        {
+            self.ops_adapter.set_aside_reporters_for_rebuild(
+                registration.session_id(),
+                &(registry as Arc<dyn OpsLifecycleRegistry>),
+            );
+        }
+    }
+
     /// Release a detached registration (durability-ready, no committed
     /// executor attachment) so the member can be re-attached (#1248).
     ///
@@ -6942,6 +6978,8 @@ impl SessionBackend {
             unregister = ?unregister,
             "member reload found a detached runtime registration; completing its unregister and re-attaching the session"
         );
+        self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+            .await;
         let admission = adapter
             .observe_unregister_session_registration_if_current(&registration)
             .await
@@ -15465,14 +15503,14 @@ impl ProvisionFinish {
                 );
             }
             (None, None, Some(generated_owner_session_id)) => {
-                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding else {
+                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding.as_ref() else {
                     return Err(MobError::Internal(
                         "mob provisioner received generated operation owner authority without prepared generated bindings"
                             .into(),
                     ));
                 };
                 if generated_owner_session_id != created_bridge_session_id
-                    || prepared_owner_session_id != created_bridge_session_id
+                    || prepared_owner_session_id != &created_bridge_session_id
                 {
                     return Err(MobError::Internal(format!(
                         "generated pending spawn operation owner '{generated_owner_session_id}' did not match created bridge session '{created_bridge_session_id}'"
@@ -15492,7 +15530,7 @@ impl ProvisionFinish {
                         created_bridge_session_id.clone(),
                         superseded_ops_binding.as_ref(),
                         generated_owner_session_id,
-                        registry,
+                        Arc::clone(registry),
                     )?;
                     if let super::ops_adapter::RevivedSessionOpsBinding::ParentOwnerEnded {
                         owner_bridge_session_id,
@@ -15518,7 +15556,7 @@ impl ProvisionFinish {
                         .bind_session_registry_installing(
                             created_bridge_session_id.clone(),
                             generated_owner_session_id,
-                            registry,
+                            Arc::clone(registry),
                         )?;
                     #[cfg(test)]
                     if provision_finish_test_hooks::take(
@@ -15622,6 +15660,13 @@ impl ProvisionFinish {
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
+        }
+        // The fallible attachment commit, operation disarm and provisional
+        // cleanup boundary are all behind us. The local registry that was
+        // prepared for this exact registration is also the right registry
+        // for its reporters when this member itself reports to a parent.
+        if let Some((session_id, local_registry)) = prepared_ops_binding.as_ref() {
+            backend.ops_adapter.owner_registration_published(session_id, local_registry);
         }
         Ok(MemberSpawnReceipt {
             member_ref: MemberRef::from_bridge_session_id(created_bridge_session_id),

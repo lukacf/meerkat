@@ -1437,6 +1437,24 @@ What a release does not do:
   woken while the member that seated it is still live reports to that member
   again.
 
+#### When the seating member's registration is rebuilt
+
+Reloading a detached registration, or resuming a stopped mob that must replace
+that registration, does not retire the seating member. Work sent to a member
+that reports to it can be refused as pending while the registration is being
+replaced. After the rebuild, the member's next dispatch reports to the seating
+member's new registration. A stop and resume that keeps the registration does
+not interrupt that binding.
+
+Installing a replacement registry is not enough: its attachment must be able
+to serve. If that commit fails, reporter dispatch stays pending and starts no
+work until the owner publishes a serving replacement or the reporter is released
+and woken.
+This does not cover a durability reload that seals the owner's registry: its
+reporters receive the same refusals as before. Releasing or retiring the owner,
+including a runtime close without a rebuild, still refuses a reporter as having
+an ended owner, not a pending rebuild.
+
 #### A member whose seating member was retired
 
 A member that another member seated with its member tools (`spawn_member`,
@@ -1492,8 +1510,8 @@ Nothing is re-owned when the seating member is retired, and the refusal is
 a hold the mob keeps. The mob records it in its journal for each member that
 reports to the session that ended: at a retire, a respawn or a release of
 the seating member; when the runtime itself closes the seating member's
-registration; and, for a member whose work reports to a session outside the
-mob, at the first dispatch that is refused. The hold survives a restart of
+registration without a rebuild; and, for a member whose work reports to a
+session outside the mob, at the first dispatch that is refused. The hold survives a restart of
 the host, a wake after the member's idle runtime was torn down and a resume
 of the mob: a held member is not built or woken, and its dispatches stay
 refused. Only the release by name lifts it (step 1 above). The member's next
@@ -1514,10 +1532,9 @@ next load. The limits of the hold:
   reporter is served at the next load. An idle close, a stand-down and the
   last owner's release leave a mob loaded: it serves teardown verbs,
   retirement, cancellation and completions, and takes no new dispatch.
-- A resume of the mob that discards the seating member's stale registration,
-  and a reload of the seating member that completes its detached unregister,
-  retire the registry its reporters hold: they are held as at any other end
-  of that registration, until released by name.
+- Replacing the registration of a member that stays seated is not an owner
+  end. Its published reporters wait for the [rebuilt registration](#when-the-seating-members-registration-is-rebuilt)
+  to serve; they do not need a release by name.
 - If a member is marked while waking beside a placed peer and its wake ends
   back in Dormant with no wake owed, releasing it by name does not schedule
   another wake. It stays dormant until a delivery or wiring wakes it.

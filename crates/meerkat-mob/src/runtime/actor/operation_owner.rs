@@ -397,11 +397,9 @@ impl MobActor {
     /// until its host releases it by name. In a mob whose admission is
     /// closed and which stays loaded, an end of an owner's registration
     /// that no verb of the mob marked is not recorded; the reporter is
-    /// served at the next load. A resume of the mob that discards the
-    /// owner's stale registration, and a reload of the owner that completes
-    /// its detached unregister, retire the registry the reporters hold:
-    /// they are marked as at any other end of that registration and stay
-    /// held until released by name.
+    /// served at the next load. A reporter set aside for the rebuild of
+    /// its owner's exact registration has no active binding to the retired
+    /// registry. It waits for a serving replacement without recording a hold.
     pub(in crate::runtime) async fn mark_member_refused_by_ended_owner(
         &mut self,
         identity: &AgentIdentity,

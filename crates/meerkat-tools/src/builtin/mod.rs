@@ -36,6 +36,7 @@ pub const COMMS_TOOL_NAMES: &[&str] = &[
     "send_request",
     "send_response",
     "peers",
+    "acknowledge_arrival",
 ];
 
 /// Tool names of the builtin utilities on every target: `datetime`, the
@@ -95,7 +96,7 @@ pub mod web_search;
 
 // Re-export core types for convenience
 #[cfg(feature = "comms")]
-pub use comms::CommsToolSurface;
+pub use comms::{CommsToolSurface, RuntimeArrivalAcknowledger};
 pub use composite::{CompositeDispatcher, CompositeDispatcherError};
 pub use config::{
     BuiltinToolConfig, EnforcedToolPolicy, ResolvedToolPolicy, ToolMode, ToolPolicyLayer,

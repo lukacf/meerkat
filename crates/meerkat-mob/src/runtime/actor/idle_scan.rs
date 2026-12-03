@@ -124,7 +124,11 @@
 //! WHAT THE SCAN WAITS ON. One step reads a store, under a bound: the store
 //! read of step 5 runs under what is left of
 //! [`UNREGISTERED_MEMBER_WORK_READ_BOUND`], one deadline for the whole
-//! observation, repeats included. The quiescence read never waits, and the
+//! observation, repeats included. A member's quiescence read waits for one
+//! lock only, the session's operations registry, by an async sleep and for
+//! no longer than the runtime's stated bound for it (a terminal transition
+//! holds that lock across its persist; past the bound the read says so);
+//! the reads made for the marks do not wait at all, and the
 //! operations adapter's bindings are tried, never waited for. Three awaits
 //! have NO bound in this file: the roster read (the roster's lock), the
 //! lookup of each member's comms runtime (once per observation) and the
@@ -1452,7 +1456,10 @@ async fn idle_scan_member(
         }
         Err(_) => sample.inbox_unread = true,
     }
-    match runtime.session_quiescence(session_id, comms) {
+    // The waiting form: a session's operations registry that is held
+    // across the persist of an operation's end is waited out within the
+    // runtime's bound, by an async sleep; every other answer is at once.
+    match runtime.session_quiescence_waiting(session_id, comms).await {
         SessionQuiescenceRead::Registered(quiescence) => {
             // `is_quiet` is the runtime's own conjunction of every fact it
             // reads: a fact added to it there is read here with no change.

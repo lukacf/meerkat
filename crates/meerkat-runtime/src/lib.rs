@@ -106,6 +106,7 @@ pub mod host_stack;
 pub mod identifiers;
 pub mod ingress_types;
 pub mod input;
+pub mod input_acknowledgement;
 pub mod input_admission_custody;
 pub mod input_audit;
 pub mod input_authority;
@@ -122,6 +123,7 @@ pub mod member_live;
 pub mod member_observation;
 pub mod mob_adapter;
 pub mod mob_operator_authority;
+pub mod operator_notice;
 pub mod ops_lifecycle;
 pub(crate) mod panic_boundary;
 pub(crate) mod peer_attachments;
@@ -190,6 +192,12 @@ pub(crate) struct SessionRuntimeBindingsAuthority {
     /// Minted by an attached actor recovery lease, whose claim sits on an
     /// entry with a serving attachment. Such bindings own no rollback.
     pub(crate) attached_actor_recovery: bool,
+    /// The runtime owner that minted these bindings, held weakly: a session
+    /// entry keeps its canonical bindings, so a strong reference here would
+    /// keep the owner alive through its own registry. Read only to bind a
+    /// session's own authority to its owner (its acknowledgement authority);
+    /// it grants nothing by itself.
+    pub(crate) machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +289,7 @@ pub(crate) fn session_runtime_bindings_authority(
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     legacy_actor_materialization_generation: Option<u64>,
     release_materialization_claim_on_drop: bool,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     Arc::new(SessionRuntimeBindingsAuthority {
         session_id,
@@ -292,6 +301,7 @@ pub(crate) fn session_runtime_bindings_authority(
         legacy_actor_materialization_generation,
         release_materialization_claim_on_drop,
         attached_actor_recovery: false,
+        machine,
     })
 }
 
@@ -305,6 +315,7 @@ pub(crate) fn attached_actor_recovery_bindings_authority(
     teardown_gate: Arc<handles::HandleTeardownGate>,
     materialization_claim_id: uuid::Uuid,
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     Arc::new(SessionRuntimeBindingsAuthority {
         session_id,
@@ -316,6 +327,7 @@ pub(crate) fn attached_actor_recovery_bindings_authority(
         legacy_actor_materialization_generation: None,
         release_materialization_claim_on_drop: false,
         attached_actor_recovery: true,
+        machine,
     })
 }
 
@@ -329,6 +341,7 @@ pub(crate) fn local_session_runtime_bindings_authority(
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     legacy_actor_materialization_generation: Option<u64>,
     release_materialization_claim_on_drop: bool,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     session_runtime_bindings_authority(
         session_id,
@@ -339,6 +352,7 @@ pub(crate) fn local_session_runtime_bindings_authority(
         materialization_claim_state,
         legacy_actor_materialization_generation,
         release_materialization_claim_on_drop,
+        machine,
     )
 }
 
@@ -650,16 +664,17 @@ pub use identifiers::{
 pub use ingress_types::{ContentShape, RequestId, ReservationKey};
 pub use input::{
     ContinuationInput, ContinuationKind, ExternalEventInput, FlowStepInput, Input, InputDurability,
-    InputHeader, InputOrigin, InputVisibility, OperationInput, PeerConvention, PeerInput,
-    PromptInput, ResponseProgressPhase, ResponseTerminalStatus, peer_response_terminal_input,
-    response_terminal_status_from_wire,
+    InputHeader, InputOrigin, InputVisibility, OperationInput, OperatorNoticeMark, PeerConvention,
+    PeerInput, PromptInput, ResponseProgressPhase, ResponseTerminalStatus,
+    peer_response_terminal_input, response_terminal_status_from_wire,
 };
+pub use input_acknowledgement::InputAcknowledgement;
 pub use input_ledger::InputLedger;
 pub use input_scope::InputScope;
 pub use input_state::{
     InputAbandonReason, InputLifecycleState, InputState, InputStateEvent, InputStateHistoryEntry,
-    InputTerminalOutcome, PolicySnapshot, ReconstructionSource, verify_exact_replay,
-    verify_exact_resume_replay,
+    InputTerminalOutcome, PolicySnapshot, ReconstructionSource,
+    verify_exact_operator_notice_replay, verify_exact_replay, verify_exact_resume_replay,
 };
 /// The source-owned original work a governed input's authority association
 /// names, re-exported so a host or the facade can name it without its own
@@ -711,6 +726,9 @@ pub use meerkat_machine::{
     PredecessorPublication, PredecessorPublicationRefused, PredecessorSettlementRefusal,
     PredecessorTailCommit, PredecessorWork, SettledBy, SettledInput,
 };
+pub use meerkat_machine::{
+    SessionArrivalAcknowledger, ShownArrivalAcknowledgement, session_arrival_acknowledger,
+};
 pub use meerkat_machine_types::{
     CommittedModelRoutingHandoff, HydratedSessionLlmState, ImageOperationRoutingRequest,
     ImageOperationRoutingResult, ModelRoutingApprovalDisposition, ModelRoutingHandoffHoldReason,
@@ -743,6 +761,7 @@ pub use meerkat_machine_types::{
     canonical_meerkat_machine_runtime_internal_manifest,
     canonical_supervisor_bridge_command_classifications,
 };
+pub use operator_notice::OperatorNoticeState;
 pub use ops_lifecycle::{
     OpsLifecycleConfig, OpsLifecyclePersistenceRequest, PersistedOpsSnapshot,
     RuntimeOpsLifecycleRegistry,

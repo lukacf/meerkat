@@ -1,5 +1,7 @@
 //! The non-waiting quiescence read of one session
-//! ([`MeerkatMachine::session_quiescence`]).
+//! ([`MeerkatMachine::session_quiescence`]) and its form that waits out a
+//! held operations registry
+//! ([`MeerkatMachine::session_quiescence_waiting`]).
 //!
 //! Observation only. The read takes no lock it could wait on behind I/O:
 //!
@@ -13,6 +15,15 @@
 //! - the counter and the drain marker are atomics;
 //! - the driver's lock, which is held across store awaits, is never taken:
 //!   the active inputs are read from the authority's own state.
+//!
+//! THE WAITING FORM, BOUNDED. A sample that misses the operations
+//! registry's lock is taken again, with an async sleep between two samples
+//! in which no lock is held, for at most [`OPERATIONS_REGISTRY_READ_WAIT`]:
+//! a reader that asks while a terminal transition persists gets the
+//! session's word once the store has answered, and the typed busy only
+//! when the hold outlasts the bound. The sleep yields the task's thread to
+//! the runtime: no thread is blocked. A sample that finds the lock free is
+//! the answer: nothing is waited for.
 
 use std::sync::Arc;
 
@@ -53,9 +64,85 @@ struct SampledEntry {
     degraded: bool,
 }
 
+/// How long [`MeerkatMachine::session_quiescence_waiting`] waits for the
+/// session's operations registry before it answers
+/// `OperationsRegistryBusy`.
+///
+/// It is a bound ON a reader's wait behind ONE durable store write. A
+/// terminal transition of an operation holds the registry's lock from its
+/// apply until the store has answered for its snapshot, and a read made in
+/// that time finds the lock held though nothing is wrong. Without a wait
+/// such a read answers "could not be read" for every such instant.
+///
+/// The value is taken from a measurement (the rows
+/// `the_hold_of_a_terminal_persist_is_measured_on_*` of the operations
+/// registry, debug build): the hold of a registry that keeps up to twenty
+/// operations was at most 7.9 ms on the in-memory store and 39.9 ms on the
+/// SQLite store, so 50 ms waits such a write out. The hold grows with the
+/// operations a registry keeps (about 0.4 ms each in those rows: 74 ms and
+/// 92 ms at two hundred), and a longer hold is answered
+/// `OperationsRegistryBusy` at the bound. The holder still keeps the lock
+/// across its persist: this bound does not shorten that.
+pub(crate) const OPERATIONS_REGISTRY_READ_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+/// The first pause between two samples of a read that waits out a held
+/// operations registry; each later pause is twice the one before, up to
+/// [`REGISTRY_WAIT_LONGEST_PAUSE`].
+const REGISTRY_WAIT_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The longest pause between two samples of such a read.
+const REGISTRY_WAIT_LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Take `sample` again while it answers that the operations registry's
+/// lock was held, for at most `bound`, and answer the first sample that
+/// says anything else, or the sample taken last.
+///
+/// A sample that finds the lock free is answered at once: nothing is
+/// waited for. Between two samples the task sleeps on the runtime's timer
+/// and holds no lock: its thread runs other tasks meanwhile, and every
+/// sample is of one instant, as a single sample is. The last pause is cut
+/// to what is left of `bound` and the sample after it is the last, so a
+/// lock held for longer answers `OperationsRegistryBusy` at the bound, not
+/// later.
+async fn wait_out_registry_hold(
+    bound: std::time::Duration,
+    mut sample: impl FnMut() -> SessionQuiescenceRead,
+) -> SessionQuiescenceRead {
+    let mut last = sample();
+    if !registry_was_held(&last) {
+        return last;
+    }
+    let started = meerkat_core::time_compat::Instant::now();
+    let mut pause = REGISTRY_WAIT_FIRST_PAUSE;
+    loop {
+        let waited = started.elapsed();
+        if waited >= bound {
+            return last;
+        }
+        crate::tokio::time::sleep(pause.min(bound.saturating_sub(waited))).await;
+        last = sample();
+        if !registry_was_held(&last) {
+            return last;
+        }
+        pause = (pause * 2).min(REGISTRY_WAIT_LONGEST_PAUSE);
+    }
+}
+
+/// Whether `read` says only that the operations registry's lock was held.
+fn registry_was_held(read: &SessionQuiescenceRead) -> bool {
+    matches!(
+        read,
+        SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::OperationsRegistryBusy)
+    )
+}
+
 impl MeerkatMachine {
     /// The quiescence evidence of `session_id`, read at this instant without
-    /// waiting on any lock that can be held across I/O.
+    /// waiting on any lock that can be held across I/O. A held operations
+    /// registry answers `OperationsRegistryBusy` at once;
+    /// [`Self::session_quiescence_waiting`] waits such a hold out, within
+    /// a bound.
     ///
     /// `comms` is the comms runtime whose inbox the caller reads beside this
     /// answer. The read answers `Registered` only while the session's drain
@@ -256,6 +343,34 @@ impl MeerkatMachine {
         })
     }
 
+    /// [`Self::session_quiescence`], asked again while the session's
+    /// operations registry is found held, for at most
+    /// `OPERATIONS_REGISTRY_READ_WAIT`.
+    ///
+    /// A terminal transition of an operation holds that registry across
+    /// its persist, and a read made in that time finds it held though
+    /// nothing is wrong. This read waits such a write out: every sample is
+    /// the one-instant read, no lock is held between two samples, and the
+    /// wait between them is an async sleep, so the task yields its thread
+    /// and nothing of the runtime is stalled. A sample that finds the
+    /// registry free is the answer and nothing is waited for. A registry
+    /// held past the bound answers `OperationsRegistryBusy` at the bound.
+    /// Every other answer of a sample is given at once.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    pub async fn session_quiescence_waiting(
+        &self,
+        session_id: &SessionId,
+        comms: &Arc<dyn meerkat_core::agent::CommsRuntime>,
+    ) -> SessionQuiescenceRead {
+        wait_out_registry_hold(OPERATIONS_REGISTRY_READ_WAIT, || {
+            self.session_quiescence(session_id, comms)
+        })
+        .await
+    }
+
     /// Whether a close replay custody of `session_id` is outstanding in this
     /// process: the replay a live channel's close detached may still write
     /// rows on the session, whether or not the session has a runtime entry
@@ -286,5 +401,110 @@ impl MeerkatMachine {
     #[must_use]
     pub fn session_live_close_replay_outstanding(&self, session_id: &SessionId) -> bool {
         self.live_close_replay_custodies.any(session_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn held() -> SessionQuiescenceRead {
+        SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::OperationsRegistryBusy)
+    }
+
+    /// THE READ DOES NOT WAIT WHEN THE REGISTRY IS FREE. A first sample that
+    /// says anything but "the registry's lock was held" is the answer: it is
+    /// the only sample taken, whatever the bound.
+    #[tokio::test]
+    async fn a_sample_that_finds_the_registry_free_is_the_only_one_taken() {
+        let answers: [fn() -> SessionQuiescenceRead; 2] = [
+            || SessionQuiescenceRead::NotRegistered,
+            || SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::SessionMapBusy),
+        ];
+        for answer in answers {
+            let mut samples = 0;
+            let started = Instant::now();
+            let read = wait_out_registry_hold(Duration::from_secs(5), || {
+                samples += 1;
+                answer()
+            })
+            .await;
+            let waited = started.elapsed();
+            eprintln!("ROW a first sample of {read:?}: {samples} sample, {waited:?}");
+            assert_eq!(read, answer());
+            assert_eq!(samples, 1, "nothing is asked again");
+            assert!(waited < Duration::from_secs(1), "nothing is waited for");
+        }
+    }
+
+    /// A REGISTRY LET GO INSIDE THE BOUND IS WAITED OUT. The samples answer
+    /// "held" three times and then the session's word: that word is the
+    /// answer, and no sample is taken after it.
+    #[tokio::test]
+    async fn a_registry_let_go_inside_the_bound_answers_the_first_sample_after_it() {
+        let mut samples = 0;
+        let read = wait_out_registry_hold(Duration::from_secs(5), || {
+            samples += 1;
+            if samples <= 3 {
+                held()
+            } else {
+                SessionQuiescenceRead::NotRegistered
+            }
+        })
+        .await;
+        eprintln!("ROW a registry let go after three held samples: {samples} samples");
+        assert_eq!(read, SessionQuiescenceRead::NotRegistered);
+        assert_eq!(samples, 4);
+    }
+
+    /// A REGISTRY HELD PAST THE BOUND ANSWERS "HELD" AT THE BOUND, AND THE
+    /// WAIT STALLS NOTHING. Every sample says held: the read asks again
+    /// until the bound has passed and answers held then, not before and not
+    /// much later. The row runs on one thread: a second task of the same
+    /// runtime counts its own turns while the read waits, so a wait that
+    /// blocked the thread would leave that count at zero.
+    #[tokio::test]
+    async fn a_registry_held_past_the_bound_answers_held_at_the_bound_and_stalls_nothing() {
+        let bound = Duration::from_millis(40);
+        let turns = Arc::new(AtomicU64::new(0));
+        let other = tokio::spawn({
+            let turns = Arc::clone(&turns);
+            async move {
+                loop {
+                    turns.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+        let mut samples = 0_u32;
+        let started = Instant::now();
+        let read = wait_out_registry_hold(bound, || {
+            samples += 1;
+            held()
+        })
+        .await;
+        let waited = started.elapsed();
+        let turns_meanwhile = turns.load(Ordering::SeqCst);
+        other.abort();
+        eprintln!(
+            "ROW a registry held past a bound of {bound:?}: {samples} samples, {waited:?}, the other task ran {turns_meanwhile} times meanwhile"
+        );
+        assert_eq!(read, held());
+        assert!(samples > 1, "the read asked again inside the bound");
+        assert!(
+            waited >= bound,
+            "the read waited {waited:?}, less than the bound"
+        );
+        assert!(
+            waited < bound * 5,
+            "the read waited {waited:?}, far past the bound"
+        );
+        assert!(
+            turns_meanwhile >= 2,
+            "another task of the same thread ran {turns_meanwhile} times while the read waited"
+        );
     }
 }

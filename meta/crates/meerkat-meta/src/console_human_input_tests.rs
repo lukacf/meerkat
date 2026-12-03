@@ -3778,3 +3778,422 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
         }
     }
 }
+
+/// `POST /console/send` with `body` on the console router `app`: the status
+/// and the answer.
+async fn post_console_send(
+    app: &axum::Router,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/console/send")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("send request"),
+        )
+        .await
+        .expect("send response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("send body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The input rows Core's ledger holds for `session_id`.
+async fn member_input_rows(
+    machine: &meerkat_runtime::MeerkatMachine,
+    session_id: &SessionId,
+) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+    machine
+        .session_input_states(session_id)
+        .await
+        .expect("the member's input rows")
+        .report
+}
+
+/// Send `body`, which must be accepted, and return the rows the member's
+/// session gained by it, once each of them is terminal.
+async fn rows_gained_by_console_send(
+    app: &axum::Router,
+    machine: &meerkat_runtime::MeerkatMachine,
+    session_id: &SessionId,
+    body: serde_json::Value,
+) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+    let before = member_input_rows(machine, session_id)
+        .await
+        .into_iter()
+        .map(|row| row.state.input_id)
+        .collect::<Vec<_>>();
+    let (status, accepted) = post_console_send(app, body).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "the send is accepted: {accepted:#}"
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let gained = member_input_rows(machine, session_id)
+                .await
+                .into_iter()
+                .filter(|row| !before.contains(&row.state.input_id))
+                .collect::<Vec<_>>();
+            if !gained.is_empty() && gained.iter().all(|row| row.seed.terminal_outcome.is_some()) {
+                break gained;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the send's turn ends")
+}
+
+/// A Console send marked urgent is the operator's urgent notice: the
+/// member's session admits it as a notice, its turn tells the member of it,
+/// and its stored input reads told. A send without the mark beside it is
+/// ordinary work. The mark is refused, with nothing admitted, together with
+/// steer handling and with a value that is not a notice mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_send_marked_urgent_is_admitted_as_an_operator_notice() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let owner = Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&format!(
+                    r#"
+[mob]
+id = "console-urgent-notice-{}"
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.worker.tools]
+comms = true
+"#,
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap(),
+            )
+            .persistent_state(dir.path())
+            .comms(true)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    super::console_side_chat_tests::seeded_member(owner.mob_runtime(), "worker", "alpha", &[])
+        .await
+        .expect("seed the member");
+    // An open console: no sign-in, one anonymous operator.
+    let mut decisions = super::console_human_admission_tests::state().decisions;
+    decisions.console.require_app_auth = false;
+    decisions.console.read_only = false;
+    let app = owner.build_console_json_router_with_policy(
+        decisions,
+        Arc::new(AllowAllConsoleVisibilityPolicy),
+    );
+    let machine = owner
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let session_id = owner
+        .mob_handle()
+        .get_member(&crate::member_comms_id::mob_member_id("alpha"))
+        .await
+        .unwrap()
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .expect("the member has a session");
+    let send = |key: &str, content: &str| {
+        json!({
+            "identity": "alpha",
+            "content": content,
+            "origin": "console",
+            "idempotency_key": key,
+        })
+    };
+
+    let plain = rows_gained_by_console_send(
+        &app,
+        &machine,
+        &session_id,
+        send("plain-1", "ordinary work"),
+    )
+    .await;
+    let mut urgent = send("urgent-1", "stop the rollout");
+    urgent["notice"] = json!("urgent");
+    let noticed = rows_gained_by_console_send(&app, &machine, &session_id, urgent).await;
+    let notices = noticed
+        .iter()
+        .filter_map(|row| row.state.operator_notice)
+        .collect::<Vec<_>>();
+    assert!(
+        notices.len() == 1 && notices[0].told_at.is_some(),
+        "the urgent send's admitted input is a notice its turn told the member of: {notices:?}"
+    );
+    assert!(
+        plain.iter().all(|row| row.state.operator_notice.is_none()),
+        "a send without the mark is ordinary work"
+    );
+
+    let mut steered = send("urgent-steer", "urgent and now");
+    steered["notice"] = json!("urgent");
+    steered["handling_mode"] = json!("steer");
+    let mut loud = send("urgent-loud", "loud");
+    loud["notice"] = json!("loud");
+    for (case, body) in [
+        ("with steer handling", steered),
+        ("with a value that is no notice mark", loud),
+    ] {
+        let before = member_input_rows(&machine, &session_id).await.len();
+        let (status, answer) = post_console_send(&app, body).await;
+        assert_eq!(
+            (status, &answer["error"]),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                &json!("invalid_request")
+            ),
+            "a notice {case} is refused: {answer:#}"
+        );
+        assert_eq!(
+            member_input_rows(&machine, &session_id).await.len(),
+            before,
+            "a notice {case} admits nothing"
+        );
+    }
+    owner.shutdown().await;
+}
+
+/// The code that reads a stored `user_input` frame's payload as released in
+/// v0.9.19: `ConsoleSender`, `ConsoleSender::of_frame_payload`,
+/// `ConsoleSender::attribution` and `ConsoleHumanAttribution` of
+/// `meta/crates/meerkat-meta/src/console_aggregator/types.rs` at that tag,
+/// copied here and frozen. The member types are today's, which read the
+/// wire names of that release.
+#[allow(dead_code)]
+mod released_0_9_19_frame_payload {
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct ConsoleSender {
+        pub kind: crate::console_aggregator::ConsoleActorKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assurance: Option<meerkat_core::ApprovalAssurance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub display_name: Option<String>,
+        pub caller_scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub requester: Option<meerkat_core::PrincipalRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model_label: Option<String>,
+    }
+
+    impl ConsoleSender {
+        pub(super) fn of_frame_payload(payload: &Value) -> Option<Self> {
+            payload
+                .get("sender")
+                .and_then(|sender| serde_json::from_value(sender.clone()).ok())
+        }
+
+        pub(super) fn attribution(&self) -> ConsoleHumanAttribution {
+            ConsoleHumanAttribution {
+                requester: self.requester.clone(),
+                sender_label: self
+                    .model_label
+                    .clone()
+                    .and_then(meerkat_mob::SenderLabel::new),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct ConsoleHumanAttribution {
+        pub(super) requester: Option<meerkat_core::PrincipalRef>,
+        pub(super) sender_label: Option<meerkat_mob::SenderLabel>,
+    }
+
+    impl ConsoleHumanAttribution {
+        pub(super) fn of_sender(sender: Option<&ConsoleSender>) -> Self {
+            sender.map(ConsoleSender::attribution).unwrap_or_default()
+        }
+    }
+}
+
+/// The frame of an urgent Console send records the notice under the payload
+/// key `operator_notice`, and the v0.9.19 code for that payload reads it
+/// without failing: the sender it reads is the recorded one, and what it
+/// carries to the member is what it carries for the same payload without the
+/// key. The limit this row names: that release has no notice, so a host of
+/// it that redispatches such a send (after a downgrade on the same store)
+/// delivers it as ordinary work, never as a notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_v0_9_19_code_reads_an_urgent_sends_frame_as_an_unmarked_send() {
+    use released_0_9_19_frame_payload as released;
+
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let owner = Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&format!(
+                    r#"
+[mob]
+id = "console-urgent-older-release-{}"
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.worker.tools]
+comms = true
+"#,
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap(),
+            )
+            .persistent_state(dir.path())
+            .comms(true)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    super::console_side_chat_tests::seeded_member(owner.mob_runtime(), "worker", "alpha", &[])
+        .await
+        .expect("seed the member");
+    // An open console: no sign-in, one anonymous operator.
+    let mut decisions = super::console_human_admission_tests::state().decisions;
+    decisions.console.require_app_auth = false;
+    decisions.console.read_only = false;
+    let app = owner.build_console_json_router_with_policy(
+        decisions,
+        Arc::new(AllowAllConsoleVisibilityPolicy),
+    );
+    let machine = owner
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let session_id = owner
+        .mob_handle()
+        .get_member(&crate::member_comms_id::mob_member_id("alpha"))
+        .await
+        .unwrap()
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .expect("the member has a session");
+
+    rows_gained_by_console_send(
+        &app,
+        &machine,
+        &session_id,
+        json!({
+            "identity": "alpha",
+            "content": "stop the rollout",
+            "origin": "console",
+            "idempotency_key": "urgent-older-release-1",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    let timeline = super::console_token_lapse_tests::console_rpc_as(
+        &app,
+        None,
+        "meta/console/query_timeline",
+        json!({ "identity": "alpha" }),
+    )
+    .await;
+    let payload = timeline["result"]["frames"]
+        .as_array()
+        .expect("the timeline lists the member's frames")
+        .iter()
+        .filter(|frame| frame["kind"] == "user_input")
+        .map(|frame| &frame["payload"])
+        .find(|payload| payload.to_string().contains("stop the rollout"))
+        .expect("the send's user_input frame")
+        .clone();
+    assert!(
+        payload.get("operator_notice").is_some(),
+        "the urgent send's frame records the notice: {payload:#}"
+    );
+
+    let sender = released::ConsoleSender::of_frame_payload(&payload);
+    assert_eq!(
+        sender.is_some(),
+        payload.get("sender").is_some(),
+        "the v0.9.19 code reads the sender the frame recorded: {payload:#}"
+    );
+    let mut without_the_key = payload.clone();
+    without_the_key
+        .as_object_mut()
+        .expect("a frame's payload is an object")
+        .remove("operator_notice");
+    assert_eq!(
+        released::ConsoleHumanAttribution::of_sender(sender.as_ref()),
+        released::ConsoleHumanAttribution::of_sender(
+            released::ConsoleSender::of_frame_payload(&without_the_key).as_ref()
+        ),
+        "the v0.9.19 code carries to the member what it carries without the key"
+    );
+    owner.shutdown().await;
+}
+
+/// An urgent notice delivered through a mob's exported bridge reaches the
+/// member as a notice: the exported view hands the notice delivery, with
+/// its mark, to the bridge it exports. A view that left the notice delivery
+/// to the trait's default would refuse it, and the member's session would
+/// hold no notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_urgent_notice_through_the_exported_bridge_reaches_the_member_as_a_notice() {
+    let h = Harness::new(WAIT).await;
+    // The exported view, built as the composition builds its own export.
+    let exported = PublicSessionBridge::new(h.bridge.clone(), h.unified.mob_runtime().clone());
+    let machine = h
+        .unified
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let notices = |rows: &[meerkat_runtime::input_state::StoredInputState]| {
+        rows.iter()
+            .filter(|row| row.state.operator_notice.is_some())
+            .count()
+    };
+    assert_eq!(
+        notices(&member_input_rows(&machine, &h.session_id).await),
+        0,
+        "the member holds no notice before the delivery"
+    );
+
+    let interaction = uuid::Uuid::new_v4();
+    let mut delivery = BridgeDelivery::new("stop the rollout".into(), HandlingMode::Queue);
+    delivery.interaction_id = Some(interaction.to_string());
+    delivery.delivery_identity =
+        Some(MobDeliveryIdentity::new("exported-notice", interaction.to_string()).unwrap());
+    let delivered =
+        <PublicSessionBridge as crate::identity_first::bridge::SessionBridge>::deliver_host_human_operator_notice(
+            &exported,
+            &h.runtime_id,
+            &h.session_id,
+            delivery,
+            meerkat_runtime::OperatorNoticeMark::Urgent,
+        )
+        .await;
+    assert_eq!(
+        delivered.as_ref().ok(),
+        Some(&h.session_id),
+        "the exported bridge carries the notice to the member's session: {delivered:?}"
+    );
+    assert_eq!(
+        notices(&member_input_rows(&machine, &h.session_id).await),
+        1,
+        "the member's session admitted the delivery as a notice"
+    );
+    h.stop().await;
+}

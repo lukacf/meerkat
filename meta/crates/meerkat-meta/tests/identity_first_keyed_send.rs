@@ -125,9 +125,45 @@ impl AgentCustomizer for NoopCustomizer {
 #[derive(Clone, Default)]
 struct RecordingClient {
     requests: Arc<Mutex<Vec<String>>>,
+    /// The turn a row holds open at its model call
+    /// ([`RecordingClient::hold_the_turn_mentioning`]).
+    held: Arc<Mutex<Option<Arc<HeldTurn>>>>,
+}
+
+/// One turn of the member, held open at its model call until the row
+/// releases it: what the member's own tools do is done inside it.
+struct HeldTurn {
+    needle: String,
+    entered: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+impl HeldTurn {
+    /// Wait until the held turn is at its model call.
+    async fn entered(&self) {
+        tokio::time::timeout(WAIT, self.entered.notified())
+            .await
+            .expect("the member's turn reaches its model call");
+    }
+
+    /// Let the held turn end.
+    fn release(&self) {
+        self.released.notify_one();
+    }
 }
 
 impl RecordingClient {
+    /// Hold open the next turn whose request mentions `needle`.
+    fn hold_the_turn_mentioning(&self, needle: &str) -> Arc<HeldTurn> {
+        let held = Arc::new(HeldTurn {
+            needle: needle.to_string(),
+            entered: tokio::sync::Notify::new(),
+            released: tokio::sync::Notify::new(),
+        });
+        *self.held.lock().unwrap() = Some(Arc::clone(&held));
+        held
+    }
+
     /// The recorded requests that mention `needle`.
     fn requests_mentioning(&self, needle: &str) -> Vec<String> {
         self.requests
@@ -151,13 +187,27 @@ impl meerkat_client::LlmClient for RecordingClient {
         &'a self,
         request: &'a LlmRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
-        self.requests
-            .lock()
-            .unwrap()
-            .push(serde_json::to_string(&request.messages).expect("request messages serialize"));
+        let recorded =
+            serde_json::to_string(&request.messages).expect("request messages serialize");
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            if held
+                .as_ref()
+                .is_some_and(|held| recorded.contains(&held.needle))
+            {
+                held.take()
+            } else {
+                None
+            }
+        };
+        self.requests.lock().unwrap().push(recorded);
         let [usage, done] =
             llm_usage::usage_then_done(request, meerkat::Provider::OpenAI, StopReason::EndTurn);
         Box::pin(async_stream::stream! {
+            if let Some(held) = held {
+                held.entered.notify_one();
+                held.released.notified().await;
+            }
             yield Ok(LlmEvent::TextDelta { delta: ANSWER.to_string(), meta: None });
             yield Ok(usage);
             yield Ok(done);
@@ -790,5 +840,490 @@ async fn send_status_refuses_an_internal_only_identity_as_send_does() {
     assert_eq!(sent["error"]["code"], -32002, "{sent}");
     assert_eq!(keyed["error"]["code"], -32002, "{keyed}");
     assert_eq!(read["error"]["code"], -32002, "{read}");
+    boot.shutdown().await;
+}
+
+/// A keyed `meta/send` marked urgent is the operator's urgent notice: the
+/// identity's session admits it as a notice, its turn tells the member of
+/// it, and its stored input reads told. A keyed send without the mark is
+/// ordinary work. The mark is refused, with nothing committed, together
+/// with steer handling, without an idempotency key, and with a value that
+/// is not a notice mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_meta_send_marked_urgent_is_delivered_as_an_operator_notice() {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start(&temp.path().join("state"), &unique_mob_id(), &client).await;
+    let machine = boot
+        .unified
+        .mob_runtime()
+        .session_service()
+        .expect("the persistent runtime has a session service")
+        .acquire_runtime_adapter(None)
+        .expect("the runtime machine is acquired")
+        .expect("the session service owns a runtime machine");
+    // The stored row of an admitted pair, read from Core's input ledger.
+    let stored_row = |pair: Value| {
+        let machine = Arc::clone(&machine);
+        async move {
+            let session = meerkat_core::types::SessionId::parse(
+                pair["session_id"].as_str().expect("a session id"),
+            )
+            .expect("a valid session id");
+            let input = meerkat_core::lifecycle::InputId::from_uuid(
+                uuid::Uuid::parse_str(pair["input_id"].as_str().expect("an input id"))
+                    .expect("a valid input id"),
+            );
+            machine
+                .input_state(&session, &input)
+                .await
+                .expect("input state read")
+                .expect("the admitted input's row")
+        }
+    };
+
+    let urgent = json!({
+        "identity": IDENTITY,
+        "content": "Stop the rollout.",
+        "idempotency_key": "urgent-1",
+        "notice": "urgent",
+    });
+    let admitted = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = boot.rpc("meta/send", urgent.clone()).await;
+            if state(&result) == "admitted" {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the urgent send is admitted");
+    let pair = admitted["continuation"]["status"].clone();
+    boot.status_until_terminal(IDENTITY, &pair).await;
+    let notice = stored_row(pair).await.state.operator_notice;
+    assert!(
+        notice.is_some_and(|notice| notice.told_at.is_some()),
+        "the urgent send's admitted input is a notice its turn told the member of: {notice:?}"
+    );
+
+    let plain = boot
+        .replay_until_admitted("Ingest item 1.", "plain-1")
+        .await;
+    let pair = plain["continuation"]["status"].clone();
+    boot.status_until_terminal(IDENTITY, &pair).await;
+    assert_eq!(
+        stored_row(pair).await.state.operator_notice,
+        None,
+        "a keyed send without the mark is ordinary work"
+    );
+
+    for (case, params) in [
+        (
+            "with steer handling",
+            json!({
+                "identity": IDENTITY,
+                "content": "Urgent and now.",
+                "idempotency_key": "urgent-refused",
+                "handling_mode": "steer",
+                "notice": "urgent",
+            }),
+        ),
+        (
+            "without an idempotency key",
+            json!({"identity": IDENTITY, "content": "Urgent, unkeyed.", "notice": "urgent"}),
+        ),
+        (
+            "with a value that is no notice mark",
+            json!({
+                "identity": IDENTITY,
+                "content": "Loud.",
+                "idempotency_key": "urgent-refused",
+                "notice": "loud",
+            }),
+        ),
+    ] {
+        let refused = boot.call("meta/send", params).await;
+        assert_eq!(
+            refused["error"]["code"], -32602,
+            "a notice {case} is refused: {refused}"
+        );
+    }
+    // Nothing was committed under the refused key: other content is
+    // accepted under it, never answered as a conflict.
+    let committed = boot
+        .keyed_send("Ingest item 2, after the refusals.", "urgent-refused")
+        .await;
+    assert!(
+        ["pending", "admitted"].contains(&state(&committed)),
+        "nothing was committed under the refused key: {committed}"
+    );
+    boot.shutdown().await;
+}
+
+impl Boot {
+    /// The runtime machine of the gateway's sessions: what a member's own
+    /// acknowledgement tool calls.
+    fn machine(&self) -> Arc<meerkat_runtime::MeerkatMachine> {
+        self.unified
+            .mob_runtime()
+            .session_service()
+            .expect("the persistent runtime has a session service")
+            .acquire_runtime_adapter(None)
+            .expect("the runtime machine is acquired")
+            .expect("the session service owns a runtime machine")
+    }
+
+    /// `meta/send` of `params`, replayed until its status is `admitted`;
+    /// that answer.
+    async fn send_until_admitted(&self, params: Value) -> Value {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let result = self.rpc("meta/send", params.clone()).await;
+                if state(&result) == "admitted" {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the send is admitted")
+    }
+
+    /// One `meta/input_facts` of an admitted pair of `identity`; the whole
+    /// reply.
+    async fn input_facts(&self, identity: &str, pair: &Value) -> Value {
+        self.call("meta/input_facts", pair_params(identity, pair))
+            .await
+    }
+}
+
+/// The parameters `meta/send_status` and `meta/input_facts` read an admitted
+/// pair of `identity` with.
+fn pair_params(identity: &str, pair: &Value) -> Value {
+    json!({
+        "identity": identity,
+        "session_id": pair["session_id"],
+        "input_id": pair["input_id"],
+    })
+}
+
+/// The `facts` of a `meta/input_facts` reply, which must be an answer that
+/// holds the facts and nothing beside them.
+fn facts_of(reply: &Value) -> &Value {
+    assert!(
+        reply.get("error").is_none(),
+        "meta/input_facts failed: {reply}"
+    );
+    let members: Vec<&str> = reply["result"]
+        .as_object()
+        .expect("meta/input_facts answers an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        vec!["facts"],
+        "the answer holds the facts and nothing else: {reply}"
+    );
+    &reply["result"]["facts"]
+}
+
+/// The time a fact carries, which must be an RFC 3339 time.
+fn fact_time(fact: &Value) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(fact["at"].as_str().expect("the fact carries its time"))
+        .expect("the fact's time is RFC 3339")
+}
+
+/// `meta/input_facts` reads what the sender of an input may know of it: for
+/// an urgent keyed send, whether the member was told of the notice and when,
+/// and whether and when the member acknowledged it. A notice reads told once
+/// the turn that shows it has ended, or at once when the member acknowledges
+/// it inside that turn, as its tool does. While that turn's model request is
+/// still out and the member has acknowledged nothing, the notice reads
+/// waiting. A keyed send without the mark reads as no notice; an input the
+/// session does not hold reads as no facts. The answer holds those two
+/// facts and nothing else: no sequence, no position, no count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_facts_reads_an_urgent_notice_told_then_acknowledged() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start(&temp.path().join("state"), &unique_mob_id(), &client).await;
+    let machine = boot.machine();
+
+    let held = client.hold_the_turn_mentioning("Stop the rollout.");
+    let admitted = boot
+        .send_until_admitted(json!({
+            "identity": IDENTITY,
+            "content": "Stop the rollout.",
+            "idempotency_key": "urgent-facts-1",
+            "notice": "urgent",
+        }))
+        .await;
+    let pair = admitted["continuation"]["status"].clone();
+    held.entered().await;
+    // Inside the turn that shows the notice, its model request still out.
+    // Everything is read first and judged once the turn is released, so a
+    // failed row holds no turn open.
+    let read_in_the_turn = boot.input_facts(IDENTITY, &pair).await;
+    let session = meerkat_core::types::SessionId::parse(
+        pair["session_id"].as_str().expect("the pair's session id"),
+    )
+    .expect("a valid session id");
+    let input = meerkat_core::lifecycle::InputId::from_uuid(
+        uuid::Uuid::parse_str(pair["input_id"].as_str().expect("the pair's input id"))
+            .expect("a valid input id"),
+    );
+    let members_answer = machine.acknowledge_input(&session, &input).await;
+    let read_acknowledged = boot.input_facts(IDENTITY, &pair).await;
+    held.release();
+    boot.status_until_terminal(IDENTITY, &pair).await;
+    let read_after_the_turn = boot.input_facts(IDENTITY, &pair).await;
+
+    assert_eq!(
+        facts_of(&read_in_the_turn),
+        &json!({
+            "notice": {"state": "waiting"},
+            "acknowledged": {"state": "not_acknowledged"},
+        }),
+        "a turn that has not ended, of a member that has acknowledged nothing, tells nobody yet"
+    );
+    assert!(
+        matches!(
+            members_answer,
+            Ok(Some(
+                meerkat_runtime::InputAcknowledgement::Acknowledged { .. }
+            ))
+        ),
+        "the member acknowledges the notice inside its turn: {members_answer:?}"
+    );
+    let acknowledged = facts_of(&read_acknowledged);
+    assert_eq!(
+        acknowledged,
+        &json!({
+            "notice": {"state": "told", "at": acknowledged["notice"]["at"]},
+            "acknowledged": {
+                "state": "acknowledged",
+                "at": acknowledged["acknowledged"]["at"],
+            },
+        }),
+        "the member's acknowledgement inside the turn reads told and acknowledged at once"
+    );
+    assert!(
+        fact_time(&acknowledged["acknowledged"]) >= fact_time(&acknowledged["notice"]),
+        "the acknowledgement is not before the telling: {acknowledged}"
+    );
+    assert_eq!(
+        facts_of(&read_after_the_turn),
+        acknowledged,
+        "the facts stand once the turn has ended, the first time told with them"
+    );
+
+    // A notice the member never acknowledges: told by its turn's end alone.
+    let unacknowledged = boot
+        .send_until_admitted(json!({
+            "identity": IDENTITY,
+            "content": "Tell the owner.",
+            "idempotency_key": "urgent-facts-2",
+            "notice": "urgent",
+        }))
+        .await;
+    let unacknowledged_pair = unacknowledged["continuation"]["status"].clone();
+    boot.status_until_terminal(IDENTITY, &unacknowledged_pair)
+        .await;
+    let read_unacknowledged = boot.input_facts(IDENTITY, &unacknowledged_pair).await;
+    let told = facts_of(&read_unacknowledged);
+    assert_eq!(
+        told,
+        &json!({
+            "notice": {"state": "told", "at": told["notice"]["at"]},
+            "acknowledged": {"state": "not_acknowledged"},
+        }),
+        "a notice whose turn has ended reads told, and not acknowledged by a member that said nothing"
+    );
+    assert!(
+        fact_time(&told["notice"]) >= fact_time(&acknowledged["notice"]),
+        "the later notice is not told before the earlier one: {told}"
+    );
+
+    let plain = boot
+        .replay_until_admitted("Ingest item 1.", "plain-facts-1")
+        .await;
+    let plain_pair = plain["continuation"]["status"].clone();
+    boot.status_until_terminal(IDENTITY, &plain_pair).await;
+    let read_plain = boot.input_facts(IDENTITY, &plain_pair).await;
+    assert_eq!(
+        facts_of(&read_plain),
+        &json!({
+            "notice": {"state": "none"},
+            "acknowledged": {"state": "not_acknowledged"},
+        }),
+        "a keyed send without the mark is no notice"
+    );
+
+    let read_unknown = boot
+        .call(
+            "meta/input_facts",
+            json!({
+                "identity": IDENTITY,
+                "session_id": pair["session_id"],
+                "input_id": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(
+        facts_of(&read_unknown),
+        &Value::Null,
+        "an input the session does not hold reads as no facts: {read_unknown}"
+    );
+    boot.shutdown().await;
+}
+
+/// `meta/input_facts` makes `meta/send_status`'s checks in its order: a
+/// session the identity never had (one no binding names, one another
+/// identity holds) and an internal-only identity are refused with the error
+/// `meta/send_status` answers the same parameters, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_facts_refuses_what_send_status_refuses_with_its_error() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start_with(
+        &temp.path().join("state"),
+        &unique_mob_id(),
+        &client,
+        vec![
+            spec(),
+            spec_for(OTHER, AgentAddressability::Addressable),
+            spec_for(INTERNAL, AgentAddressability::InternalOnly),
+        ],
+    )
+    .await;
+
+    let no_such_input = uuid::Uuid::new_v4().to_string();
+    for (case, identity, session) in [
+        (
+            "a session no binding names",
+            IDENTITY,
+            meerkat_core::types::SessionId::new().to_string(),
+        ),
+        (
+            "a session another identity holds",
+            IDENTITY,
+            boot.session_of(OTHER).await,
+        ),
+        (
+            "an internal-only identity",
+            INTERNAL,
+            boot.session_of(INTERNAL).await,
+        ),
+    ] {
+        let params = json!({
+            "identity": identity,
+            "session_id": session,
+            "input_id": no_such_input,
+        });
+        let status = boot.call("meta/send_status", params.clone()).await;
+        let facts = boot.call("meta/input_facts", params).await;
+        assert!(
+            status["error"].is_object(),
+            "control: meta/send_status refuses {case}: {status}"
+        );
+        assert_eq!(
+            serde_json::to_string(&facts["error"]).expect("the error serializes"),
+            serde_json::to_string(&status["error"]).expect("the error serializes"),
+            "meta/input_facts refuses {case} with meta/send_status's error: {facts}"
+        );
+    }
+    boot.shutdown().await;
+}
+
+/// `meta/input_facts` is advertised where `meta/send_status` is: the SDKs
+/// gate the read on this advertisement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capabilities_advertise_input_facts_beside_send_status() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start(&temp.path().join("state"), &unique_mob_id(), &client).await;
+
+    let capabilities = boot.rpc("meta/capabilities", json!({})).await;
+    let methods = capabilities["methods"]
+        .as_array()
+        .expect("the capabilities list the methods");
+    for method in ["meta/send_status", "meta/input_facts"] {
+        assert!(
+            methods.contains(&json!(method)),
+            "{method} is advertised: {capabilities}"
+        );
+    }
+    boot.shutdown().await;
+}
+
+/// Only a keyed `meta/send` carries an urgent notice. Every other method
+/// that sends content to a member refuses `"notice": "urgent"` as invalid
+/// params, naming the parameter, and gives the member nothing: none
+/// delivers the content as ordinary work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_other_send_methods_refuse_a_notice_and_send_nothing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start(&temp.path().join("state"), &unique_mob_id(), &client).await;
+
+    let sends = [
+        (
+            "meta/send_message",
+            "A notice by member send.",
+            json!({"member_id": IDENTITY}),
+        ),
+        (
+            "meta/interact",
+            "A notice by interact.",
+            json!({"identity": IDENTITY}),
+        ),
+        (
+            "meta/dispatch",
+            "A notice by dispatch.",
+            json!({"identity": IDENTITY}),
+        ),
+        (
+            "meta/cross_mob/send",
+            "A notice by cross-mob send.",
+            json!({
+                "from_member_id": IDENTITY,
+                "remote_member_id": "peer",
+                "remote_mob_id": "another-mob",
+            }),
+        ),
+    ];
+    for (method, content, target) in &sends {
+        let mut params = target.clone();
+        params["content"] = json!(content);
+        params["notice"] = json!("urgent");
+        let refused = boot.call(method, params).await;
+        assert_eq!(
+            refused["error"]["code"], -32602,
+            "{method} refuses a notice: {refused}"
+        );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("notice")),
+            "{method} names the parameter it refuses: {refused}"
+        );
+    }
+    // A keyed send after the refusals has run: had a refused send been
+    // queued for the member, its content would stand in a request by now.
+    let after = boot
+        .replay_until_admitted("Ingest item 1, after the refusals.", "after-refusals-1")
+        .await;
+    boot.status_until_terminal(IDENTITY, &after["continuation"]["status"])
+        .await;
+    for (method, content, _) in &sends {
+        assert!(
+            client.requests_mentioning(content).is_empty(),
+            "{method} gave the member the content of a refused notice"
+        );
+    }
     boot.shutdown().await;
 }

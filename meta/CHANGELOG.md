@@ -936,6 +936,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   dropped before the releases begin leaves.
 - **A callback job whose worker is lost after its cancel was requested ends cancelled.** When the SDK gateway observed that the worker of a callback job was lost, in its reconcile pass or at the end of the attempt's lease, it took the job on from the loss whatever had been requested: a job that may run again was scheduled and a new attempt started with the cancel request cleared, and any other was recorded as lost. A cancel request stands until the job ends: such a job now ends cancelled, by that request, before the loss is classified or a retry is considered, and the reconcile pass goes on to the attempts after it.
 - **A callback job that waits for a retry with its cancel request set is ended, not started.** The SDK gateway's start of a callback attempt claimed such a record, and the claim clears the request, so the job ran again; and a lost job whose cancel request still stood, its loss observed by an earlier pass that ended nothing for it, was left lost. Now the start of a callback attempt ends such a waiting record cancelled and claims nothing, and the gateway's reconcile of callback jobs and its pass that starts due jobs first end the gateway's own records that are lost, or that wait for a retry, with the request set: before the host is asked anything and before a job is started. No callback is sent for them, since neither has a live attempt. A retry is refused to a job whose cancel was requested, so only a record written before that refusal existed (a host of 0.9.19 or earlier on the same store still writes it) waits for a retry with its request set. A candidate launch ends nothing, and a job with no cancel request is started, retried or left as before. See Core's changelog, "a cancel request stands until the job ends". (Shown by tests on the gateway's dispatcher over in-memory stores; no gateway process was run.)
+- Agent memory, bundled SQLite store: a call that names a record by id for
+  a scope tests the scope before it reads the stored record. An update, a
+  forget, an edit and a recall of a whole record that name an id of another
+  scope, by `memory_id`, by `record_id` or by both, are answered as for an id
+  no record has, also when that record's stored row cannot be read by this
+  build; the id-addressed fetch of record bodies leaves such an id out. A
+  stored row that cannot be read is an error only to a call of the row's own
+  scope, as before.
 
 ### Security
 

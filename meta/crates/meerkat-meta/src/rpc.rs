@@ -15284,6 +15284,143 @@ shell = true
         Ok(())
     }
 
+    /// A request names no record of another identity, whatever that record's
+    /// stored rows hold. Both revisions of a record in another identity's
+    /// memory are given a trust tier word this build does not know; an
+    /// update and a forget by both ids (either way round), by `memory_id`
+    /// alone and by `record_id` alone, and a recall by `record_id`, are
+    /// answered with the same bytes as by two ids no record has, and no
+    /// answer holds the word. Every id and word here is made up for this
+    /// row, in stores of its own.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_names_no_record_of_another_identity_whose_rows_do_not_read()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const OTHER: &str = "identity:other-desk";
+        const REALM: &str = "team";
+        const UNREAD: &str = "tier-of-a-later-build";
+
+        let record = || crate::memory::records::NewMemoryRecord {
+            kind: crate::memory::records::MemoryKind::Fact,
+            title: "Retro time".to_string(),
+            description: String::new(),
+            body: "The retro is on Fridays.".to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        };
+        let requests = |first: &str, second: &str| {
+            let scoped = |extra: Value| {
+                let mut params = json!({"identity": IDENTITY, "realm": REALM});
+                if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                    params.extend(extra.clone());
+                }
+                params
+            };
+            let taken = |ids: Value| {
+                let mut params = scoped(ids);
+                if let Some(params) = params.as_object_mut() {
+                    params.insert("title".to_string(), json!("Taken"));
+                    params.insert("body".to_string(), json!("Another identity's record."));
+                }
+                params
+            };
+            vec![
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/recall",
+                    scoped(json!({"record_id": second})),
+                ),
+            ]
+        };
+
+        // The other identity's record, with two revisions; then both stored
+        // rows hold the unread word.
+        let with_dir = tempfile::tempdir()?;
+        let (with_runtime, with_ctx, with_provider) =
+            agent_memory_rig(&with_dir, "rpc-agent-memory-unread-rows-test", IDENTITY).await?;
+        let first = written_as(&with_provider, REALM, OTHER, record()).await?;
+        let second = with_provider
+            .supersede(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: REALM.to_string(),
+                    identity: OTHER.to_string(),
+                },
+                &first,
+                crate::memory::records::NewMemoryRecord {
+                    body: "The retro is on Thursdays.".to_string(),
+                    ..record()
+                },
+            )
+            .await?;
+        let store = with_provider
+            .as_bundled_store()
+            .ok_or("the rig's provider is the bundled store")?;
+        for id in [&first, &second] {
+            assert_eq!(
+                store.store_trust_word_for_test(REALM, id, UNREAD)?,
+                1,
+                "the row of {id} holds the unread word"
+            );
+        }
+        // A store that holds neither id.
+        let without_dir = tempfile::tempdir()?;
+        let (without_runtime, without_ctx, _without_provider) =
+            agent_memory_rig(&without_dir, "rpc-agent-memory-no-such-rows-test", IDENTITY).await?;
+
+        let mut differing: Vec<String> = Vec::new();
+        for (method, params) in requests(&first, &second) {
+            let with_the_rows =
+                agent_memory_call(&with_runtime, &with_ctx, method, params.clone()).await?;
+            let without_them =
+                agent_memory_call(&without_runtime, &without_ctx, method, params.clone()).await?;
+            if with_the_rows != without_them {
+                differing.push(format!(
+                    "{method} {params}: {with_the_rows} where ids no record has answer \
+                     {without_them}"
+                ));
+            }
+            if with_the_rows.to_string().contains(UNREAD) {
+                differing.push(format!(
+                    "{method} {params}: the answer holds the row's word"
+                ));
+            }
+        }
+        assert!(differing.is_empty(), "{differing:#?}");
+        Ok(())
+    }
+
     /// A request that names a `memory_id` and a `record_id` of ONE record is
     /// served as its `memory_id` alone is: a forget that names a superseded
     /// revision withdraws that revision only, and an update that names the

@@ -2013,7 +2013,10 @@ impl SqliteAgentMemoryStore {
         let gate = self.gate();
         let events = self.events();
         self.with_realm_conn(scope.realm(), |conn| {
-            let record = load_record(conn, scope.realm(), &memory_id)?;
+            // The scope is tested on the stored row's scope columns before
+            // the row is read: an id of another scope is answered as an id
+            // no record has, whatever that row holds.
+            let record = load_record_of_scope(conn, scope, &memory_id)?;
             let deletable = record.is_some_and(|record| {
                 record.scope == *scope && record.status != RecordStatus::Tombstoned
             });
@@ -2078,8 +2081,10 @@ impl SqliteAgentMemoryStore {
             // One refusal for an id no record has and for the id of a record
             // of another scope: a caller learns nothing about a scope it did
             // not name. The log line is the same constant for both: it names
-            // no id and says nothing of another scope.
-            let existing = load_record(conn, &realm, prior)?;
+            // no id and says nothing of another scope. The scope is tested on
+            // the stored row's scope columns before the row is read, so the
+            // refusal is the same whatever a row of another scope holds.
+            let existing = load_record_of_scope(conn, &expected_scope, prior)?;
             let in_the_scope =
                 matches!(&existing, Some(existing) if existing.scope == expected_scope);
             if !in_the_scope {
@@ -2354,6 +2359,47 @@ impl SqliteAgentMemoryStore {
     ) -> Result<Vec<MemoryId>, AgentMemoryError> {
         self.with_realm_conn(realm, |conn| {
             ids.iter().map(|id| first_revision_id(conn, id)).collect()
+        })
+    }
+
+    /// The id of the record the revision `id` belongs to, when `id` is a
+    /// revision of `scope` (active, forgotten or held); `None` when no
+    /// revision of that scope has the id. The scope is tested on the stored
+    /// row before the row is read ([`load_record_of_scope`]).
+    pub(crate) async fn record_id_of_scope_revision(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<Option<MemoryId>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let id = id.to_string();
+        run_blocking(move || {
+            store.with_realm_conn(scope.realm(), |conn| {
+                load_record_of_scope(conn, &scope, &id)?
+                    .map(|revision| first_revision_id(conn, &revision.id))
+                    .transpose()
+            })
+        })
+        .await
+    }
+
+    /// Test seam: the stored row `memory_id` of `realm` is given the trust
+    /// tier word `word`, as a row a later build wrote would hold a word this
+    /// build does not know. The count of rows changed.
+    #[cfg(test)]
+    pub(crate) fn store_trust_word_for_test(
+        &self,
+        realm: &str,
+        memory_id: &str,
+        word: &str,
+    ) -> Result<usize, AgentMemoryError> {
+        self.with_realm_conn(realm, |conn| {
+            conn.execute(
+                "UPDATE records SET trust = ?1 WHERE memory_id = ?2",
+                params![word, memory_id],
+            )
+            .map_err(sql_err)
         })
     }
 
@@ -4412,8 +4458,11 @@ impl crate::memory::factory_handle::SelectedRecordFetch for SqliteAgentMemorySto
             let mut records = Vec::new();
             for id in &ids {
                 for scope in &scopes {
+                    // The scope is tested on the stored row before the row
+                    // is read: an id outside the scopes is absent, whatever
+                    // its row holds.
                     let found = store.with_realm_conn(scope.realm(), |conn| {
-                        load_record(conn, scope.realm(), id)
+                        load_record_of_scope(conn, scope, id)
                     })?;
                     if let Some(record) = found
                         && record.scope == *scope
@@ -4441,8 +4490,9 @@ impl crate::memory::factory_handle::SelectedRecordFetch for SqliteAgentMemorySto
             let mut records = Vec::new();
             for id in &ids {
                 for scope in &scopes {
+                    // As in `fetch_records`: the scope first, then the row.
                     let found = store.with_realm_conn(scope.realm(), |conn| {
-                        load_record(conn, scope.realm(), id)
+                        load_record_of_scope(conn, scope, id)
                     })?;
                     if let Some(record) = found
                         && record.scope == *scope
@@ -5557,6 +5607,58 @@ fn load_record(
     row.map(|row| row.into_record(realm)).transpose()
 }
 
+/// Where the stored row `memory_id` stands to a scope, read from the row's
+/// two scope columns alone.
+enum StoredRowScope {
+    /// No row has the id.
+    Absent,
+    /// The row belongs to another scope.
+    Other,
+    /// The row belongs to the scope.
+    Same,
+}
+
+/// Where the stored row `memory_id` stands to `scope`. Nothing but the row's
+/// scope columns is read, so the answer does not depend on whether the rest
+/// of the row can be read.
+fn stored_row_scope(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<StoredRowScope, AgentMemoryError> {
+    let stored: Option<(String, String)> = conn
+        .query_row(
+            "SELECT scope_kind, scope_key FROM records WHERE memory_id = ?1",
+            params![memory_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(match stored {
+        None => StoredRowScope::Absent,
+        Some((kind, key)) if kind == scope.kind_str() && key == scope.key() => StoredRowScope::Same,
+        Some(_) => StoredRowScope::Other,
+    })
+}
+
+/// The record `memory_id` names when its stored row belongs to `scope`.
+///
+/// The scope is tested on the row's scope columns before the row is read
+/// ([`stored_row_scope`]). A call that names an id by a scope is therefore
+/// answered for a row of another scope as for an id no record has, whatever
+/// that row holds: a stored row that does not read is an error only to a
+/// call of the row's own scope.
+fn load_record_of_scope(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
+    match stored_row_scope(conn, scope, memory_id)? {
+        StoredRowScope::Same => load_record(conn, scope.realm(), memory_id),
+        StoredRowScope::Absent | StoredRowScope::Other => Ok(None),
+    }
+}
+
 /// The id of the record the revision `revision_id` belongs to: the id of
 /// its first revision, the end of its steps back ([`prior_revision_id`]).
 /// Revisions are never removed, so the answer is the same after every later
@@ -5690,7 +5792,9 @@ fn active_revision_of(
     scope: &MemoryScope,
     memory_id: &str,
 ) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
-    let Some(named) = load_record(conn, scope.realm(), memory_id.trim())? else {
+    // The scope is tested on the stored row before the row is read: an id
+    // of another scope is answered as an id no record has.
+    let Some(named) = load_record_of_scope(conn, scope, memory_id.trim())? else {
         return Ok(None);
     };
     if named.scope != *scope {
@@ -5709,8 +5813,15 @@ fn active_revision_of(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let Some(revision) = load_record(conn, scope.realm(), &id)? else {
-            continue;
+        // A revision of another scope ends the way, as before; it is told by
+        // its scope columns and is not read.
+        let revision = match stored_row_scope(conn, scope, &id)? {
+            StoredRowScope::Absent => continue,
+            StoredRowScope::Other => return Ok(None),
+            StoredRowScope::Same => match load_record(conn, scope.realm(), &id)? {
+                Some(revision) => revision,
+                None => continue,
+            },
         };
         if revision.scope != *scope {
             return Ok(None);
@@ -5734,7 +5845,7 @@ fn held_revision_of(
     memory_id: &str,
 ) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
     Ok(
-        load_record(conn, scope.realm(), memory_id.trim())?.filter(|revision| {
+        load_record_of_scope(conn, scope, memory_id.trim())?.filter(|revision| {
             revision.scope == *scope && matches!(revision.status, RecordStatus::Quarantined { .. })
         }),
     )
@@ -6391,6 +6502,138 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].memory_id, of_another_scope.memory_id);
         assert_eq!(kept[0].body, "The retro is on Fridays.");
+        Ok(())
+    }
+
+    /// The scope of a call is tested before a stored row is read. A row of
+    /// another scope that does not read (its stored trust tier is a word
+    /// this build does not know) is answered to the calling scope as an id
+    /// no record has: by an update, a forget, an edit, a forget by record id
+    /// and a whole read, each in the words it has for such an id, and no
+    /// answer holds the row's word; the id-addressed fetches find no record.
+    /// A call of the row's own scope is told that the row does not read, as
+    /// before. Every id and word here is made up for this row, in a store of
+    /// its own.
+    #[tokio::test]
+    async fn a_row_of_another_scope_that_does_not_read_is_answered_as_an_id_no_record_has()
+    -> Result<(), Box<dyn Error>> {
+        const UNREAD: &str = "tier-of-a-later-build";
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let other = AgentIdentity::parse("identity:other-desk")
+            .map_err(|err| std::io::Error::other(format!("test identity should parse: {err}")))?;
+        let of_another_scope = store
+            .remember(
+                "team",
+                &other,
+                new_memory("Retro time", "The retro is on Fridays."),
+            )
+            .await?;
+        let unread_id = of_another_scope.memory_id.clone();
+        let changed = store.store_trust_word_for_test("team", &unread_id, UNREAD)?;
+        assert_eq!(changed, 1, "the row's trust tier is the unread word");
+        let calling = identity_scope("team")?;
+        let own = MemoryScope::Identity {
+            realm: "team".to_string(),
+            identity: other.as_str().to_string(),
+        };
+
+        // What the five calls by id answer for `id` in `scope`, with the id
+        // taken out of the texts.
+        let answers = |scope: &MemoryScope, id: &str| -> Vec<String> {
+            let update = store.supersede_with_author_blocking(
+                scope,
+                id,
+                payload("Retro time", "Taken."),
+                MemoryAuthor::Application,
+            );
+            let forget = store.forget_in_scope_blocking(scope, id, MemoryAuthor::Application);
+            let edit = store.edit_with_author_blocking(
+                scope,
+                id,
+                MemoryRecordEdit {
+                    body: Some("Taken.".to_string()),
+                    ..MemoryRecordEdit::default()
+                },
+                MemoryAuthor::Application,
+            );
+            let forget_record = store.forget_record_blocking(scope, id, MemoryAuthor::Application);
+            let read = store
+                .read_whole_blocking(scope, id)
+                .map(|record| record.is_some());
+            [
+                format!("update: {update:?}"),
+                format!("forget: {forget:?}"),
+                format!("edit: {edit:?}"),
+                format!("forget by record id: {forget_record:?}"),
+                format!("whole read: {read:?}"),
+            ]
+            .into_iter()
+            .map(|answer| answer.replace(id, "<id>"))
+            .collect()
+        };
+
+        let for_the_unread_row = answers(&calling, &unread_id);
+        assert_eq!(
+            for_the_unread_row,
+            answers(&calling, "mem-no-such-record"),
+            "a row of another scope that does not read is answered as an id no record has"
+        );
+        assert!(
+            for_the_unread_row[0].contains("record '<id>' does not exist"),
+            "the update is refused: {for_the_unread_row:?}"
+        );
+        assert!(
+            for_the_unread_row[4].contains("Ok(false)"),
+            "the whole read finds no record: {for_the_unread_row:?}"
+        );
+        for answer in &for_the_unread_row {
+            assert!(
+                !answer.contains(UNREAD),
+                "an answer to another scope holds the row's word: {answer}"
+            );
+        }
+
+        // The row's own scope is told that the row does not read.
+        for answer in answers(&own, &unread_id) {
+            assert!(
+                answer.contains(UNREAD),
+                "the row's own scope is not told the row's unread word: {answer}"
+            );
+        }
+
+        // The id-addressed fetches follow the same rule.
+        let ids = [unread_id.clone()];
+        let fetch: &dyn crate::memory::factory_handle::SelectedRecordFetch = &store;
+        assert!(
+            fetch
+                .fetch_records(std::slice::from_ref(&calling), &ids)
+                .await?
+                .is_empty(),
+            "a fetch by an id of another scope finds no record"
+        );
+        assert!(
+            fetch
+                .fetch_records_annotated(std::slice::from_ref(&calling), &ids)
+                .await?
+                .is_empty(),
+            "an annotated fetch by an id of another scope finds no record"
+        );
+        for told in [
+            fetch
+                .fetch_records(std::slice::from_ref(&own), &ids)
+                .await
+                .map(|records| records.len()),
+            fetch
+                .fetch_records_annotated(std::slice::from_ref(&own), &ids)
+                .await
+                .map(|records| records.len()),
+        ] {
+            assert!(
+                format!("{told:?}").contains(UNREAD),
+                "the row's own scope is not told the row's unread word: {told:?}"
+            );
+        }
         Ok(())
     }
 

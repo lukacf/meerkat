@@ -963,6 +963,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **The schedules of an ended private member follow who held its name.** A schedule aimed at an ephemeral member that is private to a person ends with that member, and a schedule made after its retirement began is the member's when the record of who held each name says so. The end is handed to its followers when the retirement begins and again when it ends, and an end a follower still owes is handed over again on growing waits. A schedule fire addressed to a name is read against that record first: it reaches no later holder of the name, and while the record cannot say, the fire is kept and asked again. A fire the read lets through reaches the lane that delivers it with its wake.
 
+- Agent memory, bundled SQLite store: a call that names a record by id for
+  a scope tests the scope before it reads the stored record. An update, a
+  forget, an edit and a recall of a whole record that name an id of another
+  scope, by `memory_id`, by `record_id` or by both, are answered as for an id
+  no record has, also when that record's stored row cannot be read by this
+  build; the id-addressed fetch of record bodies leaves such an id out. A
+  stored row that cannot be read is an error only to a call of the row's own
+  scope, as before.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

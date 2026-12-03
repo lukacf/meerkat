@@ -30643,6 +30643,89 @@ mod tests {
         );
     }
 
+    /// The case this cure exists for, in its real span. The host retires an
+    /// idle session-owned registration from its own runtime loop: after an
+    /// empty resume the loop commits the unregister's opening and exits, and
+    /// its watcher takes the teardown up afterwards. A prompt that arrives
+    /// in between (the watcher is parked here) is served: the door starts
+    /// the teardown the registration is owed, waits for its end and
+    /// registers the session again. Left to the registration step, the
+    /// prompt was never answered: the step holds the turn-finalization
+    /// boundary that the teardown's cleanup takes.
+    #[tokio::test]
+    async fn a_prompt_sent_after_the_hosts_own_retirement_opened_the_drain_window_is_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The loop's watcher is parked at its wake, and an empty resume (a
+        // job-completion wake with nothing pending) makes the loop retire
+        // its own registration and exit.
+        let adapter = runtime.runtime_adapter().clone();
+        let (watcher_parked, release_watcher) = adapter
+            .test_hold_runtime_loop_watcher_wake(&session_id)
+            .await
+            .expect("staging: the session's runtime loop is attached");
+        let (wake, _wake_completion) = adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Continuation(
+                    meerkat_runtime::ContinuationInput::detached_background_op_completed(),
+                ),
+            )
+            .await
+            .expect("staging: the completion wake is admitted");
+        assert!(
+            wake.is_accepted(),
+            "staging: the completion wake is accepted"
+        );
+        tokio::time::timeout(Duration::from_secs(30), watcher_parked)
+            .await
+            .expect("staging: the loop retired its registration and exited")
+            .expect("the watcher's hold reports");
+        assert!(
+            adapter.registration_leaving(&session_id).await,
+            "staging: the loop's own retirement left the registration draining"
+        );
+
+        // The prompt arrives before anything has taken the teardown up.
+        let text = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
+            .await
+            .expect("the prompt sent after the host's own retirement is answered")
+            .expect("the prompt sent after the host's own retirement is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+        drop(release_watcher);
+    }
+
     /// 2. Starting a turn returns a RunResult with expected text.
     #[tokio::test]
     async fn start_turn_returns_run_result() {

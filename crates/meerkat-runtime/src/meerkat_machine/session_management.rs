@@ -14027,6 +14027,27 @@ Ok::<(), RuntimeDriverError>(())
         .map(|_| ())
     }
 
+    /// Park the watcher of `session_id`'s attached runtime loop right after
+    /// its wake, before it takes the loop's teardown up. After an empty
+    /// resume the loop retires its own registration (it commits the
+    /// unregister's opening) and exits; with the watcher parked the
+    /// registration stays in that span: draining, its loop gone, no
+    /// unregister running. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. `None`
+    /// when the session has no attached loop here.
+    #[cfg(feature = "test-support")]
+    pub async fn test_hold_runtime_loop_watcher_wake(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    )> {
+        let sessions = self.sessions.read().await;
+        let slot = sessions.get(session_id)?.runtime_loop_teardown.as_ref()?;
+        Some(slot.support_hold_watcher_wake())
+    }
+
     /// Shorten this machine's unregister caller grace (the plain unregister's
     /// bounded wait before it reports `UnregisterInProgress`) for a test.
     #[cfg(feature = "test-support")]

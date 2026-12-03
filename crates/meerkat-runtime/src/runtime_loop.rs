@@ -3231,9 +3231,21 @@ pub(crate) struct RuntimeLoopTeardownSlot {
     /// [`Self::begin_watcher_kickoff`]). Taken under `last_unregister_result`.
     watcher_kickoffs: std::sync::Mutex<usize>,
     watcher_kickoffs_released: tokio::sync::Notify,
+    /// A hold on this slot's watcher right after its wake, for the rows of
+    /// other crates (see [`Self::support_hold_watcher_wake`]).
+    #[cfg(feature = "test-support")]
+    watcher_wake_support_hold: std::sync::Mutex<Option<WatcherWakeSupportHold>>,
     #[cfg(test)]
     watcher_test_hooks: std::sync::Mutex<WatcherTestHooks>,
 }
+
+/// A parked watcher's two halves: the sender reports the park, the receiver
+/// lets the watcher go on.
+#[cfg(feature = "test-support")]
+type WatcherWakeSupportHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// Test holds and witnesses on one slot's watcher and its unregister
 /// publication. A hold parks at its point, reports the park, and resumes once
@@ -3354,6 +3366,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3379,6 +3393,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3874,6 +3890,41 @@ impl RuntimeLoopTeardownSlot {
         &self,
     ) -> tokio::sync::oneshot::Receiver<()> {
         self.arm_watcher_test_witness(|hooks, witness| hooks.publication_waits = Some(witness))
+    }
+
+    /// Park this slot's watcher right after its wake, before its kickoff,
+    /// for a row of another crate: the loop has exited and nothing has taken
+    /// its teardown up. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. The same
+    /// point as [`Self::test_hold_watcher_wake`], which only this crate's
+    /// own tests can reach.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn support_hold_watcher_wake(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((parked_tx, release_rx));
+        (parked_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_watcher_wake_support_hold(&self) {
+        let hold = self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((parked_tx, release_rx)) = hold {
+            let _ = parked_tx.send(());
+            let _ = release_rx.await;
+        }
     }
 
     #[cfg(test)]
@@ -6684,6 +6735,8 @@ pub(crate) fn spawn_runtime_loop_with_completions(
     let teardown_session_id = session_id;
     tokio::spawn(async move {
         teardown_watcher_slot.wait_until_published().await;
+        #[cfg(feature = "test-support")]
+        teardown_watcher_slot.run_watcher_wake_support_hold().await;
         #[cfg(test)]
         teardown_watcher_slot
             .run_watcher_test_hold(|hooks| hooks.wake_hold.take())

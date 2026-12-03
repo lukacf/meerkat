@@ -22324,7 +22324,6 @@ async fn handle_console_runtime_rpc_with_visibility(
                     access_view,
                     governance,
                     authenticated_principal,
-                    absent,
                 )
                 .await
             {

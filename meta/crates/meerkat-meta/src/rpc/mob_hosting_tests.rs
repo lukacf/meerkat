@@ -2409,7 +2409,12 @@ async fn standing_bytes_on_the_console(
 /// The caller is no administrator, so it reads the withheld answer for the
 /// mob, though it is shown the mob's one member and the host reads `idle`;
 /// beside it the caller reads that the one member it is shown was read
-/// quiet. Its
+/// quiet. The member is seated as the host's own: the rules of this row
+/// hold a deny that names another agent, and the roster's record rules
+/// that deny out for a member the host seated (a member whose record does
+/// not say who seated it is the row
+/// `a_member_whose_record_does_not_say_who_seated_it_is_not_counted_loaded_or_not`).
+/// Its
 /// `meta/capabilities` lists the method and the feature `mob_standing`, and
 /// neither `hosted_mobs` nor any of the family's other six methods. A mob
 /// the caller may not address is refused as an id no mob has.
@@ -2427,7 +2432,7 @@ async fn a_caller_without_the_admin_grant_reads_the_withheld_standing_of_a_mob_i
         json!({"mob_config": config(&second)}),
     )
     .await;
-    seat(host.mob_handle(), "desk", None).await;
+    seat_as_the_host(host.mob_handle(), "desk").await;
 
     let refused = console_refusal(&app, "meta/mobs/get", json!({"mob_id": launch_mob})).await;
     assert_eq!(
@@ -2895,29 +2900,33 @@ async fn the_standing_of_a_mob_that_is_not_loaded_on_the_console() {
     }
 }
 
-/// The standing of the members a caller is shown is read for a loaded mob,
-/// and nothing is loaded to read it: while the mob is not loaded the answer
-/// has no such member.
+/// The standing of the members a caller is shown is the same whether their
+/// mob is loaded or not, and nothing is loaded to read it.
 ///
 /// A host that keeps its mobs in stores, with a Console that enforces
 /// access rules and has one caller, who views agents and holds no admin
-/// grant. Beside the launch mob the host has two mobs with one member
-/// each: the caller is shown the second mob's member, and is kept from the
-/// third mob's member by a rule, so it is shown no member of the third.
+/// grant; one rule denies the view of one agent by its name. Beside the
+/// launch mob the host has two mobs with one member each, seated as the
+/// host's own: the caller is shown the second mob's member, and the third
+/// mob's member is the agent the rule names, so it is shown no member of
+/// the third.
 ///
 /// - Both loaded: for the second mob the caller reads the withheld word and
-///   that the one member it is shown was read quiet; for the third it reads
-///   the withheld word alone.
-/// - Both unloaded: for each the caller reads the withheld word alone, and
-///   the read loads neither. For the third mob the status and the bytes are
-///   the ones read while it was loaded: a caller shown no member reads the
-///   same answer whether the mob is loaded or not. For the second mob the
-///   answer differs from the loaded one by the absent member: a caller who
-///   is shown a member of a mob can tell from it that the mob is not loaded.
+///   that the one member it is shown was read quiet (the deny names another
+///   agent, and the record says the host seated this one); for the third it
+///   reads the withheld word alone.
+/// - Both unloaded: for each the caller reads the status and the bytes it
+///   read while the mob was loaded, and the read loads neither. A caller
+///   cannot tell from its answer whether the mob is loaded.
 /// - The caller's own member list of the second mob loads it, and the
-///   standing then has the status and bytes of the first read again.
+///   standing has the same status and bytes again.
+///
+/// This row was `the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded`:
+/// it read no `members_standing` for the second mob while that mob was not
+/// loaded. It is pinned anew because the members are now judged on the
+/// roster's own record, which a store answers as a loaded mob does.
 #[tokio::test]
-async fn the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded() {
+async fn the_standing_of_the_members_shown_is_the_same_whether_the_mob_is_loaded_or_not() {
     let temp = tempfile::tempdir().expect("tempdir");
     let launch_mob = id("m");
     let mut host = stored_host(&temp, &launch_mob).await;
@@ -2931,10 +2940,9 @@ async fn the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded
             json!({"mob_config": config(mob_id)}),
         )
         .await;
-        seat(
+        seat_as_the_host(
             handle_of(&host, &MobId::from(mob_id.as_str())).await,
             member,
-            None,
         )
         .await;
     }
@@ -2981,11 +2989,10 @@ async fn the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded
         not_loaded(&second).await && not_loaded(&third).await,
         "the fixture of this row is two mobs of the host that are not loaded"
     );
-    let second_unloaded = standing_bytes_on_the_console(&app, &second).await;
     assert_eq!(
-        result_of(&second_unloaded),
-        Some(withheld(&second)),
-        "not loaded, a caller shown a member while it was loaded: the withheld word alone"
+        standing_bytes_on_the_console(&app, &second).await,
+        second_loaded,
+        "shown a member: the same status and bytes whether the mob is loaded or not"
     );
     assert_eq!(
         standing_bytes_on_the_console(&app, &third).await,
@@ -3015,8 +3022,9 @@ async fn the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded
     shut_down(&host, &[&second, &third]).await;
 }
 
-/// A door's member list for one caller, as a row states it: the members it
-/// shows that caller of every mob, or `None` for a door that has no list.
+/// What a door shows one caller, as a row states it: the members it shows
+/// that caller of every mob, whatever the mob's roster records, or `None`
+/// for a door that has no judgment of the mob.
 struct Shows(Option<Vec<meerkat_mob::AgentIdentity>>);
 
 impl Shows {
@@ -3037,13 +3045,12 @@ impl Shows {
 }
 
 impl crate::rpc::mob_hosting::MembersShownToACaller for Shows {
-    fn members_shown<'a>(
-        &'a self,
-        _mob_id: &'a MobId,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<Vec<meerkat_mob::AgentIdentity>>> + Send + 'a>,
-    > {
-        Box::pin(async move { self.0.clone() })
+    fn members_shown(
+        &self,
+        _mob_id: &MobId,
+        _roster: &[crate::rpc::mob_hosting::RecordedMember],
+    ) -> Option<Vec<meerkat_mob::AgentIdentity>> {
+        self.0.clone()
     }
 }
 
@@ -3084,6 +3091,705 @@ async fn standing_asked_for_shown(
         shown,
     )
     .await
+}
+
+/// The access rules of the rows that read, on a Console with a sign-in, the
+/// standing of the members of the mob `mob_id`: an administrator, and one
+/// allow that gives the second person the view of that mob's agents and so
+/// lets it address the mob. With `kept`, one deny keeps the agent of that
+/// name from the second person.
+fn the_viewer_views_the_agents_of(mob_id: &str, kept: Option<&str>) -> crate::AccessController {
+    let mut rules = vec![crate::access::AccessRule {
+        id: "views-the-mobs-agents".to_string(),
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        mobs: vec![mob_id.to_string()],
+        ..crate::access::AccessRule::default()
+    }];
+    if let Some(kept) = kept {
+        rules.push(crate::access::AccessRule {
+            id: "keeps-one-agent".to_string(),
+            effect: crate::access::AccessEffect::Deny,
+            subjects: vec![VIEWER.to_string()],
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents: vec![kept.to_string()],
+            ..crate::access::AccessRule::default()
+        });
+    }
+    crate::AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![ADMINISTRATOR.to_string()],
+        rules,
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("an enforced access configuration")
+}
+
+/// The Console of `host` with a sign-in for the administrator and the
+/// second person.
+fn console_with_a_sign_in(host: &UnifiedRuntime) -> axum::Router {
+    host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    )
+}
+
+/// The names `meta/list_members` answers the second person for `mob_id`,
+/// sorted.
+async fn listed_to_the_viewer(app: &axum::Router, mob_id: &str) -> Vec<String> {
+    let listed = ask_console_as(app, VIEWER, "meta/list_members", json!({"mob_id": mob_id})).await;
+    let mut names: Vec<String> = listed["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of members: {listed}"))
+        .iter()
+        .filter_map(|row| {
+            row.get("agent_identity")
+                .or_else(|| row.get("member_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// The standing of the members a caller is shown does not follow the load
+/// of their mob: the caller reads the same status and the same bytes while
+/// a member it is kept from works, after that member went quiet, after the
+/// host unloaded the mob, and after the host started again.
+///
+/// A host that keeps its mobs in stores, with a Console that has a sign-in
+/// and access rules: the second person views the agents of a second mob,
+/// is no administrator and holds no runtime admin grant, so it is not told
+/// the mob's state. The second mob has two members: `desk`, which the
+/// second person is shown, and `scout`, private to a third person.
+///
+/// - Both quiet, the mob loaded: the withheld word of the mob and, beside
+///   it, the one member shown read quiet. These bytes are what every later
+///   scene is compared with.
+/// - `scout`'s turn held at its model (the host reads `busy`): the same.
+/// - The turn ended: the same.
+/// - The mob unloaded while idle: the same, and the read loads nothing. A
+///   caller cannot tell from its answer that the members it is kept from
+///   went quiet and the host unloaded their mob.
+/// - The host ended and started again over the same stores, the mob not
+///   loaded: the same.
+///
+/// The row does not compare the answers' headers, and it does not compare
+/// how long each answer took.
+#[tokio::test]
+async fn the_standing_of_the_members_shown_is_the_same_loaded_unloaded_and_after_a_restart() {
+    const OWNER: &str = "person:owner@example.test";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let second = id("s");
+    let second_id = MobId::from(second.as_str());
+    let names_the_mob = json!({"mob_id": second});
+    let quiet;
+    {
+        let (gate, at_the_model) = tokio::sync::watch::channel(true);
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut host = launched_on(
+            &temp,
+            &launch_mob,
+            true,
+            Arc::new(InMemoryMetadataStore::new()),
+            Arc::new(ModelThatHolds {
+                gate: at_the_model,
+                held: Arc::clone(&held),
+            }),
+        )
+        .await;
+        let turns = TurnsHeld { gate, held };
+        host.set_access_controller(the_viewer_views_the_agents_of(&second, None));
+        let app = console_with_a_sign_in(&host);
+        result(
+            &host,
+            "meta/mobs/create",
+            json!({"mob_config": config(&second)}),
+        )
+        .await;
+        seat(handle_of(&host, &second_id).await, "desk", None).await;
+        seat(handle_of(&host, &second_id).await, "scout", Some(OWNER)).await;
+        let set = set_of(&host);
+        let not_loaded = || async {
+            set.mob_inventory()
+                .await
+                .expect("the inventory reads")
+                .dormant
+                .contains(&second_id)
+        };
+        let to_the_viewer = || async {
+            console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+        };
+
+        // Both quiet, the mob loaded.
+        assert_eq!(
+            listed_to_the_viewer(&app, &second).await,
+            ["desk"],
+            "the fixture of this row is a second person shown one member and kept from another"
+        );
+        stood(&host, &second, "idle").await;
+        quiet = to_the_viewer().await;
+        println!(
+            "ROW loaded, both quiet: {} {}",
+            quiet.0,
+            String::from_utf8_lossy(&quiet.1)
+        );
+        assert_eq!(
+            result_of(&quiet),
+            Some(withheld_beside_the_members_shown(&second, "idle", 1)),
+            "loaded, both quiet: the withheld word, and the one member shown read quiet"
+        );
+
+        // The kept member's turn, held at its model.
+        turns.hold();
+        let turn = turn_of(&handle_of(&host, &second_id).await, "scout");
+        turns.until_held(1).await;
+        stood(&host, &second, "busy").await;
+        assert_eq!(
+            to_the_viewer().await,
+            quiet,
+            "the kept member works: the same status and bytes"
+        );
+        turns.let_go();
+        ended(turn).await;
+        stood(&host, &second, "idle").await;
+        assert_eq!(
+            to_the_viewer().await,
+            quiet,
+            "the kept member went quiet: the same status and bytes"
+        );
+
+        // The host unloads the idle mob.
+        set.unload_idle_mobs_for_tests().await;
+        assert!(
+            not_loaded().await,
+            "the fixture of this row is a mob of the host that is not loaded"
+        );
+        let unloaded = to_the_viewer().await;
+        println!(
+            "ROW not loaded: {} {}",
+            unloaded.0,
+            String::from_utf8_lossy(&unloaded.1)
+        );
+        assert_eq!(
+            unloaded, quiet,
+            "the mob not loaded: the same status and bytes as while it was loaded"
+        );
+        assert!(not_loaded().await, "the standing read loaded nothing");
+        drop(set);
+        drop(app);
+        drop(turns);
+        end(host).await;
+    }
+
+    // The host starts again over the same stores.
+    let mut host = stored_host(&temp, &launch_mob).await;
+    host.set_access_controller(the_viewer_views_the_agents_of(&second, None));
+    let app = console_with_a_sign_in(&host);
+    let set = set_of(&host);
+    let known_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let inventory = set.mob_inventory().await.expect("the inventory reads");
+        if inventory.dormant.contains(&second_id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < known_by,
+            "the host that started again has the second mob, not loaded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_the_restart =
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await;
+    println!(
+        "ROW after a restart, not loaded: {} {}",
+        after_the_restart.0,
+        String::from_utf8_lossy(&after_the_restart.1)
+    );
+    assert_eq!(
+        after_the_restart, quiet,
+        "after a restart of the host: the same status and bytes"
+    );
+    assert!(
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&second_id),
+        "the standing read after the restart loaded nothing"
+    );
+    drop(set);
+    drop(app);
+    end(host).await;
+}
+
+/// A member the Console's member list hides by a fact the roster's record
+/// does not hold is not among the members whose standing a caller reads,
+/// whether the mob is loaded or not.
+///
+/// A host that keeps its mobs in stores, with a Console that has a sign-in
+/// and access rules: the second person views the agents of a second mob,
+/// and one deny keeps the agent `lead` from it. The second mob has three
+/// members. `lead` and `desk` are seated as the host's own. `helper` is
+/// seated with a plain spec, so its seat record does not say who seated
+/// it, and the Console's spawn registry holds that `lead` spawned it: what
+/// the registry alone knows of a member.
+///
+/// - The member list shows the second person `desk` alone: `lead` by the
+///   deny, `helper` by the spawner the registry names.
+/// - The standing reads the withheld word of the mob and, beside it, one
+///   member read quiet, loaded and not loaded, with the same status and
+///   bytes. That member is `desk`: the record says the host seated it, so
+///   the deny that names another agent does not reach it. `helper` is not
+///   counted: its record does not say who seated it, so the record cannot
+///   rule the deny out for it.
+#[tokio::test]
+async fn a_member_whose_record_does_not_say_who_seated_it_is_not_counted_loaded_or_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let second = id("s");
+    let second_id = MobId::from(second.as_str());
+    let names_the_mob = json!({"mob_id": second});
+    let mut host = stored_host(&temp, &launch_mob).await;
+    host.set_access_controller(the_viewer_views_the_agents_of(&second, Some("lead")));
+    let app = console_with_a_sign_in(&host);
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    seat_as_the_host(handle_of(&host, &second_id).await, "lead").await;
+    seat_as_the_host(handle_of(&host, &second_id).await, "desk").await;
+    seat(handle_of(&host, &second_id).await, "helper", None).await;
+    // What a spawn tool's call registers with the Console of the mob once
+    // it seated the member: `lead` spawned `helper`.
+    {
+        let served = host
+            .mob_resolver()
+            .resolve(Some(&second_id))
+            .await
+            .expect("the host serves the second mob");
+        let sink = served
+            .mob_runtime()
+            .console_spawn_sink()
+            .expect("the Console's spawn registry");
+        let handle = handle_of(&host, &second_id).await;
+        sink.settle_before_registering(&second, Some(&handle)).await;
+        sink.project_spawned_member(&crate::console_spawn::ConsoleSpawnSeed {
+            mob_id: Some(second.clone()),
+            member_id: "helper".to_string(),
+            identity: "helper".to_string(),
+            initial_message: None,
+            labels: std::collections::BTreeMap::new(),
+            spawned_by: Some("lead".to_string()),
+            spawned_by_session: None,
+            session_id: None,
+            via_tool: "spawn_member".to_string(),
+        })
+        .await;
+        sink.note_registered_seat(&handle, "helper", "helper").await;
+    }
+    let set = set_of(&host);
+    let not_loaded = || async {
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&second_id)
+    };
+    let to_the_viewer = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+
+    assert_eq!(
+        listed_to_the_viewer(&app, &second).await,
+        ["desk"],
+        "the fixture of this row is a member list that hides one member by a deny and one by \
+         the spawner its registry names"
+    );
+    stood(&host, &second, "idle").await;
+    let loaded = to_the_viewer().await;
+    println!(
+        "ROW loaded: {} {}",
+        loaded.0,
+        String::from_utf8_lossy(&loaded.1)
+    );
+    assert_eq!(
+        result_of(&loaded),
+        Some(withheld_beside_the_members_shown(&second, "idle", 1)),
+        "loaded: the one member the record says the host seated is counted, and no other"
+    );
+
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        not_loaded().await,
+        "the fixture of this row is a mob of the host that is not loaded"
+    );
+    let unloaded = to_the_viewer().await;
+    println!(
+        "ROW not loaded: {} {}",
+        unloaded.0,
+        String::from_utf8_lossy(&unloaded.1)
+    );
+    assert_eq!(unloaded, loaded, "not loaded: the same status and bytes");
+    assert!(not_loaded().await, "the standing read loaded nothing");
+    drop(set);
+    drop(app);
+    shut_down(&host, &[&second]).await;
+}
+
+/// Seat the agent `name` in `mob` with the seat attested as the host's own
+/// (`SpawnMemberSpec::host_root`), as the identity runtime seats a
+/// long-term agent: the member's seat record says the host seated it, where
+/// the plain seat of [`seat`] records that who seated the member could not
+/// be shown.
+async fn seat_as_the_host(mob: meerkat_mob::MobHandle, name: &str) {
+    Box::pin(mob.spawn_spec(SpawnMemberSpec::host_root("worker", name)))
+        .await
+        .expect("the agent is seated as the host's own");
+}
+
+/// A member that a member of another mob seated follows its creator by the
+/// creator's name alone: the creator sits in another mob, whose record the
+/// judgment does not read.
+///
+/// A host with a Console that has a sign-in. The launch mob's member
+/// `planner` creates a mob with its own tool and seats one member in it
+/// with `mob_spawn_member`: that member's seat record names `planner` of
+/// the launch mob. The second person may address the mob below and is no
+/// administrator. Two sets of rules, each on a host of its own:
+///
+/// - Its one allow names the creator as the Console names it from the mob
+///   below (the launch mob's id, `/`, `planner`) and no other agent: the
+///   second person reads the withheld word of the mob below and, beside
+///   it, the one member read quiet. A rule that names the creator decides
+///   for the member it seated.
+/// - Its allow covers every agent of the mob below, and one deny names
+///   another agent: the second person reads the withheld word alone. The
+///   record of the mob below holds nothing of the creator but its name, so
+///   it cannot rule out that the deny names an agent above the creator.
+///
+/// The mob below stays loaded in this row: the record is the one the rows
+/// of a mob that is not loaded read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_seated_from_another_mob_follows_its_creator_by_name_alone() {
+    for (names_the_creator, expected_members) in [(true, Some(1)), (false, None)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let launch_mob = id("m");
+        let helper = id("h");
+        let (mut host, machine) = launched_with_its_machine(
+            &temp,
+            &launch_mob,
+            false,
+            Arc::new(InMemoryMetadataStore::new()),
+            Arc::new(meerkat_client::TestClient::default()),
+        )
+        .await;
+        let views = |agents: Vec<String>| crate::access::AccessRule {
+            id: "views-the-mob-below".to_string(),
+            subjects: vec![VIEWER.to_string()],
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents,
+            mobs: vec![helper.clone()],
+            ..crate::access::AccessRule::default()
+        };
+        let rules = if names_the_creator {
+            vec![views(vec![format!("{launch_mob}/planner")])]
+        } else {
+            vec![
+                views(Vec::new()),
+                crate::access::AccessRule {
+                    id: "keeps-another-agent".to_string(),
+                    effect: crate::access::AccessEffect::Deny,
+                    subjects: vec![VIEWER.to_string()],
+                    actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                    agents: vec![KEPT_BY_A_RULE.to_string()],
+                    ..crate::access::AccessRule::default()
+                },
+            ]
+        };
+        host.set_access_controller(
+            crate::AccessController::new(crate::access::AccessControlConfig {
+                enabled: true,
+                admins: vec![ADMINISTRATOR.to_string()],
+                rules,
+                ..crate::access::AccessControlConfig::default()
+            })
+            .expect("an enforced access configuration"),
+        );
+        let app = console_with_a_sign_in(&host);
+        seat(host.mob_handle(), "planner", None).await;
+        let tools = own_mob_tools_of(&host, &machine, "planner").await;
+        calls_its_tool(
+            &tools,
+            "mob_create",
+            json!({"definition": {
+                "id": helper,
+                "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+            }}),
+        )
+        .await;
+        calls_its_tool(
+            &tools,
+            "mob_spawn_member",
+            json!({
+                "mob_id": helper,
+                "profile": "helper",
+                "member_id": "helper-one",
+                "runtime_mode": "turn_driven",
+            }),
+        )
+        .await;
+        stood(&host, &helper, "idle").await;
+
+        let answered = console_bytes_as(
+            &app,
+            VIEWER,
+            "meta/mobs/standing",
+            json!({"mob_id": helper}),
+        )
+        .await;
+        println!(
+            "ROW the creator named {names_the_creator}: {} {}",
+            answered.0,
+            String::from_utf8_lossy(&answered.1)
+        );
+        let expected = match expected_members {
+            Some(members_read) => withheld_beside_the_members_shown(&helper, "idle", members_read),
+            None => withheld(&helper),
+        };
+        assert_eq!(
+            result_of(&answered),
+            Some(expected),
+            "the creator named by the caller's allow: {names_the_creator}"
+        );
+        drop(app);
+        shut_down(&host, &[helper.as_str()]).await;
+    }
+}
+
+/// What the roster's record decides for each kind of seat, at the judgment
+/// the Console's door makes (`members_shown_by_the_roster_record`): the
+/// members of one mob, built by the row with the seat each record holds,
+/// and the callers below.
+///
+/// - A caller who views the mob's agents and is denied the agent `lead`:
+///   a member the host seated is shown; `lead` is not; a member `lead`
+///   seated, and a member forked in `lead`'s own turn, are not (the deny
+///   reaches them through `lead`); a member another shown member seated is
+///   shown; a member whose record does not say who seated it is not; a
+///   member a member of another mob seated is not; a member seated by an
+///   earlier incarnation of a name is not; a row named by a generated
+///   runtime alias is not.
+/// - A caller allowed only the role `front`: a `front` member the host
+///   seated is shown, and so is a `worker` it seated (the allow reaches it
+///   through its seater); a `worker` the host seated is not; a `worker`
+///   whose record does not say who seated it is not.
+/// - A caller who views the mob's agents and is denied the label
+///   `tier = secret`: a member the host seated without the label is shown
+///   and one with it is not; a member another member seated whose row does
+///   not hold the key is not shown (a label only its spawn call carried is
+///   not in the record), and one whose row holds another value is.
+/// - A member that a member of another mob seated follows that member by
+///   its name alone (its mob and its name): an allow that names the creator
+///   shows it, a deny that names the creator keeps it out, and an allow by
+///   a role does not reach through the creator, whose role this mob's
+///   record does not hold.
+#[test]
+fn the_roster_record_decides_each_kind_of_seat() {
+    use crate::access::{AccessControlConfig, AccessEffect, AccessRule};
+    use crate::rpc::mob_hosting::{RecordedMember, SeatedBy};
+
+    let mob_id = MobId::from("record-rows");
+    let other_mob = MobId::from("record-rows-elsewhere");
+    let generation = |of: u64| meerkat_mob::Generation::new(of);
+    let member =
+        |name: &str, role: &str, labels: &[(&str, &str)], seated_by: SeatedBy| RecordedMember {
+            member: meerkat_mob::AgentIdentity::from(name),
+            generation: generation(1),
+            role: role.to_string(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+            spawned_by: None,
+            fork_source: None,
+            seated_by,
+        };
+    let seated_by = |name: &str, at: u64, mob: &MobId| SeatedBy::Member {
+        mob_id: mob.clone(),
+        member: meerkat_mob::AgentIdentity::from(name),
+        generation: generation(at),
+    };
+    let allows = |id: &str, roles: &[&str]| AccessRule {
+        id: id.to_string(),
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        roles: roles.iter().map(ToString::to_string).collect(),
+        mobs: vec![mob_id.to_string()],
+        ..AccessRule::default()
+    };
+    let denies = |id: &str, agents: &[&str], labels: &[(&str, &str)]| AccessRule {
+        id: id.to_string(),
+        effect: AccessEffect::Deny,
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        agents: agents.iter().map(ToString::to_string).collect(),
+        match_labels: labels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+        ..AccessRule::default()
+    };
+    let shown = |rules: Vec<AccessRule>, roster: &[RecordedMember]| {
+        let controller = crate::AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules,
+            ..AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration");
+        let view = controller.view_for_subject(Some(VIEWER)).in_mob(&mob_id);
+        let mut names: Vec<String> =
+            crate::http_console::members_shown_by_the_roster_record(&view, &mob_id, roster)
+                .into_iter()
+                .map(|member| member.to_string())
+                .collect();
+        names.sort_unstable();
+        names
+    };
+
+    // Denied one agent by its name.
+    let mut forked = member("forked-by-lead", "worker", &[], SeatedBy::NotTold);
+    forked.spawned_by = Some(meerkat_mob::AgentIdentity::from("lead"));
+    let roster = [
+        member("desk", "worker", &[], SeatedBy::Nobody),
+        member("lead", "worker", &[], SeatedBy::Nobody),
+        member("by-lead", "worker", &[], seated_by("lead", 1, &mob_id)),
+        forked,
+        member("by-desk", "worker", &[], seated_by("desk", 1, &mob_id)),
+        member("unsaid", "worker", &[], SeatedBy::NotTold),
+        member(
+            "from-elsewhere",
+            "worker",
+            &[],
+            seated_by("desk", 1, &other_mob),
+        ),
+        member(
+            "by-an-earlier-desk",
+            "worker",
+            &[],
+            seated_by("desk", 7, &mob_id),
+        ),
+        member("rt:keeper:3", "worker", &[], SeatedBy::Nobody),
+    ];
+    assert_eq!(
+        shown(
+            vec![allows("views", &[]), denies("keeps-lead", &["lead"], &[])],
+            &roster
+        ),
+        ["by-desk", "desk"],
+        "a caller denied one agent by its name"
+    );
+
+    // Allowed one role alone.
+    let roster = [
+        member("front-desk", "front", &[], SeatedBy::Nobody),
+        member(
+            "its-worker",
+            "worker",
+            &[],
+            seated_by("front-desk", 1, &mob_id),
+        ),
+        member("a-worker", "worker", &[], SeatedBy::Nobody),
+        member("unsaid", "worker", &[], SeatedBy::NotTold),
+    ];
+    assert_eq!(
+        shown(vec![allows("views-front", &["front"])], &roster),
+        ["front-desk", "its-worker"],
+        "a caller allowed one role alone"
+    );
+
+    // Denied one label value.
+    let roster = [
+        member("open", "worker", &[], SeatedBy::Nobody),
+        member("vault", "worker", &[("tier", "secret")], SeatedBy::Nobody),
+        member(
+            "unlabelled-child",
+            "worker",
+            &[],
+            seated_by("open", 1, &mob_id),
+        ),
+        member(
+            "labelled-child",
+            "worker",
+            &[("tier", "open")],
+            seated_by("open", 1, &mob_id),
+        ),
+    ];
+    assert_eq!(
+        shown(
+            vec![
+                allows("views", &[]),
+                denies("keeps-the-secret-tier", &[], &[("tier", "secret")])
+            ],
+            &roster
+        ),
+        ["labelled-child", "open"],
+        "a caller denied one label value"
+    );
+
+    // A member that a member of another mob seated follows that member by
+    // its name alone: a rule that names the creator decides, and a rule
+    // keyed on a role does not reach through it.
+    let creator = format!("{other_mob}/lead");
+    let roster = [
+        member("desk", "worker", &[], SeatedBy::Nobody),
+        member(
+            "from-elsewhere",
+            "worker",
+            &[],
+            seated_by("lead", 1, &other_mob),
+        ),
+    ];
+    let names_the_creator = |id: &str, effect: AccessEffect| AccessRule {
+        id: id.to_string(),
+        effect,
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        agents: vec![creator.clone()],
+        mobs: vec![mob_id.to_string()],
+        ..AccessRule::default()
+    };
+    assert_eq!(
+        shown(
+            vec![names_the_creator("views-the-creator", AccessEffect::Allow)],
+            &roster
+        ),
+        ["from-elsewhere"],
+        "an allow that names the creator of another mob shows the member it seated"
+    );
+    assert_eq!(
+        shown(
+            vec![
+                allows("views", &[]),
+                names_the_creator("keeps-the-creator", AccessEffect::Deny)
+            ],
+            &roster
+        ),
+        ["desk"],
+        "a deny that names the creator of another mob keeps the member it seated out"
+    );
+    assert!(
+        shown(vec![allows("views-front", &["front"])], &roster).is_empty(),
+        "an allow by a role does not reach through a creator whose role the record does not hold"
+    );
 }
 
 /// The standing of a mob another mob's member created goes to an

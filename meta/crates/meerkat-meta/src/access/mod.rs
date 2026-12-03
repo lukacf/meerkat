@@ -56,7 +56,7 @@ pub use controller::{
 pub(crate) use controller::{
     AccessDecisionFence, AccessEditError, AccessEditPrecondition, AccessMutation,
     CapturedLineageLink, HeldAccessView, LiveAccessView, MAX_LINEAGE_DEPTH, NameSeatingsHandOver,
-    NestedMobRef, PrivateOwnerRecordReader,
+    NestedMobRef, PrivateOwnerRecordReader, RecordedSeating, RosterRecordMember,
 };
 pub use engine::{
     AccessDecision, AccessPrincipal, AccessResource, AccessResourceMob, evaluate_access,

@@ -3593,32 +3593,38 @@ impl AgentMobToolSurface {
         &self,
         call: ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        // `input_id` is taken as it was sent and judged below, once the
+        // member is settled: this parse judges the two member arguments only.
         let args: MemberInputArgs = call
             .parse_args()
             .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
-        // The id as a row of `mob_member_inbox` prints it. A text that is no
-        // id is refused before anything is read.
-        let input_id = args
-            .input_id
-            .parse::<uuid::Uuid>()
-            .map(meerkat_core::lifecycle::InputId)
-            .map_err(|_| {
-                ToolError::invalid_arguments(
-                    call.name,
-                    "input_id is not an input id: pass the `input_id` of a row that \
-                     mob_member_inbox returned"
-                        .to_string(),
-                )
-            })?;
 
         let mob_id = MobId::from(args.mob_id);
         let identity = AgentIdentity::from(args.member_id);
         // The same admission as the inbox read: a member the caller owns, or
         // manage scope over the mob; a member the host hides from the caller
-        // answers as a name the mob does not hold before anything is read.
+        // answers as a name the mob does not hold before anything is read,
+        // whatever stands in the place of `input_id`.
         let handle = self
             .ensure_owned_member_authority(call.name, &mob_id, &identity)
             .await?;
+
+        // The id as a row of `mob_member_inbox` prints it. An argument that
+        // is missing or is no id is refused before anything is read.
+        let input_id = match &args.input_id {
+            None => Err("input_id is missing"),
+            Some(sent) => sent
+                .as_str()
+                .and_then(|text| text.parse::<uuid::Uuid>().ok())
+                .map(meerkat_core::lifecycle::InputId)
+                .ok_or("input_id is not an input id"),
+        }
+        .map_err(|what| {
+            ToolError::invalid_arguments(
+                call.name,
+                format!("{what}: pass the `input_id` of a row that mob_member_inbox returned"),
+            )
+        })?;
         self.state.pause_agent_call().await;
 
         // The read is made for the member the host bound to this session,
@@ -6560,7 +6566,11 @@ struct MemberInputArgs {
     member_id: String,
     /// The input to ask about: the `input_id` of a row that mob_member_inbox
     /// returned for this member.
-    input_id: String,
+    // Held as it was sent: the tool settles the member before it judges
+    // this argument, so a value that is no id does not fail the parse. The
+    // schema stays a required string.
+    #[schemars(with = "String")]
+    input_id: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -8039,9 +8049,10 @@ mod tests {
                 1,
             ),
             ("dispatch_mob_member_input_cause", "Self::map_mob_error(", 0),
-            // Beside the mob's refusal: the arguments, the text that is no
-            // input id, and the tool's own refusal to write a read in a
-            // state this build does not name. None is a refusal of a mob.
+            // Beside the mob's refusal: the arguments, the `input_id` that
+            // is missing or is no input id, and the tool's own refusal to
+            // write a read in a state this build does not name. None is a
+            // refusal of a mob.
             ("dispatch_mob_member_input_cause", ".map_err(", 4),
             // Its admission answers every refusal; the three reads after it
             // cannot be refused.
@@ -14778,9 +14789,7 @@ mod tests {
     /// answered in the state the mob's read gives it: for an id the member
     /// holds no input of that is never `observed` and holds no value, the
     /// answer names the id asked, and it says that it may be incomplete,
-    /// because this audience entitles nobody to every member. A text that is
-    /// no input id is refused as an invalid argument before any member is
-    /// read, so the refusal is the same for a member the mob does not hold.
+    /// because this audience entitles nobody to every member.
     #[tokio::test]
     async fn mob_member_input_cause_answers_a_hidden_member_as_absent_and_an_unheld_input_unobserved()
      {
@@ -14878,29 +14887,150 @@ mod tests {
                 .is_some_and(|note| note.contains("may be incomplete")),
             "the note says so in words: {answer}"
         );
+    }
 
-        // A text that is no id: refused before a member is looked up.
-        let no_id_of_a_member = masked_mob_tool_answer(
+    /// `mob_member_input_cause` settles the member before it judges
+    /// `input_id`. Whatever stands in that argument's place (an id, a text
+    /// that is no id, a value that is no text, nothing), a name the mob does
+    /// not hold is typed not found and a member hidden from the caller
+    /// answers exactly as that name, with manage scope and without it. Only
+    /// a caller the member is not hidden from is told that the argument is
+    /// missing or is no input id. The tool's definition still requires
+    /// `input_id` as a string.
+    #[tokio::test]
+    async fn mob_member_input_cause_settles_the_member_before_it_judges_the_input_id() {
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-order",
+            &[
+                ("order-kept", Some("ann")),
+                ("order-sibling", Some("ann")),
+                ("order-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("cause-order", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "order-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "order-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "order-caller",
+            spawn_profile_authority("cause-order", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let asked = |member: &str, input_id: Option<serde_json::Value>| {
+            let mut args = json!({ "mob_id": "cause-order", "member_id": member });
+            if let Some(input_id) = input_id {
+                args["input_id"] = input_id;
+            }
+            args
+        };
+        let an_id = json!(uuid::Uuid::new_v4().to_string());
+        let in_its_place = [
+            ("a text that is no id", Some(json!("the one before"))),
+            ("a value that is no text", Some(json!(7))),
+            ("a null", Some(serde_json::Value::Null)),
+            ("nothing", None),
+        ];
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("order-gone", Some(an_id.clone())),
+                "order-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            for (what, input_id) in &in_its_place {
+                let of_nobody = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-gone", input_id.clone()),
+                    "order-gone",
+                )
+                .await;
+                assert_eq!(
+                    of_nobody, absent,
+                    "{scope}, {what} as input_id: a name the mob does not hold is not found"
+                );
+                let of_a_hidden_member = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-kept", input_id.clone()),
+                    "order-kept",
+                )
+                .await;
+                assert_eq!(
+                    of_a_hidden_member, absent,
+                    "{scope}, {what} as input_id: a hidden member answers as a name the mob \
+                     does not hold"
+                );
+            }
+        }
+
+        // The member's own sibling is told what is wrong with the argument,
+        // and of a name the mob does not hold it is still told only that.
+        let absent = masked_mob_tool_answer(
             &sibling,
             "mob_member_input_cause",
-            asked("cause-kept", "the one before"),
-            "cause-kept",
+            asked("order-gone", Some(an_id.clone())),
+            "order-gone",
         )
         .await;
         assert!(
-            no_id_of_a_member.starts_with("error:") && no_id_of_a_member.contains("input_id"),
-            "a text that is no input id is refused as an argument: {no_id_of_a_member}"
+            absent.contains("member_not_found"),
+            "a name the mob does not hold is typed not found: {absent}"
         );
-        let no_id_of_nobody = masked_mob_tool_answer(
-            &sibling,
-            "mob_member_input_cause",
-            asked("cause-gone", "the one before"),
-            "cause-gone",
-        )
-        .await;
+        for (what, input_id) in &in_its_place {
+            let of_a_member = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-kept", input_id.clone()),
+                "order-kept",
+            )
+            .await;
+            assert!(
+                of_a_member.starts_with("error:")
+                    && of_a_member.contains("input_id")
+                    && !of_a_member.contains("member_not_found"),
+                "{what} as input_id of a member the caller is shown is refused as an \
+                 argument: {of_a_member}"
+            );
+            let of_nobody = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-gone", input_id.clone()),
+                "order-gone",
+            )
+            .await;
+            assert_eq!(
+                of_nobody, absent,
+                "{what} as input_id: a name the mob does not hold is not found"
+            );
+        }
+
+        let defs = build_tool_defs();
+        let definition = defs
+            .iter()
+            .find(|def| def.name == "mob_member_input_cause")
+            .expect("the tool is defined");
+        assert!(
+            definition.input_schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|name| name == "input_id")),
+            "input_id is required: {}",
+            definition.input_schema
+        );
         assert_eq!(
-            no_id_of_nobody, no_id_of_a_member,
-            "the refusal of a text that is no id says nothing of the member"
+            definition.input_schema["properties"]["input_id"]["type"], "string",
+            "input_id is a string: {}",
+            definition.input_schema
         );
     }
 

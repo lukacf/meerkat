@@ -2259,14 +2259,15 @@ impl PromptReplayIdentity {
             correlation_id,
             requester,
         } = header;
-        // The host-work mark is a statement about the prompt, not part of
-        // it: the identity is that of the same prompt without the mark, so
-        // a retry that differs only in the mark is a replay, and a row
-        // admitted before the mark existed still matches its retry.
+        // The host-work mark and the runtime's entry that a turn answers an
+        // operator prompt are statements about the prompt, not part of it:
+        // the identity is that of the same prompt without them, so a retry
+        // that differs only in one of them is a replay, and a row admitted
+        // before they existed still matches its retry.
         let unmarked;
-        let turn_metadata = if crate::runtime_loop::prompt_is_host_work(prompt) {
+        let turn_metadata = if crate::runtime_loop::prompt_carries_turn_statement(prompt) {
             unmarked = turn_metadata.clone().map(|mut metadata| {
-                crate::runtime_loop::take_host_work_mark(&mut metadata);
+                crate::runtime_loop::take_turn_statements(&mut metadata);
                 metadata
             });
             &unmarked

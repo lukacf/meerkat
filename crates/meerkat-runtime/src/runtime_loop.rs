@@ -74,11 +74,16 @@ pub(crate) fn input_own_turn_metadata(
     match input {
         Input::Prompt(prompt) => {
             let mut metadata = prompt.turn_metadata.clone().unwrap_or_default();
-            // The host-work mark says something about the prompt and is read
-            // from the prompt ([`is_callers_prompt`]). It is no part of the
-            // turn's metadata: taken off here, the prompt is classified,
-            // merged and joined exactly as the same prompt without it.
-            take_host_work_mark(&mut metadata);
+            // Two entries can sit on a prompt's own metadata that are no
+            // part of what the prompt asks of its turn: the host-work mark,
+            // which says something about the prompt and is read from the
+            // prompt ([`is_callers_prompt`]), and the runtime's own entry
+            // that a turn answers an operator prompt, which a door's stamped
+            // metadata carries into the prompt it admits and which the batch
+            // writes again for itself. Taken off here, the prompt is
+            // classified, merged and joined exactly as the same prompt
+            // without them.
+            take_turn_statements(&mut metadata);
             metadata
         }
         Input::FlowStep(flow_step) => flow_step.turn_metadata.clone().unwrap_or_default(),
@@ -361,9 +366,7 @@ pub(crate) fn prompt_is_host_work(prompt: &crate::input::PromptInput) -> bool {
 /// Take the host-work mark off a prompt's own turn metadata, and with it an
 /// overlay that then says nothing, so that the metadata is what the same
 /// prompt carries without the mark.
-pub(crate) fn take_host_work_mark(
-    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
-) {
+fn take_host_work_mark(metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata) {
     let Some(overlay) = metadata.turn_tool_overlay.as_mut() else {
         return;
     };
@@ -374,6 +377,34 @@ pub(crate) fn take_host_work_mark(
     if taken && *overlay == meerkat_core::service::TurnToolOverlay::default() {
         metadata.turn_tool_overlay = None;
     }
+}
+
+/// Whether a prompt's own turn metadata carries one of the two statements
+/// that are no part of the prompt: the host-work mark, or the runtime's
+/// entry that a turn answers an operator prompt.
+pub(crate) fn prompt_carries_turn_statement(prompt: &crate::input::PromptInput) -> bool {
+    prompt
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .is_some_and(|overlay| {
+            overlay
+                .dispatch_context
+                .contains_key(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+                || overlay
+                    .dispatch_context
+                    .contains_key(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        })
+}
+
+/// Take both statements off a prompt's own turn metadata
+/// ([`prompt_carries_turn_statement`]), and with them an overlay that then
+/// says nothing: what is left is what the prompt asks of its turn.
+pub(crate) fn take_turn_statements(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    unmark_turn_answers_operator_prompt(metadata);
+    take_host_work_mark(metadata);
 }
 
 /// Say on a turn's metadata that the turn answers an operator prompt
@@ -15364,6 +15395,46 @@ mod tests {
                 "blocked_by_caller"
             )]),
             "the caller's overlay stands"
+        );
+    }
+
+    /// A door's stamped metadata carries the runtime's entry, and a prompt
+    /// can be admitted with that metadata as its own. The entry is the
+    /// runtime's word about a turn, not something the prompt asks of its
+    /// turn: the prompt's own metadata is read without it (so the prompt may
+    /// join a running turn as before), and the batch writes it once.
+    #[test]
+    fn a_prompt_admitted_with_stamped_metadata_is_read_without_the_entry() {
+        let stamped = crate::runtime_stamped_prompt_turn_metadata(None);
+        assert_eq!(
+            answers_operator_prompt_entry(&stamped),
+            Some(&serde_json::json!(true))
+        );
+        let prompt = Input::Prompt(crate::input::PromptInput::new(
+            "what is the state of the build?",
+            Some(stamped),
+        ));
+        assert!(
+            input_own_turn_metadata(&prompt).turn_tool_overlay.is_none(),
+            "the entry is no overlay of the prompt's own"
+        );
+        assert_eq!(
+            crate::input::admission_turn_append_shape(&prompt),
+            crate::input::admission_turn_append_shape(&make_prompt(
+                "what is the state of the build?"
+            ))
+        );
+
+        let semantics = admission_semantics(&prompt);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), prompt)], &[semantics])
+            .expect("the batch merges")
+            .expect("the batch carries metadata");
+        let overlay = metadata.turn_tool_overlay.expect("the batch's entry");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry, written once: {:?}",
+            overlay.dispatch_context
         );
     }
 

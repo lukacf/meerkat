@@ -4,7 +4,7 @@ description: "Durable schedule ownership, occurrence claims, firing, and target 
 icon: "clock"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 Meta uses Meerkat's durable `ScheduleService` as its only scheduling
 authority. Schedule definitions live in the schedule store, every firing is
@@ -156,18 +156,13 @@ host. An agent's schedule tools cannot create a schedule on either name or
 retarget one to it.
 
 - `meerkat.workgraph.wait.v1` is the timer: one schedule per wait, named
-  `workgraph wait <wait id>`, due once at the wait's deadline. It is an
-  ordinary schedule of the wait's own mob, the mob in whose WorkGraph realm
-  the wait is: the schedule tools of that mob's members list it and read it,
-  and may pause or delete it. Neither ends the wait or loses a wake; the wait
-  is then timed out later than its deadline, when the host next observes the
-  store's waits. A member of that mob that is private to a person is shown
-  the timer too, although it has no WorkGraph tools: a timer is aimed at no
-  person's member, and the schedule tools show such a schedule to every
-  member of its mob. A member of another mob the host serves is shown
-  nothing of it: its schedule tools do not list the timer and answer its id
-  as an id no schedule holds. A timer whose wait is in no mob's realm is on
-  no member's schedule tools.
+  `workgraph wait <wait id>`, due once at the wait's deadline. It is the
+  host's own object, as the carrier is: no member's schedule tools list it,
+  a member of the wait's own mob included, and every tool that names a
+  schedule by its id answers a timer's id exactly as an id no schedule
+  holds. No agent pauses or deletes it. The waiter reads its deadline from
+  the wait (`workgraph_wait_status`); the receipt of `workgraph_wait` still
+  carries `timer_schedule_id`, the id of that host object.
 - `meerkat.workgraph.wait.carrier.v1` is the carrier: at most one schedule
   per wait, named `workgraph wait wake <wait id>`, which the host arms when
   a member's wake needs a schedule occurrence to be delivered in, and removes

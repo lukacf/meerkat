@@ -448,8 +448,8 @@ impl super::MobHandle {
     /// also carries out what the rows keep owed besides a seat, as a start
     /// does: the retirement of a removed or archived identity whose member
     /// is not retiring yet. A mob that is not running, and a candidate
-    /// composition, seat nothing; a candidate composition retires no member
-    /// either, on a running mob or a stopped one.
+    /// composition, seat nothing; under a candidate composition the pass
+    /// retires no member either, on a running mob or a stopped one.
     ///
     /// Answers the identities still owed their seat afterwards, in identity
     /// order: empty when every one was seated. It never fails its caller;
@@ -620,10 +620,11 @@ impl super::MobHandle {
     /// end. A retirement that fails leaves the mark, and the next start, or
     /// a retry of the change, retires the member again.
     ///
-    /// Only an authoritative composition finishes them. A non-authoritative
-    /// composition (a host's candidate launch over the shared mob store) may
-    /// not act on that store: it retires no member, whatever the mob's
-    /// phase, and the endings stay owed for the authoritative launch.
+    /// This step finishes them only under an authoritative composition. A
+    /// non-authoritative composition (a host's candidate launch over the
+    /// shared mob store) may not act on that store: under it this step
+    /// retires no member, whatever the mob's phase, and the endings stay
+    /// owed for the authoritative launch.
     pub(super) fn redrive_owed_entry_endings(&self) {
         let owed = {
             let state = self.machine_state_watch_rx.borrow();

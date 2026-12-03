@@ -888,6 +888,78 @@ mod tests {
         assert_eq!(released_occurrence.occurrence_id, standing.occurrence_id);
     }
 
+    /// The end of a schedule on the wire, as a reader of the last release
+    /// meets it. A read of an ended schedule answers one optional member,
+    /// `ended`, beside the released projection, and its `phase` is the
+    /// phase the schedule has: an end is never a phase value. A reader that
+    /// holds the released projection (the schedule and the list result of
+    /// the released names) reads that answer whole and passes the member it
+    /// does not know. The answer of a write leaves the member out, and a
+    /// reader of this release reads an answer written before the member as
+    /// a schedule that has not ended.
+    #[tokio::test]
+    async fn a_reader_of_the_released_projection_reads_past_a_schedules_end() {
+        let service = meerkat_schedule::ScheduleService::new(std::sync::Arc::new(
+            meerkat_schedule::MemoryScheduleStore::default(),
+        ));
+        let created = service.create(catch_up_request("ended")).await.unwrap();
+        let at_utc = Utc::now();
+        let spent = meerkat_schedule::Schedule::record_spent(created.clone(), at_utc)
+            .unwrap()
+            .schedule()
+            .clone();
+
+        let answer = serde_json::to_value(ScheduleAnswer::read(&spent)).unwrap();
+        assert_eq!(answer["ended"]["reason"], "spent");
+        assert_eq!(
+            answer["ended"]["at_utc"],
+            serde_json::json!(spent.ended().unwrap().at_utc)
+        );
+        assert_eq!(
+            answer["phase"], "active",
+            "the end is a member of its own beside the phase"
+        );
+
+        // The released projection reads the answer whole. What it holds is
+        // the answer without the one member it does not know.
+        let released: Schedule = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(released, Schedule::from(&spent));
+        let mut without_the_end = answer.clone();
+        without_the_end
+            .as_object_mut()
+            .unwrap()
+            .remove("ended")
+            .expect("the read answered the end");
+        assert_eq!(serde_json::to_value(&released).unwrap(), without_the_end);
+
+        // A list answers the end on each ended row, and the released list
+        // result reads it.
+        let listed = serde_json::to_value(ScheduleListAnswer::from_domain(&[
+            created.clone(),
+            spent.clone(),
+        ]))
+        .unwrap();
+        assert!(listed["schedules"][0].get("ended").is_none());
+        assert_eq!(listed["schedules"][1], answer);
+        let released_list: ScheduleListResult = serde_json::from_value(listed).unwrap();
+        assert_eq!(released_list.schedules[1], Schedule::from(&spent));
+
+        // The answer of a write shows no end, and is the released
+        // projection byte for byte.
+        assert_eq!(
+            serde_json::to_string(&ScheduleAnswer::written(&spent)).unwrap(),
+            serde_json::to_string(&Schedule::from(&spent)).unwrap()
+        );
+
+        // A reader of this release reads an answer written before the
+        // member, and an answer that carries it.
+        let before: ScheduleAnswer = serde_json::from_value(without_the_end).unwrap();
+        assert_eq!(before.ended, None);
+        assert_eq!(before.schedule, Schedule::from(&spent));
+        let with: ScheduleAnswer = serde_json::from_value(answer).unwrap();
+        assert_eq!(with.ended, spent.ended());
+    }
+
     /// A condition host for the wire row: it registered one name and answers
     /// that the condition is not met.
     struct NeverMet;

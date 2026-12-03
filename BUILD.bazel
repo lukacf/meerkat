@@ -1030,6 +1030,7 @@ test_suite(
         "//crates/meerkat-store:schedule_acts_as_it_is_test",
         "//crates/meerkat-store:schedule_atomic_mutation_test",
         "//crates/meerkat-store:schedule_condition_sqlite_test",
+        "//crates/meerkat-store:schedule_end_after_last_release_sqlite_test",
         "//crates/meerkat-store:schedule_latest_wins_sqlite_test",
         "//crates/meerkat-store:schedule_live_waiter_gate_test",
         "//crates/meerkat-store:schedule_lost_precondition_class_test",

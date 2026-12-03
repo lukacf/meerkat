@@ -656,12 +656,14 @@ mod deny_names_tests {
 /// the host releases what it kept for the mob.
 ///
 /// The fixture is the launch of the agent memory rows with its second mob,
-/// which is the mob the rows destroy, and a third mob the mob set built for
-/// the host that has no entry yet: the task that follows the set is held,
-/// and a destroy asks for no pass, so the first pass after the third mob's
-/// build is the one the destroy's release makes. That pass is stood still
-/// between taking the third mob's wiring and putting its entry in, and the
-/// destroy's request is dropped there.
+/// which is the mob the rows destroy, on a launch that records its storage
+/// layout (so each mob it hosts has a directory of its own for its stores)
+/// and binds the release of a hosted mob's memory, as a gateway does. A
+/// third mob is built by the mob set while the task that follows the set is
+/// held, and a destroy asks for no pass, so the first pass after the third
+/// mob's build is the one the destroy's release makes. That pass is stood
+/// still between taking the third mob's wiring and putting its entry in,
+/// and the destroy's request is dropped there.
 mod a_destroy_that_is_abandoned {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -671,11 +673,14 @@ mod a_destroy_that_is_abandoned {
 
     use super::super::mob_entries_tests::{set_of, shut_down};
     use super::super::mob_memory_tests::{
-        KeptMemory, definition_keeping_memory, launch_keeping_memory,
+        KeptMemory, config_of_the_launch, definition_keeping_memory, launch_with_memory,
+        with_a_second_mob,
     };
+    use crate::hosted_mob_state::BLOBS;
     use crate::memory::sqlite_store::HOSTED_MOBS_DIR;
     use crate::rpc::mob_addressing::MobRefusalDoor;
     use crate::rpc::mob_hosting::{MOBS_DESTROY, handle_mob_hosting_method};
+    use crate::storage_layout::MetaStorageLayout;
 
     /// How long a row waits for a step of the host before it says that the
     /// step did not come.
@@ -688,18 +693,30 @@ mod a_destroy_that_is_abandoned {
         destroyed: MobId,
         /// The mob whose entry the destroy's release was making.
         built: MobId,
-        /// The directory of the destroyed mob's memory.
-        memory_of_the_destroyed: PathBuf,
         /// The topology state file beside the destroyed mob's store, when
         /// the mob had a store file.
         state_of_the_destroyed: Option<PathBuf>,
+        /// The blob store of the destroyed mob, in the mob's own directory:
+        /// one of the stores that go with a mob.
+        blobs_of_the_destroyed: PathBuf,
+        /// The directory of the destroyed mob's memory.
+        memory_of_the_destroyed: PathBuf,
     }
 
     /// The destroy of the second mob, dropped while its release's pass
     /// stands between taking the third mob's wiring and putting its entry
     /// in; then the standstill ended, and the table's tasks at rest.
     async fn a_destroy_dropped_in_its_release(temp: &tempfile::TempDir) -> Abandoned {
-        let kept = launch_keeping_memory(temp).await;
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("the launch's state directory");
+        let layout = MetaStorageLayout::with_injected_roots(state_dir, None);
+        let kept = with_a_second_mob(
+            launch_with_memory(temp, config_of_the_launch(), move |spec| {
+                spec.with_meta_storage_layout(layout)
+            })
+            .await,
+        )
+        .await;
         let destroyed = kept.second_id.clone();
         let table = Arc::clone(kept.host.other_mobs());
         assert!(
@@ -711,8 +728,26 @@ mod a_destroy_that_is_abandoned {
             "the second mob has its entry before its destroy"
         );
 
-        // What the host keeps for the second mob: its memory directory, and
-        // a topology state file beside its store when it has a store file.
+        // What the host keeps for the second mob: a topology state file
+        // beside its store when it has a store file, the stores in its own
+        // directory, and its memory directory.
+        let set = set_of(&kept.host);
+        let state_of_the_destroyed =
+            super::super::mob_topology::state_path_of(&set, &kept.second_handle().await);
+        if let Some(state) = &state_of_the_destroyed
+            && !state.exists()
+        {
+            std::fs::write(state, b"{}").expect("a topology state file beside the store");
+        }
+        let blobs_of_the_destroyed = kept
+            .host
+            .mob_runtime()
+            .hosted_mob_state()
+            .and_then(|state| state.path_of(&destroyed, &BLOBS))
+            .expect("the launch keeps a directory for the stores of each mob it hosts");
+        std::fs::create_dir_all(&blobs_of_the_destroyed).expect("the mob's blob store");
+        std::fs::write(blobs_of_the_destroyed.join("a-blob"), b"kept for the mob")
+            .expect("a file in the mob's blob store");
         let memory_of_the_destroyed = kept.of_the_second().root().to_path_buf();
         assert_eq!(
             memory_of_the_destroyed,
@@ -726,15 +761,6 @@ mod a_destroy_that_is_abandoned {
             memory_of_the_destroyed.exists(),
             "the second mob's memory directory stands before the destroy"
         );
-        let set = set_of(&kept.host);
-        let state_of_the_destroyed =
-            super::super::mob_topology::state_path_of(&set, &kept.second_handle().await);
-        if let Some(state) = &state_of_the_destroyed
-            && !state.exists()
-        {
-            std::fs::write(state, b"{}").expect("a topology state file beside the store");
-        }
-
         // What a gateway that keeps memory for the mobs it hosts gives its
         // runtime: the release of a hosted mob's memory, over the launch's
         // own store.
@@ -786,8 +812,9 @@ mod a_destroy_that_is_abandoned {
             kept,
             destroyed,
             built,
-            memory_of_the_destroyed,
             state_of_the_destroyed,
+            blobs_of_the_destroyed,
+            memory_of_the_destroyed,
         }
     }
 
@@ -820,10 +847,10 @@ mod a_destroy_that_is_abandoned {
     }
 
     /// A destroy that is abandoned while the host releases what it kept
-    /// for the mob has released it all the same: the mob's memory
-    /// directory and its topology state are gone. A repeat of the destroy
-    /// finds no mob of the host under the id and releases nothing: what
-    /// stands under the id after the first release stays.
+    /// for the mob has released the mob's topology state and its memory
+    /// all the same. A repeat of the destroy finds no mob of the host under
+    /// the id and releases nothing: what stands under the id after the
+    /// first release stays.
     #[tokio::test]
     async fn an_abandoned_destroy_has_released_what_the_host_kept() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -863,6 +890,20 @@ mod a_destroy_that_is_abandoned {
         if let Some(state) = &abandoned.state_of_the_destroyed {
             assert!(state.exists(), "the repeat removes no topology state");
         }
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
+
+    /// A destroy that is abandoned while the host releases what it kept
+    /// for the mob has released the stores that go with the mob, in the
+    /// mob's own directory, all the same.
+    #[tokio::test]
+    async fn an_abandoned_destroy_has_released_the_stores_that_go_with_the_mob() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        assert!(
+            !abandoned.blobs_of_the_destroyed.exists(),
+            "the destroyed mob's blob store is gone"
+        );
         shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
     }
 }

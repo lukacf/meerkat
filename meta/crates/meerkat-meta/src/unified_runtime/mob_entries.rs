@@ -509,16 +509,21 @@ impl MobEntries {
     /// memory, and a table no runtime is bound to yet, have no directory to
     /// release. It loads no mob and opens no store.
     ///
+    /// A create under the id that the mob set has reserved and not yet
+    /// built is not read here. The store that goes at a destroy today, the
+    /// blob store, is made by its mob's first write, which follows the
+    /// mob's build, so such a create has made nothing this removal could
+    /// take. A store that makes a file while its mob is built must not be
+    /// listed as going at a destroy until this release reads that
+    /// reservation.
+    ///
     /// The pass, the check and the removal run on a task of the table's
     /// own ([`Self::release_under_the_hold`]): a caller that is dropped
-    /// while it waits leaves them to run to their end.
+    /// while it waits leaves them to run to their end. A launch that keeps
+    /// no directory runs the task too: the blob store it keeps for the mob
+    /// in memory is closed there.
     pub(super) async fn release_stores(&self, mob_id: &MobId) -> std::io::Result<()> {
-        if self
-            .host
-            .get()
-            .and_then(|host| host.launch_mob.hosted_mob_state())
-            .is_none()
-        {
+        if self.host.get().is_none() {
             return Ok(());
         }
         let Some(set) = self.set() else {
@@ -531,11 +536,17 @@ impl MobEntries {
                     "the mob {mob_id} is hosted: its stores are kept"
                 )));
             }
-            match table
-                .host
-                .get()
-                .and_then(|host| host.launch_mob.hosted_mob_state())
-            {
+            let Some(host) = table.host.get() else {
+                return Ok(());
+            };
+            // A store that goes with its mob stops that mob's writes before
+            // its files go. The blob store the host made for the mob is closed
+            // and its handle dropped; one kept in memory goes with it, on a
+            // launch that has no directory to release too.
+            if let Some(stores) = host.launch_mob.host_blob_stores() {
+                stores.forget_mob(mob_id.as_str());
+            }
+            match host.launch_mob.hosted_mob_state() {
                 Some(state) => state.release_at_destroy(&mob_id),
                 None => Ok(()),
             }
@@ -2404,26 +2415,6 @@ impl HostMobEntryWiring for MobEntries {
                  left with the host could not be released"
             )));
         }
-        // The blobs the host keeps for the mob of this id, in a store of
-        // that mob's own beside the launch's: an earlier mob's, every one
-        // of them. The release opens nothing, and a mob that stored no
-        // blob left nothing to remove.
-        if let Some(stores) = host.launch_mob.host_blob_stores()
-            && let Err(error) = stores.release_mob(mob_id.as_str())
-        {
-            // The release's own words stay with the host: they can name a
-            // path of the state directory.
-            tracing::warn!(
-                mob_id = %mob_id,
-                error = %error,
-                "the blobs an earlier mob of this id left with the host could not be \
-                 released; the create is refused"
-            );
-            return Err(MobError::WiringError(format!(
-                "the mob '{mob_id}' cannot be created: the blobs an earlier mob of that id \
-                 left with the host could not be released"
-            )));
-        }
         // What the launch's announcements keep under the mob's id: its
         // sources, its announcements, the subscriptions that name it. The
         // announcements' owner says in its own log what it released.
@@ -2453,6 +2444,15 @@ impl HostMobEntryWiring for MobEntries {
         // directory whole and with nothing the host keeps in memory under
         // the id gone. What an interrupted release of any mob left under a
         // released name is finished first.
+        //
+        // A store of that directory stops its mob's writes before the
+        // directory goes. The blob store the host made for the earlier mob
+        // is closed and its handle dropped: it holds nothing the host
+        // decides by, a store in memory goes with it, and the new mob is
+        // given a store of its own whether or not the create goes on.
+        if let Some(stores) = host.launch_mob.host_blob_stores() {
+            stores.forget_mob(mob_id.as_str());
+        }
         if let Some(state) = host.launch_mob.hosted_mob_state() {
             state.finish_releases();
             if let Err(error) = state.release_before_create(mob_id) {

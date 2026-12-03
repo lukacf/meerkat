@@ -1115,6 +1115,12 @@ impl MobActor {
                 return Err(error);
             }
         };
+        // The member is marked as one whose operation owner ended:
+        // MobMachine opened no revival and minted no attempt, so nothing is
+        // rebuilt and nothing is left to close.
+        if Self::live_materialization_operation_owner_ended(transition.effects(), &identity) {
+            return Err(MobError::MemberOperationOwnerEnded);
+        }
         let classified = transition.effects().iter().find_map(|effect| match effect {
             mob_dsl::MobMachineEffect::MemberLiveMaterializationClassified {
                 agent_identity,

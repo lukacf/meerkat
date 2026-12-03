@@ -268,6 +268,10 @@ pub enum MobMachineCatalogInput {
     BeginMemberReleaseClose,
     ResolveMemberReleaseClosed,
     EndMemberReleaseClose,
+    ClearOwnerArchiveCleanup,
+    MarkMemberOperationOwnerEnded,
+    UnmarkMemberOperationOwnerEnded,
+    ReleaseMemberOperationOwner,
 }
 
 impl MobMachineCatalogInput {
@@ -536,6 +540,10 @@ impl MobMachineCatalogInput {
         Self::BeginMemberReleaseClose,
         Self::ResolveMemberReleaseClosed,
         Self::EndMemberReleaseClose,
+        Self::ClearOwnerArchiveCleanup,
+        Self::MarkMemberOperationOwnerEnded,
+        Self::UnmarkMemberOperationOwnerEnded,
+        Self::ReleaseMemberOperationOwner,
     ];
 
     #[must_use]
@@ -807,6 +815,10 @@ impl MobMachineCatalogInput {
             Self::BeginMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginMemberReleaseClose,
             Self::ResolveMemberReleaseClosed => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolveMemberReleaseClosed,
             Self::EndMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::EndMemberReleaseClose,
+            Self::ClearOwnerArchiveCleanup => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClearOwnerArchiveCleanup,
+            Self::MarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::MarkMemberOperationOwnerEnded,
+            Self::UnmarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::UnmarkMemberOperationOwnerEnded,
+            Self::ReleaseMemberOperationOwner => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ReleaseMemberOperationOwner,
         }
     }
 
@@ -1105,6 +1117,10 @@ impl MobMachineCatalogInput {
             Self::BeginMemberReleaseClose => "BeginMemberReleaseClose",
             Self::ResolveMemberReleaseClosed => "ResolveMemberReleaseClosed",
             Self::EndMemberReleaseClose => "EndMemberReleaseClose",
+            Self::ClearOwnerArchiveCleanup => "ClearOwnerArchiveCleanup",
+            Self::MarkMemberOperationOwnerEnded => "MarkMemberOperationOwnerEnded",
+            Self::UnmarkMemberOperationOwnerEnded => "UnmarkMemberOperationOwnerEnded",
+            Self::ReleaseMemberOperationOwner => "ReleaseMemberOperationOwner",
         }
     }
 }

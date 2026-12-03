@@ -1,0 +1,360 @@
+import { describe, expect, it } from "vitest";
+import { CONSOLE_RPC_METHODS } from "./contract";
+import type { ApprovalResourceEnvironment } from "./pending-approvals";
+import {
+  ALERT_READ_LIMITS,
+  ALERT_REFUSAL_WORDS,
+  alertAcknowledgeParams,
+  alertEntries,
+  alertRefusal,
+  alertShownWhole,
+  countedAlerts,
+  createAlertResource,
+  normalizeAlert,
+  type Alert,
+  type AlertAcknowledgeParams,
+} from "./pending-alerts";
+
+const tick = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); };
+function clock() {
+  let now = 0, visible = true, id = 0;
+  const timers = new Map<number, { at: number; callback(): void }>();
+  const visibility = new Set<() => void>();
+  const environment: ApprovalResourceEnvironment = {
+    now: () => now, visible: () => visible,
+    setTimeout(callback, ms) { const key = ++id; timers.set(key, { at: now + ms, callback }); return key; },
+    clearTimeout(key) { timers.delete(key as number); },
+    onVisibilityChange(callback) { visibility.add(callback); return () => { visibility.delete(callback); }; },
+  };
+  return {
+    environment,
+    advance(ms: number) {
+      const until = now + ms;
+      while (true) {
+        const next = Array.from(timers.entries()).filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        now = next[1].at; timers.delete(next[0]); next[1].callback();
+      }
+      now = until;
+    },
+  };
+}
+
+const PENDING_ID = `decision:${"a".repeat(64)}`;
+const OTHER_ID = `decision:${"c".repeat(64)}`;
+const DIGEST = `sha256:${"b".repeat(64)}`;
+const TEXT = "The nightly export failed twice.\nPlease look before nine.";
+const AGENT = "identity:release-planner";
+const wire = (id = PENDING_ID, extra: Record<string, unknown> = {}) => ({
+  pending_id: id,
+  origin: { identity: AGENT },
+  text: TEXT,
+  created_at_ms: 1_000,
+  deadline_at_ms: 3_600_000,
+  subject_digest: DIGEST,
+  ...extra,
+});
+const alert = (): Alert => normalizeAlert(wire())!;
+const acknowledged = (id = PENDING_ID, extra: Record<string, unknown> = {}) => ({
+  pending_id: id, kind: "alert", outcome: "acknowledged", decided_at_ms: 2_000, ...extra,
+});
+const rpcError = (code: number, data?: string | Record<string, unknown>, message = "refused by the gateway") => Object.assign(new Error(message), {
+  rpcError: { code, message, ...(data ? { data: typeof data === "string" ? { kind: data } : data } : {}) },
+});
+/** The gateway's answer to a decide the alert itself refuses: invalid
+ * params with the typed refusal, an object tagged by `kind`. */
+const refusedError = (token: string) => rpcError(
+  -32602, { kind: "decision_refused", decision_refusal: { kind: token } }, `decision ${PENDING_ID} refused the input: ${token}`,
+);
+/** The gateway's answer to a decide of an id that is not pending for the
+ * caller: an id nobody holds, or an alert the caller may not see. */
+const notPending = () => rpcError(-32602, undefined, "gating decision failed");
+/** Whether a snapshot holds nothing of the wire alert: no id, raising
+ * agent, digest or word of its text. */
+const nothingKept = (snapshot: unknown) => {
+  const held = JSON.stringify(snapshot);
+  return ![PENDING_ID, OTHER_ID, AGENT, DIGEST, "nightly export", "before nine"].some((word) => held.includes(word));
+};
+/** A resource over a list a row changes, with every decide recorded. */
+function resourceOver(input: {
+  list?: unknown[];
+  decide?(params: AlertAcknowledgeParams): unknown;
+  readOnly?: boolean;
+  load?(): unknown;
+}) {
+  const time = clock();
+  const state = { list: input.list ?? [wire()], loads: 0, sent: [] as AlertAcknowledgeParams[] };
+  const resource = createAlertResource({
+    scopeKey: "scope", environment: time.environment, readOnly: input.readOnly,
+    load: async () => { state.loads += 1; return input.load ? input.load() : { alerts: state.list }; },
+    decide: async (params) => { state.sent.push(params); return input.decide ? input.decide(params) : acknowledged(params.pending_id); },
+  });
+  return { resource, state, time };
+}
+
+describe("normalizeAlert", () => {
+  it("reads the alert the gateway lists, member for member", () => {
+    expect(normalizeAlert(wire())).toEqual({
+      pendingId: PENDING_ID,
+      origin: { identity: AGENT },
+      text: TEXT,
+      createdAtMs: 1_000,
+      deadlineAtMs: 3_600_000,
+      subjectDigest: DIGEST,
+    });
+  });
+
+  it("reads an alert without its times, and the mob its origin carries", () => {
+    const bare = normalizeAlert({ pending_id: PENDING_ID, origin: { identity: AGENT, mob_id: "mob-two" }, text: "Look.", subject_digest: DIGEST })!;
+    expect(bare.createdAtMs).toBeUndefined();
+    expect(bare.deadlineAtMs).toBeUndefined();
+    expect(bare.origin).toEqual({ identity: AGENT, mobId: "mob-two" });
+  });
+
+  it("drops an alert it cannot present and never throws", () => {
+    for (const malformed of [
+      null, undefined, 3, "alert", [], {},
+      wire("  "),
+      wire(PENDING_ID, { origin: undefined }),
+      wire(PENDING_ID, { origin: { identity: 7 } }),
+      wire(PENDING_ID, { subject_digest: "" }),
+      wire(PENDING_ID, { text: undefined }),
+      wire(PENDING_ID, { text: 4 }),
+      wire(PENDING_ID, { text: "" }),
+      // Only characters that show nothing: a zero-width space and a joiner.
+      wire(PENDING_ID, { text: String.fromCodePoint(0x200b, 0x200d, 0x20) }),
+    ]) {
+      expect(normalizeAlert(malformed)).toBeNull();
+    }
+  });
+
+  it("ignores members it does not know, so a later gateway's alert still reads", () => {
+    const read = normalizeAlert({ ...wire(), severity: "high", origin: { identity: AGENT, conversation_id: "c1" }, acknowledged_by: "someone" })!;
+    expect(read).toEqual(alert());
+    expect(Object.keys(read).sort()).toEqual(["createdAtMs", "deadlineAtMs", "origin", "pendingId", "subjectDigest", "text"]);
+  });
+
+  it("cuts a text past its limit, says so, and does not call the alert shown whole", () => {
+    const long = normalizeAlert(wire(PENDING_ID, { text: "x".repeat(ALERT_READ_LIMITS.text + 5) }))!;
+    expect(Array.from(long.text).length).toBe(ALERT_READ_LIMITS.text);
+    expect(long.shortened).toBe(true);
+    expect(alertShownWhole(long)).toBe(false);
+    const fits = normalizeAlert(wire(PENDING_ID, { text: "x".repeat(ALERT_READ_LIMITS.text) }))!;
+    expect(fits.shortened).toBeUndefined();
+    expect(alertShownWhole(fits)).toBe(true);
+  });
+});
+
+describe("the acknowledgement on the wire", () => {
+  it("is approve with the presented digest and nothing else", () => {
+    const params = alertAcknowledgeParams(alert());
+    expect(params).toEqual({ pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST });
+    expect(Object.keys(params).sort()).toEqual(["decision", "pending_id", "presented_digest"]);
+  });
+});
+
+describe("alertRefusal", () => {
+  it("reads the decide's refusals by their kind, in the alert's own words", () => {
+    for (const token of ["not_open", "expired", "subject_changed", "not_eligible"] as const) {
+      expect(alertRefusal(refusedError(token))).toEqual({ kind: token, words: ALERT_REFUSAL_WORDS[token] });
+    }
+    expect(alertRefusal(rpcError(-32057, "approver_unauthenticated"))?.kind).toBe("approver_unauthenticated");
+    expect(alertRefusal(rpcError(-32030, "access_denied"))?.kind).toBe("access_denied");
+    expect(alertRefusal(notPending())).toEqual({ kind: "not_accepted", words: ALERT_REFUSAL_WORDS.not_accepted, detail: "gating decision failed" });
+  });
+
+  it("keeps only the kind of a refusal it does not know, and reads no refusal into a failure", () => {
+    expect(alertRefusal(refusedError("held_elsewhere"))).toEqual({
+      kind: "not_taken", words: ALERT_REFUSAL_WORDS.not_taken, detail: "The gateway's refusal: held_elsewhere",
+    });
+    expect(alertRefusal(new Error("network down"))).toBeNull();
+    expect(alertRefusal(rpcError(-32000))).toBeNull();
+  });
+
+  it("says nothing of a question in any of its words", () => {
+    for (const words of Object.values(ALERT_REFUSAL_WORDS)) expect(words).not.toMatch(/question|answer/i);
+  });
+});
+
+describe("countedAlerts", () => {
+  it("counts the alerts of a list that was read, and none of one that was not", () => {
+    expect(countedAlerts("ready", 3)).toBe(3);
+    expect(countedAlerts(undefined, 3)).toBe(3);
+    for (const status of ["loading", "stale", "unavailable", "forbidden", "unsupported"] as const) expect(countedAlerts(status, 3)).toBe(0);
+  });
+});
+
+describe("createAlertResource", () => {
+  it("lists the alerts in the gateway's order, each once, with a place on the page", async () => {
+    const { resource } = resourceOver({ list: [wire(OTHER_ID), wire(), wire(OTHER_ID), { pending_id: "broken" }] });
+    await tick();
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.status).toBe("ready");
+    expect(snapshot.alerts.map((entry) => entry.pendingId)).toEqual([OTHER_ID, PENDING_ID]);
+    expect(alertEntries(snapshot).map((entry) => entry.slot)).toEqual([1, 2]);
+    expect(alertEntries(snapshot, "identity:another")).toEqual([]);
+    resource.dispose();
+  });
+
+  it("reads an empty list as no alert, and an answer without the list as unavailable", async () => {
+    const empty = resourceOver({ list: [] });
+    await tick();
+    expect(empty.resource.getSnapshot()).toMatchObject({ status: "ready", alerts: [] });
+    empty.resource.dispose();
+    const wrong = resourceOver({ load: () => ({ question_sets: [] }) });
+    await tick();
+    expect(wrong.resource.getSnapshot()).toMatchObject({ status: "unavailable", alerts: [] });
+    wrong.resource.dispose();
+  });
+
+  it("acknowledges with approve and the digest alone, and keeps the gateway's own time", async () => {
+    const { resource, state } = resourceOver({});
+    await tick();
+    state.list = [];
+    await resource.acknowledge(PENDING_ID);
+    expect(state.sent).toEqual([{ pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST }]);
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.alerts).toEqual([]);
+    expect(snapshot.closed.map((entry) => entry.alert.pendingId)).toEqual([PENDING_ID]);
+    expect(snapshot.decisions[PENDING_ID]).toEqual({ phase: "acknowledged", decidedAtMs: 2_000 });
+    expect(alertEntries(snapshot)).toMatchObject([{ closed: true, decision: { phase: "acknowledged" } }]);
+    // A second press sends nothing: the alert is no longer open.
+    await resource.acknowledge(PENDING_ID);
+    expect(state.sent.length).toBe(1);
+    resource.dispose();
+  });
+
+  it("does not call an alert acknowledged on an answer of another kind, outcome or id", async () => {
+    for (const answer of [
+      acknowledged(PENDING_ID, { kind: "question_set" }),
+      acknowledged(PENDING_ID, { outcome: "answered" }),
+      acknowledged(PENDING_ID, { outcome: "dismissed" }),
+      acknowledged(OTHER_ID),
+      { approved: true },
+      null,
+    ]) {
+      const { resource } = resourceOver({ decide: () => answer });
+      await tick();
+      await resource.acknowledge(PENDING_ID);
+      const snapshot = resource.getSnapshot();
+      expect(snapshot.decisions[PENDING_ID]?.phase).toBe("failed");
+      expect(snapshot.closed).toEqual([]);
+      expect(snapshot.alerts.map((entry) => entry.pendingId)).toEqual([PENDING_ID]);
+      resource.dispose();
+    }
+  });
+
+  it("sends nothing while read-only, for an alert shown cut, and for an id it does not list", async () => {
+    const locked = resourceOver({ readOnly: true });
+    await tick();
+    await locked.resource.acknowledge(PENDING_ID);
+    expect(locked.state.sent).toEqual([]);
+    expect(locked.resource.getSnapshot().readOnly).toBe(true);
+    locked.resource.dispose();
+    const cut = resourceOver({ list: [wire(PENDING_ID, { text: "x".repeat(ALERT_READ_LIMITS.text + 1) })] });
+    await tick();
+    await cut.resource.acknowledge(PENDING_ID);
+    await cut.resource.acknowledge(OTHER_ID);
+    expect(cut.state.sent).toEqual([]);
+    cut.resource.dispose();
+  });
+
+  it("takes an alert the gateway says is no longer open off the page, with one line that holds nothing of it", async () => {
+    const { resource, state } = resourceOver({ decide: () => { throw refusedError("not_open"); } });
+    await tick();
+    state.list = [];
+    await resource.acknowledge(PENDING_ID);
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.alerts).toEqual([]);
+    expect(snapshot.closed).toEqual([]);
+    expect(snapshot.notices).toMatchObject([{ slot: 1, kind: "not_open" }]);
+    expect(nothingKept(snapshot)).toBe(true);
+    resource.dispose();
+  });
+
+  it("reads a refusal after the alert's own deadline as a timeout", async () => {
+    const { resource, state, time } = resourceOver({ list: [wire(PENDING_ID, { deadline_at_ms: 5_000 })], decide: () => { throw refusedError("not_open"); } });
+    await tick();
+    time.advance(6_000);
+    state.list = [];
+    await resource.acknowledge(PENDING_ID);
+    expect(resource.getSnapshot().notices).toMatchObject([{ kind: "expired" }]);
+    resource.dispose();
+  });
+
+  it("settles a refusal that names no reason by the next read: gone when unlisted, refused when still listed", async () => {
+    const unlisted = resourceOver({ decide: () => { throw notPending(); } });
+    await tick();
+    unlisted.state.list = [];
+    await unlisted.resource.acknowledge(PENDING_ID);
+    expect(unlisted.resource.getSnapshot().notices).toMatchObject([{ kind: "gone" }]);
+    expect(nothingKept(unlisted.resource.getSnapshot())).toBe(true);
+    unlisted.resource.dispose();
+    const listed = resourceOver({ decide: () => { throw notPending(); } });
+    await tick();
+    await listed.resource.acknowledge(PENDING_ID);
+    expect(listed.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "not_accepted" } });
+    expect(listed.resource.getSnapshot().alerts.length).toBe(1);
+    listed.resource.dispose();
+  });
+
+  it("holds every card read-only once the gateway says the person may not decide", async () => {
+    const { resource } = resourceOver({ list: [wire(), wire(OTHER_ID)], decide: () => { throw rpcError(-32030, "access_denied"); } });
+    await tick();
+    await resource.acknowledge(PENDING_ID);
+    const snapshot = resource.getSnapshot();
+    expect(snapshot).toMatchObject({ readOnly: true, readOnlyReason: "no_permission" });
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "access_denied" } });
+    resource.dispose();
+  });
+
+  it("leaves an uncertain send as not confirmed, and says so when the alert then leaves the list", async () => {
+    const { resource, state, time } = resourceOver({ decide: () => { throw new Error("network down"); } });
+    await tick();
+    await resource.acknowledge(PENDING_ID);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "failed" });
+    state.list = [];
+    time.advance(15_000);
+    await tick();
+    expect(resource.getSnapshot().notices).toMatchObject([{ kind: "sent_unconfirmed" }]);
+    expect(nothingKept(resource.getSnapshot())).toBe(true);
+    resource.dispose();
+  });
+
+  it("shows nothing on a gateway without alerts, and reads no more", async () => {
+    for (const failure of [
+      rpcError(-32601),
+      Object.assign(new Error("Meta capability missing"), { kind: "console-capability-unavailable", method: CONSOLE_RPC_METHODS.gatingAlerts, availableMethods: [CONSOLE_RPC_METHODS.gatingQuestions] }),
+    ]) {
+      const { resource, state, time } = resourceOver({ load: () => { throw failure; } });
+      await tick();
+      expect(resource.getSnapshot()).toMatchObject({ status: "unsupported", alerts: [], readOnly: true });
+      const loads = state.loads;
+      time.advance(60_000);
+      await tick();
+      expect(state.loads).toBe(loads);
+      resource.dispose();
+    }
+  });
+
+  it("shows nothing to a caller the gateway denies the read", async () => {
+    const { resource } = resourceOver({ load: () => { throw rpcError(-32030, "access_denied"); } });
+    await tick();
+    expect(resource.getSnapshot()).toMatchObject({ status: "forbidden", alerts: [], readOnly: true });
+    resource.dispose();
+  });
+
+  it("drops an alert the gateway stops listing, whatever this clock says, and keeps nothing of it", async () => {
+    const { resource, state, time } = resourceOver({});
+    await tick();
+    expect(resource.getSnapshot().alerts.length).toBe(1);
+    state.list = [];
+    time.advance(15_000);
+    await tick();
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.alerts).toEqual([]);
+    expect(snapshot.notices).toMatchObject([{ slot: 1, kind: "gone" }]);
+    expect(nothingKept(snapshot)).toBe(true);
+    resource.dispose();
+  });
+});

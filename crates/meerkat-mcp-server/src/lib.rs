@@ -3177,9 +3177,10 @@ fn post_commit_session_created_error(
         );
     }
 
-    // A refused reasoning effort level, and a build that provider
-    // authentication prevented, keep their typed form; the data also names
-    // the session this call created, as its other failures do.
+    // A refused reasoning effort level, a model the account behind the
+    // route does not serve, and a build that provider authentication
+    // prevented keep their typed form; the data also names the session
+    // this call created, as its other failures do.
     if let Some(mut typed) = typed_session_tool_error(err) {
         if let Some(Value::Object(data)) = typed.data.as_mut() {
             data.insert("session_id".to_string(), json!(session_id.to_string()));

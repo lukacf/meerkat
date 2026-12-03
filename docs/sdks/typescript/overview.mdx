@@ -288,6 +288,8 @@ sidecars remain complete. The server rejects zero.
 | `mob.spawn(spec)` | Spawn a member |
 | `mob.spawnMany(specs)` | Batch-spawn members |
 | `mob.retire(agentIdentity)` | Retire a member |
+| `mob.retireWithResult(agentIdentity)` | Retire a member and resolve the answer; its `reporting_members` names the members that reported their work to it |
+| `mob.releaseMember(agentIdentity, expectedSessionId?)` | Release an idle member's live session in the host process; [its next delivery wakes it](/guides/mobs#releasing-a-member) on the same session; with `expectedSessionId` the member is released only while it is on that session, and otherwise `release` is `"stale"` and nothing is done; the result's `release` says what the call did to the member (`"released"`, `"nothing_to_release"`, `"stale"`), `reporting_members` names the members that reported their work to it, `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it; the words are passed on as the host sent them |
 | `mob.respawn(agentIdentity)` | Respawn a member |
 | `mob.wire(a, b)` | Wire two members |
 | `mob.unwire(a, b)` | Remove wiring |

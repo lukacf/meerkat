@@ -3460,6 +3460,24 @@ mod mob_state_dir_tests {
             below_the_workgraphs,
             "a layout that is declared ephemeral is no state directory"
         );
+        let composed_over = tempfile::tempdir().expect("a directory a launch is composed over");
+        let mut over_a_directory = stored.spec();
+        over_a_directory.persistent_store_dir = Some(composed_over.path().to_path_buf());
+        assert_eq!(
+            over_a_directory.hosted_mob_state(),
+            Some(HostedMobState::under(composed_over.path())),
+            "a persistent launch that declared neither keeps them below the directory it \
+             was composed over"
+        );
+        let mut with_a_workgraph = stored
+            .spec()
+            .with_workgraph_admission_sidecar(workgraph.path());
+        with_a_workgraph.persistent_store_dir = Some(composed_over.path().to_path_buf());
+        assert_eq!(
+            with_a_workgraph.hosted_mob_state(),
+            below_the_workgraphs,
+            "the WorkGraph's directory comes before the directory the launch was composed over"
+        );
     }
 
     /// A create under an id takes away the whole directory an earlier mob of

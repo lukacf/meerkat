@@ -28,6 +28,12 @@
 //! as it was, the viewer acknowledges it there, `control` is told once, and
 //! a third process lists nothing and tells nothing again.
 //!
+//! The third row is the embedding host's own connection: the host reads
+//! the alert over stdio as the Console lists it, a decide that names no
+//! approver and a reject are refused and decide nothing, the host's
+//! acknowledgement (which names whom it vouches for) is answered with the
+//! outcome and its time, and `control` is told once, not for whom.
+//!
 
 #![allow(
     clippy::expect_used,
@@ -83,6 +89,9 @@ const CALL_RAISE: &str = "CALL-THE-RAISE-TOOL";
 /// An id of a pending entry's shape that nobody holds.
 const NO_SUCH_PENDING: &str =
     "decision:0000000000000000000000000000000000000000000000000000000000000000";
+/// Whom the embedding host names as its approver when it acknowledges over
+/// stdio. No model request carries it.
+const HOST_APPROVER: &str = "host-approver-7c1e";
 
 const INIT_TIMEOUT: Duration = Duration::from_mins(3);
 const SETTLE_TIMEOUT: Duration = Duration::from_mins(2);
@@ -1095,4 +1104,128 @@ fn an_alert_raised_before_a_restart_is_listed_acknowledged_and_told_once_after_i
         "a later process tells nothing again"
     );
     assert_eq!(times_after, 1, "a later process tells nothing again");
+}
+
+#[test]
+fn the_embedding_host_reads_and_acknowledges_an_alert_over_stdio_and_the_agent_is_not_told_for_whom()
+ {
+    let rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    let mut gateway = rig.boot("agent-alert-stdio");
+    let alert_id = rig.raise(&gateway);
+
+    // 1. The host reads the alert over its own connection: the entry the
+    //    Console lists to the viewer, member for member. Its question read
+    //    does not hold it.
+    let list = gateway.request(ALERTS_READ, json!({}), SETTLE_TIMEOUT);
+    eprintln!("ROW alert stdio, {ALERTS_READ} over stdio: {list}");
+    let alerts = alerts_of(&list);
+    assert_eq!(alerts.len(), 1, "the host reads the one alert: {list}");
+    let shown = alerts[0].clone();
+    assert_eq!(shown["pending_id"], json!(alert_id), "{shown}");
+    assert_eq!(shown["origin"], json!({ "identity": CONTROL }), "{shown}");
+    assert_eq!(shown["text"], json!(ALERT_TEXT), "{shown}");
+    let by_console = gateway.console_rpc(&rig.viewer, ALERTS_READ, json!({}));
+    assert_eq!(
+        alerts_of(&by_console),
+        alerts,
+        "the Console and the stdio host list the same entry: {by_console}"
+    );
+    let questions = gateway.request(QUESTIONS_READ, json!({}), SETTLE_TIMEOUT);
+    assert_eq!(
+        questions["result"],
+        json!({ "question_sets": [] }),
+        "an alert is no question set over stdio either"
+    );
+
+    // 2. A decide that names no approver is refused as every stdio decide
+    //    is, and a reject is refused for an alert: neither decides anything.
+    let unnamed = gateway.request(
+        DECIDE,
+        acknowledge(&alert_id, &shown["subject_digest"]),
+        SETTLE_TIMEOUT,
+    );
+    eprintln!("ROW alert stdio, {DECIDE} without an approver: {unnamed}");
+    assert!(
+        unnamed["error"].is_object(),
+        "a stdio decide names its approver: {unnamed}"
+    );
+    let mut reject = acknowledge(&alert_id, &shown["subject_digest"]);
+    reject["approver_id"] = json!(HOST_APPROVER);
+    reject["decision"] = json!("reject");
+    let rejected = gateway.request(DECIDE, reject, SETTLE_TIMEOUT);
+    eprintln!("ROW alert stdio, {DECIDE} reject: {rejected}");
+    assert_eq!(
+        rejected["error"]["code"],
+        json!(-32602),
+        "an alert takes no reject over stdio: {rejected}"
+    );
+    let still = gateway.request(ALERTS_READ, json!({}), SETTLE_TIMEOUT);
+    assert_eq!(
+        alerts_of(&still),
+        alerts,
+        "the refused requests changed nothing: {still}"
+    );
+
+    // 3. The host acknowledges, naming whom it vouches for.
+    let mut named = acknowledge(&alert_id, &shown["subject_digest"]);
+    named["approver_id"] = json!(HOST_APPROVER);
+    let acknowledged = gateway.request(DECIDE, named, SETTLE_TIMEOUT);
+    eprintln!("ROW alert stdio, {DECIDE} over stdio: {acknowledged}");
+    assert!(
+        answered(&acknowledged),
+        "the host's acknowledgement is accepted: {acknowledged}\n{}",
+        gateway.stderr_tail()
+    );
+    let decided_at_ms = acknowledged["result"]["decided_at_ms"].clone();
+    assert_eq!(
+        acknowledged["result"],
+        json!({
+            "pending_id": alert_id,
+            "kind": ALERT_RESULT_KIND,
+            "outcome": "acknowledged",
+            "decided_at_ms": decided_at_ms,
+        }),
+        "the stdio decide answers the outcome and its time, and no approver"
+    );
+    let after = gateway.request(ALERTS_READ, json!({}), SETTLE_TIMEOUT);
+    assert_eq!(
+        after["result"],
+        json!({ "alerts": [] }),
+        "an acknowledged alert is no longer open over stdio"
+    );
+    let after_by_console = gateway.console_rpc(&rig.viewer, ALERTS_READ, json!({}));
+    assert_eq!(
+        after_by_console["result"],
+        json!({ "alerts": [] }),
+        "nor on the Console"
+    );
+
+    // 4. The member is told once, by the alert's id, and not for whom the
+    //    host vouched.
+    let told = eventually(SETTLE_TIMEOUT, || !told_of(&log, &alert_id).is_empty());
+    thread::sleep(Duration::from_secs(5));
+    let tellings = told_of(&log, &alert_id);
+    let times = times_told(&log, &alert_id);
+    eprintln!("ROW alert stdio, what the member is told of {alert_id}: {tellings:?}");
+    gateway.shutdown_and_reap();
+    drop(gateway);
+    assert!(told, "the member is told of the alert's end by its id");
+    assert_eq!(tellings.len(), 1, "it is told once: {tellings:?}");
+    assert_eq!(
+        times, 1,
+        "no request of the member carries a second telling"
+    );
+    let result = result_in(&tellings[0]);
+    assert!(
+        result.is_some(),
+        "the telling carries the alert's result as one object: {tellings:?}"
+    );
+    let result = result.unwrap();
+    assert_eq!(result["outcome"], json!("acknowledged"), "{tellings:?}");
+    assert_eq!(result["alert_id"], json!(alert_id), "{tellings:?}");
+    assert!(
+        !tellings[0].contains(HOST_APPROVER),
+        "it is not told for whom the host acknowledged: {tellings:?}"
+    );
 }

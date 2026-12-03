@@ -1092,7 +1092,7 @@ function assertArchivedLanes(plan, label) {
       [".github/workflows/ci.yml", "    # Native dependency changes must retain", "    # Native dependency changes keep", []],
       [".github/workflows/ci.yml", "          # No --nocapture: libtest captures", "          # Without --nocapture libtest captures", []],
       [".github/workflows/ci.yml", "    # step before the tests prints the restriction", "\n    # step before the tests prints its restriction", []],
-      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 5\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", ["mcp_confinement_positive"]],
+      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 6\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 5\n", ["mcp_confinement_positive"]],
       ["Makefile", "--no-tests=fail --no-fail-fast -E", "--no-tests=fail -E", ["mcp_confinement_positive"]],
       ["Makefile", "test-mob-dense-topology:\n", "test-mob-dense-topology: build\n", []],
       [".config/nextest.toml", "[profile.default]\n", "[profile.default]\ndefault-filter = 'not test(/confinement/)'\n", ["mcp_confinement_positive"]],

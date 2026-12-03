@@ -811,6 +811,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The delivery owner now hears those ends on every gateway and asks again
   for what it holds back at each of them; a delivery that still cannot be
   admitted stays where it is. No request, answer or SDK type changes.
+- The Console acceptance fixture (the example `console_acceptance_fixture`)
+  runs on the runtime the shipped gateways build
+  (`gateway_composition::gateway_tokio_runtime`), with their worker stacks
+  and worker count. It ran on Tokio's default runtime, whose smaller worker
+  stacks no shipped gateway has, and a development build of it could
+  overflow one when a restart restored a member. The shipped gateways are
+  unchanged.
+- The releases owed after a hosted mob's destroy run to their end when the
+  destroy's request is abandoned. `meta/mobs/destroy` releases what the host
+  kept for the mob after the mob set destroyed it: the mob's topology state,
+  the stores that go with it and its agent memory. Each release begins with
+  a pass over the host's other mobs. The releases and their passes now run
+  on a task of the runtime's own, which the runtime's shutdown joins, and
+  the request waits for their answers: a request that is dropped while it
+  waits leaves them to finish. The entry of another mob that such a pass was
+  making is put in, and each release is made once. The answers of a destroy
+  whose request waits are unchanged, and so is what a request that is
+  dropped before the releases begin leaves.
 
 ### Security
 

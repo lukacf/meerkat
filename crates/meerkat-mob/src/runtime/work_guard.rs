@@ -36,6 +36,18 @@
 //! reader's `total` misses shows as a changed `total` at the next reading,
 //! and an `open` that already misses a lost guard is followed by a `lost`
 //! that includes it.
+//!
+//! WHO READS IT. The idle scan reads all three: an open guard is guarded
+//! work, a lost one the cause `detached_work_lost`. The idle close and the
+//! last-owner close read `open` alone, inside their decision and under the
+//! ownership lock, and count it with their runs: a mob with a guard open
+//! is not closed idle. They do not read `lost`: it never falls, and a mob
+//! that lost work would never close. A holder that must not be closed
+//! under takes its guard first and then reads, under that lock, whether
+//! admission is closed. Every end of a guard is notified
+//! ([`WorkGuardCounter::a_guard_ended`]): the actor waits for it only
+//! while a last-owner release that open guards kept from closing is
+//! latched, and decides that release again on a new reading.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -46,6 +58,11 @@ struct Counts {
     open: AtomicU64,
     total: AtomicU64,
     lost: AtomicU64,
+    /// Notified once at every end of a guard, settled or lost, after `open`
+    /// has fallen. The actor waits on it only while a last-owner release
+    /// that open guards kept from closing is latched; nothing is decided on
+    /// it but when that release is decided again.
+    ended: crate::tokio::sync::Notify,
     /// The site labels of the open guards. Kept for tests only: nothing is
     /// decided on them.
     #[cfg(any(test, feature = "test-support"))]
@@ -89,6 +106,7 @@ impl Counts {
     fn ended(&self, label: &'static str) {
         self.label(label, false);
         self.open.fetch_sub(1, Ordering::SeqCst);
+        self.ended.notify_one();
     }
 
     fn lost(&self, label: &'static str) {
@@ -96,6 +114,7 @@ impl Counts {
         // `lost` before `open` falls: see the module documentation.
         self.lost.fetch_add(1, Ordering::SeqCst);
         self.open.fetch_sub(1, Ordering::SeqCst);
+        self.ended.notify_one();
     }
 }
 
@@ -185,6 +204,15 @@ impl WorkGuardCounter {
     /// Mob-owned guards dropped without being settled. Only grows.
     pub(crate) fn lost(&self) -> u64 {
         self.counts.lost.load(Ordering::SeqCst)
+    }
+
+    /// Completes when a guard has ended since the last time this was waited
+    /// out. One end that nobody waited for is kept (a stored permit), so an
+    /// end between a reading and the wait is not missed; an end from before
+    /// the reading can complete it once more than needed. A caller reads
+    /// the counter again after it and decides on that reading alone.
+    pub(crate) async fn a_guard_ended(&self) {
+        self.counts.ended.notified().await;
     }
 
     /// The three values in the order that makes two readings comparable:

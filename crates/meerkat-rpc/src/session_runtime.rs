@@ -33,6 +33,10 @@ mod committed_reads_tests;
 #[allow(clippy::expect_used, clippy::large_futures)]
 #[path = "session_runtime/fence_gap_tests.rs"]
 mod fence_gap_tests;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::large_futures)]
+#[path = "session_runtime/recorded_monitor_secret_slot_tests.rs"]
+mod recorded_monitor_secret_slot_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;

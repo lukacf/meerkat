@@ -7101,7 +7101,14 @@ async fn a_registration_its_own_loop_retired_is_leaving_before_any_unregister_ru
         "a registration its own loop retired is leaving before any unregister runs for it"
     );
     assert!(
-        !machine.unregistration_in_progress(&session_id).await,
+        machine
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .expect("the retired registration stands until its teardown ends")
+            .unregister_coordinator
+            .is_none(),
         "no unregister runs while the loop's watcher has not taken the teardown up"
     );
     let refused = match machine

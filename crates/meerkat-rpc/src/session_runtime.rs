@@ -9434,48 +9434,39 @@ impl SessionRuntime {
         }
     }
 
-    /// How long a turn start waits for a running unregister of the session's
-    /// registration before it answers the typed teardown refusal.
+    /// How long a turn start waits for the teardown of a leaving
+    /// registration of its session before it answers the typed teardown
+    /// refusal.
     const LEAVING_REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-    /// Wait out a running unregister of `session_id`'s registration. The
-    /// host retires an idle session-owned registration on its own, and a
-    /// request that lands in that unregister's drain window belongs to the
-    /// registration the caller builds next, not to a refusal. `Ok(true)`
-    /// when an unregister was waited out, `Ok(false)` when none was running.
-    /// One that outlasts [`Self::LEAVING_REGISTRATION_WAIT`] is answered as
-    /// the typed, retryable teardown in progress: it is running, so it ends.
+    /// Settle a leaving registration of `session_id` before the caller's
+    /// registration step: its unregister is joined if one runs and started
+    /// if it is owed, and its end is waited for at most
+    /// [`Self::LEAVING_REGISTRATION_WAIT`]. `Ok(true)` when a leaving
+    /// registration was settled, `Ok(false)` when none stood. A teardown
+    /// that outlasts the wait is answered as the typed, retryable teardown
+    /// in progress.
     ///
-    /// A registration that is leaving while nothing runs for it (its own
-    /// runtime loop opened the unregister and the teardown is not taken up
-    /// yet, an unregister that failed left it draining, or its unregister is
-    /// owed) is not waited for: no wait ends it. The caller's registration
-    /// step takes it up, as it did before this wait existed: the runtime
-    /// joins or starts its teardown there, without this wait's bound, and
-    /// registers the session again.
+    /// The host retires an idle session-owned registration on its own: its
+    /// runtime loop opens the unregister and exits, and the teardown is
+    /// taken up afterwards. A request that lands there belongs to the
+    /// registration the caller builds next, not to a refusal. An unregister
+    /// that failed after its opening leaves the same registration behind.
+    ///
+    /// The caller's registration step would take such a registration up too:
+    /// the runtime joins or starts the teardown inside the executor claim.
+    /// But that step holds the session's turn-finalization boundary by then,
+    /// and the teardown's cleanup after the runtime's stop takes the same
+    /// boundary, so the step and the teardown wait for each other. This call
+    /// is made before the step and holds nothing.
     async fn wait_out_leaving_registration(
         &self,
         session_id: &SessionId,
     ) -> Result<bool, RpcError> {
-        if !self
-            .runtime_adapter
-            .unregistration_in_progress(session_id)
+        self.runtime_adapter
+            .settle_leaving_registration(session_id, Self::LEAVING_REGISTRATION_WAIT)
             .await
-        {
-            return Ok(false);
-        }
-        if self
-            .runtime_adapter
-            .wait_out_unregistration_in_progress(session_id, Self::LEAVING_REGISTRATION_WAIT)
-            .await
-        {
-            return Ok(true);
-        }
-        Err(runtime_driver_error_to_rpc(
-            RuntimeDriverError::UnregisterInProgress {
-                runtime_id: meerkat_runtime::LogicalRuntimeId::for_session(session_id),
-            },
-        ))
+            .map_err(runtime_driver_error_to_rpc)
     }
 
     pub(crate) async fn ensure_runtime_executor(
@@ -10616,21 +10607,20 @@ impl SessionRuntime {
             .map(|route| self.record_turn_session_events_route(session_id, &input_id, route));
 
         // The registration steps run on a registration that serves. A
-        // running unregister of the session's registration (the host retires
-        // an idle session-owned registration on its own, after an empty
-        // resume for one) is waited out first, so a prompt that meets its
-        // drain window is served by the registration these steps build next
-        // and is not refused. A registration that is leaving while no
-        // unregister runs for it is not waited for: the registration step
-        // takes it up. A registration that begins to leave while the steps
-        // run gets the same once more.
+        // leaving registration of the session (the host retires an idle
+        // session-owned registration on its own, after an empty resume for
+        // one) is settled first: its unregister is joined or started and
+        // waited for, so a prompt that meets its drain window is served by
+        // the registration these steps build next and is not refused. A
+        // registration that begins to leave while the steps run gets the
+        // same once more.
         //
-        // A wait that runs out answers at once and cleans nothing up: the
-        // registration it waited for is the running unregister's to end, and
-        // the cleanup would join that unregister until its end. After a
-        // wait-out the registration this call found is gone, so whether one
-        // stood before this call is read again: what the steps build from
-        // here on is this call's to remove if the call fails later.
+        // A wait that runs out, or a teardown that fails, answers at once
+        // and cleans nothing up: the registration is its teardown's to end,
+        // and the cleanup would join that teardown until its end. After a
+        // settlement the registration this call found is gone, so whether
+        // one stood before this call is read again: what the steps build
+        // from here on is this call's to remove if the call fails later.
         let mut steps_run_again = false;
         loop {
             if self.wait_out_leaving_registration(session_id).await? {
@@ -10812,9 +10802,7 @@ impl SessionRuntime {
             // The steps saw a registration that serves, or built one. If it
             // is leaving by now (the host's own retirement opened its drain
             // window, or an unregister took it up), the steps run once more:
-            // a running unregister is waited out, and a registration that is
-            // leaving with nothing running for it is taken up by the
-            // registration step.
+            // the leaving registration is settled before they do.
             if steps_run_again || !self.runtime_adapter.registration_leaving(session_id).await {
                 break;
             }
@@ -10867,13 +10855,12 @@ impl SessionRuntime {
                 // the last instant before this admission (after the steps
                 // above saw it serving) refuses the input as not ready. That
                 // is a teardown, which a caller may retry, not a request the
-                // session cannot take: the prompt sent again is waited
-                // through a running unregister, or its registration step
-                // takes up a registration nothing runs for. It is answered
-                // at once and cleans nothing up: the registration is its
-                // teardown's to end, and one this call built that is left
-                // draining with nothing running is the next call's
-                // registration step's to take up.
+                // session cannot take: the prompt sent again settles the
+                // leaving registration before its registration steps. It is
+                // answered at once and cleans nothing up: the registration
+                // is its teardown's to end, and one this call built that is
+                // left draining with nothing running is settled by the next
+                // call.
                 if matches!(e, RuntimeDriverError::NotReady { .. })
                     && (self.runtime_adapter.registration_leaving(session_id).await
                         || !self.runtime_adapter.contains_session(session_id).await)
@@ -30347,7 +30334,7 @@ mod tests {
             .expect("the unregister reached its drain window")
             .expect("the drain window's hold reports");
         assert!(
-            adapter.unregistration_in_progress(&session_id).await,
+            adapter.registration_leaving(&session_id).await,
             "staging: the registration's unregister is running, its drain window open"
         );
 
@@ -30398,11 +30385,13 @@ mod tests {
 
     /// A prompt for a session whose registration was left draining with no
     /// unregister running is served. No wait ends such a registration, so
-    /// the door does not wait for it: its registration step takes the
-    /// registration up (the runtime starts the teardown there and registers
-    /// the session again), as it did before the door learned to wait out a
-    /// running unregister. Answered the retryable teardown in progress
-    /// instead, the prompt would be refused the same way at every retry.
+    /// the door does not only wait: it starts the teardown the registration
+    /// is owed, waits for its end and registers the session again. Left to
+    /// the registration step, which holds the session's turn-finalization
+    /// boundary, the teardown and the step waited for each other and the
+    /// prompt was never answered; answered the retryable teardown in
+    /// progress after a mere wait, it would be refused the same way at
+    /// every retry.
     #[tokio::test]
     async fn a_prompt_for_a_registration_left_draining_with_no_unregister_running_is_served() {
         let temp = tempfile::tempdir().unwrap();
@@ -30642,8 +30631,8 @@ mod tests {
         );
         assert_eq!(data["retryable"], true, "{refused:?}");
 
-        // The prompt sent again is served: its registration step takes the
-        // leaving registration up and registers the session again.
+        // The prompt sent again is served: the door settles the leaving
+        // registration and registers the session again.
         let text = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
             .await
             .expect("the prompt sent again after a drain no unregister runs for is answered")

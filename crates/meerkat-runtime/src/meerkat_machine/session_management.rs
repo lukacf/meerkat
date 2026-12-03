@@ -13659,36 +13659,12 @@ Ok::<(), RuntimeDriverError>(())
             .is_some()
     }
 
-    /// Report whether an unregister of `session_id`'s registration is
-    /// running: the registration has a teardown coordinator installed, from
-    /// the moment the unregister takes the registration up until it has
-    /// ended (the registration is removed, or the unregister failed and let
-    /// it go). `false` when the session is not registered here.
-    ///
-    /// `false` also for a registration that is leaving while nothing runs
-    /// for it ([`Self::registration_leaving`] tells those): one whose own
-    /// runtime loop opened the unregister and whose teardown has not been
-    /// taken up yet, one left draining by an unregister that failed, and one
-    /// whose unregister is owed ([`Self::unregister_owed`]). Waiting does
-    /// not end those. The next unregister, or the next registration of the
-    /// session, takes them up.
-    ///
-    /// A door reads it to decide a wait: a running unregister ends, and
-    /// input that would meet it belongs to the registration built next.
-    pub async fn unregistration_in_progress(&self, session_id: &SessionId) -> bool {
-        self.sessions
-            .read()
-            .await
-            .get(session_id)
-            .is_some_and(|entry| entry.unregister_coordinator.is_some())
-    }
-
     /// Report whether `session_id`'s registration is leaving: its drain
     /// window is open (the unregister's opening is committed and ingress is
-    /// refused as not ready), an unregister of it is running
-    /// ([`Self::unregistration_in_progress`]), or its unregister is owed
+    /// refused as not ready), an unregister of it is running (its teardown
+    /// coordinator is installed), or its unregister is owed
     /// ([`Self::unregister_owed`]). `false` when the session is not
-    /// registered here.
+    /// registered here. One read of the registration decides it.
     ///
     /// The drain window can be open while no unregister runs. The host
     /// retires an idle session-owned registration from its own runtime loop:
@@ -13696,47 +13672,87 @@ Ok::<(), RuntimeDriverError>(())
     /// the teardown taken up. An unregister that failed after its opening
     /// leaves the same.
     ///
-    /// A door reads it to tell a registration that does not serve from one
-    /// that does: input refused by a leaving registration met a teardown,
-    /// which a caller may retry, and is not a request the session cannot
-    /// take.
+    /// These are the registrations an executor claim does not serve as they
+    /// stand: it joins or starts their teardown first. A door reads it to
+    /// tell such a registration from one that serves: input a leaving
+    /// registration refuses met a teardown, which a caller may retry, and is
+    /// not a request the session cannot take.
     pub async fn registration_leaving(&self, session_id: &SessionId) -> bool {
-        let draining = self.session_dsl_state(session_id).await.is_ok_and(|state| {
-            state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
-        });
-        draining
-            || self.unregistration_in_progress(session_id).await
-            || self.unregister_owed(session_id).await
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| Self::registration_entry_is_leaving(entry, session_id))
     }
 
-    /// Wait while an unregister of `session_id`'s registration is running
-    /// ([`Self::unregistration_in_progress`]), at most `bound`. Answers
-    /// `true` once none is running (the registration is gone, the unregister
-    /// let it go, or none was running), `false` when one still runs at the
-    /// bound.
+    /// Settle a leaving registration of `session_id`
+    /// ([`Self::registration_leaving`]): join the unregister that runs for
+    /// it, or start the one it is owed, and wait for that teardown's end at
+    /// most `bound`. `Ok(true)` when a leaving registration was met and its
+    /// teardown ended, `Ok(false)` when the session has no leaving
+    /// registration here (nothing was joined or started). A teardown that
+    /// still runs at the bound answers `UnregisterInProgress`; its
+    /// coordinator keeps owning it. A teardown that failed answers its own
+    /// error.
     ///
-    /// The wait reads the registration every few milliseconds on the
-    /// runtime's timer and holds nothing between reads, so the unregister it
-    /// waits for is never held up by it.
-    pub async fn wait_out_unregistration_in_progress(
+    /// It is the call an executor claim makes for such a registration,
+    /// offered to a caller that holds nothing the teardown takes. A caller
+    /// that holds its surface's turn-finalization boundary must not call
+    /// it: the teardown's cleanup after the runtime's stop takes that
+    /// boundary, so the two would wait for each other.
+    pub async fn settle_leaving_registration(
         &self,
         session_id: &SessionId,
         bound: std::time::Duration,
-    ) -> bool {
-        const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
-        let deadline = meerkat_core::time_compat::Instant::now() + bound;
-        loop {
-            if !self.unregistration_in_progress(session_id).await {
-                return true;
+    ) -> Result<bool, RuntimeDriverError> {
+        let epoch_id = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return Ok(false);
+            };
+            if !Self::registration_entry_is_leaving(entry, session_id) {
+                return Ok(false);
             }
-            let left = deadline
-                .checked_duration_since(meerkat_core::time_compat::Instant::now())
-                .unwrap_or_default();
-            if left.is_zero() {
-                return false;
+            // A predecessor settlement's internal registration leaves only
+            // through the settlement's exact removal: no teardown starts on
+            // it.
+            if entry.is_predecessor_settlement() {
+                return Err(RuntimeDriverError::UnregisterInProgress {
+                    runtime_id: entry.runtime_id.clone(),
+                });
             }
-            crate::tokio::time::sleep(left.min(READ_EVERY)).await;
-        }
+            entry.epoch_id.clone()
+        };
+        self.join_or_start_unregister_teardown_with_admission(
+            session_id,
+            Some(&epoch_id),
+            UnregisterTeardownCaller::Explicit,
+            UnregisterTeardownAdmission::AnyCurrentRegistration,
+            None,
+            UnregisterTeardownWait::CallerGrace(meerkat_core::time_compat::Instant::now() + bound),
+        )
+        .await?
+        .require_completed()?;
+        Ok(true)
+    }
+
+    /// Whether a registration entry is leaving: the facts by which an
+    /// executor claim decides that the registration needs its unregister
+    /// settled before anything else (draining, a teardown coordinator, a
+    /// pending finalization, the closed handle teardown gate), and the
+    /// predecessor settlement's internal registration, which never serves.
+    fn registration_entry_is_leaving(entry: &RuntimeSessionEntry, session_id: &SessionId) -> bool {
+        entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+            .registration_phase
+            == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+            || entry.unregister_coordinator.is_some()
+            || entry
+                .dsl_mutation_blocked_by_unregister(session_id)
+                .is_some()
     }
 
     /// The refusal a registration whose unregister is owed
@@ -13939,7 +13955,7 @@ Ok::<(), RuntimeDriverError>(())
     /// receiver resolves when the unregister reaches the hold; sending on
     /// (or dropping) the returned sender lets it go on. While the hold
     /// stands, ingress for the session is refused as not ready and
-    /// [`Self::unregistration_in_progress`] answers `true`.
+    /// [`Self::registration_leaving`] answers `true`.
     #[cfg(feature = "test-support")]
     pub fn test_hold_next_unregister_drain_window(
         &self,
@@ -13977,10 +13993,13 @@ Ok::<(), RuntimeDriverError>(())
     /// Leave `session_id`'s registration draining with no unregister
     /// running: the unregister's opening transition is committed and no
     /// teardown coordinator is installed. It is the registration an
-    /// unregister that failed after its opening leaves behind: ingress is
-    /// refused as not ready, [`Self::unregistration_in_progress`] answers
-    /// `false` because nothing runs for it, and the next unregister or the
-    /// next registration of the session takes it up.
+    /// unregister that failed after its opening leaves behind, and the state
+    /// of a registration its own runtime loop retired before the teardown is
+    /// taken up, except that here the loop is still attached: ingress is
+    /// refused as not ready, [`Self::registration_leaving`] answers `true`,
+    /// nothing runs for it, and
+    /// [`Self::settle_leaving_registration`] or the next unregister takes it
+    /// up.
     #[cfg(feature = "test-support")]
     pub async fn test_leave_registration_draining_without_unregister(
         &self,

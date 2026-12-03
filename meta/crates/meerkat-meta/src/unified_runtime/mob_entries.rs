@@ -936,7 +936,10 @@ impl MobEntries {
     /// that waits and without one.
     ///
     /// A table that is closing starts no task: the pass and the release
-    /// then run in the caller, and that pass builds no entry.
+    /// then run in the caller. That pass builds no entry. It still takes
+    /// out and ends the entries of mobs that went, in the caller's own
+    /// future: a caller that is dropped while one of those ends waits
+    /// leaves that entry out of the table and not ended to its last step.
     async fn release_under_the_hold<T, Release, Running>(
         &self,
         release: Release,
@@ -971,7 +974,8 @@ impl MobEntries {
     /// pass's is ([`Self::start_a_pass`]): in one step under the lock of
     /// `passes`, for a table that is not closing, with its handle among
     /// the table's passes before the work begins, so the close joins it. A
-    /// table that is closing starts none, and the work runs in its caller.
+    /// table that is closing starts none: the work runs in its caller, and
+    /// a caller that is dropped there stops it where it waits.
     ///
     /// A caller that is dropped while it waits leaves the work to its end;
     /// what the work answered then goes to `unheard`, which says in the

@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
-use ed25519_dalek::Signer as _;
 
 use super::availability::{
     BlockCause, DepartureEvidence, EvidenceClass, MemberDeparture, SuspendCause,
@@ -408,9 +407,9 @@ fn a_signature_over_other_request_bytes_does_not_verify() {
     let answered = br#"{"op":"inject_keyed","nonce":"first"}"#;
     let replayed = br#"{"op":"inject_keyed","nonce":"second"}"#;
     let payload = control_response_signing_payload(answered, &response).unwrap();
-    let signature = keys.signing_key().sign(payload.as_bytes());
+    let signature = keys.sign(payload.as_bytes());
     if let ControlResponse::InjectReceipt { sig_b64, .. } = &mut response {
-        *sig_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()));
+        *sig_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature));
     }
     assert_eq!(
         verify_control_response(&keys.pubkey_bytes(), answered, &response),

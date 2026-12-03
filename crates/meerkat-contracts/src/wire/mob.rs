@@ -2036,11 +2036,225 @@ pub struct MobSpawnManyResult {
     pub results: Vec<MobSpawnManyResultEntry>,
 }
 
+/// A member whose dispatched work reported to the session of a member that
+/// was retired or released: one that member seated with its member tools.
+/// Its dispatches are refused from then on, until the host releases it
+/// (`mob/release_member`) and its next delivery wakes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobReportingMember {
+    pub mob_id: String,
+    pub agent_identity: String,
+}
+
+// The doc line below is the released one, word for word: it is also the
+// description of this type in the schema and the docstring of the generated
+// SDK class, which stay what the last release had. The type is kept in
+// exactly its released shape (one member, `retired`), and the typed contract
+// of `mob/retire` names it. The answer of the call carries one more member,
+// `reporting_members`: [`MobRetireMemberResult`] types the whole answer, and
+// this type reads such an answer and ignores the list.
 /// Response payload for `mob/retire`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MobRetireResult {
     pub retired: bool,
+}
+
+/// The whole answer of `mob/retire`: `retired`, as the released
+/// `MobRetireResult` carries it, plus `reporting_members`.
+///
+/// The typed contract of the method (the RPC method catalog and the
+/// generated SDK contracts) names `MobRetireResult`, as the last release
+/// did; that type reads this answer and ignores the list. This type is what
+/// the call answers on the wire, and what the SDKs' `with_result` retire
+/// methods return.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobRetireMemberResult {
+    pub retired: bool,
+    /// The members whose dispatched work reported to the retired member's
+    /// session when the call was made, and that were not retired with it.
+    /// Their dispatches are refused from now until the host releases each.
+    /// Information for the host: the retire released and re-owned none of
+    /// them. Only members of mobs the caller may list are named; an answer
+    /// from a host before this member existed decodes as an empty list.
+    #[serde(default)]
+    pub reporting_members: Vec<MobReportingMember>,
+}
+
+impl MobRetireMemberResult {
+    /// The answer of a member retire: whether the member was retired, and
+    /// the members that reported their work to it. The type is
+    /// non-exhaustive, so that a later member is not a source break: code
+    /// outside this crate builds it here and not with a struct literal.
+    pub fn new(retired: bool, reporting_members: Vec<MobReportingMember>) -> Self {
+        Self {
+            retired,
+            reporting_members,
+        }
+    }
+}
+
+/// Request payload for `mob/release_member`: the member to release, and
+/// optionally the session the caller expects that member to be on.
+///
+/// Without `expected_session_id` the call is the ordinary release of the
+/// member that holds the seat when the call is handled. With it the call
+/// releases that member only while the seat's occupant is on exactly that
+/// session; when it is not (another member holds the identity now, or the
+/// seat is empty) the call releases nobody and does nothing else
+/// (`release: "stale"` in the answer). A match is no evidence of an earlier
+/// release: a matching call is a release in its own right, of the member
+/// that holds the seat now. A caller that sends the `session_id` of an
+/// earlier answer here cannot act on a member seated since.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MobReleaseMemberParams {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// The session the caller expects the member to be on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
+}
+
+/// Optional request body of the REST release route
+/// (`POST /mob/{id}/members/{agent_identity}/release`): the expectation of
+/// [`MobReleaseMemberParams`], for a member the path names.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MobReleaseMemberRequest {
+    /// The session the caller expects the member to be on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
+}
+
+/// What a release of a member did to the member ([`MobReleaseMemberResult`]).
+/// A closed set.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MobReleaseOutcome {
+    /// The release was applied to the member that held the seat: its live
+    /// session in this process was closed, or the release set out to close
+    /// it and found it already gone or being closed by another call.
+    Released,
+    /// This call released nothing: the member that holds the seat held
+    /// nothing live to release, or this host closes no member (a host that
+    /// keeps no durable sessions keeps every member live).
+    NothingToRelease,
+    /// This call released nobody and did nothing else: the session the
+    /// caller expected (`expected_session_id`) is not the seat's current
+    /// one, or the seat is empty.
+    Stale,
+}
+
+impl MobReleaseOutcome {
+    /// The outcome's wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::NothingToRelease => "nothing_to_release",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Why a release did not record that the host keeps the member's mob
+/// ([`MobKeepNotRecorded`]). A closed set.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MobKeepNotRecordedReason {
+    /// The write of the record failed and the mob's journal, read back,
+    /// does not hold it. The mob keeps serving, and the ordinary release
+    /// made again records it.
+    RecordFailed,
+    /// The write of the record failed and the mob's journal could not be
+    /// read back: this call does not know whether the record is there.
+    RecordOutcomeUnknown,
+    /// A lifecycle change of the mob (a stop, a reset, a completion, a
+    /// retire of every member, a destroy) is in progress, during which the
+    /// mob takes no keep.
+    LifecycleQuiesceOpen,
+    /// The mob is not running; a mob that is not running takes no keep.
+    MobNotRunning,
+}
+
+impl MobKeepNotRecordedReason {
+    /// The reason's wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordFailed => "record_failed",
+            Self::RecordOutcomeUnknown => "record_outcome_unknown",
+            Self::LifecycleQuiesceOpen => "lifecycle_quiesce_open",
+            Self::MobNotRunning => "mob_not_running",
+        }
+    }
+}
+
+/// What a release of a member did not record, and why: the call went on to
+/// the keep, the member's mob was created by a member whose session is
+/// archived, and this call did not record that the host keeps the mob.
+///
+/// It says what this call did not record. It says nothing of what a later
+/// start of the host does with the mob.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobKeepNotRecorded {
+    pub reason: MobKeepNotRecordedReason,
+}
+
+/// Response payload for `mob/release_member`: the member the release was
+/// asked for, and what the call did. Two facts, answered apart: what the
+/// call did to the member (`release`), and whether the call recorded that
+/// the host keeps the member's mob (`mob_kept`, `keep_not_recorded`). A
+/// refusal of the release is an error, with nothing released and nothing
+/// recorded. A released member stays seated on its session and its next
+/// delivery wakes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobReleaseMemberResult {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// What the call did to the member: `released`, `nothing_to_release`
+    /// or `stale` ([`MobReleaseOutcome`]).
+    pub release: MobReleaseOutcome,
+    /// The session of the member the call addressed, present when `release`
+    /// is `released` or `nothing_to_release` and the caller may list the
+    /// mob's members. Absent when `release` is `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The members whose dispatched work reported to the released member's
+    /// session when the call was made. Their dispatches are refused from
+    /// now until the host releases each. Information for the host: this
+    /// release released and re-owned none of them. Only members of mobs the
+    /// caller may list are named. Empty on a host that keeps no durable
+    /// sessions, where a release closes nothing, and when `release` is
+    /// `stale`.
+    #[serde(default)]
+    pub reporting_members: Vec<MobReportingMember>,
+    /// True when this release recorded that the member's mob stands
+    /// although the session of the member that created it is archived: such
+    /// a mob would otherwise be destroyed at the host's next start. False
+    /// in every other answer: there was nothing to record (the mob was not
+    /// created by a member, its creator's session is not archived, or an
+    /// earlier release recorded it already), the call did not go on to the
+    /// keep (`release` is `stale`, or a call that carried
+    /// `expected_session_id` found nothing to release), or the call did not
+    /// record it (`keep_not_recorded` then says why).
+    #[serde(default)]
+    pub mob_kept: bool,
+    /// Present when the call went on to the keep, the member's mob was
+    /// created by a member whose session is archived, and this call did not
+    /// record that the host keeps the mob: why. `mob_kept` is then false.
+    /// Absent in every other answer. It says what this call did not record,
+    /// and nothing of what a later start of the host does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_not_recorded: Option<MobKeepNotRecorded>,
 }
 
 /// Request payload for `mob/respawn`.
@@ -7929,7 +8143,13 @@ mod tests {
 
 #[cfg(test)]
 mod destroy_report_tests {
-    use super::{WireMemberReloadRefusal, WireMobDestroyIncompleteData, WireMobDestroyReport};
+    use super::{
+        MobKeepNotRecorded, MobKeepNotRecordedReason, MobReleaseMemberParams,
+        MobReleaseMemberResult, MobReleaseOutcome, MobReportingMember, MobRetireMemberResult,
+        MobRetireResult, WireMemberReloadRefusal, WireMobDestroyIncompleteData,
+        WireMobDestroyReport,
+    };
+    use serde::Deserialize;
 
     #[test]
     fn an_unknown_member_reload_refusal_kind_parses_as_unknown() -> Result<(), serde_json::Error> {
@@ -7945,6 +8165,202 @@ mod destroy_report_tests {
                 .map(|refused| &refused.refusal)
                 .collect::<Vec<_>>(),
             [&WireMemberReloadRefusal::Unknown]
+        );
+        Ok(())
+    }
+
+    /// The release answer against readers of other ages. A reader built
+    /// before the new members reads every answer and never reads a keep
+    /// that was not recorded as kept. This reader reads an absent keep
+    /// member as none and a present one typed, and refuses a reason or a
+    /// word outside the closed sets: an unknown word is never read as
+    /// released or as kept.
+    #[test]
+    fn release_answer_reads_across_reader_ages() -> Result<(), serde_json::Error> {
+        /// What a reader built before `release`, `session_id` and
+        /// `keep_not_recorded` existed knows of the answer.
+        #[derive(Debug, Deserialize)]
+        struct EarlierReader {
+            mob_id: String,
+            #[serde(default)]
+            mob_kept: bool,
+        }
+        let answer = |extra: serde_json::Value| {
+            let mut answer = serde_json::json!({
+                "mob_id": "mob-1",
+                "agent_identity": "worker-1",
+                "release": "released",
+                "reporting_members": [],
+                "mob_kept": false,
+            });
+            if let (Some(answer), Some(extra)) = (answer.as_object_mut(), extra.as_object()) {
+                answer.extend(extra.clone());
+            }
+            answer
+        };
+        let absent = answer(serde_json::json!({ "session_id": "session-1", "mob_kept": true }));
+        let present = answer(serde_json::json!({
+            "keep_not_recorded": { "reason": "record_failed" }
+        }));
+        let unknown_reason = answer(serde_json::json!({
+            "keep_not_recorded": { "reason": "a_reason_from_a_later_host" }
+        }));
+        let unknown_word = answer(serde_json::json!({ "release": "a_word_from_a_later_host" }));
+
+        for (case, wire, kept) in [
+            ("absent member", &absent, true),
+            ("present member", &present, false),
+            ("unknown reason", &unknown_reason, false),
+            ("unknown word", &unknown_word, false),
+        ] {
+            let earlier: EarlierReader = serde_json::from_value(wire.clone())?;
+            let current = serde_json::from_value::<MobReleaseMemberResult>(wire.clone());
+            let current_shown = match &current {
+                Ok(read) => format!(
+                    "release={} mob_kept={} keep_not_recorded={:?}",
+                    read.release.as_str(),
+                    read.mob_kept,
+                    read.keep_not_recorded
+                        .map(|not_recorded| not_recorded.reason.as_str())
+                ),
+                Err(error) => format!("refused ({error})"),
+            };
+            println!(
+                "RELEASE ANSWER, {case} | earlier reader: mob {} mob_kept={} | this reader: \
+                 {current_shown}",
+                earlier.mob_id, earlier.mob_kept
+            );
+            assert_eq!(earlier.mob_kept, kept, "{case}: the earlier reader");
+            match (case, current) {
+                ("absent member", Ok(read)) => {
+                    assert_eq!(read.keep_not_recorded, None);
+                    assert!(read.mob_kept);
+                }
+                ("present member", Ok(read)) => {
+                    assert_eq!(
+                        read.keep_not_recorded,
+                        Some(MobKeepNotRecorded {
+                            reason: MobKeepNotRecordedReason::RecordFailed
+                        })
+                    );
+                    assert!(!read.mob_kept);
+                }
+                ("unknown reason" | "unknown word", Err(_)) => {}
+                (case, other) => {
+                    return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                        "{case}: unexpected read {other:?}"
+                    )));
+                }
+            }
+        }
+
+        // An absent member is not written, and the words are the wire words.
+        let written = serde_json::to_value(MobReleaseMemberResult {
+            mob_id: "mob-1".to_string(),
+            agent_identity: "worker-1".to_string(),
+            release: MobReleaseOutcome::Stale,
+            session_id: None,
+            reporting_members: Vec::new(),
+            mob_kept: false,
+            keep_not_recorded: None,
+        })?;
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "mob_id": "mob-1",
+                "agent_identity": "worker-1",
+                "release": "stale",
+                "reporting_members": [],
+                "mob_kept": false,
+            })
+        );
+        for word in [
+            MobReleaseOutcome::Released,
+            MobReleaseOutcome::NothingToRelease,
+            MobReleaseOutcome::Stale,
+        ] {
+            assert_eq!(serde_json::to_value(word)?, word.as_str());
+        }
+        for reason in [
+            MobKeepNotRecordedReason::RecordFailed,
+            MobKeepNotRecordedReason::RecordOutcomeUnknown,
+            MobKeepNotRecordedReason::LifecycleQuiesceOpen,
+            MobKeepNotRecordedReason::MobNotRunning,
+        ] {
+            assert_eq!(serde_json::to_value(reason)?, reason.as_str());
+        }
+        // The request's expectation is optional, and unknown members are
+        // refused as on its neighbours.
+        let plain: MobReleaseMemberParams = serde_json::from_value(serde_json::json!({
+            "mob_id": "mob-1", "agent_identity": "worker-1"
+        }))?;
+        assert_eq!(plain.expected_session_id, None);
+        assert_eq!(
+            serde_json::to_value(&plain)?,
+            serde_json::json!({ "mob_id": "mob-1", "agent_identity": "worker-1" })
+        );
+        assert!(
+            serde_json::from_value::<MobReleaseMemberParams>(serde_json::json!({
+                "mob_id": "mob-1", "agent_identity": "worker-1", "expected_session": "s"
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// The answer of a member retire is what the released `MobRetireResult`
+    /// carried plus the list of reporting members, in that order and with
+    /// nothing else. The released struct keeps its released shape: it is
+    /// built and taken apart here as code written against the last release
+    /// does it, and it reads the answer.
+    #[test]
+    fn retire_answer_is_the_released_result_plus_the_reporting_members()
+    -> Result<(), serde_json::Error> {
+        // A struct literal and a pattern without `..`: both compile only
+        // while `retired` is the struct's one member.
+        let released = MobRetireResult { retired: true };
+        let MobRetireResult { retired } = released.clone();
+        assert!(retired);
+        let released_text = serde_json::to_string(&released)?;
+        assert_eq!(released_text, r#"{"retired":true}"#);
+
+        let answer = MobRetireMemberResult::new(
+            true,
+            vec![MobReportingMember {
+                mob_id: "mob-1".to_string(),
+                agent_identity: "worker-2".to_string(),
+            }],
+        );
+        let answer_text = serde_json::to_string(&answer)?;
+        println!(
+            "RETIRE ANSWER | released struct: {released_text} | the call answers: {answer_text}"
+        );
+        assert_eq!(
+            answer_text,
+            r#"{"retired":true,"reporting_members":[{"mob_id":"mob-1","agent_identity":"worker-2"}]}"#
+        );
+        let mut released_plus_list = serde_json::to_value(&released)?;
+        if let Some(members) = released_plus_list.as_object_mut() {
+            members.insert(
+                "reporting_members".to_string(),
+                serde_json::json!([{ "mob_id": "mob-1", "agent_identity": "worker-2" }]),
+            );
+        }
+        assert_eq!(serde_json::to_value(&answer)?, released_plus_list);
+        assert_eq!(
+            serde_json::to_string(&MobRetireMemberResult::new(true, Vec::new()))?,
+            r#"{"retired":true,"reporting_members":[]}"#
+        );
+
+        // The released struct reads the answer and ignores the list; the
+        // answer type reads what the released struct wrote as an empty list.
+        assert_eq!(
+            serde_json::from_str::<MobRetireResult>(&answer_text)?,
+            released
+        );
+        assert_eq!(
+            serde_json::from_str::<MobRetireMemberResult>(&released_text)?,
+            MobRetireMemberResult::new(true, Vec::new())
         );
         Ok(())
     }

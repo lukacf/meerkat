@@ -29,7 +29,7 @@ import {
   type ConsolePanelService,
 } from "@console-core";
 import { agentDirectoryBehindDoor } from "./lib/door-agent-directory";
-import { approvalsWithPlacedAgents, attentionWithPlacedAgents, auditWithPlacedAgents, questionSetsWithPlacedAgents } from "./lib/host-list-agents";
+import { alertsWithPlacedAgents, approvalsWithPlacedAgents, attentionWithPlacedAgents, auditWithPlacedAgents, questionSetsWithPlacedAgents } from "./lib/host-list-agents";
 import { withConsoleSendStorageLock } from "./lib/send-storage-lock";
 import { workGraphOwnerMember, workGraphOwnerMob } from "./lib/workgraph-layout";
 import {
@@ -314,7 +314,10 @@ import { NavigationFocusProvider, buildConsoleNavigation, useNavigationFocusSour
 import { QuoteContextChips } from "../../packages/console-components/src/conversation/context-chips";
 import { ApprovalViewerProvider, HostDecideSourcesProvider } from "../../packages/console-components/src/conversation/approval-card";
 import { QuestionSetsProvider } from "../../packages/console-components/src/conversation/question-set-card";
+import { AlertsProvider } from "../../packages/console-components/src/conversation/alert-card";
 import { useQuestionSets } from "./lib/use-question-sets";
+import { useAlerts } from "./lib/use-alerts";
+import { countedAlerts } from "../../packages/console-core/src/pending-alerts";
 import { consoleBundleIsStale, consoleBundleNotice, runningConsoleBundle, servedConsoleBundle } from "./lib/console-bundle";
 import { editConsoleContextQuote } from "../../packages/console-core/src/context-edit";
 import type { ConsoleQuoteSelection } from "../../packages/console-components/src/conversation/context-selection";
@@ -3993,6 +3996,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => (listedQuestionSets ? questionSetsWithPlacedAgents(listedQuestionSets, placeHostListAgent) : listedQuestionSets),
     [listedQuestionSets, placeHostListAgent],
   );
+  // The alerts agents raised (`meta/gating/alerts`), read and acknowledged
+  // like the question sets: for this scope, as the signed-in person.
+  const listedAlerts = useAlerts({
+    scopeKey: approvalScope, owner: consoleController,
+    enabled: Boolean(experience) && hasMobControlSurface && approvalsDecidable !== undefined,
+    readOnly: consoleReadOnly || !approvalsDecidable,
+    readOnlyReason: !consoleReadOnly && signInToDecide ? "sign_in" : undefined,
+    load: async (signal) => (await consoleController.commands.execute({
+      command: CONSOLE_COMMAND_NAMES.listAlerts, target: controlWorkbenchTarget("gating"), signal,
+    })).result,
+    // No approver in the request: the gateway decides as the signed-in person.
+    decide: async (params, signal) => (await consoleController.commands.execute({
+      command: CONSOLE_COMMAND_NAMES.decideGating, target: controlWorkbenchTarget("gating"), signal, params: { ...params },
+    })).result,
+  });
+  const alerts = React.useMemo(
+    () => (listedAlerts ? alertsWithPlacedAgents(listedAlerts, placeHostListAgent) : listedAlerts),
+    [listedAlerts, placeHostListAgent],
+  );
   // Host-provided attention items ("Needs you"): read from the configured
   // same-origin sources every 30 s while the page is visible. Each source
   // fails alone; approvals never depend on them.
@@ -7467,6 +7489,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           pending={activeApprovals?.requests.map(request => request.raw) || []}
           resource={activeApprovals}
           questions={questionSets}
+          alerts={alerts}
           selectedPendingId={selectedApprovalId}
           onRefresh={() => {
             void approvalResourceRef.current?.refresh();
@@ -7611,6 +7634,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           pending={activeApprovals?.requests.map(request => request.raw) || []}
           resource={activeApprovals}
           questions={questionSets}
+          alerts={alerts}
           selectedPendingId={selectedApprovalId}
           onRefresh={() => {
             void approvalResourceRef.current?.refresh();
@@ -7821,6 +7845,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     <HostDecideSourcesProvider value={hostAttentionSources}>
     <ApprovalViewerProvider value={approvalViewer}>
     <QuestionSetsProvider value={questionSets}>
+    <AlertsProvider value={alerts}>
     <div
       className={`cc-theme-scope meta-shell${display.settings.motion === "reduced" ? " reduced-motion" : ""}`}
       data-cc-theme={theme}
@@ -7909,6 +7934,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           mobOrdinals={mobOrdinals}
           questionSetCount={questionSets?.snapshot.sets.length || 0}
           questionSetStatus={questionSets?.snapshot.status}
+          alertCount={countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0)}
           density={display.settings.density}
           activeControl={sidebarActiveControl}
           openControls={sidebarOpenControls}
@@ -7975,6 +8001,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         ) : null}
       </div>
     </div>
+    </AlertsProvider>
     </QuestionSetsProvider>
     </ApprovalViewerProvider>
     </HostDecideSourcesProvider>

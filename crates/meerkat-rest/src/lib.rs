@@ -3049,6 +3049,10 @@ pub fn router(state: AppState) -> Router {
             "/mob/{id}/members/{agent_identity}/respawn",
             post(mob_member_respawn),
         )
+        .route(
+            "/mob/{id}/members/{agent_identity}/release",
+            post(mob_member_release),
+        )
         // Phase 7 (SD-2): multi-host OBSERVATION GETs only. Host/grant/live
         // admin stays on RPC/SDK plus CLI; hard-cancel stays RPC/SDK-only
         // (recorded in rest_catalog.rs).
@@ -4060,6 +4064,60 @@ async fn mob_member_respawn(
         }))),
         Err(err) => Err(mob_rest_error(&err, ApiError::BadRequest)),
     }
+}
+
+/// POST /mob/{id}/members/{agent_identity}/release: release an idle
+/// member's live session in this process. The member stays seated on its
+/// session and its next delivery wakes it.
+///
+/// The body is optional and never ignored
+/// ([`release_expectation_of`]): a request whose body is refused releases
+/// nobody.
+#[cfg(feature = "mob")]
+async fn mob_member_release(
+    State(state): State<AppState>,
+    Path((id, agent_identity)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<meerkat_contracts::MobReleaseMemberResult>, Response> {
+    let mob_id = meerkat_mob::MobId::from(id.as_str());
+    let identity = meerkat_mob::AgentIdentity::from(agent_identity.as_str());
+    let expected_session_id = release_expectation_of(headers, body).await?;
+    let released = state
+        .mob_state
+        .mob_release_member_expecting_wire(&mob_id, &identity, expected_session_id.as_deref())
+        .await
+        .map_err(|err| mob_rest_error(&err, ApiError::BadRequest))?;
+    Ok(Json(released.into_wire(id, agent_identity)))
+}
+
+/// The expectation a release request carries in its body
+/// ([`meerkat_contracts::MobReleaseMemberRequest`]). An empty body carries
+/// none: the ordinary release. A body that is not empty is read by the
+/// library's JSON extractor, with its refusals: one sent without a JSON
+/// `Content-Type` (415), one that is no JSON (400) and one that is not the
+/// request (422).
+///
+/// The optional form of that extractor is not used here: it answers "no
+/// body" for every request without a `Content-Type`, whatever its body
+/// holds, which would turn a conditioned release into the ordinary one.
+#[cfg(feature = "mob")]
+async fn release_expectation_of(
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Option<String>, Response> {
+    use axum::extract::FromRequest;
+
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let mut request = axum::http::Request::new(axum::body::Body::from(body));
+    *request.headers_mut() = headers;
+    let Json(request) =
+        Json::<meerkat_contracts::MobReleaseMemberRequest>::from_request(request, &())
+            .await
+            .map_err(IntoResponse::into_response)?;
+    Ok(request.expected_session_id)
 }
 
 /// Canonical comms send request body.
@@ -6074,6 +6132,9 @@ fn create_session_error_to_api(err: SessionError) -> ApiError {
     if let Some(refused) = reasoning_effort_refused_api_error(&err) {
         return refused;
     }
+    if let Some(refused) = account_model_refused_api_error(&err) {
+        return refused;
+    }
     let message = err.to_string();
     // A build that provider authentication prevented keeps the answer it
     // had (HTTP 500 `AGENT_ERROR` and the error's text) and carries the
@@ -7901,15 +7962,18 @@ async fn continue_session_inner(
             Ok(v) => v,
             Err(e) => {
                 // A level the rebuilt session's route refuses is the
-                // caller's request, answered as the create answers it. A
+                // caller's request, answered as the create answers it; so
+                // is a model the account behind the route does not serve. A
                 // rebuild that provider authentication prevented keeps the
                 // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
                 // typed failure as details.
-                let rebuild_error = reasoning_effort_refused_api_error(&e).unwrap_or_else(|| {
-                    let message = format!("Failed to rebuild session: {e}");
-                    provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
-                        .unwrap_or(ApiError::Internal(message))
-                });
+                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                    .or_else(|| account_model_refused_api_error(&e))
+                    .unwrap_or_else(|| {
+                        let message = format!("Failed to rebuild session: {e}");
+                        provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
+                            .unwrap_or(ApiError::Internal(message))
+                    });
                 let error = unregister_rest_runtime_after_api_error_locked(
                     state,
                     &session_id,
@@ -9581,6 +9645,26 @@ fn reasoning_effort_refused_api_error(error: &SessionError) -> Option<ApiError> 
         message: error.to_string(),
         code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
         details: error.structured_data()?,
+    })
+}
+
+/// `ApiError::BadRequestWithData` for a session build refused because the
+/// account behind its route does not serve the model the caller named
+/// (`SessionError::account_model_refused`): HTTP 400 with the session
+/// transport's code (`INVALID_PARAMS`) and the error's typed data as
+/// details, `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`, as `rkat run` prints it. A client reads the
+/// refusal from the details and never from the text. `None` for any other
+/// error.
+fn account_model_refused_api_error(error: &SessionError) -> Option<ApiError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ApiError::BadRequestWithData {
+        message: error.to_string(),
+        code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
     })
 }
 
@@ -16926,6 +17010,379 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         mob_id
     }
 
+    /// What the release route's rows start from: the router over a host with
+    /// one idle member that is live, the shared mob state and the member's
+    /// session.
+    #[cfg(feature = "mob")]
+    struct ReleaseRoute {
+        app: Router,
+        mob_state: Arc<meerkat_mob_mcp::MobMcpState>,
+        mob_id: meerkat_mob::MobId,
+        worker: meerkat_mob::AgentIdentity,
+        session: SessionId,
+        _temp: TempDir,
+    }
+
+    #[cfg(feature = "mob")]
+    impl ReleaseRoute {
+        async fn open(mob: &str) -> Self {
+            let temp = TempDir::new().unwrap();
+            let mut state = AppState::load_from(temp.path().to_path_buf())
+                .await
+                .unwrap();
+            let mock_client: Arc<dyn LlmClient> = Arc::new(MockLlmClient);
+            state.mob_state = Arc::new(
+                meerkat_mob_mcp::MobMcpState::new(
+                    state.session_service.clone(),
+                    meerkat_mob::MobControlPrincipal::Owner,
+                )
+                .expect("construct runtime authority")
+                .with_default_llm_client(Some(mock_client)),
+            );
+            let mob_id = meerkat_mob::MobId::from(mob);
+            let mut definition = meerkat_mob::MobDefinition::explicit(mob_id.clone());
+            definition.profiles.insert(
+                meerkat_mob::ProfileName::from("worker"),
+                meerkat_mob::ProfileBinding::Inline(Box::new(meerkat_mob::Profile {
+                    model_fallback: None,
+                    model: "claude-sonnet-4-5".to_string(),
+                    provider: None,
+                    self_hosted_server_id: None,
+                    auth_binding: None,
+                    image_generation_provider: None,
+                    auto_compact_threshold: None,
+                    resume_overrides: Vec::new(),
+                    skills: Vec::new(),
+                    tools: meerkat_mob::ToolConfig {
+                        comms: true,
+                        ..meerkat_mob::ToolConfig::default()
+                    },
+                    peer_description: "worker".to_string(),
+                    external_addressable: false,
+                    backend: None,
+                    runtime_mode: meerkat_mob::MobRuntimeMode::TurnDriven,
+                    max_inline_peer_notifications: None,
+                    output_schema: None,
+                    provider_params: None,
+                    durable: false,
+                })),
+            );
+            state
+                .mob_state
+                .mob_create_definition(definition)
+                .await
+                .expect("create mob");
+            let mob_state = Arc::clone(&state.mob_state);
+            let worker = meerkat_mob::AgentIdentity::from("worker-1");
+            mob_state
+                .handle_for(&mob_id)
+                .await
+                .expect("mob handle")
+                .spawn_spec(meerkat_mob::SpawnMemberSpec::new("worker", "worker-1"))
+                .await
+                .expect("spawn member");
+            let session = mob_state
+                .mob_resolve_bridge_session_id(&mob_id, &worker)
+                .await
+                .expect("the session read answers")
+                .expect("the member is bound to a session");
+            let app = router(state);
+            let route = Self {
+                app,
+                mob_state,
+                mob_id,
+                worker,
+                session,
+                _temp: temp,
+            };
+            tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                while !route.live().await {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("setup: the spawned member is live");
+            route
+        }
+
+        /// Whether the member holds a live session in this process.
+        async fn live(&self) -> bool {
+            self.mob_state
+                .session_service()
+                .live_session_actor_registered(&self.session)
+                .await
+                .expect("the live session read answers")
+        }
+
+        /// One release request for the member, with `body` and its
+        /// `Content-Type` when one is given: the status and the text of the
+        /// answer. A request refused retryably (a member right after its
+        /// spawn, until its runtime binding has landed) is made again.
+        async fn answer(&self, content_type: Option<&str>, body: &str) -> (StatusCode, String) {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let uri = format!(
+                "/mob/{}/members/{}/release",
+                self.mob_id.as_str(),
+                self.worker.as_str()
+            );
+            tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                loop {
+                    let mut request = axum::http::Request::builder().method("POST").uri(&uri);
+                    if let Some(content_type) = content_type {
+                        request = request.header(axum::http::header::CONTENT_TYPE, content_type);
+                    }
+                    let request = request.body(Body::from(body.to_string())).unwrap();
+                    let response = self.app.clone().oneshot(request).await.unwrap();
+                    let status = response.status();
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if !text.contains("mob_lifecycle_operation_pending") {
+                        return (status, text);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the release request is answered once the member is idle")
+        }
+    }
+
+    /// The typed answer of a release, read from a route's answer.
+    #[cfg(feature = "mob")]
+    fn release_answer_of(
+        answer: &(StatusCode, String),
+    ) -> meerkat_contracts::MobReleaseMemberResult {
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        serde_json::from_str(&answer.1).expect("typed release payload")
+    }
+
+    /// POST /mob/{id}/members/{agent_identity}/release reaches the shared
+    /// mob state: an idle member's release answers the member it was asked
+    /// for and leaves no live session of it in this process, the member
+    /// stays seated on its session, and a member the mob does not hold
+    /// keeps the BadRequest fallback.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_releases_an_idle_member() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let route = ReleaseRoute::open("rest-member-release").await;
+        let (app, mob_state, mob_id, worker, session) = (
+            route.app.clone(),
+            Arc::clone(&route.mob_state),
+            route.mob_id.clone(),
+            route.worker.clone(),
+            route.session.clone(),
+        );
+
+        let post = |member: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/mob/{}/members/{member}/release", mob_id.as_str()))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // A member right after its spawn is refused retryably until its
+        // runtime binding has landed.
+        let released = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+            loop {
+                let response = app.clone().oneshot(post("worker-1")).await.unwrap();
+                if response.status() == StatusCode::OK {
+                    return response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the idle member's release is admitted");
+        let body = released.into_body().collect().await.unwrap().to_bytes();
+        let result: meerkat_contracts::MobReleaseMemberResult =
+            serde_json::from_slice(&body).expect("typed release payload");
+        assert_eq!(
+            result,
+            meerkat_contracts::MobReleaseMemberResult {
+                mob_id: mob_id.to_string(),
+                agent_identity: "worker-1".to_string(),
+                // The member that held the seat was released, on its session.
+                release: meerkat_contracts::MobReleaseOutcome::Released,
+                session_id: Some(session.to_string()),
+                // Nobody reported its work to this member.
+                reporting_members: Vec::new(),
+                // The host created this mob: nothing to record.
+                mob_kept: false,
+                keep_not_recorded: None,
+            }
+        );
+        assert!(
+            !mob_state
+                .session_service()
+                .live_session_actor_registered(&session)
+                .await
+                .expect("the live session read answers"),
+            "the released member holds no live session in this process"
+        );
+        assert_eq!(
+            mob_state
+                .mob_resolve_bridge_session_id(&mob_id, &worker)
+                .await
+                .expect("the session read answers"),
+            Some(session),
+            "the released member stays seated on its session"
+        );
+
+        let response = app.clone().oneshot(post("nobody")).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "a member the mob does not hold keeps the BadRequest fallback"
+        );
+    }
+
+    /// A release request's body is never ignored. A body sent without a JSON
+    /// `Content-Type` is refused and releases nobody: the expectation in it
+    /// is not dropped, so the call is never the ordinary release of whoever
+    /// holds the seat. Each refusal is shown on a member that is live before
+    /// and after it. An empty body carries no expectation, with the header
+    /// or without it: the ordinary release.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_refuses_a_body_without_a_json_content_type() {
+        let route = ReleaseRoute::open("rest-release-body-type").await;
+        let other = format!(r#"{{"expected_session_id":"{}"}}"#, SessionId::new());
+        let live_before = route.live().await;
+        let bare = route.answer(None, &other).await;
+        let live_after_bare = route.live().await;
+        let plain = route.answer(Some("text/plain"), &other).await;
+        let live_after_plain = route.live().await;
+        let empty = route.answer(Some("application/json"), "").await;
+        let live_after_empty = route.live().await;
+        let empty_bare = route.answer(None, "").await;
+        println!(
+            "RELEASE BODY WITHOUT A JSON CONTENT TYPE | member live={live_before} | an \
+             expectation of another session, no Content-Type: {} {} | member live after \
+             it={live_after_bare} | the same body as text/plain: {} {} | member live after \
+             it={live_after_plain} | EMPTY BODY | with a JSON Content-Type: {} {} | member live \
+             after it={live_after_empty} | without a Content-Type: {} {}",
+            bare.0.as_u16(),
+            bare.1,
+            plain.0.as_u16(),
+            plain.1,
+            empty.0.as_u16(),
+            empty.1,
+            empty_bare.0.as_u16(),
+            empty_bare.1
+        );
+        assert!(live_before, "setup: the member is live");
+        for (case, answer, live) in [
+            ("no Content-Type", &bare, live_after_bare),
+            ("text/plain", &plain, live_after_plain),
+        ] {
+            assert_eq!(
+                answer.0,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{case}: a body that is not sent as JSON is refused: {}",
+                answer.1
+            );
+            assert_eq!(
+                answer.1, "Expected request with `Content-Type: application/json`",
+                "{case}: with the text of the library's own refusal"
+            );
+            assert!(live, "{case}: nobody was released");
+        }
+        let ordinary = release_answer_of(&empty);
+        assert_eq!(
+            ordinary.release,
+            meerkat_contracts::MobReleaseOutcome::Released,
+            "an empty body with the header carries no expectation: the ordinary release"
+        );
+        assert!(
+            !live_after_empty,
+            "the ordinary release released the member"
+        );
+        let again = release_answer_of(&empty_bare);
+        assert_eq!(
+            again.release,
+            meerkat_contracts::MobReleaseOutcome::NothingToRelease,
+            "an empty body without the header is the ordinary release too, of a member that \
+             holds nothing live"
+        );
+        assert_eq!(again.session_id, ordinary.session_id);
+    }
+
+    /// The release route reads the expectation in its body. One that is not
+    /// the member's session releases nobody (`stale`); a body that is not
+    /// the request is refused and releases nobody; the member's own session
+    /// releases it; no body is the ordinary release.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_reads_the_expectation_in_its_body() {
+        let route = ReleaseRoute::open("rest-release-expectation").await;
+        let json = Some("application/json");
+        let other = format!(r#"{{"expected_session_id":"{}"}}"#, SessionId::new());
+        let own = format!(r#"{{"expected_session_id":"{}"}}"#, route.session);
+        let stale = route.answer(json, &other).await;
+        let live_after_stale = route.live().await;
+        let unknown = route.answer(json, r#"{"expected_session":"x"}"#).await;
+        let broken = route.answer(json, "{").await;
+        let live_after_refused = route.live().await;
+        let matching = route.answer(json, &own).await;
+        let live_after_matching = route.live().await;
+        let ordinary = route.answer(None, "").await;
+        println!(
+            "RELEASE EXPECTATION IN THE BODY | another session: {} {} | member live after \
+             it={live_after_stale} | a member the request does not have: {} {} | a body that is \
+             no JSON: {} {} | member live after them={live_after_refused} | the member's own \
+             session: {} {} | member live after it={live_after_matching} | no body: {} {}",
+            stale.0.as_u16(),
+            stale.1,
+            unknown.0.as_u16(),
+            unknown.1,
+            broken.0.as_u16(),
+            broken.1,
+            matching.0.as_u16(),
+            matching.1,
+            ordinary.0.as_u16(),
+            ordinary.1
+        );
+        let stale = release_answer_of(&stale);
+        assert_eq!(stale.release, meerkat_contracts::MobReleaseOutcome::Stale);
+        assert_eq!(stale.session_id, None);
+        assert!(live_after_stale, "a stale expectation releases nobody");
+        assert_eq!(
+            unknown.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a member the request does not have is refused: {}",
+            unknown.1
+        );
+        assert_eq!(
+            broken.0,
+            StatusCode::BAD_REQUEST,
+            "a body that is no JSON is refused: {}",
+            broken.1
+        );
+        assert!(live_after_refused, "a refused body releases nobody");
+        let matching = release_answer_of(&matching);
+        assert_eq!(
+            matching.release,
+            meerkat_contracts::MobReleaseOutcome::Released
+        );
+        assert_eq!(matching.session_id, Some(route.session.to_string()));
+        assert!(!live_after_matching, "the member's own session releases it");
+        let ordinary = release_answer_of(&ordinary);
+        assert_eq!(
+            ordinary.release,
+            meerkat_contracts::MobReleaseOutcome::NothingToRelease,
+            "no body is the ordinary release, of a member that holds nothing live"
+        );
+        assert_eq!(ordinary.session_id, Some(route.session.to_string()));
+    }
+
     /// Phase 7 (T-A7): the three observation GETs serve typed payloads on
     /// the owner console — empty host roster, complete route-install set —
     /// and a missing member surfaces the byte-identical BadRequest fallback
@@ -17191,6 +17648,58 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["code"], json!("HOST_UNAVAILABLE"));
         assert_eq!(payload["details"], json!({"timeout_ms": 5_000}));
+    }
+
+    /// The typed refusal of a retired operation owner has no wire code, so
+    /// each route answers it with its own fallback status, as it answered
+    /// the internal error this refusal used to be; only `details` is new,
+    /// and it names no one.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_rest_error_answers_a_retired_operation_owner_with_the_route_fallback_and_data()
+     {
+        use http_body_util::BodyExt;
+
+        let fallbacks: [(fn(String) -> ApiError, StatusCode, &str); 2] = [
+            (ApiError::BadRequest, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            (
+                ApiError::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+            ),
+        ];
+        for (fallback, expected_status, expected_code) in fallbacks {
+            let before = meerkat_mob::MobError::Internal("operation owner is retired".to_string());
+            let before = mob_rest_error(&before, fallback);
+            let before_status = before.status();
+            assert_eq!(before_status, expected_status);
+            let before_body = before.into_body().collect().await.unwrap().to_bytes();
+            let before_payload: serde_json::Value = serde_json::from_slice(&before_body).unwrap();
+            assert_eq!(before_payload["code"], json!(expected_code));
+            assert!(
+                before_payload["details"].is_null(),
+                "the internal error's answer carries no details: {before_payload}"
+            );
+
+            let refusal = meerkat_mob::MobError::MemberOperationOwnerEnded;
+            let response = mob_rest_error(&refusal, fallback);
+            assert_eq!(
+                response.status(),
+                before_status,
+                "the status is the route's fallback, unchanged"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                payload["code"], before_payload["code"],
+                "the code is the route's fallback, unchanged"
+            );
+            assert_eq!(
+                payload["details"],
+                json!({"kind": "member_operation_owner_ended", "retryable": false}),
+                "the details are exactly the kind and that a repeat alone does not help"
+            );
+        }
     }
 
     /// `GET /workgraph/items` continues a walk from the `next_cursor` its
@@ -19073,7 +19582,21 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             "REST host projection must advertise the compiled multi-host mob surface"
         );
 
-        let text = serde_json::to_string(&payload).unwrap();
+        // The member release route is a path, not a topology claim (it holds
+        // "lease" only inside "release"): with the mob surface compiled it is
+        // the one listed path allowed past the token scan.
+        let mut projection = payload.clone();
+        let paths = projection["endpoints"]["rest_paths"]
+            .as_array_mut()
+            .expect("the projection lists the served paths");
+        let listed = paths.len();
+        paths.retain(|path| path != "/mob/{id}/members/{agent_identity}/release");
+        assert_eq!(
+            paths.len() + usize::from(cfg!(feature = "mob")),
+            listed,
+            "the member release route is listed once with the mob surface: {payload}"
+        );
+        let text = serde_json::to_string(&projection).unwrap();
         for forbidden in ["topology", "registry", "lease", "claim", "project"] {
             assert!(
                 !text.contains(forbidden),

@@ -75,6 +75,7 @@ pub use llm_client::{
     ControllerCredentialRequirement, ControllerFactsUnavailable, ControllerModelClient,
     ControllerModelFacts, ControllerModelSelection, ControllerRouteKey, LlmRequestAuthorization,
 };
+pub mod alert_user;
 pub mod approval;
 pub mod artifact;
 pub mod ask_user;

@@ -2549,7 +2549,9 @@ fn a_source_whose_lineage_fills_the_walk_is_refused_for_a_fork() -> TestResult {
         view.allows_agent(ACTION_AGENT_SEND, "a0"),
         "the deepest agent is still decided"
     );
-    let refused = side_chat_source_access_violation(Some(&view), "a0")
+    // The request's member resolution swapped no name.
+    let as_named = ConsoleAbsentNames::default();
+    let refused = side_chat_source_access_violation(Some(&view), &as_named, "a0")
         .ok_or("a source whose lineage fills the walk is refused")?;
     assert_eq!(refused.code, ACCESS_DENIED_RPC_CODE);
     assert_eq!(
@@ -2562,14 +2564,15 @@ fn a_source_whose_lineage_fills_the_walk_is_refused_for_a_fork() -> TestResult {
         }))
     );
     assert!(
-        side_chat_source_access_violation(Some(&view), "a1").is_none(),
+        side_chat_source_access_violation(Some(&view), &as_named, "a1").is_none(),
         "a side chat of a source with six ancestors fits the walk"
     );
     // One bound for every caller: an admin, whose own decisions pass the
     // bound, is refused that fork too.
     let admin = controller.view_for_subject(Some("root@example.test"));
     assert_eq!(
-        side_chat_source_access_violation(Some(&admin), "a0").and_then(|refused| refused.data),
+        side_chat_source_access_violation(Some(&admin), &as_named, "a0")
+            .and_then(|refused| refused.data),
         Some(json!({
             "kind": "access_denied",
             "action": ACTION_AGENT_SPAWN,
@@ -2586,7 +2589,7 @@ fn a_source_whose_lineage_fills_the_walk_is_refused_for_a_fork() -> TestResult {
         "the current alias is decided as the source"
     );
     assert_eq!(
-        side_chat_source_access_violation(Some(&view), "rt:a0:2")
+        side_chat_source_access_violation(Some(&view), &as_named, "rt:a0:2")
             .and_then(|refused| refused.data)
             .map(|data| data["reason"].clone()),
         Some(json!("lineage_too_deep")),

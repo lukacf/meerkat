@@ -588,6 +588,35 @@ impl MobOpsAdapter {
         }
     }
 
+    /// The sessions whose mob-child operation is owned by
+    /// `owner_session_id`, a session other than their own: session members
+    /// seated under that session's owner context whose binding has not been
+    /// replaced by one under their own session since. Their dispatch reports
+    /// go to that owner's registry, whatever its admission is now. Sorted.
+    pub(crate) fn sessions_reporting_to(&self, owner_session_id: &SessionId) -> Vec<SessionId> {
+        let bindings = self
+            .member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sessions: Vec<SessionId> = bindings
+            .iter()
+            .filter_map(|(key, binding)| {
+                let MemberOpsKey::Session(child_session_id) = key else {
+                    return None;
+                };
+                (child_session_id != owner_session_id
+                    && &binding.owner_bridge_session_id == owner_session_id
+                    && binding.display_name.is_none()
+                    && binding.exact_operation_id.is_none()
+                    && binding.operation_source
+                        == OperationSource::session_child(child_session_id.clone()))
+                .then(|| child_session_id.clone())
+            })
+            .collect();
+        sessions.sort();
+        sessions
+    }
+
     /// Bind `child_session_id`'s operation owner to `registry`. An identical
     /// unclaimed generic binding is an exact retry. A binding whose
     /// registration the runtime unregistered is stale and is replaced (see
@@ -2247,6 +2276,17 @@ impl MobOpsAdapter {
         active_ids
     }
 
+    /// The typed refusal of a registry error that says the registry's owner
+    /// is retired ([`MobError::MemberOperationOwnerEnded`]); `None` for
+    /// every other registry error, which stays the internal error it was.
+    /// Decided from the registry's typed answer, never from an error's text.
+    fn owner_retired_refusal(error: &OpsLifecycleError) -> Option<MobError> {
+        match error {
+            OpsLifecycleError::OwnerRetired => Some(MobError::MemberOperationOwnerEnded),
+            _ => None,
+        }
+    }
+
     fn invalid_transition_is_idempotent(
         registry: &Arc<dyn OpsLifecycleRegistry>,
         action: OperationLifecycleAction,
@@ -2447,7 +2487,15 @@ impl MobOpsAdapter {
                 child_session_id: member_key.child_session_id(),
                 expect_peer_channel: true,
             })
-            .map_err(|error| MobError::Internal(error.to_string()))?;
+            // The registration of a new operation asks whether the owner is
+            // still active. Every caller of this function meets a retired
+            // registry's refusal here: the dispatch report of a member
+            // whose operation in that registry is terminated, the
+            // peer-ready report, and the provision functions.
+            .map_err(|error| {
+                Self::owner_retired_refusal(&error)
+                    .unwrap_or_else(|| MobError::Internal(error.to_string()))
+            })?;
         Ok(operation_id)
     }
 
@@ -3116,7 +3164,8 @@ impl MobOpsAdapter {
                 )? {
                     Ok(())
                 } else {
-                    Err(MobError::Internal(error.to_string()))
+                    Err(Self::owner_retired_refusal(&error)
+                        .unwrap_or_else(|| MobError::Internal(error.to_string())))
                 }
             }
         }?;
@@ -3638,9 +3687,11 @@ impl MobOpsAdapter {
                 )? {
                     Ok(())
                 } else {
-                    Err(MobError::Internal(format!(
-                        "mob ops adapter cannot {operation}: failed to canonicalize provisioning operation '{operation_id}' into running state: {error}",
-                    )))
+                    Err(Self::owner_retired_refusal(&error).unwrap_or_else(|| {
+                        MobError::Internal(format!(
+                            "mob ops adapter cannot {operation}: failed to canonicalize provisioning operation '{operation_id}' into running state: {error}",
+                        ))
+                    }))
                 }
             }
         }
@@ -4007,6 +4058,30 @@ mod tests {
             .expect("original binding remains usable");
         assert!(first.snapshot(&operation_id).unwrap().is_some());
         assert!(replacement.snapshot(&operation_id).unwrap().is_none());
+    }
+
+    /// The sessions that report to an owner are the ones bound under it from
+    /// an owner context: a session bound under itself reports to nobody
+    /// else, and an owner's children do not report to each other.
+    #[test]
+    fn the_sessions_reporting_to_an_owner_are_the_ones_bound_under_it() {
+        let adapter = MobOpsAdapter::new();
+        let owner = SessionId::new();
+        let child = SessionId::new();
+        let own = SessionId::new();
+        for (session, bound_under) in [(&child, &owner), (&own, &own)] {
+            adapter
+                .bind_session_registry(
+                    session.clone(),
+                    bound_under.clone(),
+                    Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>,
+                )
+                .expect("bind the session's registry");
+        }
+
+        assert_eq!(adapter.sessions_reporting_to(&owner), vec![child.clone()]);
+        assert!(adapter.sessions_reporting_to(&own).is_empty());
+        assert!(adapter.sessions_reporting_to(&child).is_empty());
     }
 
     /// A published binding installed from a coordinator's spawn-time owner

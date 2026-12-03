@@ -2825,6 +2825,33 @@ mod structured_error_tests {
         assert_eq!(data["realm_id"], "project");
         assert_eq!(data["binding_id"], "openai");
     }
+
+    /// A member tool answers the typed refusal of a retired operation
+    /// owner as an execution failure, as it answered the internal error
+    /// this refusal used to be; the tool error now carries the refusal's
+    /// data, which names no one, and the published phrase stays in its text.
+    #[test]
+    fn operator_tool_mapper_gives_a_retired_operation_owner_its_data_and_names_no_one() {
+        let before = mob_error_to_tool_error(
+            TOOL_SPAWN_MEMBER,
+            MobError::Internal("operation owner is retired".to_string()),
+        );
+        assert!(before.structured_data().is_none());
+
+        let error = mob_error_to_tool_error(TOOL_SPAWN_MEMBER, MobError::MemberOperationOwnerEnded);
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            }))
+        );
+        assert_eq!(error.error_code(), before.error_code());
+        assert!(
+            error.to_string().contains("operation owner is retired"),
+            "{error}"
+        );
+    }
 }
 
 /// Operator instructions are host verbs: no member operator tool, local or

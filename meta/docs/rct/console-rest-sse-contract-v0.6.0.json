@@ -116,6 +116,7 @@
           "meta/gating/pending",
           "meta/gating/audit",
           "meta/gating/questions",
+          "meta/gating/alerts",
           "meta/console/attention",
           "meta/console/audit"
         ]
@@ -143,7 +144,7 @@
       "loads_nothing": "A read with mobs=* loads no mob and is no use of a mob: a mob that is not loaded stays not loaded. A periodic read never keeps a mob loaded. A timeline read with mobs=* answers no frame of a mob that is not loaded, and its cursor moves past that mob's stored frames.",
       "judged_per_entry": "Each listed mob, each member row and each frame is judged for the caller in its own mob. A mob the caller may not address contributes no entry, no row, no frame and no count.",
       "vocabulary": "closed: * is the one value. A gateway refuses every other value, so a later value is a breaking change for a client that sends it to a gateway of this contract.",
-      "host_lists": "The lists of the host that name members take mobs=* in params: meta/gating/pending, meta/gating/audit, meta/gating/questions, meta/console/attention and the console audit read meta/console/audit. Without it a list answers, of the entries members made, those of the launch mob's members alone: the bytes of contract v0.5.0 for those entries, so a client that does not ask for every mob is served no entry of another mob's member. A request made with no origin is no member's entry: with mobs=* and without it, meta/gating/pending and meta/gating/audit serve it to the callers who may address the mob it was made for, as a request of the mob that stands under that mob's id. With mobs=* it answers the entries of every mob the caller may address, each entry judged for the caller in its own mob and each entry a member made naming its mob (#/mob_addressing/row_key/host_list_entries). The list stays one list of the host either way: mob_id selects nothing on it. meta/decisions/list is not among them: a decision row names no member and no mob."
+      "host_lists": "The lists of the host that name members take mobs=* in params: meta/gating/pending, meta/gating/audit, meta/gating/questions, meta/gating/alerts, meta/console/attention and the console audit read meta/console/audit. Without it a list answers, of the entries members made, those of the launch mob's members alone: the bytes of contract v0.5.0 for those entries, so a client that does not ask for every mob is served no entry of another mob's member. A request made with no origin is no member's entry: with mobs=* and without it, meta/gating/pending and meta/gating/audit serve it to the callers who may address the mob it was made for, as a request of the mob that stands under that mob's id. With mobs=* it answers the entries of every mob the caller may address, each entry judged for the caller in its own mob and each entry a member made naming its mob (#/mob_addressing/row_key/host_list_entries). The list stays one list of the host either way: mob_id selects nothing on it. meta/decisions/list is not among them: a decision row names no member and no mob."
     },
     "scopes": {
       "note": "Every RPC method and route of this contract names its scope in mob_scope. The words are this document's, not the wire's.",
@@ -246,7 +247,7 @@
       "member_rows": "agent_sidebar.live_snapshot.agents[]: identity is the row key. mob_id names the door the row was read on (the launch mob's id on the launch mob's door) and never the member's own mob. member_mob_id names the mob the member sits in and member_name its bare name there: a reader takes a member's own mob and its name from these two, never from the key. The three say the same on every read of the experience, with the selector and without. A topology node (topology.live_snapshot.nodes[]) is read on its own door and names its member as a frame does: identity is the name as that door knows it, mob_id the door, and it carries member_mob_id and member_name as a row does; the read over every mob lists no node of another hosted mob.",
       "door": "The door of a member is the mob its row names in mob_id: the mob at the top of its mob's tree (by parent_mob_id) when that is a hosted mob other than the launch mob (provenance host, default not true), else the launch mob. A request for the member carries mob_id = the door's id, absent for the launch mob's door, and names the member either by member_mob_id and its bare name (#/mob_addressing/member_mob_id) or by the one string that door knows it by: the bare name for a member of the door's own mob, <nested mob id>/<name> for a member of a mob nested under it. A mob id never holds '/'; a member's name may. An identity given as one string splits at its first '/', and its first part names a mob only when that mob is listed under the same door; else the whole string is a name of the door's own mob.",
       "row_names": "Every name a member row carries of its own member is the row key: identity, member_id and agent_id are equal, and a label agent_identity, where the row carries one, equals them: a reader may key a row by any of the three. The member's bare name stands in member_name alone. Names of other members inside a row (wired_to, side_chat_of) are row keys too.",
-      "host_list_entries": "An entry of a list of the host that names a member names it by the pair of a frame (#/mob_addressing/frame): mob_id, absent for the launch mob's door, beside the member's name as that door knows it, in the same object. Pending gating entries, gating audit records and question sets carry the pair in origin (origin.mob_id, origin.identity); attention entries and console audit rows carry mob_id beside the name they already carry. A question set is a launch mob member's alone in this version (a member of another mob is answered that no person can be asked), so its origin carries no mob_id. A reader finds the entry's row with the frame rule and never by the bare name alone. An entry of a member of another mob than the launch mob is served only to a request that asked for every mob (#/mob_addressing/mobs_selector/host_lists). A decision row (meta/decisions/list) names no member and no mob.",
+      "host_list_entries": "An entry of a list of the host that names a member names it by the pair of a frame (#/mob_addressing/frame): mob_id, absent for the launch mob's door, beside the member's name as that door knows it, in the same object. Pending gating entries, gating audit records, question sets and alerts carry the pair in origin (origin.mob_id, origin.identity); attention entries and console audit rows carry mob_id beside the name they already carry. A question set is a launch mob member's alone in this version (a member of another mob is answered that no person can be asked), so its origin carries no mob_id; the same holds for an alert. A reader finds the entry's row with the frame rule and never by the bare name alone. An entry of a member of another mob than the launch mob is served only to a request that asked for every mob (#/mob_addressing/mobs_selector/host_lists). A decision row (meta/decisions/list) names no member and no mob.",
       "launch_mob_by_id": "A pair that names the launch mob by its own id is the launch mob's pair: a request, a frame or an entry of a host list whose mob_id is the launch mob's id is read as one without mob_id. Such a frame and such an entry are served to a request that did not ask for every mob.",
       "row_members": {
         "door": "mob_id",
@@ -2083,6 +2084,30 @@
           "mobs_selector": "#/mob_addressing/mobs_selector/host_lists",
           "host_list_entry": "question_sets[].origin: identity alone in this version; a set is a launch mob member's."
         },
+        "meta/gating/alerts": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "success": {
+            "required_fields": [
+              "alerts"
+            ],
+            "note": "The open alerts agents raised with the alert_user tool, soonest deadline first, each with pending_id (the id meta/gating/decide takes), origin {identity} (the raising agent), text, created_at_ms, deadline_at_ms and subject_digest. An alert asks nothing: a person who read it acknowledges it through meta/gating/decide. An alert is listed only while it is open and only while the caller may view the raising agent: an alert of a member private to someone else is not listed, and a caller who may view no raising agent reads an empty list, with no count of what is not shown. gating.view is needed while access control is enforced. An alert is not part of meta/gating/pending or of meta/gating/questions. A gateway older than alerts answers -32601."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32004,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "host",
+          "mob_note": "One list of the host for a person: each entry is judged for the caller in the mob its origin was recorded for, and an entry of a mob the caller may not address is left out. A mob_id selects nothing.",
+          "mobs_selector": "#/mob_addressing/mobs_selector/host_lists",
+          "host_list_entry": "alerts[].origin: identity alone in this version; an alert is a launch mob member's."
+        },
         "meta/gating/audit": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/access_denied"
@@ -2209,11 +2234,11 @@
               "escalate",
               "deny"
             ],
-            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. An invalid answer set, a missing presented_digest and escalate are invalid params (-32602) without data. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending."
+            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. An invalid answer set, a missing presented_digest and escalate are invalid params (-32602) without data. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending. A pending_id from meta/gating/alerts names an alert: approve with presented_digest (the alert's subject_digest) and nothing else acknowledges it, as the signed-in person and at the time the gateway takes it; answers is invalid params, and reject and escalate are invalid params (-32602) and decide nothing. The raising agent is then told that the alert was acknowledged and when, and never by whom. A pending_id that names no alert listed to the caller is answered as an id that is not pending."
           },
           "success": {
             "body": "gating_decision_result",
-            "note": "A question set answers {pending_id, kind: question_set, outcome: answered or dismissed, decided_at_ms} instead."
+            "note": "A question set answers {pending_id, kind: question_set, outcome: answered or dismissed, decided_at_ms} instead, and an alert {pending_id, kind: alert, outcome: acknowledged, decided_at_ms}."
           },
           "errors": [
             {

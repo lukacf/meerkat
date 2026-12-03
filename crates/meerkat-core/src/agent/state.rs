@@ -9214,11 +9214,19 @@ where
                         // Represent runtime notices as user-scoped synthetic context
                         // (same pattern as peer lifecycle updates) so this does not
                         // mutate or replace any ordered System event.
-                        self.session.push(synthetic_notice_block_message(
-                            SystemNoticeKind::ToolScope,
-                            format!("Tool configuration changed at turn boundary: {status}"),
-                            crate::types::SystemNoticeBlock::ToolConfig { payload },
-                        ));
+                        //
+                        // The notice tells the model that the tools it is
+                        // offered changed, so it is written only when they
+                        // did. A base tool that joined or left behind a
+                        // filter or the turn's overlay changes nothing the
+                        // model can call; the event above still reports it.
+                        if applied.visible_changed() {
+                            self.session.push(synthetic_notice_block_message(
+                                SystemNoticeKind::ToolScope,
+                                format!("Tool configuration changed at turn boundary: {status}"),
+                                crate::types::SystemNoticeBlock::ToolConfig { payload },
+                            ));
+                        }
                     }
                     let visible_names_set = applied
                         .visible_names
@@ -31165,6 +31173,233 @@ mod tests {
         assert!(
             payload.settled(),
             "an applied catalog delta is a settled fact"
+        );
+    }
+
+    /// A dispatcher whose list gains `late` beside `kept` when `kept` is
+    /// dispatched: a base tool that joins between two requests of one run.
+    #[cfg(feature = "workspace-tests")]
+    struct LateToolDispatcher {
+        kept: Arc<ToolDef>,
+        late: Arc<ToolDef>,
+        joined: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl LateToolDispatcher {
+        fn new() -> Self {
+            let tool = |name: &str| {
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: name.into(),
+                    description: format!("{name} tool"),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    // A turn overlay admits only a name its source witnesses.
+                    provenance: Some(crate::ToolProvenance {
+                        kind: crate::ToolSourceKind::Callback,
+                        source_id: "test".into(),
+                        artifact: None,
+                    }),
+                })
+            };
+            Self {
+                kept: tool("kept"),
+                late: tool("late"),
+                joined: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentToolDispatcher for LateToolDispatcher {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            let mut tools = vec![Arc::clone(&self.kept)];
+            if self.joined.load(std::sync::atomic::Ordering::SeqCst) {
+                tools.push(Arc::clone(&self.late));
+            }
+            tools.into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            self.joined.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolResult::new(call.id.to_string(), format!("ran {}", call.name), false).into())
+        }
+    }
+
+    /// A model that calls `kept` in its first request and ends in its second,
+    /// and records the tools each request offered.
+    #[cfg(feature = "workspace-tests")]
+    struct CallsKeptThenEndsClient {
+        seen_tools: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentLlmClient for CallsKeptThenEndsClient {
+        async fn stream_response(
+            &self,
+            _messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            let mut seen = self.seen_tools.lock().unwrap();
+            let first = seen.is_empty();
+            seen.push(tools.iter().map(|tool| tool.name.to_string()).collect());
+            let blocks = if first {
+                vec![AssistantBlock::ToolUse {
+                    id: "call-kept".to_string(),
+                    name: "kept".into(),
+                    args: serde_json::value::RawValue::from_string("{}".to_string())
+                        .expect("static raw value should parse"),
+                    meta: None,
+                }]
+            } else {
+                vec![AssistantBlock::Text {
+                    text: "done".to_string(),
+                    meta: None,
+                }]
+            };
+            let stop = if first {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            };
+            Ok(super::LlmStreamResult::new(
+                blocks,
+                stop,
+                normalized_test_usage(self, Usage::default()),
+            ))
+        }
+
+        fn provider(&self) -> crate::provider::Provider {
+            crate::provider::Provider::Other
+        }
+
+        fn model(&self) -> &'static str {
+            "mock-model"
+        }
+    }
+
+    /// The bodies of the notices a boundary's tool scope apply pushed.
+    #[cfg(feature = "workspace-tests")]
+    fn tool_scope_boundary_notices(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) if notice.kind == SystemNoticeKind::ToolScope => {
+                    notice.body.clone()
+                }
+                _ => None,
+            })
+            .filter(|body| body.starts_with("Tool configuration changed at turn boundary:"))
+            .collect()
+    }
+
+    /// A base tool joins the dispatcher's list during a run whose turn is
+    /// not offered it. The boundary takes the new base in and says so in its
+    /// event; the model is offered what it was offered before, so nothing
+    /// tells it that its tools changed.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_base_tool_the_turn_is_not_offered_pushes_no_tool_scope_notice() {
+        let client = Arc::new(CallsKeptThenEndsClient {
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                client.clone(),
+                Arc::new(LateToolDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent
+            .set_turn_tool_overlay(Some(crate::service::TurnToolOverlay {
+                allowed_tools: Some(vec!["kept".into()]),
+                ..Default::default()
+            }))
+            .expect("the turn is offered the tool the agent was built with");
+
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [vec!["kept".to_string()], vec!["kept".to_string()]],
+            "both requests are offered the same tool"
+        );
+
+        let mut base_changes = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::event::AgentEvent::ToolConfigChanged { payload } = event
+                && payload.target == "tool_scope"
+            {
+                base_changes.push(payload.status_text());
+            }
+        }
+        assert_eq!(
+            base_changes.len(),
+            1,
+            "the boundary after the tool joined reports the base change: {base_changes:?}"
+        );
+        assert!(
+            base_changes[0]
+                .starts_with("boundary_applied(base_changed=true,visible_changed=false,"),
+            "{base_changes:?}"
+        );
+        assert_eq!(
+            tool_scope_boundary_notices(agent.session().messages()),
+            Vec::<String>::new(),
+            "a turn that is offered the same tools is not told they changed"
+        );
+    }
+
+    /// The same tool joins a run whose turn is offered it: the second
+    /// request is offered one tool more, and the transcript says so once, at
+    /// the boundary that changed what the model is offered.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_base_tool_the_turn_is_offered_pushes_the_tool_scope_notice_once() {
+        let client = Arc::new(CallsKeptThenEndsClient {
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                client.clone(),
+                Arc::new(LateToolDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+
+        let result = agent.run("prompt".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [
+                vec!["kept".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
+            ],
+            "the second request is offered the tool that joined"
+        );
+
+        let notices = tool_scope_boundary_notices(agent.session().messages());
+        assert_eq!(notices.len(), 1, "told once: {notices:?}");
+        assert!(
+            notices[0].starts_with(
+                "Tool configuration changed at turn boundary: \
+                 boundary_applied(base_changed=true,visible_changed=true,"
+            ),
+            "{notices:?}"
         );
     }
 

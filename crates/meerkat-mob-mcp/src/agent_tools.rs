@@ -4922,7 +4922,7 @@ fn build_tool_defs_with_profile_support(
                all using the same model + tools), or when you want to version and update the \
                config independently of spawn calls.\n\n\
              PROFILE FIELDS:\n\
-             - model (required): LLM model name, e.g. \"claude-sonnet-4-5\".\n\
+             - model (required): LLM model name, e.g. \"claude-sonnet-5-5\".\n\
              - tools: {builtins: bool, shell: bool, comms: bool, memory: bool, mob: bool, \
                schedule: bool, image_generation: bool, read_only: bool}. Each defaults to false. \
                tools.web_search is an optional bool: omit it to leave web search to the \
@@ -4935,7 +4935,7 @@ fn build_tool_defs_with_profile_support(
              - backend: \"session\" (default) or \"external\".\n\
              - external_addressable: Whether the member can receive turns from external callers.\n\n\
              EXAMPLE PROFILE:\n\
-             {\"model\": \"claude-sonnet-4-5\", \"tools\": {\"builtins\": true, \"shell\": true, \
+             {\"model\": \"claude-sonnet-5-5\", \"tools\": {\"builtins\": true, \"shell\": true, \
              \"comms\": true}, \"skills\": [\"code-review\"], \"peer_description\": \"Code reviewer \
              that analyzes PRs\", \"runtime_mode\": \"autonomous_host\"}\n\n\
              LIFECYCLE:\n\

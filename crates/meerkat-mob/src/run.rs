@@ -740,6 +740,10 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::SetSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::ResolveSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::BindOwnerBridgeSession { .. }
+            | mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup
+            | mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::ReleaseMemberOperationOwner { .. }
             | mob_dsl::MobMachineInput::BindObjectiveOwner { .. }
             | mob_dsl::MobMachineInput::Shutdown
             | mob_dsl::MobMachineInput::ResolveAutonomousShutdownMemberAction { .. }
@@ -2063,6 +2067,10 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::SetSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::ResolveSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::BindOwnerBridgeSession { .. }
+            | mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup
+            | mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::ReleaseMemberOperationOwner { .. }
             | mob_dsl::MobMachineInput::Shutdown
             | mob_dsl::MobMachineInput::ForceCancel { .. }
             | mob_dsl::MobMachineInput::KickoffMarkPending { .. }

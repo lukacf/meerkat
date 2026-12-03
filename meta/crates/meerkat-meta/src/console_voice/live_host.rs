@@ -906,6 +906,16 @@ pub(crate) mod tests {
         /// `stuck_tool`: members get the shell tool and the scripted
         /// [`StuckToolClient`] instead of the plain test client.
         async fn start_with(suffix: &str, stuck_tool: bool) -> Self {
+            Self::start_composed(suffix, stuck_tool, None).await
+        }
+
+        /// [`Self::start_with`] over a runtime that holds the access
+        /// controller `access`, when one is given.
+        async fn start_composed(
+            suffix: &str,
+            stuck_tool: bool,
+            access: Option<crate::access::AccessController>,
+        ) -> Self {
             // Several tests share a logical suffix and `cargo test` runs them
             // on parallel threads in one process. The mob id becomes the comms
             // participant name and the discovery namespace is shared, so two
@@ -1017,22 +1027,24 @@ pub(crate) mod tests {
                 .expect("install the live voice fixture's agent mob tools");
             spec.runtime_adapter = Some(machine.clone());
             spec.binary_blob_store = Some(binary);
-            let runtime = Arc::new(
-                UnifiedRuntime::bootstrap(
-                    spec,
-                    MetaConfig {
+            let mut runtime = UnifiedRuntime::bootstrap(
+                spec,
+                MetaConfig {
+                    modules: vec![],
+                    pre_spawn: vec![],
+                    discovery: DiscoverySpec {
+                        namespace: format!("voice-test-{unique}"),
                         modules: vec![],
-                        pre_spawn: vec![],
-                        discovery: DiscoverySpec {
-                            namespace: format!("voice-test-{unique}"),
-                            modules: vec![],
-                        },
                     },
-                    Duration::from_secs(2),
-                )
-                .await
-                .expect("runtime"),
-            );
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("runtime");
+            if let Some(access) = access {
+                runtime.set_access_controller(access);
+            }
+            let runtime = Arc::new(runtime);
             runtime
                 .spawn(meerkat_mob::SpawnMemberSpec::from_wire(
                     "agent".to_string(),
@@ -1443,6 +1455,167 @@ pub(crate) mod tests {
         );
         controller.shutdown().await.expect("voice shutdown");
         runtime.shutdown().await;
+    }
+
+    /// The host is asked under the name the console resolved a member to,
+    /// and its access rules judge the caller's spelling where the two
+    /// differ. Under rules that allow a call by exact names, the readiness
+    /// of a member the console resolved to a name no member holds answers
+    /// as the readiness of a name the rules name that no member holds: not
+    /// available, and not the rules' refusal. A name the rules do not name
+    /// is refused under either.
+    #[tokio::test]
+    async fn readiness_of_a_member_resolved_to_no_member_is_judged_under_the_callers_spelling() {
+        let _guard = SHARED_HOST_TEST_LOCK.lock().await;
+        let access = crate::access::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "calls-two-exact-names".to_string(),
+                actions: vec![ACTION_AGENT_VIEW.to_string(), ACTION_AGENT_SEND.to_string()],
+                agents: vec!["named-one".to_string(), "named-two".to_string()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("access controller");
+        let RealRuntime {
+            _directory,
+            provider,
+            runtime,
+            service,
+            machine,
+            factory,
+            config,
+            ..
+        } = RealRuntime::start_composed("resolved-name", false, Some(access)).await;
+        let controller = real_console_host(
+            &runtime,
+            &service,
+            &machine,
+            &factory,
+            &config,
+            &provider.url,
+        );
+        let readiness = async |identity: &str, resolved: Option<&str>| {
+            let flight = controller
+                .readiness_flight_resolved("voice@example.com", None, identity, resolved)
+                .expect("flight");
+            tokio::time::timeout(Duration::from_secs(30), flight.result)
+                .await
+                .expect("the readiness answers")
+        };
+        // A name the rules name that no member holds, and a member the
+        // console resolved to a name no member holds, under a spelling the
+        // rules name.
+        let free = readiness("named-two", None).await;
+        let resolved = readiness("named-one", Some("named-one-0123456789abcdef")).await;
+        // The same pair under spellings the rules do not name.
+        let refused_free = readiness("unnamed-two", None).await;
+        let refused_resolved = readiness("unnamed-one", Some("unnamed-one-0123456789abcdef")).await;
+        controller.shutdown().await.expect("voice shutdown");
+        runtime.shutdown().await;
+
+        assert!(
+            matches!(&free, Ok(report) if !report.available),
+            "control: a name the rules name that no member holds is not available: {free:?}"
+        );
+        assert_eq!(
+            resolved, free,
+            "a member resolved to a name no member holds, under a spelling the rules name"
+        );
+        assert_eq!(
+            refused_free,
+            Err(crate::console_voice::VoiceError::Unauthorized),
+            "control: a name the rules do not name is refused"
+        );
+        assert_eq!(
+            refused_resolved, refused_free,
+            "a member resolved to a name no member holds, under a spelling the rules do not name"
+        );
+    }
+
+    /// The warnings a readiness check writes name the member as its caller
+    /// spelled it: the check of a member the console resolved to a name no
+    /// member holds writes the console voice warnings of the check of a name
+    /// no member holds, name for name, where the rules name the spelling and
+    /// where they do not.
+    #[tokio::test]
+    async fn readiness_of_a_member_resolved_to_no_member_writes_the_warnings_of_a_name_no_member_holds()
+     {
+        let _guard = SHARED_HOST_TEST_LOCK.lock().await;
+        let access = crate::access::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "calls-two-exact-names".to_string(),
+                actions: vec![ACTION_AGENT_VIEW.to_string(), ACTION_AGENT_SEND.to_string()],
+                agents: vec!["named-one".to_string(), "named-two".to_string()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("access controller");
+        let RealRuntime {
+            _directory,
+            provider,
+            runtime,
+            service,
+            machine,
+            factory,
+            config,
+            ..
+        } = RealRuntime::start_composed("resolved-name-lines", false, Some(access)).await;
+        let controller = real_console_host(
+            &runtime,
+            &service,
+            &machine,
+            &factory,
+            &config,
+            &provider.url,
+        );
+        // The console voice warnings of one readiness check, with the
+        // caller's spelling masked.
+        let warnings = async |identity: &str, resolved: Option<&str>| {
+            let (_, log) = crate::test_diagnostics::capture_warnings(async {
+                let flight = controller
+                    .readiness_flight_resolved("voice@example.com", None, identity, resolved)
+                    .expect("flight");
+                tokio::time::timeout(Duration::from_secs(30), flight.result)
+                    .await
+                    .expect("the readiness answers")
+            })
+            .await;
+            log.lines()
+                .filter(|line| line.contains("console voice"))
+                .map(|line| line.replace(identity, "<name>"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let free = warnings("named-two", None).await;
+        let resolved = warnings("named-one", Some("named-one-0123456789abcdef")).await;
+        let refused_free = warnings("unnamed-two", None).await;
+        let refused_resolved = warnings("unnamed-one", Some("unnamed-one-0123456789abcdef")).await;
+        controller.shutdown().await.expect("voice shutdown");
+        runtime.shutdown().await;
+
+        println!("ROW: free {free}");
+        println!("ROW: resolved {resolved}");
+        println!("ROW: refused free {refused_free}");
+        println!("ROW: refused resolved {refused_resolved}");
+        assert!(
+            free.contains("<name>") && refused_free.contains("<name>"),
+            "control: each check of a name no member holds writes a warning that names it: \
+             {free} / {refused_free}"
+        );
+        assert_eq!(
+            resolved, free,
+            "a member resolved to a name no member holds, under a spelling the rules name"
+        );
+        assert_eq!(
+            refused_resolved, refused_free,
+            "a member resolved to a name no member holds, under a spelling the rules do not name"
+        );
     }
 
     /// Console voice and the external `meta/live/*` door share one live
@@ -3469,11 +3642,18 @@ pub(crate) mod tests {
 impl SharedHost {
     /// The voice target `identity` for `principal`, who owns the agents
     /// private to `private_owner_key` ([`crate::access::PRIVATE_TO_LABEL`]).
+    /// `spelled` is the caller's own spelling of the member where the
+    /// console asks under another name ([`ConsoleVoiceHost::ready`]): the
+    /// access rules then judge that spelling, as a name no entry describes
+    /// ([`crate::access::AccessView::decide_name_no_entry_describes`]), so a
+    /// rule that names exactly that name decides the call as it decides it
+    /// where no member holds the name.
     async fn target(
         &self,
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<Arc<ConsoleLiveGrant>, VoiceError> {
         if principal != self.principal {
             return Err(VoiceError::Unauthorized);
@@ -3481,17 +3661,29 @@ impl SharedHost {
         let access = self
             .access
             .view_for_caller(Some(principal), private_owner_key);
-        if !access.allows_agent(ACTION_AGENT_VIEW, identity)
-            || !access.allows_agent(ACTION_AGENT_SEND, identity)
-        {
+        let allows = |action: &str| match spelled {
+            Some(spelled) => access
+                .decide_name_no_entry_describes(action, spelled)
+                .is_allow(),
+            None => access.allows_agent(action, identity),
+        };
+        if !allows(ACTION_AGENT_VIEW) || !allows(ACTION_AGENT_SEND) {
             return Err(VoiceError::Unauthorized);
         }
         // Every unavailable answer below names its cause in the log; the wire
-        // answer stays the plain typed `Unavailable`.
+        // answer stays the plain typed `Unavailable`. The line names the
+        // member as the caller spelled it.
+        let named = spelled.unwrap_or(identity);
         let unavailable = |cause: &str| {
-            tracing::warn!(identity, cause, "console voice target unavailable");
+            tracing::warn!(identity = named, cause, "console voice target unavailable");
             VoiceError::Unavailable
         };
+        // A request the console resolved to a name no member holds has no
+        // session to find: it is answered here, with the one cause, and no
+        // lookup is made under that name.
+        if spelled.is_some() {
+            return Err(unavailable("no live-capable session for identity"));
+        }
         let authoritative = if let Some(runtime) = &self.identity_runtime {
             runtime
                 .runtime()
@@ -3555,13 +3747,14 @@ impl SharedHost {
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
         let target_started = std::time::Instant::now();
         // The readiness probe reported a grant held by another principal as
         // plain unavailability; the open path keeps that answer rather than
         // the same-request "teardown pending" retry hint.
         let grant = self
-            .target(principal, private_owner_key, identity)
+            .target(principal, private_owner_key, identity, spelled)
             .await
             .map_err(|error| match error {
                 VoiceError::Busy => VoiceError::Unavailable,
@@ -3634,16 +3827,21 @@ impl ConsoleVoiceHost for Host {
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<bool, VoiceError> {
         use super::readiness_trace::{VoiceReadinessStage, enter as enter_stage};
         enter_stage(VoiceReadinessStage::Target);
         let target_started = std::time::Instant::now();
-        let grant = match self.0.target(principal, private_owner_key, identity).await {
+        let grant = match self
+            .0
+            .target(principal, private_owner_key, identity, spelled)
+            .await
+        {
             Ok(grant) => grant,
             Err(VoiceError::Unavailable | VoiceError::Busy) => return Ok(false),
             Err(error) => {
                 tracing::warn!(
-                    identity,
+                    identity = spelled.unwrap_or(identity),
                     ?error,
                     "console voice readiness refused by target authorization"
                 );
@@ -3685,6 +3883,7 @@ impl ConsoleVoiceHost for Host {
         principal: &str,
         private_owner_key: Option<&str>,
         identity: &str,
+        spelled: Option<&str>,
     ) -> Result<Arc<dyn ConsoleVoiceSession>, VoiceError> {
         let tracked = if let Some(runtime) = &self.0.identity_runtime {
             runtime
@@ -3700,11 +3899,17 @@ impl ConsoleVoiceHost for Host {
             let principal = principal.to_string();
             let private_owner_key = private_owner_key.map(str::to_string);
             let identity = identity.to_string();
+            let spelled = spelled.map(str::to_string);
             crate::identity_first::IdentityRuntime::run_member_alias_targets_operation_tracked(
                 vec![target],
                 move || async move {
                     shared
-                        .open_owned(&principal, private_owner_key.as_deref(), &identity)
+                        .open_owned(
+                            &principal,
+                            private_owner_key.as_deref(),
+                            &identity,
+                            spelled.as_deref(),
+                        )
                         .await
                         .map_err(|error| format!("{error:?}"))
                 },
@@ -3713,7 +3918,7 @@ impl ConsoleVoiceHost for Host {
             .map_err(|_| VoiceError::HostFailed)
         } else {
             self.0
-                .open_owned(principal, private_owner_key, identity)
+                .open_owned(principal, private_owner_key, identity, spelled)
                 .await
         }
     }

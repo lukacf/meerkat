@@ -155,6 +155,11 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobSpawnResult": schema_for!(crate::wire::MobSpawnResult),
         "MobSpawnManyResult": schema_for!(crate::wire::MobSpawnManyResult),
         "MobRetireResult": schema_for!(crate::wire::MobRetireResult),
+        "MobRetireMemberResult": schema_for!(crate::wire::MobRetireMemberResult),
+        "MobReleaseMemberResult": schema_for!(crate::wire::MobReleaseMemberResult),
+        "MobReleaseOutcome": schema_for!(crate::wire::MobReleaseOutcome),
+        "MobKeepNotRecorded": schema_for!(crate::wire::MobKeepNotRecorded),
+        "MobKeepNotRecordedReason": schema_for!(crate::wire::MobKeepNotRecordedReason),
         "MobRespawnResult": schema_for!(crate::wire::MobRespawnResult),
         "MobMembersResult": schema_for!(crate::wire::MobMembersResult),
         "MobEventsResult": schema_for!(crate::wire::MobEventsResult),
@@ -442,8 +447,12 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkItem": schema_for!(meerkat_workgraph::WorkItem),
         "WorkItemRef": schema_for!(meerkat_workgraph::WorkItemRef),
         // The typed read of waits (`workgraph/waits`): its request, its
-        // answer, one row of it, and the three closed words a row holds.
+        // answer, one row of it, and the five words a row holds (what a
+        // wait waits for and over what, how it stands, what ended it, and
+        // how a wake stands).
         "WorkWaitCondition": schema_for!(meerkat_workgraph::WorkWaitCondition),
+        "WorkWaitEndedBy": schema_for!(meerkat_workgraph::WorkWaitEndedBy),
+        "WorkWaitOn": schema_for!(meerkat_workgraph::WorkWaitOn),
         "WorkWaitState": schema_for!(meerkat_workgraph::WorkWaitState),
         "WorkWaitStatusPage": schema_for!(meerkat_workgraph::WorkWaitStatusPage),
         "WorkWaitStatusRequest": schema_for!(meerkat_workgraph::WorkWaitStatusRequest),
@@ -802,6 +811,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobIdParams": schema_for!(crate::wire::MobIdParams),
         "MobMemberParams": schema_for!(crate::wire::MobMemberParams),
         "MobMemberInboxParams": schema_for!(crate::wire::MobMemberInboxParams),
+        "MobReleaseMemberParams": schema_for!(crate::wire::MobReleaseMemberParams),
+        "MobReleaseMemberRequest": schema_for!(crate::wire::MobReleaseMemberRequest),
         "MobSpawnParams": schema_for!(crate::wire::MobSpawnParams),
         "MobSpawnManyParams": schema_for!(crate::wire::MobSpawnManyParams),
         "MobRespawnParams": schema_for!(crate::wire::MobRespawnParams),

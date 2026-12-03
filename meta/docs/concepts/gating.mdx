@@ -321,6 +321,62 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   a deny; from 0.9.16 the deny is accepted, and such members are still not
   offered the tool.
 
+## Alerts
+
+A mob member can tell a person something that must not be missed, and learn
+that the person read it, with the stock tool `alert_user`. The call takes the
+alert's text (at most 1,024 bytes) and an optional `timeout_seconds`, and
+returns to the agent at once with the alert's id and the time it waits
+until. Meta mounts the tool for members where it mounts `ask_user`, and shows
+each alert to people as one card in the [Console](/guides/console#alerts): in
+the inbox and in the raising agent's conversation.
+
+An alert asks nothing and takes one act: a person acknowledges it. "Read"
+means exactly that act. That a page listed an alert or drew its card is
+recorded nowhere and tells the agent nothing; the acknowledgement is the
+signed-in person's own request, and the decision keeps who gave it, the
+digest of what they were shown and the time the gateway took it.
+
+An alert is a durable decision of kind `alert_user.alert`, beside the
+question sets' kind, so it survives a restart, it ends at its deadline (one
+hour by default) and its result is delivered to the raising agent once. It is
+not part of `meta/gating/pending` and not part of `meta/gating/questions`;
+the open alerts are read with
+[`meta/gating/alerts`](/api/rpc#meta%2Fgating%2Falerts).
+
+- **What the agent learns.** One input, keyed by the alert's id:
+  `acknowledged` with the time of the acknowledgement, `timed_out` (nobody
+  acknowledged it before its deadline) or `withdrawn`. It never learns who
+  acknowledged: no name, id or key of a person is in what the agent is told.
+- **Who may acknowledge.** Exactly who may answer that agent's question
+  sets: on the Console, a signed-in person with `gating.decide` who can view
+  the raising agent. A person who cannot view the raising agent is not shown
+  its alerts, reads an empty list with no count, and a decide of such an
+  alert is answered as an id that is not pending. An alert of a member
+  private to someone else is listed to nobody else. Over the SDK transport
+  the embedding host names `approver_id`, as for every `meta/gating/decide`.
+- **Acknowledging.** `meta/gating/decide` with the alert's `pending_id`,
+  `decision` `approve` and the `presented_digest` the alert was shown with,
+  and nothing else. `reject` and `escalate` are refused and decide nothing:
+  an alert cannot be dismissed. See
+  [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
+- **When there is no person to alert.** The call answers `no_human_surface`
+  at once, and holds nothing, in every case in which `ask_user` does (see
+  [Question sets](#question-sets)): no Console, a Console that can identify
+  no person or takes no changes, no durable decisions, a launch without a
+  roster, a candidate launch, and a member no notice can be routed back to.
+- **When the raising member ends.** The open alerts of a member private to a
+  person are withdrawn when that member ends, with its open question sets.
+- **Keeping the tool from a member.** `tools.deny = ["alert_user"]` in a
+  profile keeps it from that profile's members. A member whose build already
+  has a tool named `alert_user` keeps its own. Meta mounts `alert_user` only
+  where it mounts `ask_user`: a member whose build has its own `ask_user`,
+  or whose host installs a member registration hook, gets neither.
+- **An older gateway on the same state.** A gateway that does not know the
+  kind (one put back to an earlier release) lists an open alert as a plain
+  decision to an administrator or a holder of the approver id, without the
+  raising member's sight check, and tells no agent of its end.
+
 ## API methods
 
 The JSON-RPC methods are:
@@ -331,6 +387,7 @@ The JSON-RPC methods are:
 - `meta/gating/withdraw`
 - `meta/gating/audit`
 - `meta/gating/questions`
+- `meta/gating/alerts`
 
 ## See also
 

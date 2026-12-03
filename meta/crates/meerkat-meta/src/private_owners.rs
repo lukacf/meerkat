@@ -7404,6 +7404,18 @@ mod tests {
             meerkat::surface::MobIdentityHolding::NotHeldHere
         }
 
+        async fn deliver_owned_occurrence_with_wake(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _wake: &meerkat::surface::ScheduledWake<'_>,
+        ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+            self.note("a delivery with its wake".to_owned());
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "the row's host delivers nothing".to_owned(),
+            })
+        }
+
         async fn deliver_existing_mob_target(
             &self,
             _occurrence: &meerkat::Occurrence,
@@ -7717,6 +7729,208 @@ mod tests {
         }
         assert_eq!(wrapped.asked(), Vec::<String>::new());
         assert_eq!(phase(&side_fresh).await, SchedulePhase::Deleted);
+    }
+
+    /// A session host for the row below: every target of it is a mob
+    /// member's, so nothing reaches it.
+    struct TakesNoSessionDelivery;
+
+    #[async_trait::async_trait]
+    impl meerkat::surface::SurfaceScheduleSessionHost for TakesNoSessionDelivery {
+        async fn probe_session_target(
+            &self,
+            _binding: &meerkat::SessionTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            Ok(meerkat::TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row materializes no session".to_string(),
+            ))
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row delivers to no session".to_string(),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row delivers to no session".to_string(),
+            ))
+        }
+    }
+
+    /// A fire the shared adapter delivers carries its wake, and the guard
+    /// of the fires addressed to a member by name hands the wake on: a fire
+    /// it lets through, of a mob target and of an identity target, reaches
+    /// the wrapped host as a delivery with its wake, never as the delivery
+    /// that carries none. A fire of an ended private member's schedule
+    /// reaches the wrapped host by no delivery: the schedule is deleted and
+    /// the occurrence ends as a delivery whose target is missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_fire_reaches_the_wrapped_mob_host_with_its_wake_behind_the_guard() {
+        use meerkat::{
+            CreateScheduleRequest, MemoryScheduleStore, MobTargetBinding, SchedulePhase,
+            ScheduleService, ScheduleTargetDelivery, ScheduledMobAction, TargetBinding,
+            TriggerSpec,
+        };
+
+        let default_mob = crate::member_key::DefaultMob::new(meerkat_mob::MobId::from("mob"));
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        // "side" was private to a person and its retirement began five
+        // seconds ago; "desk" is private to no one.
+        let owners = PrivateOwners::default();
+        owners.note_journal_step(&row(
+            "side",
+            1,
+            now_ms - 10_000,
+            seated(Some("alice"), true),
+        ));
+        owners.note_journal_step(&row("desk", 2, now_ms - 10_000, seated(None, false)));
+        owners.note_journal_step(&row("side", 3, now_ms - 5_000, HolderStep::Retired));
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        // A schedule aimed at the member, and one occurrence of it.
+        let make = |name: &'static str, member: &'static str| {
+            let service = service.clone();
+            async move {
+                let id = service
+                    .create(CreateScheduleRequest {
+                        name: Some(name.to_owned()),
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+                            mob_id: "mob".to_owned(),
+                            member_id: member.to_owned(),
+                            action: ScheduledMobAction::Send {
+                                content: meerkat_core::ContentInput::Text("Check in.".into()),
+                                render_metadata: None,
+                            },
+                        })),
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    })
+                    .await
+                    .unwrap()
+                    .schedule_id;
+                let schedule = service.get(&id).await.unwrap();
+                let occurrence = meerkat::Occurrence::planned_from_schedule(
+                    &schedule,
+                    meerkat::OccurrenceOrdinal(0),
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                (id, occurrence)
+            }
+        };
+        let (desk, desk_fire) = make("desk", "desk").await;
+        let (side, side_fire) = make("side", "side").await;
+        // The same fire of "desk" addressed by the member's identity.
+        let mut desk_by_identity_fire = desk_fire.clone();
+        desk_by_identity_fire.target_snapshot =
+            TargetBinding::Identity(Box::new(meerkat::IdentityTargetBinding::resumable(
+                "desk".to_owned(),
+                meerkat::ScheduledSessionAction::Prompt {
+                    prompt: meerkat_core::ContentInput::Text("Check in.".into()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )));
+        let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence;
+
+        let wrapped = Arc::new(WritesDownItsAsks::default());
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service.clone(),
+            Arc::new(TakesNoSessionDelivery),
+            crate::schedule_wiring::guard_mob_schedule_fires(
+                wrapped.clone(),
+                crate::schedule_wiring::EndedHolderFires::new(&owners, default_mob),
+                service.clone(),
+            ),
+        );
+
+        // A fire the guard lets through: the wrapped host's delivery with
+        // the wake, for a mob target and for an identity target.
+        for (fire, target) in [
+            (&desk_fire, "a mob target"),
+            (&desk_by_identity_fire, "an identity target"),
+        ] {
+            let answer = adapter.deliver_occurrence(fire, &delivery(fire)).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. })
+                ),
+                "{target}: the wrapped host's own answer: {:?}",
+                answer.as_ref().err()
+            );
+            assert_eq!(
+                wrapped.asked(),
+                vec!["a delivery with its wake".to_owned()],
+                "{target}: a fire the guard lets through reaches the wrapped host with its wake"
+            );
+        }
+        assert_eq!(
+            service.get(&desk).await.unwrap().phase,
+            SchedulePhase::Active
+        );
+
+        // A fire of the ended private member's schedule: no delivery of the
+        // wrapped host is asked.
+        let answer = adapter
+            .deliver_occurrence(&side_fire, &delivery(&side_fire))
+            .await;
+        assert!(answer.is_ok(), "{:?}", answer.as_ref().err());
+        if let Ok(dispatch) = answer {
+            let terminal = dispatch.completion.await.unwrap();
+            assert!(
+                matches!(
+                    terminal.delivery_failure_reason,
+                    Some(meerkat::DeliveryFailureReason::TargetMissing)
+                ),
+                "{:?}",
+                terminal.delivery_failure_reason
+            );
+        }
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+        assert_eq!(
+            service.get(&side).await.unwrap().phase,
+            SchedulePhase::Deleted
+        );
     }
 
     /// A schedule that names a private member and was created after the

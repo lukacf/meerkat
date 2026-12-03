@@ -3055,6 +3055,40 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
             .await
     }
 
+    /// The same read as [`Self::deliver_mob_target`] and
+    /// [`Self::deliver_identity_target`], by the target the occurrence
+    /// names, and then the wrapped host's delivery with the fire's wake: a
+    /// fire this guard lets through reaches the wrapped host with its wake,
+    /// and one it keeps or ends reaches it by no delivery.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        wake: &meerkat::surface::ScheduledWake<'_>,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        let named = match &occurrence.target_snapshot {
+            TargetBinding::Mob(binding) => EndedHolderFires::named_by_mob_target(binding),
+            TargetBinding::Identity(binding) => Some(self.fires.named_by_identity(binding)),
+            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
+        };
+        if let Some((mob_id, member)) = named
+            && let Some(answer) = self
+                .not_delivered(
+                    FireAttempt::Fire,
+                    occurrence,
+                    delivery_identity,
+                    &mob_id,
+                    &member,
+                )
+                .await
+        {
+            return answer.map(Some);
+        }
+        self.inner
+            .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+            .await
+    }
+
     /// The wrapped host's own answer: this guard holds no mob, and who
     /// holds a mob is not what it reads.
     async fn identity_holding(

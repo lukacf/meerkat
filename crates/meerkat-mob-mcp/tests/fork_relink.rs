@@ -5264,6 +5264,36 @@ const RELINK_WORKER_STACK_ENV: &str = "MEERKAT_TEST_FORK_RELINK_WORKER_STACK_BYT
 const RELINK_STACK_CHILD_TEST: &str = "restart_relink_on_a_sized_worker_stack_child";
 /// The child-process fixture of [`session_create_fits_the_worker_stack_budget`].
 const SESSION_CREATE_STACK_CHILD_TEST: &str = "session_create_on_a_sized_worker_stack_child";
+/// The child-process fixture of [`member_wake_restore_fits_the_worker_stack_budget`].
+const MEMBER_WAKE_STACK_CHILD_TEST: &str = "member_wake_restore_on_a_sized_worker_stack_child";
+/// The child-process fixture of [`stored_member_resume_fits_the_worker_stack_budget`].
+const STORED_MEMBER_RESUME_STACK_CHILD_TEST: &str =
+    "stored_member_resume_on_a_sized_worker_stack_child";
+/// The worker stack the builder's resume of a stored member must fit to keep
+/// its headroom under the [`WORKER_STACK_BUDGET`]
+/// ([`stored_member_resume_keeps_its_worker_stack_headroom`]): its need of
+/// 1,515,520 bytes plus 28,672, the margin the
+/// [`RELINK_WORKER_STACK_HEADROOM_TARGET`] was set with.
+///
+/// This scenario has a target of its own, above the other scenarios', because
+/// its path is the longest here: the state's resume of the mob, the mob
+/// builder's resume and its reconciliation run beneath the member's restore.
+/// What is left on that path is not a callee's future held by value, which a
+/// frame of its own takes off it: it is the poll frames of those long bodies
+/// themselves, and at opt-level 0 every temporary of a body has its own stack
+/// slot. In a debug build of this package alone (`cargo test -p
+/// meerkat-mob-mcp --test fork_relink`) the scenario needs 1,515,520 bytes
+/// (1,511,424 overflows, in the member's provision), 57,344 under the budget.
+/// It needed 2,650,112, more than the 2 MiB an embedding host gives its tokio
+/// runtime, before the restore's steps and the builder's resume were built
+/// in frames of their own.
+///
+/// A change that takes the need past this target has spent headroom the
+/// budget row cannot see: take the growth off the path where it arose, or
+/// raise this target in the same change and say what the headroom was spent
+/// on. Splitting the long bodies on this path into steps built in their own
+/// frames lowers the need, and this target with it.
+const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// The worker stack, 1.5 MiB, that the stack-budget tests give their child
 /// processes. It is below the 2 MiB an embedding host gives its tokio
 /// runtime (Tokio's default), so the paths they cover keep headroom under
@@ -5370,6 +5400,70 @@ fn session_create_fits_the_worker_stack_budget() {
     assert_stack_child_passes(SESSION_CREATE_STACK_CHILD_TEST);
 }
 
+/// A released member is woken on tokio workers with the
+/// [`WORKER_STACK_BUDGET`], in a debug build. The mob actor's wake step plans
+/// the member's restore off the actor, the restore provisions the member's
+/// durable session again, and the provision hands the create of the session
+/// actor to Core's cleanup runtime; all of it is polled on one worker, beneath
+/// the member effect's task. A host that starts over existing state restores
+/// its members this way. Neither other scenario here reaches it: the restart
+/// re-link keeps its members' session actors, and the session create builds a
+/// member that has no session yet. Run in a child process, like
+/// [`restart_relink_fits_the_worker_stack_budget`].
+///
+/// In a debug build of this package alone (`cargo test -p meerkat-mob-mcp
+/// --test fork_relink`) the scenario needs 1,036,288 bytes (1,032,192
+/// overflows, in the member's provision, where it reads the stored session's
+/// resume observation). It needed 2,105,344, two pages more than the 2 MiB an
+/// embedding host gives its tokio runtime, while the wake's restore and its
+/// commit awaited their steps inline: at opt-level 0 an awaited future is
+/// built by value in the awaiting poll frame, so each frame on the path held
+/// the futures of the steps beneath it. Those steps, and the two owner tasks
+/// the provision hands to Core's cleanup runtime, are now built in frames of
+/// their own (`meerkat_runtime::stack_relief::box_in_own_frame`): at its
+/// definition where a step has more than one caller, at the call otherwise.
+#[test]
+fn member_wake_restore_fits_the_worker_stack_budget() {
+    assert_stack_child_passes(MEMBER_WAKE_STACK_CHILD_TEST);
+}
+
+/// The wake of [`member_wake_restore_fits_the_worker_stack_budget`] keeps its
+/// headroom under the [`WORKER_STACK_BUDGET`]: it fits the
+/// [`RELINK_WORKER_STACK_HEADROOM_TARGET`], as the restart re-link does.
+#[test]
+fn member_wake_restore_keeps_its_worker_stack_headroom() {
+    assert_stack_child_passes_on(
+        MEMBER_WAKE_STACK_CHILD_TEST,
+        RELINK_WORKER_STACK_HEADROOM_TARGET,
+    );
+}
+
+/// A host that starts over existing state restores a stored mob's member on
+/// tokio workers with the [`WORKER_STACK_BUDGET`], in a debug build. The
+/// restarted state materializes its mobs' members at their start (the eager
+/// member restore policy) and resumes the mob from its stores when the mob
+/// is first addressed: the mob builder's resume reconciles the stored
+/// roster, restores each member whose session actor is gone (the same restore
+/// the wake of [`member_wake_restore_fits_the_worker_stack_budget`] plans,
+/// reached here from the builder) and applies it in the member's turn, all
+/// on the worker that addressed the mob. Run in a child process, like
+/// [`restart_relink_fits_the_worker_stack_budget`].
+#[test]
+fn stored_member_resume_fits_the_worker_stack_budget() {
+    assert_stack_child_passes(STORED_MEMBER_RESUME_STACK_CHILD_TEST);
+}
+
+/// The resume of [`stored_member_resume_fits_the_worker_stack_budget`] keeps
+/// its headroom under the [`WORKER_STACK_BUDGET`]: it fits the
+/// [`STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET`].
+#[test]
+fn stored_member_resume_keeps_its_worker_stack_headroom() {
+    assert_stack_child_passes_on(
+        STORED_MEMBER_RESUME_STACK_CHILD_TEST,
+        STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET,
+    );
+}
+
 /// Run this binary's ignored child-process fixture `fixture_test` on workers
 /// with the [`WORKER_STACK_BUDGET`], and assert that the child passes. A
 /// stack overflow aborts the whole process, so it is observed from outside.
@@ -5441,6 +5535,20 @@ fn restart_relink_on_a_sized_worker_stack_child() {
 #[ignore = "child-process fixture of session_create_fits_the_worker_stack_budget"]
 fn session_create_on_a_sized_worker_stack_child() {
     run_on_sized_workers(session_create_on_a_worker_scenario);
+}
+
+/// The child process of [`member_wake_restore_fits_the_worker_stack_budget`].
+#[test]
+#[ignore = "child-process fixture of member_wake_restore_fits_the_worker_stack_budget"]
+fn member_wake_restore_on_a_sized_worker_stack_child() {
+    run_on_sized_workers(member_wake_restore_on_a_worker_scenario);
+}
+
+/// The child process of [`stored_member_resume_fits_the_worker_stack_budget`].
+#[test]
+#[ignore = "child-process fixture of stored_member_resume_fits_the_worker_stack_budget"]
+fn stored_member_resume_on_a_sized_worker_stack_child() {
+    run_on_sized_workers(stored_member_resume_on_a_worker_scenario);
 }
 
 /// Run `scenario` on a runtime whose workers have the stack size
@@ -5619,6 +5727,159 @@ async fn session_create_on_a_worker_scenario() {
     .await
     .expect("the destroy task")
     .expect("destroy the mob");
+    fixture.teardown().await;
+}
+
+/// A host releases a member that is at rest and wakes it again: the member's
+/// session actor is gone after the release, so the wake restores the member
+/// (its durable session is provisioned again and its actor created), from a
+/// task on the workers. The mob is then destroyed from a task on its workers.
+async fn member_wake_restore_on_a_worker_scenario() {
+    let fixture = Arc::new(CouncilFixture::new_runtime_backed(|_| {
+        ScriptedTurn::Text(CHILD_REPLY.to_string())
+    }));
+    tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move { fixture.seed_source_mob(&["sleeper"]).await }
+    })
+    .await
+    .expect("the member build task");
+    let handle = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .expect("the source mob");
+    let member = AgentIdentity::from("sleeper");
+    let session = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("the member's session");
+    let session_actor_is_live = || async {
+        meerkat_mob::MobSessionService::live_session_actor_registered(
+            fixture.service.as_ref(),
+            &session,
+        )
+        .await
+        .unwrap_or(false)
+    };
+    assert!(
+        session_actor_is_live().await,
+        "the seated member has a live session actor"
+    );
+
+    // A release is refused, retryably, until the member's runtime binding
+    // has landed; the released member keeps no session actor.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match handle.release_member(&member).await {
+            Ok(()) if !session_actor_is_live().await => break,
+            Ok(()) | Err(meerkat_mob::MobError::LifecycleOperationPending { .. }) => {}
+            Err(error) => panic!("release the member: {error}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the member was never released"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    tokio::spawn({
+        let handle = handle.clone();
+        let member = member.clone();
+        async move { handle.ensure_member_live(&member).await }
+    })
+    .await
+    .expect("the wake task")
+    .expect("the released member is woken");
+    assert!(
+        session_actor_is_live().await,
+        "the woken member has a live session actor again"
+    );
+    // A handle kept across the destroy would still hold the mob's stores.
+    drop(handle);
+
+    // The host destroys the mob from a task on its workers.
+    tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move { fixture.state.mob_destroy(&fixture.source_mob_id()).await }
+    })
+    .await
+    .expect("the destroy task")
+    .expect("destroy the mob");
+    fixture.teardown().await;
+}
+
+/// A host's process ends with a mob and its member in its stores, and a new
+/// state over the same stores addresses the mob from a task on the workers:
+/// the mob is resumed from its stores and its member, whose session actor
+/// ended with the old state's mob, is restored. The restored mob is then
+/// shut down from a task on its workers.
+async fn stored_member_resume_on_a_worker_scenario() {
+    let fixture = Arc::new(CouncilFixture::new_runtime_backed(|_| {
+        ScriptedTurn::Text(CHILD_REPLY.to_string())
+    }));
+    tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move { fixture.seed_source_mob(&["stored"]).await }
+    })
+    .await
+    .expect("the member build task");
+    let member = AgentIdentity::from("stored");
+    let session = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .expect("the source mob")
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("the member's session");
+    let session_actor_is_live = || async {
+        meerkat_mob::MobSessionService::live_session_actor_registered(
+            fixture.service.as_ref(),
+            &session,
+        )
+        .await
+        .unwrap_or(false)
+    };
+
+    // The process dies: its mob is shut down, not destroyed, and the member's
+    // session actor ends with it.
+    fixture.shut_down_predecessor().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while session_actor_is_live().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stored member's session actor outlived its mob"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // The restarted host materializes its mobs' members when a mob starts
+    // (the eager member restore policy), so the builder's resume restores the
+    // stored member itself, before the mob is ready.
+    let restarted = fixture.restart_state_with(|state, _root| {
+        state.with_member_restore_policy(meerkat_mob::MemberRestorePolicy::Eager)
+    });
+    let handle = tokio::spawn({
+        let restarted = Arc::clone(&restarted);
+        let mob_id = fixture.source_mob_id();
+        async move { restarted.handle_for(&mob_id).await }
+    })
+    .await
+    .expect("the resume task")
+    .expect("the stored mob is resumed");
+    // No wake was asked: the resume itself made the member live.
+    assert!(
+        session_actor_is_live().await,
+        "the builder's resume restored the stored member"
+    );
+    // The host stops the restored mob from a task on its workers. (The old
+    // state still observes the mob's stores, so the new one does not destroy
+    // them here.)
+    tokio::spawn(async move { handle.shutdown().await })
+        .await
+        .expect("the shutdown task")
+        .expect("shut the restored mob down");
     fixture.teardown().await;
 }
 

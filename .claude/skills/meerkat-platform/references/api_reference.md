@@ -64,6 +64,7 @@ cat file.txt | rkat run "Analyze this"   # stdin piped as context
 rkat run --resume[=<SESSION-ID>] <PROMPT> # full UUID, short prefix, last, ~N
 rkat session list [--limit N] [--offset N] [--label KEY=VALUE]
 rkat session show <ID>
+rkat session no-action-record <ID> [--run-id <RUN-ID>]   # JSON record of a run that declared no action, or the word none
 rkat session delete <ID>
 rkat session interrupt <ID>
 rkat session export-atif <ID> [--output <FILE>]   # ATIF trajectory; default realm trajectory dir
@@ -712,6 +713,7 @@ Core tools:
 - `meerkat_help` — ask Meerkat usage help with the embedded platform skill
 - `meerkat_read` — get session details
 - `meerkat_history` — get committed transcript history
+- `meerkat_no_action_record` - read a session's no-action record (`session_id`, optional `run_id`): the id and the reason of a run that ended by declaring no action, `record: null` when nothing is on record
 - `meerkat_sessions` — list sessions
 - `meerkat_blob_get` — fetch raw blob bytes and metadata by blob id
 - `meerkat_interrupt` — cancel in-flight turn

@@ -5172,10 +5172,11 @@ async fn a_scheduled_host_human_send_to_a_member_may_end_by_a_declaration_of_no_
     fixture.teardown().await;
 }
 
-/// A scheduled send is a statement about host human input only: other work
-/// that carries it is refused before anything is admitted.
+/// A scheduled send says something about host human input only. Work that
+/// is not host human input never answers a person: with the statement it is
+/// admitted and ends by a declaration exactly as without it.
 #[tokio::test(flavor = "multi_thread")]
-async fn work_that_is_not_host_human_input_cannot_state_a_scheduled_send() {
+async fn a_scheduled_send_changes_nothing_on_work_that_is_not_host_human_input() {
     let log = RequestLog::default();
     let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fixture =
@@ -5184,7 +5185,7 @@ async fn work_that_is_not_host_human_input_cannot_state_a_scheduled_send() {
 
     let handle = source_handle(&fixture).await;
     let spec = BoundedResultSpec::new("not-host-human", 4096).expect("bounded result spec");
-    let refused = handle
+    let work = handle
         .start_work_for_identity_bounded(
             AgentIdentity::from("worker"),
             WorkSpec::new(
@@ -5193,21 +5194,28 @@ async fn work_that_is_not_host_human_input_cannot_state_a_scheduled_send() {
             )
             .as_scheduled_send(),
             HandlingMode::Queue,
-            spec,
+            spec.clone(),
         )
-        .await;
-    match refused {
-        Err(meerkat_mob::MobError::UnsupportedForMode { reason, .. }) => assert_eq!(
-            reason, "a scheduled send rides only host human input",
-            "the refusal names the fact"
+        .await
+        .unwrap_or_else(|error| panic!("the work is admitted as any other: {error}"));
+    match tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec)).await {
+        Ok(Ok(result)) => assert_eq!(
+            result.result().result().text(),
+            "",
+            "the declared turn said nothing"
         ),
-        Err(error) => panic!("the refusal is typed: {error:?}"),
-        Ok(_) => panic!("work that is not host human input was admitted as a scheduled send"),
+        Ok(Err(error)) => panic!("the turn failed: {error:?}"),
+        Err(elapsed) => panic!("the turn timed out: {elapsed}"),
     }
-    assert!(
-        log.matching(|request| request.last_user.contains(DECLARE_PROMPT))
-            .is_empty(),
-        "nothing reached the member's model"
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its run"
     );
     fixture.teardown().await;
 }

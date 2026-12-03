@@ -655,9 +655,10 @@ pub struct WorkSpec {
     /// host keeps for a person fired it, and no person waits for the answer.
     /// Host human input answers a person, so its turn cannot end by
     /// declaring no action; a scheduled send is the host's exception, and
-    /// its turn may. Only host human input carries it; other work that
-    /// carries it is refused. Set only through [`Self::as_scheduled_send`];
-    /// never accepted from a wire.
+    /// its turn may. It says something about host human input only: other
+    /// work never answers a person and keeps the declaration with or
+    /// without it. Set only through [`Self::as_scheduled_send`]; never
+    /// accepted from a wire.
     #[serde(skip)]
     pub(crate) scheduled_send: bool,
 }
@@ -711,8 +712,9 @@ impl WorkSpec {
     /// State that this host human input is a scheduled send (see the
     /// `scheduled_send` field): a schedule fired it and no person waits for
     /// the answer, so the member's turn may end by declaring no action.
-    /// Only host human input may state it. Without it, host human input
-    /// answers a person.
+    /// Without it, host human input answers a person. On work that is not
+    /// host human input it changes nothing: that work keeps the declaration
+    /// already.
     #[must_use]
     pub fn as_scheduled_send(mut self) -> Self {
         self.scheduled_send = true;

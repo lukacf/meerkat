@@ -64877,19 +64877,6 @@ impl MobActor {
                 });
             }
         }
-        // A scheduled send is the host's statement about host human input
-        // (`WorkSpec::as_scheduled_send`): it arrives as the host-work mark
-        // on the work's turn metadata. Any other work that carries the mark
-        // is refused here, before MobMachine emits an ingress effect: the
-        // mob marks that work itself where it builds the member's prompt.
-        if super::provisioner::turn_metadata_is_marked_host_work(turn_metadata.as_ref())
-            && content_attribution != crate::mob_machine::WorkContentAttribution::HostHuman
-        {
-            return Err(MobError::UnsupportedForMode {
-                mode: entry.runtime_mode,
-                reason: "a scheduled send rides only host human input".to_string(),
-            });
-        }
         validate_member_turn_carriers(
             &entry,
             remotely_hosted,

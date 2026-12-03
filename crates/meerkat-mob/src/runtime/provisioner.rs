@@ -5677,21 +5677,6 @@ pub(super) fn mark_turn_metadata_as_host_work(
         );
 }
 
-/// Whether turn metadata carries the host-work mark
-/// (`mark_turn_metadata_as_host_work`).
-pub(super) fn turn_metadata_is_marked_host_work(
-    metadata: Option<&meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,
-) -> bool {
-    metadata
-        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
-        .and_then(|overlay| {
-            overlay
-                .dispatch_context
-                .get(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
-        })
-        == Some(&serde_json::Value::Bool(true))
-}
-
 /// Whether `session_id`'s registration refused a run-start hold or release
 /// because it is leaving through its unregister
 /// ([`meerkat_runtime::MeerkatMachine::unregister_owed`]), or was removed

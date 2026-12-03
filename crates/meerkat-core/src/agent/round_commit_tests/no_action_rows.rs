@@ -645,6 +645,10 @@ async fn a_turn_that_answers_an_operator_prompt_refuses_the_declaration_and_goes
         )]),
     ]);
     let tools = RecordingTools::new(declaring_tools(), None);
+    // Staging a turn overlay needs the generated tool visibility authority,
+    // as a runtime-backed session has.
+    let visibility: Arc<dyn crate::ToolVisibilityOwner> =
+        Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
     let mut agent: TestAgent = AgentBuilder::new()
         .resume_session(fresh_session())
         .with_turn_state_handle(Arc::new(
@@ -652,6 +656,9 @@ async fn a_turn_that_answers_an_operator_prompt_refuses_the_declaration_and_goes
         ))
         .with_runtime_execution_kind_for_test(
             meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        )
+        .with_tool_visibility_owner(
+            crate::tool_scope::generated_test_tool_visibility_owner_from(visibility),
         )
         .build_standalone(Arc::clone(&client), Arc::clone(&tools), Arc::new(NoopStore))
         .await;

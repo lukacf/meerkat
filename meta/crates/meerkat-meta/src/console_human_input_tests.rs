@@ -3737,21 +3737,35 @@ async fn stored_desk_reports(
     desk: &UnifiedRuntime,
     marker_target: &meerkat_mob::AgentRuntimeId,
 ) -> Vec<crate::unified_runtime::PersistedEvent> {
+    stored_desk_reports_through(desk, marker_target, "fixture_receipts_end", None)
+        .await
+        .1
+}
+
+/// Return the marker's stored sequence and the report rows strictly after
+/// `after_seq` (if given) and before that marker. Do not filter by member:
+/// a notice sent to the wrong generation must still count.
+async fn stored_desk_reports_through(
+    desk: &UnifiedRuntime,
+    marker_target: &meerkat_mob::AgentRuntimeId,
+    marker_type: &'static str,
+    after_seq: Option<u64>,
+) -> (u64, Vec<crate::unified_runtime::PersistedEvent>) {
     use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
     use crate::unified_runtime::{EventQuery, HostMemberEvent};
 
-    const END: &str = "fixture_receipts_end";
     let handle = desk.mob_handle();
     let store = desk.event_log_store().unwrap();
     desk.host_member_events().publish(HostMemberEvent {
         mob_id: handle.mob_id().clone(),
         mob_incarnation: handle.incarnation(),
         runtime_id: marker_target.clone(),
-        event_type: END,
+        event_type: marker_type,
         payload: json!({}),
     });
     let query = EventQuery {
-        event_types: vec![REPORT_RECEIVED_EVENT.into(), END.into()],
+        after_seq,
+        event_types: vec![REPORT_RECEIVED_EVENT.into(), marker_type.into()],
         ..EventQuery::default()
     };
     tokio::time::timeout(WAIT, async {
@@ -3759,10 +3773,10 @@ async fn stored_desk_reports(
             desk.drain_mob_agent_events().await.unwrap();
             let mut rows = store.query(query.clone()).await.unwrap();
             if rows.last().is_some_and(|row| {
-                matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == END)
+                matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == marker_type)
             }) {
-                rows.pop().expect("the end marker");
-                break rows;
+                let marker = rows.pop().expect("the end marker");
+                break (marker.seq, rows);
             }
             tokio::task::yield_now().await;
         }
@@ -3948,6 +3962,13 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
         })
     ));
     assert_eq!(legacy.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let (refusal_seq, refusal_notices) =
+        stored_desk_reports_through(&desk, &addressed, "fixture_tagged_refusal_end", None).await;
+    assert!(
+        refusal_notices.is_empty(),
+        "the refused tagged send produced {} notices before the plain send",
+        refusal_notices.len()
+    );
 
     let reply = deliver_desk_report(&desk, &legacy, &target, &json!("desk update"))
         .await
@@ -3956,14 +3977,27 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
     let (accepted, session) = legacy.witness.get().expect("one ordinary admission");
     assert_eq!(&reply, session, "keep the legacy session answer");
     let expected_id = runtime_event_alias(accepted.runtime_id());
-    let rows = stored_desk_reports(&desk, accepted.runtime_id()).await;
+    let (plain_seq, rows) = stored_desk_reports_through(
+        &desk,
+        accepted.runtime_id(),
+        "fixture_plain_send_end",
+        Some(refusal_seq),
+    )
+    .await;
     drop(legacy);
     drop(handle);
     let _shutdown = desk.shutdown().await;
 
     let [row] = rows.as_slice() else {
-        panic!("expected one ordinary source notice, got {}", rows.len());
+        panic!(
+            "expected one ordinary source notice after the refusal marker, got {}",
+            rows.len()
+        );
     };
+    assert!(
+        refusal_seq < row.seq && row.seq < plain_seq,
+        "the plain notice must be between its two markers"
+    );
     assert_eq!(row.member_id.as_deref(), Some(expected_id.as_str()));
     let crate::UnifiedEvent::Agent {
         agent_id,

@@ -16,9 +16,9 @@ use meerkat_core::completion_feed::{
     CompletionEnrichment, CompletionEnrichmentData, CompletionEnrichmentProvider,
 };
 use meerkat_core::ops_lifecycle::{
-    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OperationStatus, OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier,
-    StarterJobEndKind,
+    DurableJobBehind, EndHostEventClaim, JobEndDeliveryLedger, OperationId, OperationKind,
+    OperationLifecycleSnapshot, OperationResult, OperationSpec, OperationStatus, OpsLifecycleError,
+    OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -26,10 +26,10 @@ use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptWriteAuthority, CanonicalArgumentsHash,
     CapacityAttemptClaim, DetachedJobError, DetachedJobService, DetachedJobStore,
     ExecutionIntentId, InteractionLineageId, JobCapacityLimit, JobCapacityRequest,
-    JobCapacityScope, JobCapacityWait, JobFailureCode, JobHealthCondition, JobNotification,
-    JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec, JobSubmissionKey, JobSubscription,
-    JobSubscriptionId, JobTerminalApplication, JobTerminalResult, RestartClass, RunnerHandleRef,
-    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
+    JobCapacityScope, JobCapacityWait, JobEndHostEventClaim, JobFailureCode, JobHealthCondition,
+    JobNotification, JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec, JobSubmissionKey,
+    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalResult, RestartClass,
+    RunnerHandleRef, RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 use meerkat_runtime::RuntimeOpsLifecycleRegistry;
 use serde::{Deserialize, Serialize};
@@ -457,6 +457,169 @@ impl DurableShellJobRuntime {
     fn service(&self) -> DetachedJobService {
         DetachedJobService::new(self.job_store.clone())
     }
+
+    fn job_end_delivery_ledger(&self) -> Arc<dyn JobEndDeliveryLedger> {
+        Arc::new(DurableJobEndDeliveryLedger {
+            realm_id: self.realm_id.clone(),
+            origin_session_id: self.origin_session_id.clone(),
+            job_store: self.job_store.clone(),
+        })
+    }
+}
+
+/// The ledger of job end delivery over the durable job store: the two facts
+/// of a job's end that outlive the session registration that told it (its
+/// host event was emitted; a completed run took it) are typed state of the
+/// job record's own machine, written here.
+///
+/// An operation is matched to its job by the operation id every
+/// registration of the session derives from the job id, so the ledger a
+/// rebuilt registration installs answers for the ends an earlier one told.
+struct DurableJobEndDeliveryLedger {
+    realm_id: String,
+    origin_session_id: SessionId,
+    job_store: Arc<dyn DetachedJobStore>,
+}
+
+/// What the ledger reads of the durable job behind an operation.
+#[derive(Clone)]
+struct JobBehindOperation {
+    job_id: meerkat_jobs::JobId,
+    /// Whether the record's machine holds the job in its lost-worker phase.
+    worker_lost: bool,
+}
+
+impl DurableJobEndDeliveryLedger {
+    /// The durable job of this session behind each of `operations`, if any.
+    async fn jobs_behind(
+        &self,
+        operations: &[OperationId],
+    ) -> Result<Vec<Option<JobBehindOperation>>, DetachedJobError> {
+        let jobs = self
+            .job_store
+            .list_for_origin(&self.realm_id, &self.origin_session_id, usize::MAX)
+            .await?;
+        let by_operation: HashMap<OperationId, JobBehindOperation> = jobs
+            .into_iter()
+            .map(|job| {
+                (
+                    operation_id_for_job(&JobId::from_string(job.job_id.as_str())),
+                    JobBehindOperation {
+                        worker_lost: job.machine_state.lifecycle_phase == JobPhase::WorkerLost,
+                        job_id: job.job_id,
+                    },
+                )
+            })
+            .collect();
+        Ok(operations
+            .iter()
+            .map(|operation| by_operation.get(operation).cloned())
+            .collect())
+    }
+}
+
+#[async_trait]
+impl JobEndDeliveryLedger for DurableJobEndDeliveryLedger {
+    async fn durable_jobs_behind(&self, operations: &[OperationId]) -> Vec<DurableJobBehind> {
+        match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs
+                .into_iter()
+                .map(|job| match job {
+                    Some(JobBehindOperation {
+                        job_id,
+                        worker_lost: true,
+                    }) => DurableJobBehind::LostJob(job_id.to_string()),
+                    Some(JobBehindOperation {
+                        job_id,
+                        worker_lost: false,
+                    }) => DurableJobBehind::Job(job_id.to_string()),
+                    None => DurableJobBehind::NoRecord,
+                })
+                .collect(),
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; these job ends are not matched to what the transcript keeps"
+                );
+                vec![DurableJobBehind::Unreadable; operations.len()]
+            }
+        }
+    }
+
+    async fn claim_end_host_events(&self, operations: &[OperationId]) -> Vec<EndHostEventClaim> {
+        let jobs = match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; no host event is emitted for these job ends"
+                );
+                return vec![EndHostEventClaim::Unknown; operations.len()];
+            }
+        };
+        let service = DetachedJobService::new(self.job_store.clone());
+        let mut claims = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let claim = match job {
+                None => EndHostEventClaim::NoRecord,
+                Some(JobBehindOperation { job_id, .. }) => match service
+                    .claim_end_host_event(&job_id)
+                    .await
+                {
+                    Ok(JobEndHostEventClaim::RecordedNow) => EndHostEventClaim::RecordedNow,
+                    Ok(JobEndHostEventClaim::RecordedBefore) => EndHostEventClaim::RecordedBefore,
+                    Ok(JobEndHostEventClaim::Untracked) => EndHostEventClaim::Unknown,
+                    // The claim's answers are open to later ones. An answer
+                    // this build does not name says nothing it can act on,
+                    // so no event is emitted for the end on a guess.
+                    Ok(unnamed) => {
+                        warn!(
+                            %job_id,
+                            claim = ?unnamed,
+                            "the claim of the job end's host event answered in a form this build does not name; no event is emitted for it"
+                        );
+                        EndHostEventClaim::Unknown
+                    }
+                    Err(error) => {
+                        warn!(
+                            %job_id,
+                            %error,
+                            "the job's record could not hold its end's host event as emitted; no event is emitted for it"
+                        );
+                        EndHostEventClaim::Unknown
+                    }
+                },
+            };
+            claims.push(claim);
+        }
+        claims
+    }
+
+    async fn record_ends_taken(&self, operations: &[OperationId]) {
+        let jobs = match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; the ends a completed run took are told again by a later registration"
+                );
+                return;
+            }
+        };
+        let service = DetachedJobService::new(self.job_store.clone());
+        for JobBehindOperation { job_id, .. } in jobs.into_iter().flatten() {
+            if let Err(error) = service.record_end_taken_by_completed_run(&job_id).await {
+                warn!(
+                    %job_id,
+                    %error,
+                    "the job's record could not hold its end as taken; a later registration tells it again"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,7 +886,18 @@ impl JobManager {
     pub(crate) fn with_ops_registry(mut self, registry: Arc<dyn OpsLifecycleRegistry>) -> Self {
         self.ops_registry = registry;
         self.ops_registry_bound = true;
+        self.install_job_end_delivery_ledger();
         self
+    }
+
+    /// The registry this manager projects its jobs into reaches the durable
+    /// job records through the ledger installed here, whichever of the two
+    /// (the registry, the durable runtime) the manager was given last.
+    fn install_job_end_delivery_ledger(&self) {
+        if let Some(durable) = self.durable.as_ref() {
+            self.ops_registry
+                .install_job_end_delivery_ledger(durable.job_end_delivery_ledger());
+        }
     }
 
     pub fn bind_canonical_async_ops(
@@ -739,6 +913,7 @@ impl JobManager {
         self.owner_bridge_session_id = durable.origin_session_id.clone();
         self.owner_session_bound = true;
         self.durable = Some(durable);
+        self.install_job_end_delivery_ledger();
         self
     }
 
@@ -1173,6 +1348,22 @@ impl JobManager {
                         "job delivery recovery failed for {public_job_id}: {error}"
                     ))
                 })?;
+            // A completed run of the agent took this end under an earlier
+            // registration of the session, and the job's record holds that:
+            // it is not registered again, so no run is told it and no host
+            // event is emitted for it. The job stays readable by its id.
+            if job.machine_state.end_taken_by_completed_run {
+                durable
+                    .delivery_projector
+                    .acknowledge_applied(public_job_id.as_ref())
+                    .await
+                    .map_err(|error| {
+                        shell_io(format!(
+                            "runtime delivery acknowledgement failed for {public_job_id}: {error}"
+                        ))
+                    })?;
+                continue;
+            }
             // An ended job runs nothing: its operation is registered without
             // a capacity check, under the admission lock like every
             // registration.
@@ -7293,6 +7484,174 @@ mod durable_tests {
 
         assert_eq!(feed.list_since(0).entries.len(), 1, "the end is told once");
         assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+    }
+
+    /// A shell job of the session that ran and ended, under its own
+    /// submission key. No registry was told of it.
+    async fn job_that_ended(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        submission_key: &str,
+    ) -> meerkat_jobs::JobId {
+        let mut spec = test_job_spec(session_id);
+        spec.submission_key = JobSubmissionKey::new(submission_key).expect("submission");
+        let receipt = service.submit(spec).await.expect("submit");
+        let claim = service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-that-ended-the-job").expect("worker"),
+                    1,
+                    60_000,
+                    RunnerHandleRef::new("pid-that-ended-the-job").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .complete_attempt(
+                &receipt.job_id,
+                AttemptWriteAuthority::from(&claim),
+                2,
+                None,
+            )
+            .await
+            .expect("the job ends");
+        receipt.job_id
+    }
+
+    /// The told-again rule where a model call starts the shell's recovery
+    /// pass. The session's store holds three shell jobs: one whose end a
+    /// completed run of the agent took (the job's record holds that), one
+    /// that ended and that no run took, and one an earlier host left
+    /// running. The registration's registry holds none of them. A model
+    /// call of a run that calls no shell job tool finds the lost job, and
+    /// the pass it starts reads all the session's jobs. The lost job's end
+    /// and the end no run took are in the completion feed, once each. The
+    /// end a completed run took is not registered: the registry holds no
+    /// operation for it and the feed no entry, at this model call and at
+    /// later ones.
+    #[tokio::test]
+    async fn a_model_call_boundary_registers_no_end_a_completed_run_took() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let taken = job_that_ended(&service, session_id.clone(), "taken-by-a-completed-run").await;
+        service
+            .record_end_taken_by_completed_run(&taken)
+            .await
+            .expect("the take is written to the job's record");
+        let untaken = job_that_ended(&service, session_id.clone(), "taken-by-no-run").await;
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let operation_of = |job_id: &meerkat_jobs::JobId| {
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        };
+        let registered = |job_id: &meerkat_jobs::JobId| {
+            OpsLifecycleRegistry::snapshot(registry.as_ref(), &operation_of(job_id))
+                .expect("the registry answers")
+                .is_some()
+        };
+        assert!(
+            !registered(&taken) && !registered(&untaken) && !registered(&lost),
+            "staging: the registry holds none of the session's jobs"
+        );
+
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "the model call finds the lost job"
+        );
+        let told: Vec<OperationId> = feed
+            .list_since(0)
+            .entries
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        println!(
+            "OBS the feed after two model calls: {told:?}; taken {:?} registered {}; untaken {:?} registered {}; lost {:?} registered {}",
+            operation_of(&taken),
+            registered(&taken),
+            operation_of(&untaken),
+            registered(&untaken),
+            operation_of(&lost),
+            registered(&lost)
+        );
+        assert_eq!(
+            told.iter()
+                .filter(|operation| **operation == operation_of(&lost))
+                .count(),
+            1,
+            "the lost job's end is in the feed once: {told:?}"
+        );
+        assert_eq!(
+            told.iter()
+                .filter(|operation| **operation == operation_of(&untaken))
+                .count(),
+            1,
+            "the contrast: an end no run took is read into the registry and is in the feed once: {told:?}"
+        );
+        assert!(
+            !told.contains(&operation_of(&taken)),
+            "the pass a model call started put an end a completed run took into the feed again: {told:?}"
+        );
+        assert!(
+            !registered(&taken),
+            "the pass a model call started registered an end a completed run took"
+        );
+        assert_eq!(told.len(), 2, "nothing else is in the feed: {told:?}");
+    }
+
+    /// What the shell's ledger of job end delivery answers the agent's
+    /// boundary for the session's ends. A job an earlier host left running
+    /// is found lost at a model call: its record stands in the lost-worker
+    /// phase of its machine, and the ledger answers its end typed as that
+    /// end, under the job's id. A job that ran and ended is answered by its
+    /// id alone, and an operation of no job has no record. The typed answer
+    /// is the phase of the record's machine: no word of an end is read.
+    #[tokio::test]
+    async fn the_ledger_answers_a_lost_worker_end_typed_and_another_end_by_its_job_alone() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let ended = job_that_ended(&service, session_id.clone(), "ran-and-ended").await;
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "staging: the model call finds the lost job"
+        );
+        let ledger = OpsLifecycleRegistry::job_end_delivery_ledger(registry.as_ref())
+            .expect("the shell installed its ledger at the registry");
+        let operation_of = |job_id: &meerkat_jobs::JobId| {
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        };
+        let answers = ledger
+            .durable_jobs_behind(&[
+                operation_of(&lost),
+                operation_of(&ended),
+                OperationId::new(),
+            ])
+            .await;
+        assert_eq!(
+            answers,
+            vec![
+                DurableJobBehind::LostJob(lost.to_string()),
+                DurableJobBehind::Job(ended.to_string()),
+                DurableJobBehind::NoRecord,
+            ],
+            "the lost job's end is answered typed as the lost-worker end, the ended job by its id alone, the operation of no job by no record"
+        );
     }
 
     /// A run that starts before the job's lease has run out leaves the job

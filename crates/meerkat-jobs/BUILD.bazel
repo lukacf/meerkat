@@ -216,6 +216,61 @@ rust_test(
 )
 
 rust_test(
+    name = "end_host_event_released_record_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-jobs",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "end_host_event_released_record",
+    crate_root = "tests/end_host_event_released_record.rs",
+    crate_features = [],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
+    ],
+    srcs = [
+        "tests/end_host_event_released_record.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "end_host_event_released_record",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        ":package_runfiles",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-jobs",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-jobs:meerkat_jobs",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-jobs",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "health_census_test",
     aliases = aliases(
         package_name = "crates/meerkat-jobs",
@@ -749,6 +804,7 @@ test_suite(
     name = "fast_tests",
     tests = [
         ":cancel_request_contention_test",
+        ":end_host_event_released_record_test",
         ":health_census_test",
         ":machine_contract_test",
         ":meerkat_jobs_unit_test",

@@ -1190,7 +1190,10 @@ dormant stores that follows (see
 [Restoring mobs on demand](#restoring-mobs-on-demand)). Under either policy
 any other load of the mob's store by its host ends it the same way: the
 host owner's redefinition of a stopped mob (`MobMcpState::mob_redefine`)
-loads it again. The archive of a
+loads it again. A mob it created with `mob_create` stands instead when the
+host released one of that mob's members after the retire (see
+[Releasing a member](#releasing-a-member)); the implicit mob never does.
+The archive of a
 store-owned identity is such a retirement: each of the mobs its agent
 created is removed with its store in the same way, and unarchiving the
 identity does not bring them back. A session
@@ -1212,6 +1215,281 @@ host seats through an identity entry (a declared or store-owned identity, the
 way a host keeps a durable roster) is an entry's member; a member spawned
 directly (a host's spawn call, an agent's `mob_spawn_member`, a helper) is a
 worker.
+
+### Releasing a member
+
+A host can release a member: the member's live session in the host process
+is closed while the member is idle, and the member stays seated at the same
+session, generation and fence. Every surface keeps showing it, and its next
+delivery, from the host or from a peer, wakes it on that session with its
+history.
+
+| Surface | Call |
+|---------|------|
+| JSON-RPC | `mob/release_member` (`mob_id`, `agent_identity`, optional `expected_session_id`) |
+| REST | `POST /mob/{id}/members/{agent_identity}/release` (optional JSON body `{"expected_session_id": ...}`, sent with `Content-Type: application/json`; a body without that header is refused with `415`, not ignored; an empty body, with or without the header, is the ordinary release) |
+| MCP (host tools) | `meerkat_mob_release_member` (optional `expected_session_id`) |
+| CLI | `rkat mob release <MOB_ID> <AGENT_IDENTITY> [--expected-session <SESSION_ID>]` |
+| Python | `Mob.release_member(agent_identity, expected_session_id=None)`, `MeerkatClient.release_mob_member` |
+| TypeScript | `Mob.releaseMember(agentIdentity, expectedSessionId?)`, `MeerkatClient.releaseMobMember` |
+| Web (`@rkat/web`) | `Mob.releaseMember(agentIdentity)` (raw export `mob_release_member`); releases nothing in the browser, see below |
+| Rust | `MobMcpState::mob_release_member`, `MobMcpState::mob_release_member_expecting`, `MobHandle::release_member` |
+
+The release asks the `retire` control scope. It is a host act: the agent mob
+tools do not carry it. A refusal is an error, with nothing released and
+nothing recorded.
+
+The answer names the member (`mob_id`, `agent_identity`) and says what the
+call did to it, in `release`, one of three words:
+
+| `release` | What the call did |
+|-----------|-------------------|
+| `released` | The member's live session in the host process was closed, or the release set out to close it and found it already gone or being closed by another call. |
+| `nothing_to_release` | The call released nothing: the member held nothing live to release, or the host closes no member (a host that keeps no durable sessions). |
+| `stale` | The call released nobody and did nothing else: the session the caller expected is not the seat's current one. |
+
+`session_id` is the session of that member. It is answered for `released`
+and `nothing_to_release`, to a caller that also holds the `list` control
+scope on the mob, the scope a member's session is read under; a caller with
+the `retire` scope alone is told no session. A release without an
+expectation answers it only when the host read the same session for the
+seat before and after the release: a member that has no session (a
+peer-only member) has none to answer.
+
+A release can be conditioned on the member's session
+(`expected_session_id`). The host then releases the member only while the
+seat's occupant is on exactly that session, checked in the step of the mob
+that releases. When it is not (the member was respawned, or retired and
+seated anew, or the seat is empty), the call releases nobody and does
+nothing else: `release` is `stale`. `stale` is answered only for a seat the
+host read and found on another session or empty. A member that holds the
+seat and has no session (a peer-only member, or a member whose retire is
+under way) has none to compare: a conditioned release of it is refused with
+the capability-unavailable error (`CAPABILITY_UNAVAILABLE`), with nothing
+released. The host reads the seat a second time before it answers so. A
+caller that is refused reads the seat again; a release without the
+expectation would release whoever holds the seat by then. A read of the seat
+that fails is answered as an error, never as `stale`. A match is no evidence
+of an earlier release: nothing records who released a member before, and a
+matching call is a release in its own right, of the member that holds the
+seat now. A release without the expectation is the ordinary release of the
+seat's current occupant.
+
+The answer also carries `reporting_members`: the members, as `mob_id` and
+`agent_identity`, whose dispatched work reported to the released member's
+session when the call was made (members it seated with its member tools, in
+its own mob or in a mob it created). Their dispatches are refused from then
+on, until the host releases each of them. The answer of a retire
+(`mob/retire`, `meerkat_mob_retire`, and in the SDKs
+`retire_mob_member_with_result` and `retireMobMemberWithResult`) carries the
+same list for the retired member, without the members that were retired with
+it. The
+list is information for the host: the call released and re-owned none of the
+members it names. It is scoped: a mob contributes names only when the caller
+holds the `list` control scope on it, and the members of any other mob are
+left out and not counted. The Rust read of the same list,
+`MobMcpState::mob_members_reporting_to`, asks the `list` scope on the mob
+the member is named in and refuses a caller that does not hold it: such a
+caller is not answered an empty list, and it is told no names from the
+other mobs it may list. It answers also for a mob whose actor has stopped.
+A member that is not live in the host process is
+not named: its next wake reads its owner again. On the command line,
+`rkat mob release` prints one line per member after `ok`
+(`refused until released: <mob_id> <agent_identity>`).
+
+The answer also carries `mob_kept`. A mob a member created with `mob_create`
+belongs to that member's session, and ends at the host's next start once
+that session is archived, which a retire of the member does (see
+[Identity And Respawn](#identity-and-respawn)). When the released member
+sits in such a mob and the session of the member that created the mob is
+archived, the release also records, in the mob's journal, that the host
+keeps the mob, and answers `mob_kept: true`. From then on the mob stands
+across starts of the host as a mob the host created does. It is still a mob
+a member created for what its members are built with (the host's tool policy
+and tool bundles for such mobs still apply), and its retired creator is not
+replaced: the host manages it. `mob_kept` is `false` in every other answer:
+there was nothing to record (the host created the mob, the member that
+created it is not retired, or an earlier release recorded it), the call did
+not go on to the keep, or the call did not record it. A creator's session
+that is absent or cannot be observed is answered as nothing to record, with
+`mob_kept: false` and no `keep_not_recorded`: only a confirmed archive would
+end the mob.
+
+The keep is recorded after the release, and the answer keeps the two facts
+apart. Which calls go on to the keep: the ordinary release whenever it
+answers, also when the member held nothing live; the conditioned release
+only when it released the member. When a call went on to the keep, the mob
+owed it and the call did not record it, the call still answers the release,
+with `mob_kept: false` and `keep_not_recorded`, whose `reason` is one of a
+closed set:
+
+| `reason` | Why this call did not record the keep |
+|----------|----------------------------------------|
+| `record_failed` | The write of the record failed and the mob's journal, read back at that moment, does not hold it. The mob serves on. |
+| `record_outcome_unknown` | This call does not know whether the record is there: the write failed and the journal could not be read back, or the keep failed in another way after the release. |
+| `lifecycle_quiesce_open` | A lifecycle change of the mob (a stop, a reset, a completion, a retire of every member, a destroy) is in progress, during which a mob takes no keep. |
+| `mob_not_running` | The mob is not running. |
+
+`keep_not_recorded` says what this call did not record, and why. It says
+nothing of what a later start of the host does with the mob: with
+`record_outcome_unknown` the record may be there. When the journal could not
+be read back, the mob's actor has also stopped for recovery, as for any
+write whose outcome it cannot know; the mob's status read reports that
+(`mob_durability_fail_stop`), and the next start of the host replays the
+journal.
+
+A keep that was not recorded is not recorded later by itself, and not
+because the seat is dormant. On a mob that is running the ordinary release
+made again records it, an explicit act under the `retire` scope: it acts on
+the seat's current occupant and goes on to the keep also when that member
+holds nothing live. After `record_outcome_unknown` with the journal
+unreadable the mob's actor has stopped: a release made again is refused in
+that process (the mob's actor has ended; the mob's status read answers
+`mob_durability_fail_stop`) until the host's next start, and that start
+decides from the journal alone: with the record the mob stands, without it
+the mob ends and no later release can record it. A conditioned release
+records a keep only when it releases the member, that is when the member
+has worked again and is live; on a member it finds dormant it releases
+nothing and writes no keep, and on a mismatch it does nothing. Such an answer
+(`nothing_to_release` or `stale`, with `mob_kept: false` and no
+`keep_not_recorded`) does not say whether the mob still owes a keep: a call
+that does not go on to the keep reads nothing of it. `keep_not_recorded` is
+answered only by a call that went on to the keep. With the first answer's
+`session_id` as the expectation, a repeat cannot touch a member seated
+since.
+
+A limit: a host that stops between the release and the record of the keep.
+What holds: the member was released, with everything that release changed
+for the members it seated. What is lost: the keep is not recorded, and
+nothing records that it was owed. At that host's next start the mob then
+ends, because its creator's session is archived and its journal holds no
+keep.
+
+Only this release records the keep. A retire, a retire of every member
+(`MobHandle::retire_all`), a start of the host, an upgrade and the agent
+tools record nothing, and neither does `MobHandle::release_member` on its
+own, which a host's resting and declared releases call. A Rust host uses
+`MobMcpState::mob_release_member_reporting`, which answers what the call
+did; `MobMcpState::mob_release_member` is the same act and drops the answer,
+so its `Ok(())` does not tell of a keep that was not recorded. On the
+command line `rkat mob release` prints, after `ok`, `release: <word>`,
+`session: <session_id>` when it is answered, `mob kept: <mob_id>` when the
+keep was recorded and `keep not recorded: <reason>` when it was not; a stale
+expectation prints `not released: the member is not on the expected session`
+instead of `ok`.
+
+What a release does not do:
+
+- **It does not interrupt or settle work.** The member must be idle. A member
+  with work in flight, one that is being woken, and one whose runtime binding
+  has not landed yet (right after its spawn) are refused with the retryable
+  refusal `mob_lifecycle_operation_pending`, and nothing is closed. Call it
+  again when the member is idle.
+- **It does not move a member.** A placed member, and a member wired to a
+  placed member, are refused (`UnsupportedForMode`).
+- **It frees nothing on a host that keeps no durable sessions.** There a
+  member's session exists only while the member is live, so the member stays
+  live and the call answers without releasing anything. The browser runtime
+  (`@rkat/web`) is such a host.
+- **A one-shot `rkat mob release` has nothing to release, and keeps no
+  mob.** A command line process holds no member live; the verb is for a
+  long-running host. Before it releases, the command runs its own start of
+  a host over the realm's stores, and that start decides as any start does.
+  For a mob whose creator was retired and that no release kept: when the
+  start reads the creator's session as archived it ends the mob, and the
+  command answers that the mob is not found; when it cannot resolve the
+  creator's session the mob is held, and the command answers that refusal.
+  Either way the command records no keep: the keep is for a long-running
+  host's release. (Read from the source; not run as a process.)
+- **It is not free for the members the released member seated.** A member
+  that another member seated with its member tools reports its work to that
+  member's session. Releasing the seating member closes that session's
+  registration, as retiring it does, so turns dispatched to the members it
+  seated are then refused (`operation owner is retired`), also after the
+  released member is woken again, until each of them is released in turn.
+  The release's answer names them (`reporting_members`). Release them after
+  the member that seated them: a seated member that is released first and
+  woken while the member that seated it is still live reports to that member
+  again.
+
+#### A member whose seating member was retired
+
+A member that another member seated with its member tools (`spawn_member`,
+`spawn_many_members`, `mob_spawn_member`) reports its work to the session
+that seated it. When that member is retired, the seated member keeps its
+seat, but an unkeyed send to it, and any other turn dispatched to it through
+the mob, is refused (`operation owner is retired`, with the data kind
+`member_operation_owner_ended`). A message from a peer
+and a turn a person starts are still taken, and a keyed send and a scheduled
+send each have their own outcome (below).
+
+The retire's answer names the members it leaves in this state
+(`reporting_members`, see [Releasing a member](#releasing-a-member)).
+Release such a member, then send it its work again:
+
+1. `mob/release_member` for the member, while it is idle (a turn a peer or a
+   person started may still be running; the release is then refused
+   retryably).
+2. The next delivery wakes it on the same session, at the same generation,
+   and from then on it reports its work to its own session. The work it did
+   before is in its history.
+
+The release replays nothing. Three kinds of send have three outcomes while
+the member is in this state:
+
+- **An unkeyed send is refused.** It was never taken, so its caller sends it
+  again after the release.
+- **A keyed send is taken.** `mob/member_send` with an `idempotency_key` asks
+  the same caller and recipient checks as the unkeyed send, is committed
+  under its key and is delivered into the member's own session, also before
+  any release. A replay of the key answers that one input, before and after
+  a release.
+- **A scheduled send is deferred.** The send itself is refused like an
+  unkeyed one, but the schedule keeps the occurrence and tries it again each
+  time the claim of an attempt lapses. If the host releases the member
+  meanwhile, the next attempt delivers it, without anyone sending it again.
+  The attempts are bounded by count, not by a clock: inside the schedule's
+  misfire window they are not limited, and once the window has passed the
+  occurrence gets five attempts in all. With the stock host settings (a
+  30 second window, a 60 second claim) the last attempt is about four to six
+  minutes after the due time on a host that keeps running. The occurrence
+  then ends `delivery_failed` with the failure `lease_lost`; nothing is
+  delivered, and a later release does not revive it. A host that was stopped
+  in between goes on counting when it starts, so no latest time can be
+  given. (Run with the schedule driver over an in-memory schedule store and
+  a one second claim: delivered after the release, delivered after a host
+  restart, and ended `lease_lost` when the attempts ran out. The stock
+  timings are read from the source.)
+
+Nothing is re-owned when the seating member is retired. The refusal lasts
+until the member's session is next built; the member then owns its own
+work. A release followed by the member's next delivery builds it. So does a
+restart of the host, a wake after the member's idle runtime was torn down,
+and a resume of the mob that finds the member's session not running. A
+resume that finds the session still running keeps the refusal.
+
+A member of a mob that the retired member itself created with `mob_create`
+needs the release for a second reason: that mob ends at the next start of
+the host (see [Identity And Respawn](#identity-and-respawn)) unless the host
+released one of its members after the retire. That release records that the
+host keeps the mob (`mob_kept` in its answer), and the mob then stands
+across starts, with the released member on its session and generation.
+Nothing keeps such a mob by itself, not the retire and not a start of the
+host. A mob no release kept is gone after that start, and a call that names
+it answers the plain missing-target refusal (`mob not found`, with no data
+kind).
+
+A host that is stepped back to 0.9.19 does not read the record of the keep.
+It quarantines that one mob (`store_unreadable`), deletes nothing of it and
+serves its other mobs, and the mob is served again once the host runs this
+release or a later one (read from the 0.9.19 source; not run on that
+release). Without the release the same mob would have been destroyed at
+that start.
+
+`mob/respawn` also lifts the refusal, by replacing the member: a worker's
+successor starts on a new session, without the earlier work in its context
+(run on a host that keeps durable sessions; for a host that keeps none it is
+read from the source).
 
 ### Dormant seats and comms keys (Rust hosts)
 

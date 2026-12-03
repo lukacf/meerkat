@@ -160,7 +160,8 @@ pub use error::{
 };
 pub use event::{
     AttributedEvent, FlowCancelClass, ForkJobTerminalEvent, MemberRetiredFacts, MemberWireEdge,
-    MobEvent, MobEventKind, NewMobEvent, detached_outcome_digest,
+    MobEvent, MobEventKind, MobJournal, MobJournalRecord, MobJournalRecordKind, NewMobEvent,
+    NewMobJournalRecord, detached_outcome_digest,
 };
 pub use forked_participant::ForkedParticipantSourceRuntime;
 pub use identity::{
@@ -504,7 +505,10 @@ pub use runtime::{
     MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
     MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
 };
-pub use runtime::{MemberRespawn, MemberRotationRecord, ReleaseOutcome, RotationTarget};
+pub use runtime::{
+    MemberReleaseDetail, MemberRespawn, MemberRotationRecord, OwnerArchiveCleanupClear,
+    ReleaseOutcome, RotationTarget,
+};
 #[cfg(feature = "runtime-adapter")]
 pub use runtime::{MemberToolGrant, MemberToolGrantError};
 pub use runtime::{
@@ -546,9 +550,10 @@ pub use store::{
 #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use store::{
-    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, ParkedStoreReadForTest,
-    StoreReadReleaseForTest, park_next_store_read_for_test, seed_identity_census_rows_for_test,
-    seed_store_that_predates_creation_records_for_test,
+    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, KeepAppendFaultForTest,
+    ParkedStoreReadForTest, StoreReadReleaseForTest,
+    fail_next_owner_archive_cleanup_cleared_append_for_test, park_next_store_read_for_test,
+    seed_identity_census_rows_for_test, seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{

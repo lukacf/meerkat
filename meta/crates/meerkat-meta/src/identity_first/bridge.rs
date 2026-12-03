@@ -5372,8 +5372,13 @@ impl MemberLifecycleFactRecord {
 pub struct MemberLifecycleJournalPage {
     /// The page's facts, in journal order.
     pub records: Vec<MemberLifecycleFactRecord>,
-    /// The cursor of the last journal event the page read, a lifecycle fact
-    /// or not; the cursor it was asked for when it read nothing.
+    /// The cursor to read the next page after: the last journal event the
+    /// page read, a lifecycle fact or not, when the page filled its limit;
+    /// when the page read to the journal's end, the larger of the page's
+    /// own next (its last event, or the cursor it was asked for when it
+    /// read none) and the journal's latest cursor as it was read before the
+    /// page's events (a host's record's, when records are the journal's
+    /// last rows); the cursor it was asked for when nothing lies after it.
     pub next: u64,
 }
 
@@ -12184,6 +12189,7 @@ impl MobSessionBridge {
     /// verb is used; every other step - budget, stale-state repair and retry,
     /// session resolution - is common by construction so the two lanes cannot
     /// drift.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_admitted_inner(
         &self,
         runtime_id: &AgentRuntimeId,

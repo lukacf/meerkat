@@ -1775,6 +1775,58 @@ pub enum MobError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// An operation on a member was refused because the operation registry
+    /// that owns the member's operations is retired: the runtime
+    /// registration that registry belonged to has ended.
+    ///
+    /// The registry owns this fact as
+    /// [`meerkat_core::ops_lifecycle::OpsLifecycleError::OwnerRetired`];
+    /// this variant re-carries it instead of flattening it into
+    /// `Internal(String)`, and is made only from that typed answer, never
+    /// from an error's text. It names no one: no member, no session and no
+    /// owner. Its text says only that, which holds wherever it is made.
+    ///
+    /// The mob's operation adapter makes it at three of its registry calls:
+    /// the registration of a new operation, a progress report, and the
+    /// move of a provisioning operation to running. Its other registry
+    /// calls still answer the internal error with the same text; two of
+    /// those sit inside the callers named below (marking a member
+    /// provisioned makes a move to running of its own, and the peer-ready
+    /// report makes the peer-ready call itself). The three calls are
+    /// reached by:
+    ///
+    /// - the report a dispatch door makes to the owner's registry. This is
+    ///   the case of a seated member that another session seated, after
+    ///   that session's registration ended;
+    /// - the peer-ready report made when a member's trust and wiring are
+    ///   computed (a wire with such a member as its local endpoint, for
+    ///   one);
+    /// - the two provision functions (preparing a member's provision
+    ///   operation, and marking a member provisioned), which a spawn, a
+    ///   revival, the restore of a member's operation binding and an
+    ///   explicit resume reach. That a provision meets a retired registry
+    ///   is read from the source and was not observed; one way is a
+    ///   registry that retires between the provision's start and that
+    ///   call.
+    ///
+    /// For a dispatch to a seated member, or its peer-ready report, the
+    /// same call does not succeed by being repeated. It succeeds once the
+    /// member's own session has been built again (a restart of the host, a
+    /// resume that finds the session not running, or a release followed by
+    /// the member's next delivery): the member then owns its own
+    /// operations. At a provision the refusal says only why that provision
+    /// failed. [`Self::structured_data`] carries
+    /// `{"kind": "member_operation_owner_ended", "retryable": false}` at
+    /// every one of them; its `retryable` describes the dispatch case.
+    ///
+    /// It has no wire code of its own and its class is
+    /// [`MobFailureClass::Internal`]: every surface answers it with the code
+    /// and status it gave the internal error this refusal used to be, plus
+    /// that data. Its text is the registry's own, `operation owner is
+    /// retired`, without the `internal error: ` prefix it had.
+    #[error("operation owner is retired")]
+    MemberOperationOwnerEnded,
+
     /// Publishing a comms participant name was refused because a *different*
     /// live public key already holds that route.
     ///
@@ -3449,6 +3501,13 @@ impl MobError {
             } => build_rejection
                 .provider_auth_failure()
                 .map(|failure| failure.structured_data()),
+            // Exactly these two facts: the refusal names no one, and a
+            // "code", "message" or "details" key here would be read by the
+            // SDKs as the error's own.
+            Self::MemberOperationOwnerEnded => Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })),
             _ => None,
         }
     }
@@ -3827,6 +3886,10 @@ impl MobError {
             // A read the store did not answer yet: asking again is correct.
             | Self::MemberInputTerminalNotYetReadable { .. } => MobFailureClass::Transport,
             Self::Internal(_)
+            // The refusal this used to be was an internal error, and a
+            // consumer that maps the class (a schedule's failed delivery)
+            // keeps recording it as one.
+            | Self::MemberOperationOwnerEnded
             | Self::WorkInputCompletionUnavailable { .. }
             | Self::ExternalMemberCleanupUncertain { .. }
             // The store disagrees with itself, as
@@ -5912,5 +5975,56 @@ mod tests {
         assert_eq!(ErrorCode::CapabilityUnavailable.jsonrpc_code(), -32020);
         assert_eq!(ErrorCode::SessionRuntimeUnavailable.jsonrpc_code(), -32032);
         assert_eq!(ErrorCode::InternalError.jsonrpc_code(), -32603);
+    }
+
+    /// The typed refusal of a retired operation owner names no one: its
+    /// data is exactly its kind and that a repeat alone does not help. It
+    /// has no wire code and no detail envelope, as the internal error it
+    /// used to be had none, and its text is that error's without the
+    /// `internal error: ` prefix: the registry's own words, which hold at
+    /// every place the refusal is made.
+    #[test]
+    fn member_operation_owner_ended_names_no_one_and_keeps_the_answers_of_the_internal_error() {
+        let refusal = MobError::MemberOperationOwnerEnded;
+        assert_eq!(
+            refusal.structured_data(),
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })),
+            "the data holds no member, no session, no owner, and no key an SDK reads as the error's own"
+        );
+        assert!(!refusal.says_retryable());
+        assert_eq!(
+            refusal.to_string(),
+            "operation owner is retired",
+            "the text is the published phrase alone"
+        );
+
+        let before = MobError::Internal("operation owner is retired".to_string());
+        assert_eq!(
+            before.to_string(),
+            format!("internal error: {refusal}"),
+            "the text is the internal error's without its prefix"
+        );
+        assert!(refusal.wire_detail().is_none() && before.wire_detail().is_none());
+        assert_eq!(refusal.wire_error_code(), None);
+        assert_eq!(refusal.wire_error_code(), before.wire_error_code());
+        assert!(refusal.bridge_rejection_cause().is_none());
+        assert!(!refusal.is_missing_target());
+    }
+
+    /// Its failure class is the internal error's, so a consumer that maps
+    /// the class (a schedule's failed delivery) records what it recorded.
+    #[test]
+    fn member_operation_owner_ended_keeps_the_internal_failure_class() {
+        assert_eq!(
+            MobError::MemberOperationOwnerEnded.failure_class(),
+            MobFailureClass::Internal
+        );
+        assert_eq!(
+            MobError::MemberOperationOwnerEnded.failure_class(),
+            MobError::Internal("operation owner is retired".to_string()).failure_class()
+        );
     }
 }

@@ -6,6 +6,16 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
+- Alerts: `MobHandle.gating_alerts()` lists the open alerts agents raised
+  with `alert_user` (`meta/gating/alerts`) as `GatingAlert` (`pending_id`,
+  `origin`, `text`, `created_at_ms`, `deadline_at_ms`, `subject_digest`).
+  `MobHandle.gating_acknowledge(pending_id, *, approver_id,
+  presented_digest)` acknowledges one through `meta/gating/decide` and
+  returns a `GatingAlertResult` (`pending_id`, `kind`, `outcome`,
+  `decided_at_ms`), whose `acknowledged` is true only for kind `alert` with
+  outcome `acknowledged`. An alert takes no other decision: no call rejects
+  or dismisses one. `gating_pending()` and `gating_questions()` do not list
+  alerts. A gateway older than alerts answers method not found.
 - Agent memory: `record_id`, the id that names a record across its updates
   (`memory_id` names one version and changes with every update). With a
   gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,

@@ -2844,6 +2844,24 @@ async fn resolve_seeded_member_runtime_restoration(
     agent_identity: &AgentIdentity,
     composition_binding: &super::composition::MobCompositionBinding,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_seeded_member_runtime_restoration_body(
+            authority,
+            agent_identity,
+            composition_binding,
+        )
+    })
+    .await
+}
+
+/// [`resolve_seeded_member_runtime_restoration`]'s body, built in a frame of its own.
+async fn resolve_seeded_member_runtime_restoration_body(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    agent_identity: &AgentIdentity,
+    composition_binding: &super::composition::MobCompositionBinding,
+) -> Result<(), MobError> {
     let dsl_identity = mob_dsl::AgentIdentity::from_domain(agent_identity);
     let attempt = open_member_wake_attempt(authority.state(), &dsl_identity)?;
     let transition = apply_seeded_mob_signal_transition(
@@ -2905,6 +2923,21 @@ async fn resolve_restored_member_bound(
 /// fails and its rollback archives the session.
 #[cfg(feature = "runtime-adapter")]
 async fn resolve_member_seat_session_created(
+    commit: &mut MemberRestoreCommit<'_>,
+    entry: &RosterEntry,
+    session_id: &SessionId,
+) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_member_seat_session_created_body(commit, entry, session_id)
+    })
+    .await
+}
+
+/// [`resolve_member_seat_session_created`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn resolve_member_seat_session_created_body(
     commit: &mut MemberRestoreCommit<'_>,
     entry: &RosterEntry,
     session_id: &SessionId,
@@ -3615,11 +3648,46 @@ fn recover_owner_bridge_session_authority(
     )
 }
 
+/// The owner bridge-session authority of a mob's history: every
+/// `MobOwnerBridgeSessionBound` event and every record of the host's keep
+/// (`records`, the mob's, in cursor order), each at its place in the
+/// journal's order. A record of a member's operation owner is not replayed
+/// here: its replay is guarded by the seat rows around it, which only the
+/// whole fold replays.
 fn recover_owner_bridge_session_authority_from_history(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     events: &[crate::event::MobEvent],
+    records: &[crate::event::MobJournalRecord],
 ) -> Result<(), MobError> {
+    // The keep's kind alone. This pass replays no seat row, and a record of
+    // a member's operation owner is read against the seat rows around it: a
+    // recorded release, then a seat row that wrote a new seat record, then
+    // a mark would meet the mark here without the seat row between them, so
+    // the release would still hold and the mark would not be taken (and a
+    // record whose word this build does not know would refuse a journal the
+    // whole fold loads). The whole fold replays those records, each with
+    // every seat row at its place.
+    let mut records = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared
+            )
+        })
+        .peekable();
+    // This pass replays no record of a member's operation owner, so the
+    // members held by an unknown word are nobody here.
+    let mut held_by_unknown_word = BTreeSet::new();
     for event in events {
+        while let Some(record) = records.next_if(|record| record.cursor < event.cursor) {
+            recover_journal_record(
+                authority,
+                record,
+                &mut held_by_unknown_word,
+                "recover_owner_archive_cleanup_cleared_history",
+            )?;
+        }
         if let MobEventKind::MobOwnerBridgeSessionBound {
             bridge_session_id,
             destroy_on_owner_archive,
@@ -3635,20 +3703,186 @@ fn recover_owner_bridge_session_authority_from_history(
             )?;
         }
     }
+    for record in records {
+        recover_journal_record(
+            authority,
+            record,
+            &mut held_by_unknown_word,
+            "recover_owner_archive_cleanup_cleared_history",
+        )?;
+    }
     Ok(())
+}
+
+/// Replay of one host record of the journal ([`crate::event::MobJournalRecord`]).
+/// The caller applies it at its place among the mob's events: a record's
+/// replay is guarded by the machine state the events before it left.
+///
+/// `held_by_unknown_word` is the fold's own note of the members a record
+/// whose word this build does not know was read about, while MobMachine
+/// holds them marked. That a mark is of this kind is no machine state and is
+/// stored nowhere: it lives in the fold of one load, which starts it empty
+/// and reads its epoch's records from the first.
+fn recover_journal_record(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    record: &crate::event::MobJournalRecord,
+    held_by_unknown_word: &mut BTreeSet<AgentIdentity>,
+    context: &'static str,
+) -> Result<(), MobError> {
+    match &record.kind {
+        crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared => {
+            recover_owner_archive_cleanup_cleared(authority, context)
+        }
+        crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) => {
+            let member =
+                crate::machines::mob_machine::AgentIdentity::from_domain(&recorded.agent_identity);
+            let marked = |authority: &crate::machines::mob_machine::MobMachineAuthority| {
+                authority
+                    .state()
+                    .member_operation_owner_ended
+                    .contains(&member)
+            };
+            // A hold of the unknown kind stands while MobMachine holds the
+            // member marked, and no longer: a release, the end of the
+            // identity's life and the mob's clear take the mark, and the
+            // kind goes with it, so a later mark of the same name starts
+            // without it.
+            if !marked(&*authority) {
+                held_by_unknown_word.remove(&recorded.agent_identity);
+            }
+            // A not-applied end answers an end this build recorded. It does
+            // not lift a hold that came from a word this build does not
+            // know, because this build cannot say that word was an end:
+            // only a release lifts that hold.
+            if recorded.unknown_word().is_none()
+                && matches!(
+                    recorded.record,
+                    crate::event::MemberOperationOwnerRecord::OwnerEndNotApplied
+                )
+                && held_by_unknown_word.contains(&recorded.agent_identity)
+            {
+                return Ok(());
+            }
+            recover_member_operation_owner_record(
+                authority,
+                recorded,
+                "recover_member_operation_owner_record",
+            )?;
+            // A record whose word this build does not know (a later
+            // release's) replayed as a mark of the member it is about. The
+            // load holds that member or does not load: the mark's replay
+            // does not mark a member that holds a recorded release, and a
+            // word that could not hold its member is a row this build cannot
+            // read, so the journal is refused as one, as a payload that does
+            // not parse is.
+            if let Some(word) = recorded.unknown_word() {
+                if !marked(&*authority) {
+                    return Err(MobError::from(crate::store::MobStoreError::Serialization(
+                        format!(
+                            "the journal's record at cursor {} about the operation owner of \
+                             member '{}' holds the word `{word}`, which this build does not \
+                             know, and the member holds a recorded release, so the member \
+                             cannot be held",
+                            record.cursor, recorded.agent_identity
+                        ),
+                    )));
+                }
+                held_by_unknown_word.insert(recorded.agent_identity.clone());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Replay of the host's keep of a mob past the archive of its owner session
+/// (`MobJournalRecordKind::MobOwnerArchiveCleanupCleared`).
+fn recover_owner_archive_cleanup_cleared(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    context: &'static str,
+) -> Result<(), MobError> {
+    apply_seeded_mob_signal(
+        authority,
+        crate::machines::mob_machine::MobMachineSignal::RecoverOwnerArchiveCleanupCleared,
+        context,
+    )
+}
+
+/// Replay of a record of a member's operation owner
+/// (`MobJournalRecordKind::MemberOperationOwnerRecorded`), in journal order
+/// with the mob's events: the
+/// member and the recorded word. The session a row stores is the session the
+/// member sat on when the fact was recorded. It is information, not a key:
+/// MobMachine holds both facts by identity, the mark until the member's host
+/// releases it or the identity's life ends, the release for as long as the
+/// member's seat record lives; and the rows that end them (the end of the
+/// identity, a seat that writes a new seat record) replay in the same
+/// journal order.
+///
+/// Journal order is enough; no pass ahead of the replay is needed. Every
+/// path that binds an existing member under its own session asks MobMachine
+/// for the binding's operation owner (the signal
+/// `RecoverMemberSessionBinding`) after the whole journal is folded: the
+/// seeded bind of a start (`bind_seeded_session_operation_owner_context`,
+/// called from the restore of the recovered roster once the replay is
+/// done), and, on the running actor, the startup restore, the revival of a
+/// member (its wake, its boot wake, a missing runtime) and the explicit
+/// resume, each of which reads the actor's machine state, which starts from
+/// the folded one. The binding recoveries the replay itself applies bind
+/// nothing: their effects are not realized.
+fn recover_member_operation_owner_record(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    recorded: &crate::event::MemberOperationOwnerJournalRecord,
+    context: &'static str,
+) -> Result<(), MobError> {
+    use crate::event::MemberOperationOwnerRecord as Record;
+    use crate::machines::mob_machine as mob_dsl;
+    let agent_identity = mob_dsl::AgentIdentity::from_domain(&recorded.agent_identity);
+    let signal = match recorded.record {
+        Record::OwnerEnded => {
+            mob_dsl::MobMachineSignal::RecoverMemberOperationOwnerEnded { agent_identity }
+        }
+        Record::Released => {
+            mob_dsl::MobMachineSignal::RecoverMemberReleasedFromOperationOwner { agent_identity }
+        }
+        Record::OwnerEndNotApplied => {
+            mob_dsl::MobMachineSignal::RecoverMemberOperationOwnerEndNotApplied { agent_identity }
+        }
+    };
+    apply_seeded_mob_signal(authority, signal, context)
+}
+
+/// Whether a seat row wrote a new seat record: every seat row but a
+/// rotation's successor, which carries the seat record of the incarnation it
+/// follows. The live seat arms of MobMachine keep a mark and end the release
+/// of the seat before, in their own step, for a member MobMachine holds an
+/// identity entry for; the replay sends `RecoverMemberSeatBegan` for the row,
+/// and its arm reads the same record of entries, so the replay does not
+/// depend on what the row stores about its entry. For a member no entry
+/// holds the signal changes nothing: its seat is the first of a life, whose
+/// predecessor's end removed the facts, or a respawn's successor, which
+/// keeps its seat record (an entry's member is never respawned).
+fn seat_row_wrote_a_new_seat_record(member_spawned: &crate::event::MemberSpawnedEvent) -> bool {
+    !matches!(
+        member_spawned.seat_rotation(),
+        Some(crate::runtime::SeatRotation::Successor { .. })
+    )
 }
 
 /// The owner bridge-session binding cold resume recovers from `events`, one
 /// mob's whole history, validated exactly as resume validates it: definition
 /// epochs, then every `MobOwnerBridgeSessionBound` in order, applied to fresh
 /// machine authority, so a binding survives `MobReset` and a conflicting
-/// duplicate is refused. Reads only; nothing is built or written.
-pub(crate) fn owner_bridge_binding_from_history(
+/// duplicate is refused; with it, whether the history clears the
+/// owner-archive cleanup the binding owes, which is a host record of the
+/// journal (`records`, the mob's, in cursor order). Reads only; nothing is
+/// built or written.
+pub(crate) fn owner_bridge_lifecycle_from_history(
     events: &[crate::event::MobEvent],
-) -> Result<Option<super::handle::OwnerBridgeSessionLifecycleAuthority>, MobError> {
+    records: &[crate::event::MobJournalRecord],
+) -> Result<Option<super::handle::OwnerBridgeSessionLifecycle>, MobError> {
     let mut authority = seed_mob_authority();
     recover_definition_epoch_from_history(&mut authority, events)?;
-    recover_owner_bridge_session_authority_from_history(&mut authority, events)?;
+    recover_owner_bridge_session_authority_from_history(&mut authority, events, records)?;
     let state = authority.state();
     let Some(bridge_session_id) = state.owner_bridge_session_id.as_ref() else {
         return Ok(None);
@@ -3659,10 +3893,13 @@ pub(crate) fn owner_bridge_binding_from_history(
             bridge_session_id.0
         ))
     })?;
-    Ok(Some(super::handle::OwnerBridgeSessionLifecycleAuthority {
-        bridge_session_id,
-        destroy_on_owner_archive: state.owner_bridge_destroy_on_archive,
-        implicit_delegation_mob: state.implicit_delegation_mob,
+    Ok(Some(super::handle::OwnerBridgeSessionLifecycle {
+        authority: super::handle::OwnerBridgeSessionLifecycleAuthority {
+            bridge_session_id,
+            destroy_on_owner_archive: state.owner_bridge_destroy_on_archive,
+            implicit_delegation_mob: state.implicit_delegation_mob,
+        },
+        owner_archive_cleanup_cleared: state.owner_archive_cleanup_cleared,
     }))
 }
 
@@ -4617,9 +4854,36 @@ fn seed_mob_authority_sync_from_events(
 /// another member holds its transport key. Such a member is recorded a
 /// restore failure in `authority`; a later row of the journal may still
 /// retire or replace it.
+///
+/// This form replays events only: a caller that holds the journal's host
+/// records uses [`seed_mob_authority_sync_from_journal_reporting`].
 fn seed_mob_authority_sync_from_events_reporting(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     events: &[crate::event::MobEvent],
+    definition: &MobDefinition,
+    defer_completed_phase: bool,
+    committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
+    endpoint_key_held: &mut Vec<ReplayedEndpointKeyHeld>,
+) -> Result<(), MobError> {
+    seed_mob_authority_sync_from_journal_reporting(
+        authority,
+        events,
+        &[],
+        definition,
+        defer_completed_phase,
+        committed_placed_recovery_keys,
+        endpoint_key_held,
+    )
+}
+
+/// The main replay over a mob's journal: its events, and its host records
+/// (`records`, the mob's, in cursor order), each replayed at its place in
+/// the journal's order. A record's replay is guarded by the machine state
+/// the events before it left, so it is not applied before or after them.
+fn seed_mob_authority_sync_from_journal_reporting(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    events: &[crate::event::MobEvent],
+    records: &[crate::event::MobJournalRecord],
     definition: &MobDefinition,
     defer_completed_phase: bool,
     committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
@@ -4631,8 +4895,20 @@ fn seed_mob_authority_sync_from_events_reporting(
     let unlisted_starts = unlisted_retirement_starts(events);
     let host_adopted_starts = host_adopted_retirement_starts(events);
     let hosted_incarnations = hosted_incarnations(events);
+    let mut records = records.iter().peekable();
+    // The members held by a word this build does not know, as this fold
+    // read them (see `recover_journal_record`).
+    let mut held_by_unknown_word = BTreeSet::new();
 
     for event in events {
+        while let Some(record) = records.next_if(|record| record.cursor < event.cursor) {
+            recover_journal_record(
+                authority,
+                record,
+                &mut held_by_unknown_word,
+                "recover_owner_archive_cleanup_cleared",
+            )?;
+        }
         match &event.kind {
             MobEventKind::MobCreated { .. } => {}
             MobEventKind::MobDefinitionUpdated { epoch, .. } => {
@@ -4776,6 +5052,22 @@ fn seed_mob_authority_sync_from_events_reporting(
                         },
                         "recover_placed_member_spawned_kickoff_clear",
                     )?;
+                    // The live seat this row records ended the release of
+                    // the seat before it, as every seat of an identity
+                    // entry's member does: the replay does so here, at the
+                    // row's place in the journal, although the carrier seats
+                    // the member after the fold.
+                    if seat_row_wrote_a_new_seat_record(member_spawned) {
+                        apply_seeded_mob_signal(
+                            authority,
+                            mob_dsl::MobMachineSignal::RecoverMemberSeatBegan {
+                                agent_identity: mob_dsl::AgentIdentity::from_domain(
+                                    &member_spawned.agent_identity,
+                                ),
+                            },
+                            "recover_placed_member_seat_began",
+                        )?;
+                    }
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -4875,6 +5167,17 @@ fn seed_mob_authority_sync_from_events_reporting(
                             origin: origin.to_machine(),
                         },
                         "recover_member_identity_entry",
+                    )?;
+                }
+                if seat_row_wrote_a_new_seat_record(member_spawned) {
+                    apply_seeded_mob_signal(
+                        authority,
+                        mob_dsl::MobMachineSignal::RecoverMemberSeatBegan {
+                            agent_identity: mob_dsl::AgentIdentity::from_domain(
+                                &member_spawned.agent_identity,
+                            ),
+                        },
+                        "recover_member_seat_began",
                     )?;
                 }
                 // A row whose origin token this build does not know (a later
@@ -5324,6 +5627,15 @@ fn seed_mob_authority_sync_from_events_reporting(
             _ => {}
         }
     }
+    // The host records after the mob's last event.
+    for record in records {
+        recover_journal_record(
+            authority,
+            record,
+            &mut held_by_unknown_word,
+            "recover_owner_archive_cleanup_cleared",
+        )?;
+    }
     seed_mob_definition_spawn_policy(authority, definition, "recover_definition_spawn_policy")?;
     Ok(())
 }
@@ -5358,6 +5670,10 @@ fn recover_definition_epoch_from_history(
     Ok(())
 }
 
+/// The machine authority a definition epoch advance is applied to: the
+/// current epoch's events replayed. The journal's host records are not
+/// replayed here: the advance reads the definition epoch, which no record
+/// changes.
 pub(crate) fn recover_definition_epoch_authority(
     events: &[crate::event::MobEvent],
     definition: &MobDefinition,
@@ -9674,6 +9990,14 @@ impl MobBuilder {
     /// startup task.
     #[cfg(feature = "runtime-adapter")]
     pub async fn resume(self) -> Result<MobHandle, MobError> {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| self.resume_body()).await
+    }
+
+    /// [`Self::resume`]'s body, built in a frame of its own.
+    #[cfg(feature = "runtime-adapter")]
+    async fn resume_body(self) -> Result<MobHandle, MobError> {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
         let MobBuilder {
@@ -9752,7 +10076,8 @@ impl MobBuilder {
             canonical_runtime_adapter_for_session_service(&session_service, runtime_adapter)?;
         // §8 check deferred until after definition recovery — the definition
         // comes from the event log, so we can't check profiles before replay.
-        let (all_events, definition) = storage.replay_with_created_definition().await?;
+        let (all_events, all_records, definition) =
+            storage.replay_with_created_definition().await?;
         let actual_definition = MobStorage::current_definition_snapshot_for_log(&all_events)?;
         if let Some(expected) = expected_definition.as_ref()
             && actual_definition.as_ref().is_none_or(|actual| {
@@ -9803,6 +10128,13 @@ impl MobBuilder {
         #[allow(unused_mut)]
         let (resume_log, mut mob_events) =
             ResumeEventLog::of_first_read(all_events, &definition.id);
+        // The mob's host records, from the same whole read. Only a running
+        // mob's actor writes one, so none is appended while this start
+        // holds the store: the later reads below are of events.
+        let mob_records: Vec<crate::event::MobJournalRecord> = all_records
+            .into_iter()
+            .filter(|record| record.mob_id == definition.id)
+            .collect();
         // Validate authority-operation journals before definition/spec sync
         // or any other recovery mutation/repair write.
         super::actor::validate_host_authority_anchor_epoch_boundaries(&mob_events)?;
@@ -9849,6 +10181,7 @@ impl MobBuilder {
         recover_owner_bridge_session_authority_from_history(
             &mut initial_dsl_authority,
             &mob_events,
+            &mob_records,
         )?;
         Self::prepare_recovered_host_binds(
             storage.runtime_metadata.clone(),
@@ -10074,9 +10407,22 @@ impl MobBuilder {
             // the canonical committed carrier installs that incarnation in one
             // recovery signal after historical generations establish high-water.
             let mut replayed_endpoint_key_held = Vec::new();
-            seed_mob_authority_sync_from_events_reporting(
+            // The epoch's host records: those after the last `MobReset`,
+            // as the epoch's events are.
+            let epoch_records = match post_bridge_epoch_start
+                .checked_sub(1)
+                .and_then(|reset| mob_events.get(reset))
+            {
+                Some(reset) => {
+                    &mob_records
+                        [mob_records.partition_point(|record| record.cursor <= reset.cursor)..]
+                }
+                None => &mob_records[..],
+            };
+            seed_mob_authority_sync_from_journal_reporting(
                 &mut initial_dsl_authority,
                 &mob_events[post_bridge_epoch_start..],
+                epoch_records,
                 &definition,
                 resumed_state == MobState::Completed,
                 &placed_recovery.current_committed_event_keys,
@@ -10332,6 +10678,7 @@ impl MobBuilder {
                 flow_streams: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 session_service: session_service.clone(),
                 runtime_adapter: runtime_adapter.clone(),
+                session_ops_adapter: runtime_provisioner.session_ops_adapter(),
                 restore_diagnostics,
                 supervisor_bridge: supervisor_bridge.clone(),
                 machine_state_watch_rx,
@@ -10462,7 +10809,7 @@ impl MobBuilder {
                     recovered_direct_member_adoption_pending,
                     deferred_orchestrator_resume_notifications,
                     boot_plan_outcome,
-                ) = Self::reconcile_resume(
+                ) = meerkat_runtime::stack_relief::box_in_own_frame(|| Self::reconcile_resume(
                     &definition,
                     repaired_epoch_events,
                     &mut roster,
@@ -10486,7 +10833,7 @@ impl MobBuilder {
                     resume_restore_concurrency,
                     &wiring.member_residency,
                     wiring.incarnation,
-                )
+                ))
                 .await?;
                 // T3 (ADJ-P4-1): re-derive cross-host route-install obligations
                 // from the recovered durable graph facts. RECORD only — the
@@ -11432,27 +11779,33 @@ impl MobBuilder {
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
         };
-        restore_resumed_members(
-            &restore_context,
-            restore_set,
-            restore_concurrency,
-            &mut MemberRestoreCommit {
-                authority: &mut *dsl_authority,
-                roster: RestoreRoster::Building(&mut *roster),
-                per_spawn_external_tools_seed: RestoreOverlays::Building(
-                    &mut *per_spawn_external_tools_seed,
-                ),
-                restored_overlays: &mut restored_overlays,
-                tool_handle,
-                composition_binding,
-            },
-            &mut MemberSuccessorSearch {
-                listed_sessions: &listed_sessions,
-                member_bound_sessions: &member_bound_sessions,
-                index: &mut successor_index,
-                recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
-            },
-        )
+        // The restore pass is built in a frame of its own; what it writes
+        // through is named first, so the pass borrows values this frame owns.
+        let mut restore_commit = MemberRestoreCommit {
+            authority: &mut *dsl_authority,
+            roster: RestoreRoster::Building(&mut *roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Building(
+                &mut *per_spawn_external_tools_seed,
+            ),
+            restored_overlays: &mut restored_overlays,
+            tool_handle,
+            composition_binding,
+        };
+        let mut successor_search = MemberSuccessorSearch {
+            listed_sessions: &listed_sessions,
+            member_bound_sessions: &member_bound_sessions,
+            index: &mut successor_index,
+            recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
+        };
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            restore_resumed_members(
+                &restore_context,
+                restore_set,
+                restore_concurrency,
+                &mut restore_commit,
+                &mut successor_search,
+            )
+        })
         .await?;
         // `on_demand_verified`: one read-only durable verdict for each member
         // the plan leaves Dormant, before the mob reports ready. A member whose
@@ -12213,6 +12566,7 @@ impl MobBuilder {
                 flow_streams: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 session_service: handle_session_service.clone(),
                 runtime_adapter: runtime_adapter.clone(),
+                session_ops_adapter: Arc::clone(&session_ops_adapter),
                 restore_diagnostics: restore_diagnostics.clone(),
                 supervisor_bridge: supervisor_bridge.clone(),
                 machine_state_watch_rx: machine_state_watch_tx.subscribe(),
@@ -14286,6 +14640,24 @@ pub(super) async fn restore_resumed_member(
     restored_overlays: &BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
     retained: Option<&super::fork_build::RetainedMemberOverlay>,
 ) -> Result<MemberRestorePlan, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        restore_resumed_member_body(ctx, candidate, base, fork_rule, restored_overlays, retained)
+    })
+    .await
+}
+
+/// [`restore_resumed_member`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn restore_resumed_member_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    candidate: &ResumeRestoreCandidate,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    fork_rule: super::fork_build::ForkOverlayRule,
+    restored_overlays: &BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
+    retained: Option<&super::fork_build::RetainedMemberOverlay>,
+) -> Result<MemberRestorePlan, MobError> {
     let entry = &candidate.entry;
     let definition = ctx.definition;
     let session_service = ctx.session_service;
@@ -14448,12 +14820,14 @@ pub(super) async fn restore_resumed_member(
     {
         match tokio::time::timeout(
             ctx.host_build_preparation_bound,
-            Box::pin(super::member_build_preparer::compose_store_owned_seat(
-                preparer.as_ref(),
-                ctx.host_read_handle.clone(),
-                &mut restore_request,
-                seat_session_unborn,
-            )),
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                super::member_build_preparer::compose_store_owned_seat(
+                    preparer.as_ref(),
+                    ctx.host_read_handle.clone(),
+                    &mut restore_request,
+                    seat_session_unborn,
+                )
+            }),
         )
         .await
         {
@@ -14910,6 +15284,31 @@ pub(super) async fn provision_durable_member_restore(
     authorized_resume: super::session_service::AuthorizedSessionResume,
     base: &crate::machines::mob_machine::MobMachineAuthority,
 ) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_durable_member_restore_body(
+            ctx,
+            entry,
+            seated,
+            bridge_session_id,
+            authorized_resume,
+            base,
+        )
+    })
+    .await
+}
+
+/// [`provision_durable_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_durable_member_restore_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    authorized_resume: super::session_service::AuthorizedSessionResume,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+) -> Result<MemberRestoreProvision, MobError> {
     const PROFILE_CONTEXT: &str = RESUME_EXISTING_MEMBER_PROFILE_AUTHORITY;
     let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
@@ -15295,6 +15694,24 @@ async fn provision_fresh_member_restore(
     base: &crate::machines::mob_machine::MobMachineAuthority,
     session: FreshRestoreSession,
 ) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_fresh_member_restore_body(ctx, entry, seated, bridge_session_id, base, session)
+    })
+    .await
+}
+
+/// [`provision_fresh_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_fresh_member_restore_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    session: FreshRestoreSession,
+) -> Result<MemberRestoreProvision, MobError> {
     const PROFILE_CONTEXT: &str = RESUME_RECREATE_MEMBER_PROFILE_AUTHORITY;
     let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
@@ -15621,6 +16038,23 @@ pub(super) async fn apply_member_restore_plan(
     entry: &RosterEntry,
     plan: MemberRestorePlan,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_plan_body(ctx, commit, successors, entry, plan)
+    })
+    .await
+}
+
+/// [`apply_member_restore_plan`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn apply_member_restore_plan_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    commit: &mut MemberRestoreCommit<'_>,
+    successors: &mut MemberSuccessorSearch<'_>,
+    entry: &RosterEntry,
+    plan: MemberRestorePlan,
+) -> Result<(), MobError> {
     let (seating, outcome) = match plan {
         // The member's live actor serves its bound session: nothing is
         // provisioned, and the attempt that authorized this materialization
@@ -15677,14 +16111,16 @@ pub(super) async fn apply_member_restore_plan(
             bridge_session_id,
             seated,
         } => {
-            let restored = Box::pin(restore_member_on_successor(
-                ctx,
-                commit,
-                successors,
-                entry,
-                bridge_session_id,
-                *seated,
-            ))
+            let restored = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                restore_member_on_successor(
+                    ctx,
+                    commit,
+                    successors,
+                    entry,
+                    bridge_session_id,
+                    *seated,
+                )
+            })
             .await?;
             let Some(provision) = restored else {
                 return Ok(());
@@ -15692,7 +16128,10 @@ pub(super) async fn apply_member_restore_plan(
             provision
         }
     };
-    apply_member_restore_provision(commit, entry, provision).await
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_provision(commit, entry, provision)
+    })
+    .await
 }
 
 /// The successor search of a member whose bound session is absent, in the
@@ -16128,10 +16567,12 @@ async fn apply_member_restore_provision(
                 )?;
                 for effect in transition.effects().iter().cloned() {
                     if let Some(effect) = super::composition::MobSeamEffect::routed(effect) {
-                        super::composition::dispatch_routed_effect(
-                            commit.composition_binding,
-                            effect,
-                        )
+                        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                            super::composition::dispatch_routed_effect(
+                                commit.composition_binding,
+                                effect,
+                            )
+                        })
                         .await
                         .map_err(super::composition::dispatch_refusal_to_mob_error)?;
                     }
@@ -19263,6 +19704,131 @@ mod tests {
                 second
             ))),
             "the later incarnation is seated"
+        );
+    }
+
+    /// A host's record is replayed at its place among the mob's events.
+    ///
+    /// The keep's replay is guarded: the binding owes the cleanup, and the
+    /// mob is running. A journal that holds the binding, then the keep's
+    /// record, then the mob's completion replays to the state the live
+    /// sequence leaves: the cleanup cleared, the mob completed. The same
+    /// record placed after the completion, or before the binding, is refused
+    /// by its guard: which is what a replay of the records after all the
+    /// events, or before them, would meet.
+    #[test]
+    fn a_host_record_is_replayed_at_its_place_among_the_events() {
+        use crate::machines::mob_machine as mob_dsl;
+
+        let definition = MobDefinition::explicit("kept-then-completed");
+        let owner = meerkat_core::SessionId::new();
+        let bound = |cursor: u64| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: MobEventKind::MobOwnerBridgeSessionBound {
+                bridge_session_id: owner.clone(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            },
+        };
+        let completed = |cursor: u64| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: MobEventKind::MobCompleted,
+        };
+        let keep = |cursor: u64| crate::event::MobJournalRecord {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        };
+        // What the rows compare of a machine state.
+        let read = |authority: &mob_dsl::MobMachineAuthority| {
+            let state = authority.state();
+            format!(
+                "owner bound={} | cleanup owed={} | cleanup cleared={} | phase {:?}",
+                state.owner_bridge_session_id.is_some(),
+                state.owner_bridge_destroy_on_archive,
+                state.owner_archive_cleanup_cleared,
+                state.lifecycle_phase,
+            )
+        };
+        let replay = |events: &[MobEvent], records: &[crate::event::MobJournalRecord]| {
+            let mut authority = seed_mob_authority();
+            seed_mob_authority_sync_from_journal_reporting(
+                &mut authority,
+                events,
+                records,
+                &definition,
+                false,
+                &BTreeSet::new(),
+                &mut Vec::new(),
+            )
+            .map(|()| read(&authority))
+            .map_err(|error| error.to_string())
+        };
+
+        // The live sequence, at the machine: the binding, the keep, the
+        // completion.
+        let mut live = seed_mob_authority();
+        for (input, context) in [
+            (
+                mob_dsl::MobMachineInput::BindOwnerBridgeSession {
+                    bridge_session_id: mob_dsl::SessionId::from_domain(&owner),
+                    destroy_on_owner_archive: true,
+                    implicit_delegation_mob: false,
+                },
+                "live_bind_owner",
+            ),
+            (
+                mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup,
+                "live_keep",
+            ),
+            (
+                mob_dsl::MobMachineInput::BeginPlacedCompletionLifecycleQuiesce {
+                    intent: mob_dsl::PlacedCompletionLifecycleIntentKind::Complete,
+                },
+                "live_complete_quiesce",
+            ),
+            (mob_dsl::MobMachineInput::Complete, "live_complete"),
+        ] {
+            apply_seeded_mob_input(&mut live, input, context).expect("the live sequence is taken");
+        }
+        let live = read(&live);
+
+        let in_order = replay(&[bound(1), completed(3)], &[keep(2)]);
+        let after_the_completion = replay(&[bound(1), completed(2)], &[keep(3)]);
+        let before_the_binding = replay(&[bound(2), completed(3)], &[keep(1)]);
+        println!(
+            "LIVE (binding, keep, completion): {live} | REPLAY binding@1 record@2 completion@3: \
+             {in_order:?} | REPLAY binding@1 completion@2 record@3: {after_the_completion:?} | \
+             REPLAY record@1 binding@2 completion@3: {before_the_binding:?}"
+        );
+        assert_eq!(
+            in_order,
+            Ok(live.clone()),
+            "the journal's order replays to the live sequence's state"
+        );
+        assert!(
+            live.contains("cleanup cleared=true"),
+            "setup: the live sequence clears the cleanup: {live}"
+        );
+        let refused = |answer: &Result<String, String>| {
+            answer
+                .as_ref()
+                .is_err_and(|error| error.contains("RecoverOwnerArchiveCleanupCleared"))
+        };
+        assert!(
+            refused(&after_the_completion),
+            "a record after the completion is refused by the guard on the running phase: \
+             {after_the_completion:?}"
+        );
+        assert!(
+            refused(&before_the_binding),
+            "a record before the binding is refused by the guard on the owed cleanup: \
+             {before_the_binding:?}"
         );
     }
 
@@ -22652,6 +23218,1183 @@ mod tests {
         )
         .expect("revoked remote terminal proof should clear the runtime checkpoint");
         assert!(authority.state().remote_runtime_retired_ids.is_empty());
+    }
+
+    /// A seat row of `identity` at `generation`, on a session of its own,
+    /// that stores `entry` as its identity entry.
+    fn seat_row_on_a_session(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+        generation: Generation,
+        entry: Option<crate::runtime::IdentityEntryOrigin>,
+    ) -> MobEvent {
+        test_event(
+            &definition.id,
+            cursor,
+            MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    generation,
+                    FenceToken::new(cursor),
+                    AgentRuntimeId::new(identity.clone(), generation),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(crate::event::MemberRef::from_bridge_session_id(
+                    meerkat_core::SessionId::new(),
+                )))
+                .with_identity_entry(entry),
+            ),
+        )
+    }
+
+    /// A record of `identity`'s operation owner, as the journal holds it: a
+    /// host's record at `cursor`, among the mob's events.
+    fn operation_owner_row(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+        record: crate::event::MemberOperationOwnerRecord,
+    ) -> crate::event::MobJournalRecord {
+        crate::event::MobJournalRecord {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(
+                crate::event::MemberOperationOwnerJournalRecord::new(
+                    identity.clone(),
+                    record,
+                    meerkat_core::SessionId::new(),
+                ),
+            ),
+        }
+    }
+
+    /// Fold a journal as a load folds it: the events and the host's records
+    /// whose cursor is at most `through`, each at its place in the journal's
+    /// order.
+    fn fold_owner_journal(
+        authority: &mut mob_dsl::MobMachineAuthority,
+        events: &[MobEvent],
+        records: &[crate::event::MobJournalRecord],
+        through: u64,
+        definition: &MobDefinition,
+        defer_completed_phase: bool,
+        committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
+    ) -> Result<(), MobError> {
+        let events: Vec<MobEvent> = events
+            .iter()
+            .filter(|event| event.cursor <= through)
+            .cloned()
+            .collect();
+        let records: Vec<crate::event::MobJournalRecord> = records
+            .iter()
+            .filter(|record| record.cursor <= through)
+            .cloned()
+            .collect();
+        let mut endpoint_key_held = Vec::new();
+        seed_mob_authority_sync_from_journal_reporting(
+            authority,
+            &events,
+            &records,
+            definition,
+            defer_completed_phase,
+            committed_placed_recovery_keys,
+            &mut endpoint_key_held,
+        )
+    }
+
+    /// The members MobMachine holds marked as ones whose operation owner
+    /// ended, and the members it holds released from their owner.
+    fn operation_owner_facts(
+        authority: &mob_dsl::MobMachineAuthority,
+    ) -> (Vec<String>, Vec<String>) {
+        fn names<'a>(set: impl IntoIterator<Item = &'a mob_dsl::AgentIdentity>) -> Vec<String> {
+            let mut names: Vec<String> =
+                set.into_iter().map(|identity| identity.0.clone()).collect();
+            names.sort_unstable();
+            names
+        }
+        let state = authority.state();
+        (
+            names(&state.member_operation_owner_ended),
+            names(&state.member_released_from_owner),
+        )
+    }
+
+    /// The live half of the operation owner rows below: three members are
+    /// seated, the mob leaves Running for `phase` by its own verb, and the
+    /// three inputs are taken there. Returns the live machine and the
+    /// journal: its events (the seat rows and the row of the phase) and its
+    /// records, one for every effect an input emitted, in order after the
+    /// events (the mark's effect is the `owner_ended` record, the unmark's
+    /// the `owner_end_not_applied` one and the release's the `released`
+    /// one).
+    fn operation_owner_journal_recorded_in(
+        definition: &MobDefinition,
+        phase: MobState,
+    ) -> (
+        mob_dsl::MobMachineAuthority,
+        Vec<MobEvent>,
+        Vec<crate::event::MobJournalRecord>,
+    ) {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let members = ["marked", "unmarked", "released"].map(AgentIdentity::from);
+        let mut journal: Vec<MobEvent> = members
+            .iter()
+            .zip(1u64..)
+            .map(|(member, cursor)| {
+                seat_row_on_a_session(definition, cursor, member, Generation::INITIAL, None)
+            })
+            .collect();
+        let mut live = seed_mob_authority();
+        seed_mob_authority_sync_from_events(
+            &mut live,
+            &journal,
+            definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("the seat rows replay");
+        finish_seeded_mob_authority_phase(&mut live, phase).expect("the mob leaves Running");
+        let mut cursor = 4;
+        let mut records = Vec::new();
+        journal.push(test_event(
+            &definition.id,
+            cursor,
+            match phase {
+                MobState::Stopped => MobEventKind::MobStopped,
+                MobState::Completed => MobEventKind::MobCompleted,
+                other => panic!("{other:?} is not a phase of these rows"),
+            },
+        ));
+        let dsl = |member: &AgentIdentity| mob_dsl::AgentIdentity::from_domain(member);
+        let mark =
+            |member: &AgentIdentity| mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded {
+                agent_identity: dsl(member),
+            };
+        let release =
+            |member: &AgentIdentity| mob_dsl::MobMachineInput::ReleaseMemberOperationOwner {
+                agent_identity: dsl(member),
+                conditioned: false,
+                closed_live_registration: false,
+                reports_to_owner: true,
+            };
+        let [marked, unmarked, released] = &members;
+        let inputs = [
+            mark(marked),
+            mark(unmarked),
+            mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded {
+                agent_identity: dsl(unmarked),
+            },
+            mark(released),
+            release(released),
+        ];
+        for input in inputs {
+            let taken =
+                apply_seeded_mob_input_transition(&mut live, input, "live_operation_owner_input")
+                    .unwrap_or_else(|error| {
+                        panic!("a mob that is {phase:?} takes the input: {error}")
+                    });
+            for effect in taken.effects() {
+                let (member, record) = match effect {
+                    mob_dsl::MobMachineEffect::MemberOperationOwnerEndedMarked {
+                        agent_identity,
+                    } => (agent_identity, Record::OwnerEnded),
+                    mob_dsl::MobMachineEffect::MemberOperationOwnerEndedUnmarked {
+                        agent_identity,
+                    } => (agent_identity, Record::OwnerEndNotApplied),
+                    mob_dsl::MobMachineEffect::MemberReleasedFromOperationOwner {
+                        agent_identity,
+                    } => (agent_identity, Record::Released),
+                    _ => continue,
+                };
+                cursor += 1;
+                records.push(operation_owner_row(
+                    definition,
+                    cursor,
+                    &AgentIdentity::from(member.0.as_str()),
+                    record,
+                ));
+            }
+        }
+        (live, journal, records)
+    }
+
+    /// A mark, an unmark and a release made in a stopped mob are journaled
+    /// after the stop's row. The load folds the whole journal in a Running
+    /// machine (the stop's row moves no phase in the fold) and seeds the
+    /// phase after it, so the records replay through the Running arms: the
+    /// folded machine holds the same two facts as the live one, and is
+    /// Stopped like it.
+    #[test]
+    fn operation_owner_records_made_in_a_stopped_mob_fold_to_the_live_facts() {
+        let definition = MobDefinition::explicit("test-owner-records-stopped-mob");
+        let (live, journal, records) =
+            operation_owner_journal_recorded_in(&definition, MobState::Stopped);
+
+        let resumed = recovered_public_phase_from_events(&journal);
+        let mut folded = seed_mob_authority();
+        fold_owner_journal(
+            &mut folded,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            resumed == MobState::Completed,
+            &BTreeSet::new(),
+        )
+        .expect("the journal folds");
+        let phase_of_the_fold = folded.state().lifecycle_phase;
+        finish_seeded_mob_authority_phase(&mut folded, resumed)
+            .expect("the phase is seeded after the fold");
+
+        println!(
+            "OPERATION OWNER RECORDS OF A STOPPED MOB | events {} records {} | phase of the fold \
+             {phase_of_the_fold:?} | live {:?} {:?} | folded {:?} {:?}",
+            journal.len(),
+            records.len(),
+            live.state().lifecycle_phase,
+            operation_owner_facts(&live),
+            folded.state().lifecycle_phase,
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(resumed, MobState::Stopped, "the journal says Stopped");
+        assert_eq!(
+            phase_of_the_fold,
+            mob_dsl::MobPhase::Running,
+            "the fold runs in a Running machine"
+        );
+        assert_eq!(
+            operation_owner_facts(&live),
+            (vec!["marked".to_string()], vec!["released".to_string()]),
+            "the stopped mob recorded a mark and a release, and unmarked the third member"
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            operation_owner_facts(&live),
+            "the folded facts are the live ones"
+        );
+        assert_eq!(
+            folded.state().lifecycle_phase,
+            live.state().lifecycle_phase,
+            "and the folded mob is Stopped like the live one"
+        );
+    }
+
+    /// The same in a completed mob, where the phase does move during a
+    /// fold: a fold that is not the load of a mob whose last phase is
+    /// Completed applies the completion at its row, so the records journaled
+    /// after that row replay in a Completed machine. They fold to the live
+    /// facts there, and also where the load defers the completion to the
+    /// end.
+    #[test]
+    fn operation_owner_records_made_in_a_completed_mob_fold_in_a_completed_machine() {
+        let definition = MobDefinition::explicit("test-owner-records-completed-mob");
+        let (live, journal, records) =
+            operation_owner_journal_recorded_in(&definition, MobState::Completed);
+
+        let mut at_the_row = seed_mob_authority();
+        fold_owner_journal(
+            &mut at_the_row,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("the records after the completion's row fold in a Completed machine");
+
+        let resumed = recovered_public_phase_from_events(&journal);
+        let mut deferred = seed_mob_authority();
+        fold_owner_journal(
+            &mut deferred,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            resumed == MobState::Completed,
+            &BTreeSet::new(),
+        )
+        .expect("the journal folds with the completion deferred");
+        finish_seeded_mob_authority_phase(&mut deferred, resumed)
+            .expect("the phase is seeded after the fold");
+
+        println!(
+            "OPERATION OWNER RECORDS OF A COMPLETED MOB | events {} records {} | live {:?} {:?} | \
+             folded at the row {:?} {:?} | folded deferred {:?} {:?}",
+            journal.len(),
+            records.len(),
+            live.state().lifecycle_phase,
+            operation_owner_facts(&live),
+            at_the_row.state().lifecycle_phase,
+            operation_owner_facts(&at_the_row),
+            deferred.state().lifecycle_phase,
+            operation_owner_facts(&deferred)
+        );
+        assert_eq!(
+            operation_owner_facts(&live),
+            (vec!["marked".to_string()], vec!["released".to_string()]),
+            "the completed mob recorded a mark and a release, and unmarked the third member"
+        );
+        for (label, folded) in [("at the row", &at_the_row), ("deferred", &deferred)] {
+            assert_eq!(
+                folded.state().lifecycle_phase,
+                mob_dsl::MobPhase::Completed,
+                "{label}: the folded mob is Completed"
+            );
+            assert_eq!(
+                operation_owner_facts(folded),
+                operation_owner_facts(&live),
+                "{label}: the folded facts are the live ones"
+            );
+        }
+    }
+
+    /// Every word a record of a member's operation owner can say replays in
+    /// a Running and in a Completed mob, for a name a member is seated under
+    /// and for a name nobody is seated under: the replay asks the mob's
+    /// phase and nothing of the member. A mark marks the name unless it
+    /// holds a recorded release; a not-applied end takes the mark back, and
+    /// changes nothing where no mark stands; a release records the release
+    /// and lifts a mark. Seven orders of words, in the two phases and for
+    /// the two names: 28 journals.
+    ///
+    /// Guard: a replay arm that came to ask anything of the member would
+    /// refuse one of these journals, and a load that refuses a record
+    /// refuses the mob's start.
+    #[test]
+    fn every_operation_owner_word_replays_in_a_running_and_a_completed_mob_for_any_name() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-words-replay-for-any-name");
+        let seated = AgentIdentity::from("seated");
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let mut shown = Vec::new();
+        for completed in [false, true] {
+            for name in ["seated", "a-name-nobody-is-seated-under"] {
+                let about = AgentIdentity::from(name);
+                let cases: [(&[Record], (Vec<String>, Vec<String>)); 7] = [
+                    (&[Record::OwnerEnded], (names(&[name]), names(&[]))),
+                    (
+                        &[Record::OwnerEnded, Record::OwnerEndNotApplied],
+                        (names(&[]), names(&[])),
+                    ),
+                    (&[Record::Released], (names(&[]), names(&[name]))),
+                    (
+                        &[Record::OwnerEnded, Record::Released],
+                        (names(&[]), names(&[name])),
+                    ),
+                    (
+                        &[Record::Released, Record::OwnerEnded],
+                        (names(&[]), names(&[name])),
+                    ),
+                    // A not-applied end with no mark before it.
+                    (&[Record::OwnerEndNotApplied], (names(&[]), names(&[]))),
+                    // A not-applied end after a release: the release stands.
+                    (
+                        &[Record::Released, Record::OwnerEndNotApplied],
+                        (names(&[]), names(&[name])),
+                    ),
+                ];
+                for (words, expected) in cases {
+                    let mut journal = vec![seat_row_on_a_session(
+                        &definition,
+                        1,
+                        &seated,
+                        Generation::INITIAL,
+                        None,
+                    )];
+                    if completed {
+                        journal.push(test_event(&definition.id, 2, MobEventKind::MobCompleted));
+                    }
+                    let records: Vec<crate::event::MobJournalRecord> = words
+                        .iter()
+                        .zip(3u64..)
+                        .map(|(word, cursor)| {
+                            operation_owner_row(&definition, cursor, &about, *word)
+                        })
+                        .collect();
+                    let mut folded = seed_mob_authority();
+                    fold_owner_journal(
+                        &mut folded,
+                        &journal,
+                        &records,
+                        u64::MAX,
+                        &definition,
+                        false,
+                        &BTreeSet::new(),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "completed={completed}, about {name}, words {words:?}: the journal \
+                             folds: {error}"
+                        )
+                    });
+                    let phase = folded.state().lifecycle_phase;
+                    assert_eq!(
+                        phase,
+                        if completed {
+                            mob_dsl::MobPhase::Completed
+                        } else {
+                            mob_dsl::MobPhase::Running
+                        },
+                        "the records replay in the phase the events before them left"
+                    );
+                    assert_eq!(
+                        operation_owner_facts(&folded),
+                        expected,
+                        "completed={completed}, about {name}, words {words:?}: (marked, released)"
+                    );
+                    shown.push(format!("{phase:?}/{name}/{words:?}"));
+                }
+            }
+        }
+        println!(
+            "EVERY OPERATION OWNER WORD REPLAYS | {} journals folded: {}",
+            shown.len(),
+            shown.join(" ")
+        );
+    }
+
+    /// A record of `identity`'s operation owner whose word this build does
+    /// not know, as the journal's read answers it: the stored word kept, the
+    /// public word reading as an ended owner.
+    fn operation_owner_row_of_an_unknown_word(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+    ) -> crate::event::MobJournalRecord {
+        let mut row = operation_owner_row(
+            definition,
+            cursor,
+            identity,
+            crate::event::MemberOperationOwnerRecord::OwnerEnded,
+        );
+        let crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) =
+            &mut row.kind
+        else {
+            panic!("the row is a record of a member's operation owner");
+        };
+        recorded.unknown_word = Some("a_word_this_build_does_not_know".to_string());
+        row
+    }
+
+    /// A record whose word this build does not know names the member it is
+    /// about. The fold replays it as a mark of that member and then reads
+    /// whether the member is marked. Marked: the member is held and the
+    /// journal folds, the members beside it untouched. Not marked (the
+    /// member holds a recorded release, which a mark's replay does not
+    /// lift): the fold refuses the journal as a store this build cannot
+    /// read, the class of a row that does not decode.
+    #[test]
+    fn a_word_this_build_does_not_know_holds_its_member_or_refuses_the_journal_as_unreadable() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-record-unknown-word");
+        let members = ["about", "beside-one", "beside-two"].map(AgentIdentity::from);
+        let journal: Vec<MobEvent> = members
+            .iter()
+            .zip(1u64..)
+            .map(|(member, cursor)| {
+                seat_row_on_a_session(&definition, cursor, member, Generation::INITIAL, None)
+            })
+            .collect();
+        let about = &members[0];
+        let fold = |records: &[crate::event::MobJournalRecord]| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                records,
+                u64::MAX,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .map(|()| authority)
+        };
+
+        let held = fold(&[operation_owner_row_of_an_unknown_word(
+            &definition,
+            4,
+            about,
+        )])
+        .expect("an unknown word about a member that holds no release folds");
+        let refused = fold(&[
+            operation_owner_row(&definition, 4, about, Record::Released),
+            operation_owner_row_of_an_unknown_word(&definition, 5, about),
+        ])
+        .err();
+        println!(
+            "UNKNOWN WORD OF AN OPERATION OWNER RECORD | member not released: (marked, released) \
+             {:?} | member released: {}",
+            operation_owner_facts(&held),
+            match &refused {
+                Some(error) =>
+                    format!("REFUSED as {:?}: {error}", error.restore_quarantine_class()),
+                None => "FOLDED".to_string(),
+            }
+        );
+        assert_eq!(
+            operation_owner_facts(&held),
+            (vec!["about".to_string()], Vec::new()),
+            "the member the record is about is held, and nobody else"
+        );
+        let refused = refused.expect("an unknown word about a released member refuses the fold");
+        assert_eq!(
+            refused.restore_quarantine_class(),
+            crate::error::MobQuarantineClass::StoreUnreadable,
+            "the refusal is the class of a row that does not decode: {refused}"
+        );
+    }
+
+    /// The fold of a journal that seats `member` once and then holds
+    /// `records`, in order from cursor 2: the folded machine, or the fold's
+    /// refusal.
+    fn fold_records_about_a_seated_member(
+        definition: &MobDefinition,
+        member: &AgentIdentity,
+        records: &[crate::event::MobJournalRecord],
+    ) -> Result<mob_dsl::MobMachineAuthority, MobError> {
+        let journal = [seat_row_on_a_session(
+            definition,
+            1,
+            member,
+            Generation::INITIAL,
+            None,
+        )];
+        let mut authority = seed_mob_authority();
+        fold_owner_journal(
+            &mut authority,
+            &journal,
+            records,
+            u64::MAX,
+            definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .map(|()| authority)
+    }
+
+    /// The hold that comes from a word this build does not know is lifted by
+    /// a later release of the member: the journal loads and the member is
+    /// released, not held.
+    #[test]
+    fn a_release_lifts_the_hold_of_a_word_this_build_does_not_know() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-then-release");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::Released),
+            ],
+        )
+        .expect("an unknown word, then a release, folds");
+        println!(
+            "UNKNOWN WORD, THEN RELEASED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (Vec::new(), vec!["member".to_string()]),
+            "the release lifts the hold"
+        );
+    }
+
+    /// A not-applied end does not lift it. That record answers an end this
+    /// build recorded, and this build cannot say the unknown word was one:
+    /// the journal loads and the member is still held.
+    ///
+    /// RED (before the fold remembered which members an unknown word was
+    /// read about): the not-applied end took the mark, and the member was
+    /// not held.
+    #[test]
+    fn a_not_applied_end_does_not_lift_the_hold_of_a_word_this_build_does_not_know() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-then-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an unknown word, then a not-applied end, folds");
+        println!(
+            "UNKNOWN WORD, THEN NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The hold stands through a later end this build knows: after an
+    /// unknown word, a recorded end and its not-applied end leave the member
+    /// held. Only a release lifts a hold that came from an unknown word.
+    ///
+    /// RED (before the fold remembered which members an unknown word was
+    /// read about): the not-applied end took the mark.
+    #[test]
+    fn the_hold_of_an_unknown_word_stands_through_a_later_end_and_its_not_applied_end() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-end-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::OwnerEnded),
+                operation_owner_row(&definition, 4, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an unknown word, an end and its not-applied end fold");
+        println!(
+            "UNKNOWN WORD, THEN AN END AND ITS NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The same for the other order: an end this build recorded stands
+    /// first, then an unknown word about the same member, then a
+    /// not-applied end. The not-applied end answers the recorded end, but
+    /// the mark has since become a hold of the unknown kind, which only a
+    /// release lifts: the member is still held.
+    ///
+    /// Guard: green from its first run; it holds the not-applied end's
+    /// branch for a mark that stood before the unknown word.
+    #[test]
+    fn the_hold_of_an_unknown_word_stands_when_an_end_was_recorded_before_it() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-end-unknown-word-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row(&definition, 2, &member, Record::OwnerEnded),
+                operation_owner_row_of_an_unknown_word(&definition, 3, &member),
+                operation_owner_row(&definition, 4, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an end, an unknown word and a not-applied end fold");
+        println!(
+            "AN END, THEN AN UNKNOWN WORD, THEN NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The hold of an unknown word ends with the life of the identity it was
+    /// read about: the end of that life takes the mark, and a later member
+    /// of the same name starts without the hold. An end recorded about that
+    /// later member, and its not-applied end, leave it not held, as they do
+    /// in a journal that holds no unknown word.
+    ///
+    /// Guard: the fold drops a member it remembered once MobMachine no
+    /// longer holds it marked. Without that step the name remembered from
+    /// the ended life would keep the later member held.
+    #[test]
+    fn the_hold_of_an_unknown_word_ends_with_the_life_of_its_identity() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-ends-with-the-life");
+        let member = AgentIdentity::from("member");
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &member, Generation::INITIAL, None),
+            test_event(
+                &definition.id,
+                3,
+                MobEventKind::MemberRetired {
+                    agent_identity: member.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts {
+                        identity_ended: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+            seat_row_on_a_session(&definition, 4, &member, Generation::new(1), None),
+        ];
+        let records = vec![
+            operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+            operation_owner_row(&definition, 5, &member, Record::OwnerEnded),
+            operation_owner_row(&definition, 6, &member, Record::OwnerEndNotApplied),
+        ];
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .unwrap_or_else(|error| panic!("the journal folds through {through}: {error}"));
+            operation_owner_facts(&authority)
+        };
+        let (held, life_ended, marked_again, at_the_end) = (fold(2), fold(3), fold(5), fold(6));
+        println!(
+            "UNKNOWN WORD, THE LIFE ENDS, A LATER LIFE'S END AND NOT APPLIED | after the unknown \
+             word {held:?} | after the life's end {life_ended:?} | after the later end \
+             {marked_again:?} | after its not-applied end {at_the_end:?}"
+        );
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        assert_eq!(held, (names(&["member"]), names(&[])));
+        assert_eq!(
+            life_ended,
+            (names(&[]), names(&[])),
+            "the life's end takes the mark"
+        );
+        assert_eq!(marked_again, (names(&["member"]), names(&[])));
+        assert_eq!(
+            at_the_end,
+            (names(&[]), names(&[])),
+            "the later member's not-applied end lifts its own end: it is not held"
+        );
+    }
+
+    /// The journal order a pass that replays no seat row would misread: a
+    /// recorded release of a member, later a seat row that writes the member
+    /// a new seat record, later a mark. The seat row ended the release, so
+    /// the mark is taken: the load folds the journal and holds the member
+    /// marked, for a mark by the known word and for a mark by a word this
+    /// build does not know. The load is composed as a resume composes it:
+    /// the pass over the history that recovers the owner binding, then the
+    /// whole fold, on one machine.
+    ///
+    /// Guard: the pass over the history replays the keep's records alone.
+    /// Were it to replay a record of a member's operation owner, it would
+    /// meet the mark with the release still held: for the unknown word it
+    /// would refuse this journal, which the whole fold loads. (For the
+    /// known word the whole fold, which follows on the same machine, would
+    /// still arrive at the mark.)
+    #[test]
+    fn a_mark_after_a_release_and_a_later_seat_row_is_taken_and_the_journal_loads() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-record-release-seat-mark");
+        let member = AgentIdentity::from("member");
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &member, Generation::INITIAL, declared),
+            test_event(
+                &definition.id,
+                3,
+                MobEventKind::MemberRetired {
+                    agent_identity: member.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            ),
+            seat_row_on_a_session(&definition, 4, &member, Generation::new(1), declared),
+        ];
+        let release = operation_owner_row(&definition, 2, &member, Record::Released);
+        let marks = [
+            (
+                "the known word",
+                operation_owner_row(&definition, 5, &member, Record::OwnerEnded),
+            ),
+            (
+                "a word this build does not know",
+                operation_owner_row_of_an_unknown_word(&definition, 5, &member),
+            ),
+        ];
+        for (label, mark) in marks {
+            let records = vec![release.clone(), mark];
+            let load = || -> Result<mob_dsl::MobMachineAuthority, MobError> {
+                let mut authority = seed_mob_authority();
+                recover_definition_epoch_from_history(&mut authority, &journal)?;
+                recover_owner_bridge_session_authority_from_history(
+                    &mut authority,
+                    &journal,
+                    &records,
+                )?;
+                fold_owner_journal(
+                    &mut authority,
+                    &journal,
+                    &records,
+                    u64::MAX,
+                    &definition,
+                    false,
+                    &BTreeSet::new(),
+                )?;
+                Ok(authority)
+            };
+            let loaded = load();
+            println!(
+                "A RELEASE, A LATER SEAT ROW, A LATER MARK | {label}: {}",
+                match &loaded {
+                    Ok(authority) => format!(
+                        "LOADED (marked, released) {:?}",
+                        operation_owner_facts(authority)
+                    ),
+                    Err(error) => format!("REFUSED: {error}"),
+                }
+            );
+            let loaded = loaded.unwrap_or_else(|error| panic!("{label}: the mob starts: {error}"));
+            assert_eq!(
+                operation_owner_facts(&loaded),
+                (vec!["member".to_string()], Vec::new()),
+                "{label}: the member is marked and holds no release"
+            );
+        }
+    }
+
+    /// A seat never ends a mark: a marked member of an identity entry that
+    /// is seated again is still marked, until its host releases it. A seat
+    /// of an entry's member does end the release of the seat before it (a
+    /// new seat record is a new owner relation), and the live seat arms
+    /// read MobMachine's own record of entries for that. The fold reads
+    /// the same record, not the seat row: a seat row that stores no entry,
+    /// of a name MobMachine holds an entry for, ends the release as the
+    /// live seat did; and the seat row of a respawn's successor, a member
+    /// no entry holds, keeps it.
+    #[test]
+    fn a_seat_row_keeps_the_mark_and_ends_the_release_by_the_machines_record_of_entries() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-seat-row-without-entry");
+        let [desk, clerk, scout, respawned] =
+            ["desk", "clerk", "scout", "respawned"].map(AgentIdentity::from);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let first = Generation::INITIAL;
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 5, &desk, Record::OwnerEnded),
+            operation_owner_row(&definition, 6, &clerk, Record::Released),
+            operation_owner_row(&definition, 7, &scout, Record::Released),
+            operation_owner_row(&definition, 8, &respawned, Record::Released),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, first, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, first, declared),
+            seat_row_on_a_session(&definition, 3, &scout, first, declared),
+            seat_row_on_a_session(&definition, 4, &respawned, first, None),
+            retired(9, &desk),
+            retired(10, &clerk),
+            retired(11, &scout),
+            retired(12, &respawned),
+            // The later seats: the desk's and the scout's rows store their
+            // entry, the clerk's row stores none, the respawned member has
+            // none.
+            seat_row_on_a_session(&definition, 13, &desk, second, declared),
+            seat_row_on_a_session(&definition, 14, &clerk, second, None),
+            seat_row_on_a_session(&definition, 15, &scout, second, declared),
+            seat_row_on_a_session(&definition, 16, &respawned, second, None),
+        ];
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .expect("the journal folds");
+            authority
+        };
+        let before = fold(12);
+        let mut entries_before: Vec<String> = before
+            .state()
+            .identity_entry_origins
+            .keys()
+            .map(|identity| identity.0.clone())
+            .collect();
+        entries_before.sort_unstable();
+        let after = fold(u64::MAX);
+        println!(
+            "SEAT ROWS THAT STORE NO ENTRY | entries MobMachine holds before the seats \
+             {entries_before:?} | facts before {:?} | facts after {:?}",
+            operation_owner_facts(&before),
+            operation_owner_facts(&after)
+        );
+        assert_eq!(
+            entries_before,
+            ["clerk", "desk", "scout"],
+            "MobMachine holds the three entries while their members are retired"
+        );
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        assert_eq!(
+            operation_owner_facts(&before),
+            (names(&["desk"]), names(&["clerk", "respawned", "scout"])),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&after),
+            (names(&["desk"]), names(&["respawned"])),
+            "the seat keeps the mark; the seat of an entry's member ends the release, whatever \
+             its row stores; the seat of a respawn's successor keeps it"
+        );
+    }
+
+    /// The seat row of the current incarnation of a placed member is not
+    /// replayed as a seat (its committed carrier seats it after the fold),
+    /// but the live seat it records ended the release of the seat before
+    /// it like every other seat of an entry's member, and kept a mark: the
+    /// fold does the same at the row's place in the journal.
+    #[test]
+    fn the_seat_row_of_a_committed_placed_member_ends_the_release_of_the_seat_before_it() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-placed-seat-row-ends-release");
+        let [desk, clerk] = ["desk", "clerk"].map(AgentIdentity::from);
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let (desk_spawn, clerk_spawn) = (
+            crate::ids::PlacedSpawnId::new(),
+            crate::ids::PlacedSpawnId::new(),
+        );
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 3, &desk, Record::Released),
+            operation_owner_row(&definition, 4, &clerk, Record::OwnerEnded),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, Generation::INITIAL, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, Generation::INITIAL, declared),
+            retired(5, &desk),
+            retired(6, &clerk),
+            placed_spawned_event(
+                &definition.id,
+                7,
+                &desk,
+                second,
+                FenceToken::new(8),
+                &desk_spawn,
+            ),
+            placed_spawned_event(
+                &definition.id,
+                8,
+                &clerk,
+                second,
+                FenceToken::new(9),
+                &clerk_spawn,
+            ),
+        ];
+        let committed_keys = BTreeSet::from([
+            (desk.as_str().to_string(), second.get(), desk_spawn),
+            (clerk.as_str().to_string(), second.get(), clerk_spawn),
+        ]);
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &committed_keys,
+            )
+            .expect("the journal folds");
+            authority
+        };
+        let before = fold(6);
+        let after = fold(u64::MAX);
+        println!(
+            "SEAT ROWS OF COMMITTED PLACED MEMBERS | facts before {:?} | facts after {:?} | \
+             seated by the fold {}",
+            operation_owner_facts(&before),
+            operation_owner_facts(&after),
+            after
+                .state()
+                .identity_to_runtime
+                .contains_key(&mob_dsl::AgentIdentity::from_domain(&desk))
+        );
+        assert_eq!(
+            operation_owner_facts(&before),
+            (vec!["clerk".to_string()], vec!["desk".to_string()]),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&after),
+            (vec!["clerk".to_string()], Vec::new()),
+            "the placed seat's row ends the release and keeps the mark"
+        );
+    }
+
+    /// A fold that applies a completion at its row (the fold of the
+    /// definition's epoch does so always; the load defers it only for a mob
+    /// whose last phase is Completed) meets the rows journaled after that
+    /// row in a Completed machine. The seat row of a committed placed member
+    /// is not replayed as a seat, so the signal the fold sends for the
+    /// seat's two facts is the first one a Completed machine must take: the
+    /// fold takes it there, ends the release of the seat before it and keeps
+    /// a mark, exactly as it does with the completion deferred to the end.
+    #[test]
+    fn the_seat_row_of_a_committed_placed_member_folds_after_a_completion_row() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-placed-seat-row-after-completion");
+        let [desk, clerk] = ["desk", "clerk"].map(AgentIdentity::from);
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let (desk_spawn, clerk_spawn) = (
+            crate::ids::PlacedSpawnId::new(),
+            crate::ids::PlacedSpawnId::new(),
+        );
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 3, &desk, Record::Released),
+            operation_owner_row(&definition, 4, &clerk, Record::OwnerEnded),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, Generation::INITIAL, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, Generation::INITIAL, declared),
+            retired(5, &desk),
+            retired(6, &clerk),
+            test_event(&definition.id, 7, MobEventKind::MobCompleted),
+            placed_spawned_event(
+                &definition.id,
+                8,
+                &desk,
+                second,
+                FenceToken::new(8),
+                &desk_spawn,
+            ),
+            placed_spawned_event(
+                &definition.id,
+                9,
+                &clerk,
+                second,
+                FenceToken::new(9),
+                &clerk_spawn,
+            ),
+        ];
+        let committed_keys = BTreeSet::from([
+            (desk.as_str().to_string(), second.get(), desk_spawn),
+            (clerk.as_str().to_string(), second.get(), clerk_spawn),
+        ]);
+        let fold = |through: u64, defer_completed_phase: bool| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                defer_completed_phase,
+                &committed_keys,
+            )
+            .map(|()| authority)
+        };
+        let through_the_completion =
+            fold(7, false).expect("the journal folds through the completion's row");
+        assert_eq!(
+            through_the_completion.state().lifecycle_phase,
+            mob_dsl::MobPhase::Completed,
+            "the completion's row is applied at its row"
+        );
+        let at_the_row = fold(u64::MAX, false);
+        let mut deferred =
+            fold(u64::MAX, true).expect("the journal folds with the completion deferred");
+        finish_seeded_mob_authority_phase(&mut deferred, MobState::Completed)
+            .expect("the phase is seeded after the fold");
+        println!(
+            "SEAT ROWS OF COMMITTED PLACED MEMBERS AFTER A COMPLETION | facts at the completion \
+             {:?} | folded at the row {:?} | folded deferred {:?} {:?}",
+            operation_owner_facts(&through_the_completion),
+            at_the_row
+                .as_ref()
+                .map(|folded| (
+                    folded.state().lifecycle_phase,
+                    operation_owner_facts(folded)
+                ))
+                .map_err(ToString::to_string),
+            deferred.state().lifecycle_phase,
+            operation_owner_facts(&deferred)
+        );
+        assert_eq!(
+            operation_owner_facts(&through_the_completion),
+            (vec!["clerk".to_string()], vec!["desk".to_string()]),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&deferred),
+            (vec!["clerk".to_string()], Vec::new()),
+            "deferred: the placed seat's row ends the release and keeps the mark"
+        );
+        let at_the_row = at_the_row.unwrap_or_else(|error| {
+            panic!("a Completed machine takes the placed seat's row: {error}")
+        });
+        assert_eq!(
+            at_the_row.state().lifecycle_phase,
+            mob_dsl::MobPhase::Completed,
+            "at the row: the folded mob is Completed"
+        );
+        assert_eq!(
+            operation_owner_facts(&at_the_row),
+            operation_owner_facts(&deferred),
+            "at the row: the folded facts are the deferred fold's"
+        );
     }
 }
 

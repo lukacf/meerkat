@@ -646,10 +646,11 @@ impl MobActor {
         let mut first_error = None;
         for mut member in members {
             if member.authorized {
+                let dsl_identity = mob_dsl::AgentIdentity::from_domain(&member.agent_identity);
                 match self.apply_dsl_input_collect_effects(
                     mob_dsl::MobMachineInput::AuthorizeExplicitResumeMember {
                         attempt: member.resume_attempt.clone(),
-                        agent_identity: mob_dsl::AgentIdentity::from_domain(&member.agent_identity),
+                        agent_identity: dsl_identity.clone(),
                         binding: member.binding.clone(),
                     },
                     "join_explicit_resume_boot_member",
@@ -658,19 +659,20 @@ impl MobActor {
                         first_error.get_or_insert(error);
                         member.authorized = false;
                     }
-                    // A member whose host preparation is owed is never
-                    // joined: the resume does not wait for it.
-                    Ok(effects)
-                        if effects.iter().any(|effect| {
-                            matches!(
-                                effect,
-                                mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                            )
-                        }) =>
-                    {
-                        member.authorized = false;
+                    // A member whose host preparation is owed, or whose
+                    // operation owner ended, is never joined: the resume
+                    // does not wait for it.
+                    Ok(effects) => {
+                        if let Some(answer) =
+                            Self::explicit_resume_member_not_reserved(&effects, &dsl_identity)
+                        {
+                            self.note_explicit_resume_member_not_reserved(
+                                &member.agent_identity,
+                                answer,
+                            );
+                            member.authorized = false;
+                        }
                     }
-                    Ok(_) => {}
                 }
             }
             self.watch_explicit_resume_boot_member_wake(member);

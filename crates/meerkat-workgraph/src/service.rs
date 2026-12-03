@@ -2918,20 +2918,29 @@ impl WorkGraphService {
         })
     }
 
-    /// Open a wait on one item: `waiter` is told when the item reaches the
-    /// condition, or when `deadline_at` passes first. WorkGraph records the
-    /// wait and starts no timer; a host that offers this arms the deadline
-    /// and reports it through [`Self::observe_wait_deadline`].
+    /// Open a wait on one item: `waiter` is told when the item, or with
+    /// `on: checklist` its direct entries, reaches the condition, or when
+    /// `deadline_at` passes first. WorkGraph records the wait and starts no
+    /// timer; a host that offers this arms the deadline and reports it
+    /// through [`Self::observe_wait_deadline`].
     ///
     /// A wait is opened on an item its caller is given. An item the caller
     /// is not given answers as an id that names nothing, whatever state it
     /// is in.
+    ///
+    /// On a store that keeps audiences a wait with `on: checklist` is
+    /// opened by a reader of every audience only. Any other caller is
+    /// refused it with one answer, whatever the item, and still waits on
+    /// an item it is given.
     pub async fn open_wait(
         &self,
         request: crate::wait::OpenWorkWaitRequest,
     ) -> Result<crate::wait::WorkWait, WorkGraphError> {
+        use crate::wait::{WorkWaitCondition, WorkWaitOn};
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let on = request.on.unwrap_or_default();
+        self.require_a_reader_of_waits_on_a_checklist(on)?;
         self.require_the_waited_item_is_given(&realm_id, &namespace, &request.id)
             .await?;
         let now = self.store.get_store_time_utc().await?;
@@ -2940,6 +2949,23 @@ impl WorkGraphService {
                 "a wait's deadline_at must be after the current time".to_string(),
             ));
         }
+        // The commit that records the wait refuses it and reads what it is
+        // judged by. A wait for the close of the item itself needs nothing
+        // read before that; any other wait is opened at what this read
+        // finds, and the recording commit reads again.
+        let evidence_count_at_open = match (request.until, on) {
+            (WorkWaitCondition::Closed, WorkWaitOn::Item) => None,
+            _ => {
+                self.admit_wait_before_recording(
+                    &realm_id,
+                    &namespace,
+                    &request.id,
+                    request.until,
+                    on,
+                )
+                .await?
+            }
+        };
         let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
             wait_id: crate::wait::WorkWaitId::generated(),
             realm_id,
@@ -2949,6 +2975,8 @@ impl WorkGraphService {
             until: request.until,
             deadline_at: request.deadline_at,
             created_at: now,
+            on,
+            evidence_count_at_open,
         })?;
         self.store.insert_wait(wait).await
     }
@@ -2975,6 +3003,128 @@ impl WorkGraphService {
         .map(|_| ())
     }
 
+    /// Whether this value's reader is answered what a wait on a checklist
+    /// says. Such a wait is judged over the direct entries of its item:
+    /// that it could be opened, how much evidence its entries held at the
+    /// open and how it ended are facts of every entry, and an audience can
+    /// hide an entry from a reader that is given the item. So on a store
+    /// that keeps audiences a wait on a checklist is for a reader of every
+    /// audience. The answer is a fact of the reader's grant and of the
+    /// kind of store: it is the same whatever the store holds.
+    ///
+    /// The grant is tested first: no audience hides anything from a reader
+    /// of every audience, and the store is not asked. For any other reader
+    /// the store is asked in the form that keeps a failed read apart from
+    /// "keeps none" ([`WorkGraphStore::audience_keeping`]). A store that
+    /// could not say is the store not being available: the reader is
+    /// answered that, with the store's kind and nothing of any item or
+    /// wait, where a failed read taken for "keeps none" would have let it
+    /// through. Both opens of a wait and the status read decide here.
+    fn reads_waits_on_a_checklist(&self) -> Result<bool, WorkGraphError> {
+        if self.reader_grant().reads_every_audience() {
+            return Ok(true);
+        }
+        match self.store.audience_keeping() {
+            crate::store::WorkGraphAudienceKeeping::NotKept => Ok(true),
+            crate::store::WorkGraphAudienceKeeping::Kept => Ok(false),
+            crate::store::WorkGraphAudienceKeeping::NotKnown => {
+                Err(WorkGraphError::BackingStoreUnavailable {
+                    backend: self.store.kind().to_string(),
+                    reason: "the store could not say whether it keeps named audiences".to_string(),
+                })
+            }
+        }
+    }
+
+    /// A wait on a checklist is opened by a reader that is answered one
+    /// ([`Self::reads_waits_on_a_checklist`]). Any other caller is refused
+    /// here, before any item or wait is read: the refusal names the
+    /// condition and is the same for an id that names nothing, for a
+    /// checklist with an entry the caller is not given and for one whose
+    /// entries it is given. Such a caller still waits on an item it is
+    /// given.
+    fn require_a_reader_of_waits_on_a_checklist(
+        &self,
+        on: crate::wait::WorkWaitOn,
+    ) -> Result<(), WorkGraphError> {
+        if on.is_item() || self.reads_waits_on_a_checklist()? {
+            return Ok(());
+        }
+        // Whether the caller reads every audience is not known when its
+        // membership could not be read: the host's source is not available.
+        // It is not a refusal of the caller: nobody decided that.
+        if self.audience_membership_unreadable() {
+            return Err(WorkGraphError::BackingStoreUnavailable {
+                backend: "audience membership".to_string(),
+                reason: "the caller's audience membership could not be read".to_string(),
+            });
+        }
+        Err(WorkGraphError::InvalidInput(
+            "a wait on a checklist needs a reader of every audience of the namespace".to_string(),
+        ))
+    }
+
+    /// Read what a wait would be judged over and refuse it as the commit
+    /// that records it refuses it: an unknown or closed item, a checklist
+    /// without entries, a checklist that is already complete. The answer
+    /// is the evidence count this read found, for a wait for evidence. The
+    /// recording commit reads again and decides; this read keeps a wait
+    /// that would be refused there from arming a timer first.
+    ///
+    /// The item is read as the door of a wait reads it
+    /// ([`Self::require_the_waited_item_is_given`]): for a reader an
+    /// audience could hide it from, by the judged read of one item. An item
+    /// given at the door and hidden before this read answers as an id that
+    /// names nothing, and its evidence count is not read.
+    async fn admit_wait_before_recording(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &crate::types::WorkItemId,
+        until: crate::wait::WorkWaitCondition,
+        on: crate::wait::WorkWaitOn,
+    ) -> Result<Option<u64>, WorkGraphError> {
+        let item = if self.reader_grant().reads_every_audience() {
+            self.store
+                .get_item(realm_id, namespace, id)
+                .await?
+                .ok_or_else(|| {
+                    WorkGraphError::not_found(realm_id.to_string(), namespace.clone(), id.clone())
+                })?
+        } else {
+            self.get(
+                Some(realm_id.to_string()),
+                Some(namespace.clone()),
+                id.clone(),
+            )
+            .await?
+        };
+        let checklist = match on {
+            crate::wait::WorkWaitOn::Item => None,
+            crate::wait::WorkWaitOn::Checklist => {
+                let edges: Vec<crate::types::WorkEdge> = self
+                    .store
+                    .list_edges_touching(realm_id, namespace, std::slice::from_ref(id))
+                    .await?
+                    .into_iter()
+                    .filter(|edge| crate::store::is_entry_edge_of(edge, &item))
+                    .collect();
+                let mut entries = Vec::with_capacity(edges.len());
+                for edge in &edges {
+                    if let Some(entry) = self
+                        .store
+                        .get_item(realm_id, namespace, &edge.from_id)
+                        .await?
+                    {
+                        entries.push(entry);
+                    }
+                }
+                Some(crate::store::WaitChecklistRead { entries, edges })
+            }
+        };
+        crate::store::admit_wait(until, on, &item, checklist.as_ref())
+    }
+
     /// Where the store behind this service keeps the timer a host lends to
     /// its waits; `None` for a store that can hold none.
     pub fn wait_timer_slot(&self) -> Option<&crate::wait_host::WorkWaitTimerSlot> {
@@ -2993,7 +3143,8 @@ impl WorkGraphService {
     /// Open a wait whose deadline the host's installed timer fires.
     ///
     /// The wait is refused as [`Self::open_wait`] refuses it (an unknown or
-    /// closed item, a deadline that has passed), then the timer arms the
+    /// closed item, a checklist with nothing to wait for, a deadline that
+    /// has passed), then the timer arms the
     /// deadline under the id the wait will have, and only then is the wait
     /// recorded. A store without a timer, and a timer that does not arm,
     /// open no wait. [`Self::open_wait`] stays for an embedder that observes
@@ -3007,6 +3158,8 @@ impl WorkGraphService {
         };
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let on = request.on.unwrap_or_default();
+        self.require_a_reader_of_waits_on_a_checklist(on)?;
         self.require_the_waited_item_is_given(&realm_id, &namespace, &request.id)
             .await?;
         let now = self.store.get_store_time_utc().await?;
@@ -3016,17 +3169,14 @@ impl WorkGraphService {
             )
             .into());
         }
-        // The store judges the item again in the commit that records the
-        // wait; this read keeps a wait that would be refused there from
-        // arming a timer first.
-        let item = self
-            .store
-            .get_item(&realm_id, &namespace, &request.id)
-            .await?
-            .ok_or_else(|| {
-                WorkGraphError::not_found(realm_id.clone(), namespace.clone(), request.id.clone())
-            })?;
-        crate::store::refuse_wait_on_terminal_item(&item)?;
+        // The store judges the item, and for a wait on a checklist its
+        // entries, again in the commit that records the wait; this read
+        // keeps a wait that would be refused there from arming a timer
+        // first. A wait for evidence is opened at the count this read
+        // found, and recorded at the count the recording commit reads.
+        let evidence_count_at_open = self
+            .admit_wait_before_recording(&realm_id, &namespace, &request.id, request.until, on)
+            .await?;
         let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
             wait_id: crate::wait::WorkWaitId::generated(),
             realm_id,
@@ -3036,6 +3186,8 @@ impl WorkGraphService {
             until: request.until,
             deadline_at: request.deadline_at,
             created_at: now,
+            on,
+            evidence_count_at_open,
         })?;
         let armed = timer
             .arm(&crate::wait_host::WorkWaitTimerRequest {
@@ -3159,35 +3311,51 @@ impl WorkGraphService {
     /// something from is answered the waits of the items it is given: a
     /// wait of any other item is answered, by its id, exactly as a wait
     /// that does not exist, and is not in the list.
+    ///
+    /// A wait on a checklist says a fact of every entry of its item. On a
+    /// store that keeps audiences it is answered to a reader of every
+    /// audience only: for any other reader it is, by its id, exactly a
+    /// wait that does not exist, and it is in no list.
     pub async fn wait_status(
         &self,
         request: crate::wait_status::WorkWaitStatusRequest,
     ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
+        // Whether a wait on a checklist is a row of this read is decided
+        // for the reader this value names, whoever the read is then made
+        // as.
+        let checklist_waits = self.reads_waits_on_a_checklist()?;
         // As every list of rows: read as a reader of every audience reads
         // it where the store then says that it never held an audience, and
         // judged otherwise.
         let unjudged = self
             .read_unjudged_first(|every| {
                 let request = request.clone();
-                async move { every.wait_status_judged(request).await }
+                async move { every.wait_status_judged(request, checklist_waits).await }
             })
             .await?;
         match unjudged {
             Some(answer) => answer,
-            None => self.wait_status_judged(request).await,
+            None => self.wait_status_judged(request, checklist_waits).await,
         }
     }
 
     /// [`Self::wait_status`] for the reader this service's grant names.
+    /// `checklist_waits` says whether a wait on a checklist is a row of the
+    /// read ([`Self::reads_waits_on_a_checklist`]).
     async fn wait_status_judged(
         &self,
         request: crate::wait_status::WorkWaitStatusRequest,
+        checklist_waits: bool,
     ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
         use crate::wait_status::{
             WORK_WAIT_STATUS_SCAN_LIMIT, WorkWaitStatusPage, WorkWaitStatusRow,
         };
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        // Where this read decides that a wait is a row of it at all, before
+        // the wait's item judges it: a wait on a checklist is one only for
+        // a reader that is answered such waits.
+        let is_a_row = move |wait: &crate::wait::WorkWait| checklist_waits || wait.on.is_item();
         if let Some(wait_id) = &request.wait_id {
             // The wait is a row that names its item: it is read between two
             // decisions that both give that item, as a binding is. A wait
@@ -3200,7 +3368,9 @@ impl WorkGraphService {
                             .store
                             .get_wait(realm, scope_namespace, wait_id)
                             .await?
-                            .filter(|wait| waiter.is_none_or(|waiter| &wait.waiter == waiter))
+                            .filter(|wait| {
+                                is_a_row(wait) && waiter.is_none_or(|waiter| &wait.waiter == waiter)
+                            })
                             .map(|wait| {
                                 let item = WorkItemRef {
                                     realm_id: wait.realm_id.clone(),
@@ -3230,7 +3400,10 @@ impl WorkGraphService {
         // on one made after. For such a reader the store is asked until it
         // has answered every wait, so that `truncated` is made from the
         // reader's own rows and says nothing of the waits it is not given.
+        // A reader that is not answered the waits on a checklist is such a
+        // reader too.
         let reader = self.reader_observation(&realm_id, &namespace).await?;
+        let answered_every_wait = reader.is_none() && checklist_waits;
         let mut bound = WORK_WAIT_STATUS_SCAN_LIMIT;
         let (waiting, owing, looked_at_every_wait) = loop {
             let waiting = self
@@ -3242,7 +3415,7 @@ impl WorkGraphService {
                 .list_waits_with_undelivered_wakes(&realm_id, &namespace, bound)
                 .await?;
             let looked_at_every_wait = waiting.len() < bound && owing.len() < bound;
-            if reader.is_none() || looked_at_every_wait {
+            if answered_every_wait || looked_at_every_wait {
                 break (waiting, owing, looked_at_every_wait);
             }
             bound = bound.saturating_mul(2);
@@ -3259,6 +3432,7 @@ impl WorkGraphService {
         let mut asked_for = BTreeMap::new();
         for wait in waiting.into_iter().chain(owing) {
             if request.asks_for(&wait)
+                && is_a_row(&wait)
                 && judgment
                     .as_ref()
                     .is_none_or(|judgment| judgment.reads(&wait.item_id))
@@ -11789,6 +11963,268 @@ mod tests {
                 .expect("execution evidence read")
                 .is_some()
         );
+    }
+
+    /// EXECUTION EVIDENCE THE BRIDGE PROJECTS MEETS A WAIT FOR EVIDENCE. The
+    /// record the execution bridge projects onto an item is an appended
+    /// evidence record like any other: a wait for evidence on the item is
+    /// met in the commit that projects it and owes its waiter one wake. The
+    /// projection's exact replay appends nothing, so a wait opened after the
+    /// projection is not met by it. Over both stores.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn projected_execution_evidence_meets_a_wait_for_evidence_and_its_replay_meets_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stores: Vec<(&str, Arc<dyn crate::WorkGraphStore>)> = vec![
+            ("memory", Arc::new(MemoryWorkGraphStore::new())),
+            (
+                "sqlite",
+                Arc::new(
+                    crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                        .expect("open the store"),
+                ),
+            ),
+        ];
+        for (store_kind, store) in stores {
+            let service =
+                WorkGraphService::with_scope(Arc::clone(&store), "realm", WorkNamespace::default());
+            let item = service.create(create_req("execute")).await.expect("item");
+            let binding_id =
+                WorkExecutionBindingId::new("execution_waited_for").expect("binding id");
+            let target = WorkExecutionTarget::mob_flow(
+                "mob-test",
+                "flow-test",
+                format!("sha256:{}", "a".repeat(64)),
+                "8a0737ff-b72d-57cd-91c7-feb396c79e7f",
+                crate::WorkExecutionAuthority::TargetOwner,
+                json!({"input": "value"}),
+            )
+            .expect("target");
+            let (machine_state, _) =
+                WorkExecutionMachine::bind(&binding_id, target.run_id()).expect("machine bind");
+            let bound = service
+                .bind_execution(
+                    WorkExecutionBinding {
+                        binding_id,
+                        work_ref: WorkItemRef {
+                            realm_id: item.realm_id.clone(),
+                            namespace: item.namespace.clone(),
+                            item_id: item.id.clone(),
+                        },
+                        target,
+                        idempotency_key: "attempt-1".to_string(),
+                        correlation_id: "74a2790d-a684-5211-98b6-b16e6496ae63".to_string(),
+                        supersedes: None,
+                        machine_state,
+                        created_at: Utc::now(),
+                    },
+                    item.revision,
+                )
+                .await
+                .expect("bind");
+            let running = service
+                .observe_execution(
+                    Some(item.realm_id.clone()),
+                    Some(item.namespace.clone()),
+                    bound.binding.binding_id.clone(),
+                    1,
+                    WorkExecutionObservation::FlowRunning,
+                )
+                .await
+                .expect("running");
+            let completed = service
+                .observe_execution(
+                    Some(item.realm_id.clone()),
+                    Some(item.namespace.clone()),
+                    running.binding.binding_id.clone(),
+                    2,
+                    WorkExecutionObservation::FlowCompleted,
+                )
+                .await
+                .expect("completed");
+            let open_wait = || {
+                let service = &service;
+                let item_id = item.id.clone();
+                async move {
+                    let request: crate::OpenWorkWaitRequest = serde_json::from_value(json!({
+                        "id": item_id,
+                        "until": "evidence",
+                        "deadline_at": Utc::now() + Duration::hours(1),
+                        "waiter": {
+                            "kind": "owner",
+                            "owner_key": { "kind": "label", "id": "waiting-worker" },
+                        },
+                    }))
+                    .expect("wait request");
+                    service.open_wait(request).await.expect("open the wait")
+                }
+            };
+            let stored = |wait: &crate::WorkWait| {
+                let store = Arc::clone(&store);
+                let wait = wait.clone();
+                async move {
+                    store
+                        .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+                        .await
+                        .expect("read the wait")
+                        .expect("the wait is stored")
+                }
+            };
+            let project = || {
+                service.project_execution_evidence(
+                    Some(item.realm_id.clone()),
+                    Some(item.namespace.clone()),
+                    completed.binding.binding_id.clone(),
+                    WorkExecutionEvidenceProjection {
+                        kind: WorkExecutionEvidenceKind::Completed,
+                        label: None,
+                        summary: Some("completed".to_string()),
+                    },
+                )
+            };
+
+            // Opened once the run has completed, before its evidence is
+            // projected.
+            let before_projection = open_wait().await;
+            assert_eq!(
+                before_projection.evidence_count_at_open,
+                Some(0),
+                "{store_kind}"
+            );
+            let projected = project().await.expect("bridge evidence projection");
+            assert_eq!(projected.evidence_refs.len(), 1, "{store_kind}");
+            let ended = stored(&before_projection).await;
+            assert!(
+                matches!(ended.status, crate::WorkWaitStatus::Satisfied { .. }),
+                "the projection met the wait ({store_kind}): {:?}",
+                ended.status
+            );
+            let owed = ended.undelivered_wakes();
+            assert_eq!(owed.len(), 1, "{store_kind}: {owed:?}");
+            assert_eq!(
+                owed[0].recipient.kind(),
+                crate::WorkWaitWakeRecipientKind::Waiter,
+                "{store_kind}"
+            );
+            assert_eq!(
+                owed[0].reason,
+                crate::WorkWaitWakeReason::ConditionMet,
+                "{store_kind}"
+            );
+
+            // Opened after the projection: its exact replay appends nothing.
+            let after_projection = open_wait().await;
+            assert_eq!(
+                after_projection.evidence_count_at_open,
+                Some(1),
+                "{store_kind}"
+            );
+            let replayed = project().await.expect("exact projection replay");
+            assert_eq!(replayed.revision, projected.revision, "{store_kind}");
+            assert_eq!(
+                stored(&after_projection).await.status,
+                crate::WorkWaitStatus::Waiting,
+                "a replay that appended nothing met a wait ({store_kind})"
+            );
+        }
+    }
+
+    /// THE COUNT A WAIT FOR EVIDENCE IS OPENED AT IS READ AS THE DOOR READS
+    /// THE ITEM. A wait is opened on an item its caller is given, and a
+    /// wait for evidence then reads how much evidence the item holds. A
+    /// reader in "ops" asks for such a wait on an item it is given, which
+    /// holds two evidence records. The host moves the item into "finance"
+    /// after the read that gave the reader the item and before the read of
+    /// the count. The answer is the answer of an id that names nothing: the
+    /// read of the count judges its reader as the first read did, so
+    /// nothing of the item, its count included, goes on to be recorded.
+    #[tokio::test]
+    async fn the_count_of_a_wait_for_evidence_is_read_as_its_reader_is_given_the_item() {
+        const ABSENT: &str = "item_that_names_nothing";
+        let (finance, _) = finance_and_ops();
+        let inner = a_memory_store();
+        let (host, store, reader) = a_host_and_a_reader_in_ops(&inner);
+        // The namespace holds an item with an audience already, so the
+        // reader is judged in every read below.
+        host.create_with_audience(create_req("confidential from the start"), finance.clone())
+            .await
+            .expect("an item with an audience");
+        let item = host
+            .create(create_req("given, then hidden"))
+            .await
+            .expect("the item");
+        for id in ["first-record", "second-record"] {
+            let now = host
+                .get(None, None, item.id.clone())
+                .await
+                .expect("the item, as it stands");
+            host.add_evidence(AddEvidenceRequest {
+                id: now.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: now.revision,
+                evidence: serde_json::from_value(json!({ "kind": "note", "id": id }))
+                    .expect("an evidence ref"),
+            })
+            .await
+            .expect("evidence on the item");
+        }
+        let wait_on = |id: &str| -> crate::OpenWorkWaitRequest {
+            serde_json::from_value(json!({
+                "id": id,
+                "until": "evidence",
+                "deadline_at": Utc::now() + Duration::hours(1),
+                "waiter": {
+                    "kind": "owner",
+                    "owner_key": { "kind": "label", "id": "waiting-worker" },
+                },
+            }))
+            .expect("a wait request")
+        };
+
+        // The reads the store counts in the read that gives the reader the
+        // item: the door of a wait is that read.
+        store.reads.store(0, Ordering::SeqCst);
+        reader
+            .get(None, None, item.id.clone())
+            .await
+            .expect("the reader is given the item");
+        let reads_of_the_door = store.reads.load(Ordering::SeqCst);
+        assert!(reads_of_the_door > 0, "the door reads the item");
+
+        let absent = reader
+            .open_wait(wait_on(ABSENT))
+            .await
+            .expect_err("a wait on an id that names nothing");
+        assert!(
+            matches!(absent, WorkGraphError::NotFound { .. }),
+            "{absent:?}"
+        );
+
+        // The host's write lands before the first read the store counts
+        // after the door's own: the read of the count.
+        let hide = {
+            let host = host.clone();
+            let id = item.id.clone();
+            Box::pin(async move { moved_into(&host, &id, finance).await })
+        };
+        store.set(Lands::Before(reads_of_the_door + 1), hide).await;
+        let answer = reader.open_wait(wait_on(item.id.as_str())).await;
+        assert!(
+            store.landed().await,
+            "the item was moved into the audience after the door's read"
+        );
+        match answer {
+            Ok(wait) => {
+                panic!("a wait was opened on an item hidden before its count was read: {wait:?}")
+            }
+            Err(refused) => assert_eq!(
+                format!("{refused:?}").replace(item.id.as_str(), ABSENT),
+                format!("{absent:?}"),
+                "the count of an item hidden after the door's read was read without judging \
+                 its reader"
+            ),
+        }
     }
 
     #[tokio::test]

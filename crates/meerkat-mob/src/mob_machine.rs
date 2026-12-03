@@ -812,6 +812,32 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        // The host's keep of a mob past the archive of its owner session:
+        // the handle sends it for the host's explicit release, never as a
+        // public command of its own.
+        input: MobMachineCatalogInput::ClearOwnerArchiveCleanup,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The record that a member's operation owner ended: the actor sends
+        // it around the verbs that end an owner, never as a public command
+        // of its own.
+        input: MobMachineCatalogInput::MarkMemberOperationOwnerEnded,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The removal of that record when the end it was made for was not
+        // applied.
+        input: MobMachineCatalogInput::UnmarkMemberOperationOwnerEnded,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The host's release of a member from its operation owner: the
+        // actor sends it for the host's release of the member.
+        input: MobMachineCatalogInput::ReleaseMemberOperationOwner,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyMemberWait,
         reason: MobMachineRuntimeInternalReason::SpawnProfileAuthority,
     },

@@ -2238,6 +2238,8 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `gating_questions()` | `list[GatingQuestionSet]` | From 0.9.15. List the open question sets agents asked with `ask_user` |
 | `gating_answer(pending_id, *, approver_id, presented_digest, answers)` | `GatingQuestionSetResult` | From 0.9.15. Answer an open question set |
 | `gating_dismiss(pending_id, *, approver_id, presented_digest)` | `GatingQuestionSetResult` | From 0.9.15. Dismiss an open question set: the agent is told no answer is coming |
+| `gating_alerts()` | `list[GatingAlert]` | List the open alerts agents raised with `alert_user` |
+| `gating_acknowledge(pending_id, *, approver_id, presented_digest)` | `GatingAlertResult` | Acknowledge an open alert: the agent is told that it was acknowledged and when, never by whom |
 | `memory_query(filters)` | `MemoryQueryResult` | Query the assertion ledger by `entity`, `topic`, and `store` filters |
 | `remember_agent_memory(identity, ...)` | `AgentMemoryRecord` | Persist durable memory for an identity |
 | `recall_agent_memory(identity, *, selection, query_text, query_terms, max_entries, realm)` | `list[AgentMemoryRecord]` | Select active records of the identity: `"contextual"` (default) returns the ones that match the query, `"always"` the most recently updated; at most `max_entries` (default 8, at most 64), no cursor. Not a listing: see [Reading agent memory](/concepts/memory#reading-agent-memory) |
@@ -2256,6 +2258,32 @@ as permission. Escalation returns `pending_approval` with a successor
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a
 question set with `gating_answer()` or `gating_dismiss()`, which read it.
+
+`gating_alerts()` lists the open [alerts](/concepts/gating#alerts) agents
+raised with `alert_user` (they are part of neither `gating_pending()` nor
+`gating_questions()`). Each `GatingAlert` carries the `pending_id` the
+acknowledgement takes, the raising agent as `origin`, its `text`,
+`created_at_ms`, `deadline_at_ms` and the `subject_digest` the
+acknowledgement sends back as `presented_digest`. An alert takes one
+decision, and no call rejects or dismisses one:
+
+```python
+for alert in await handle.gating_alerts():
+    result = await handle.gating_acknowledge(
+        alert.pending_id,
+        approver_id="on-call",
+        presented_digest=alert.subject_digest,
+    )
+    assert result.acknowledged
+```
+
+`GatingAlertResult` carries `pending_id`, `kind` (`alert`), `outcome`
+(`acknowledged`) and `decided_at_ms`; `acknowledged` is true only for that
+kind and outcome. The agent that raised the alert is told that it was
+acknowledged and when; the `approver_id` the host names stays in the
+decision's evidence and is not told to the agent. A refused acknowledgement
+raises `RpcError` (`-32602`); see
+[Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `gating_questions()` lists the open [question sets](/concepts/gating#question-sets)
 (they are not part of `gating_pending()`). Each `GatingQuestionSet` carries the

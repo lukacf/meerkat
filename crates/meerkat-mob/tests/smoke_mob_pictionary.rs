@@ -162,7 +162,7 @@ fn pictionary_definition() -> MobDefinition {
     profiles.insert(
         ProfileName::from("artist"),
         ProfileBinding::Inline(Box::new(comms_profile(
-            "claude-sonnet-4-5",
+            "claude-sonnet-4-6",
             "Artist — validates guesses",
         ))),
     );

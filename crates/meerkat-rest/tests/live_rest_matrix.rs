@@ -394,10 +394,14 @@ async fn e2e_scenario_25_rest_reload_and_resume_on_same_realm_root() {
         .expect("session id")
         .to_string();
 
-    // #1813: one runtime hosts a session at a time, and the first host keeps
-    // its hosting claim while its session service lives. Shut that service
-    // down, which returns once every actor has released its claim, before
-    // the second host loads the same realm root.
+    // #1813: one runtime hosts a session at a time. The first host holds the
+    // session's hosting claim twice: in its runtime registration and in its
+    // live actor. Shut it down as the server does: stop the schedule host,
+    // unregister every runtime registration, then shut the session service
+    // down, which returns once every actor has released its claim. Only then
+    // does the second host load the same realm root.
+    state.shutdown_schedule_host().await;
+    meerkat_rest::unregister_runtime_sessions_for_shutdown(&state).await;
     state
         .session_service
         .try_shutdown()
@@ -419,7 +423,11 @@ async fn e2e_scenario_25_rest_reload_and_resume_on_same_realm_root() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the reloaded host should continue the session: {resumed}"
+    );
     let text = resumed["text"].as_str().unwrap_or("").to_lowercase();
     assert!(
         (text.contains("restreload30") || text.contains("rest reload 30")) && text.contains("3030"),

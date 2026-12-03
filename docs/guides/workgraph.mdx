@@ -306,6 +306,47 @@ What you receive when the wait ends:
   that moment, that owner is woken too, once, and told that a wait on an
   item it holds ended.
 
+You can also wait for evidence, and wait on a checklist:
+
+- `"until": "evidence"` wakes you when the first evidence record is added to
+  the item after your call. What the item already held does not count. If
+  the item is closed first, the wait ends too: it reads `item_closed`, not
+  `satisfied`, and the wake says `no new evidence was added before the item
+  was closed`. The wake of such a wait tells you to read the item: it says
+  what ended the wait, not what the item now holds, and it states no count.
+- `"on": "checklist"` judges the wait over the item's direct entries (the
+  items linked to it with a `parent` edge) instead of the item. With
+  `"until": "closed"` you are woken when the checklist is complete as the
+  item's child policies count it. If the item itself is closed first, the
+  wake says `the item itself was closed before the checklist was complete`.
+  A checklist without entries is refused, and so is a wait for the close of
+  a checklist that is already complete.
+- Both together:
+  with `on: "checklist"`, `until: "evidence"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened.
+  The evidence counted over a checklist never falls:
+  nothing unlinks an entry and nothing removes an evidence record. Such a
+  wait does not end when the entries are done. A done entry still takes
+  evidence, so the wait goes on until evidence comes, the item itself is
+  closed or the deadline passes, and you can open it over entries that are
+  all done.
+
+On a store that keeps named audiences, a wait on a checklist is opened by,
+and its status row answered to, a reader of every audience of the namespace
+only; any other caller is refused the open, does not see the row, and can
+still wait on an item it is given. The refusal is the same whatever the
+item: what such a wait says is a fact of every entry, and an audience can
+hide an entry from a caller that is given the item.
+
+When one moment holds both, the condition counts: evidence on an item that
+is also closed, or a complete checklist under an item that is also closed,
+ends the wait as met.
+
+A wait costs the other writers of the store little. Every write of an item
+looks at the waits that item can end; whether a namespace holds a wait on a
+checklist is asked of the waits alone, and in a SQLite store the cost
+follows the number of waiting waits in the store's file. That question
+never visits a wait that has ended.
+
 With the prompt comes one line of typed facts, `Work wait wake: ` followed
 by a JSON object (the wait and item ids, the reason, the deadline and when
 the wait ended). A session reads that line as context of the woken turn
@@ -352,12 +393,16 @@ A wait that ended and owes nothing is not in the list: read it with its
 `wait_id`.
 
 Each row holds the wait's id, its item, what it waits for, its deadline, when
-it was opened, its `state` (`waiting`, `satisfied` or `timed_out`), when it
+it was opened, its `state` (`waiting`, `satisfied`, `timed_out`, or
+`item_closed` for a wait for evidence whose item was closed first), when it
 ended, and two wake
 words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
 owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
 `delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
-and no host has delivered that wake yet.
+and no host has delivered that wake yet. A wait for evidence, and a wait on
+a checklist, also carry what they wait for (`on`, `evidence_count_at_open`)
+and, once ended, what ended them: `ended_by` is `condition_met`,
+`item_closed_first` or `deadline_passed`.
 
 You do not name yourself here either: the read answers the waits of the
 session, or the mob member, that makes the call, and a call that names a

@@ -465,6 +465,12 @@ where
     })
 }
 
+/// The latest events of the mob's journal that match, read backwards from
+/// its end in windows of `QUERY_BATCH_SIZE` cursors, down to the journal's
+/// start or until the page is full. An empty page also ends the scan. A
+/// journal row can be no event, and a poll's limit counts events, so that
+/// happens only for a journal whose last `QUERY_BATCH_SIZE` rows are all
+/// such rows: the events below them are then not answered by this read.
 async fn scan_backward<T, F, Fut>(
     events: &MobEventsView,
     store: &MobEventsStore,
@@ -498,6 +504,13 @@ where
         }
         let mut window_matches: Vec<T> = Vec::with_capacity(batch.len());
         for event in batch {
+            // The window is the cursors up to `window_end`. A poll's limit
+            // counts events, and a cursor inside the window can be a row of
+            // the mob's journal that is no event, so the page can reach past
+            // the window into events the window above already took.
+            if event.cursor > window_end {
+                break;
+            }
             let projection = store.project_event_with_authority(&event).await;
             if envelope_matches(&projection.envelope, query)
                 && let Some(selected) = selector(projection).await

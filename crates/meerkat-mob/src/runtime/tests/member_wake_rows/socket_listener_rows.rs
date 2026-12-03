@@ -995,9 +995,10 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         "the wake's release goes through release_listeners_of"
     );
     // The wake releases when its topology step restored the trust rows,
-    // before it resolves the member Live.
+    // before it resolves the member Live. The step's body is built in a frame
+    // of its own, so the function that holds the body is the one read.
     let call = "self.release_restored_member_listeners(";
-    let step = body_of("async fn advance_member_wake_topology(");
+    let step = body_of("async fn advance_member_wake_topology_body(");
     let released = step
         .find(call)
         .expect("the topology step releases the member's listeners");

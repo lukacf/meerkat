@@ -924,9 +924,17 @@ function assertArchivedLanes(plan, label) {
   }
   assert.deepEqual(plan.unit_deferred, plan.unit_deferred_chain, "workspace mode defers exactly the chain");
   // Core's rows stay near the shard cap; each product packs apart, into at
-  // most one row per package outside the chain.
+  // most one row per package outside the chain. The cap is the planner's own
+  // (--workspace-shards, 8), not a hosted limit: the packed rows start at the
+  // cap less the lanes of their own and widen until no row of several
+  // packages models over PR_UNIT_BUDGET_MINUTES; meerkat-runtime's two
+  // partition rows and xtask's row come on top. The plan has 12 such rows
+  // (nine packed, the ninth one small package alone, since eight left a row
+  // over the packing cap, which is what failed the gate's 1080 s before).
+  // The bound is a tripwire for a packer that makes a row per package: it
+  // keeps one row of room, as when it was written at 11 for 10 rows.
   const coreUnitRows = unitOf(plan).shards.filter((shard) => (shard.product ?? CORE) === CORE);
-  assert.ok(coreUnitRows.length <= 11, `workspace unit rows stay near the shard cap: ${coreUnitRows.length}`);
+  assert.ok(coreUnitRows.length <= 13, `workspace unit rows stay near the shard cap: ${coreUnitRows.length}`);
   for (const product of PRODUCTS.filter((candidate) => candidate.name !== CORE)) {
     const rows = unitOf(plan).shards.filter((shard) => shard.product === product.name);
     const packages = rows.flatMap((shard) => shard.packages);

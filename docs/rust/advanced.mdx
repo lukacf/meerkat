@@ -606,6 +606,53 @@ leave.
 
 ---
 
+## Job ends and the run that takes them
+
+A background job's end is told to the agent by a notice, and it counts as
+taken only when the run that was told it completes (see
+[durable jobs](/guides/durable-jobs#when-the-job-ends)). The product
+surfaces do this for you. Two rules matter when you compose these parts
+yourself.
+
+Whoever commits a run as completed calls
+`meerkat_core::ops_lifecycle::take_carried_completions`, once, after the
+commit, with the session's operation registry and the run's id. It takes the
+ends the run carried at the registry
+(`OpsLifecycleRegistry::commit_carried_completions`) and records them as
+taken at the registry's ledger of job end delivery. The runtime loop, a
+direct turn of the session service and a standalone agent's own `Ok` return
+call it already. A commit path of your own that does not call it takes
+nothing: the next run is told the same ends again.
+
+A durable job record keeps two facts of its end that outlive the session's
+registration: whether the end's `background_job_completed` event was emitted,
+and whether a completed run took the end. `JobEndDeliveryLedger` is the seam
+between the registry and the owner of those records.
+`durable_jobs_behind` is a read: it answers, per operation, the id of the
+durable job record behind it (`DurableJobBehind::Job`, or `LostJob` for a
+record that ended as a lost worker), that there is none (`NoRecord`), or that
+the records could not be read (`Unreadable`). The
+agent's boundary matches a completion record or a notice its transcript
+kept to an end by that id, so an end is not told a second time after an
+unload or a restart; an end it cannot match is told by its notice. A
+`LostJob` end whose job a recovery notice of the transcript names as killed
+by recovery is told by that notice alone.
+`claim_end_host_events` answers one `EndHostEventClaim` per operation: the
+caller emits for `RecordedNow` and `NoRecord`, and does not for
+`RecordedBefore` and `Unknown`. `record_ends_taken` records the take. The
+shell's job manager installs a ledger over the detached job store with
+`OpsLifecycleRegistry::install_job_end_delivery_ledger`; a registry without
+one keeps the rule of a single registration, an end is emitted when it is
+first told. On the store's side the two facts are written by
+`DetachedJobService::claim_end_host_event` (it answers a
+`JobEndHostEventClaim`) and
+`DetachedJobService::record_end_taken_by_completed_run`.
+
+The take names the ends from the completion feed. The feed's read window is
+bounded: an end the window dropped before the run committed is not recorded
+as taken, and a session built again tells it once more, without a second
+event.
+
 ## Complete example
 
 ```rust

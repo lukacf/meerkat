@@ -370,8 +370,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # One of its arms is printed as TLC prints an application with a state-level
 # argument, with the location suffix "(L C L C)" before the ">", so the
 # runner's coverage parsing stays pinned to that form.
-# empty_resume_residency_audit.sh requires its five witnesses violated, and
+# empty_resume_residency_audit.sh requires its six witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
+# completion_carry_audit.sh requires its seven witnesses violated (each as
+# an invariant), and with --mutants each of its nine seeded defects'
+# invariant or action property violated.
 # starter_continuation_chain_audit.sh requires its twelve witnesses violated,
 # and with --mutants each of its twenty-seven seeded defects' invariant or action
 # property violated.
@@ -895,11 +898,27 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessCompositionKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessStarterJobKeepsServing is violated."' \
+  'echo "Error: Action property NotAuditWitnessCarriedJobEndKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionClaimed is violated."' \
   'echo "Error: Invariant AuditVerdictExactlyOne is violated."' \
   'echo "Error: Invariant AuditKeepInputsAnswer is violated."' \
   'echo "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated."' \
   'echo "Error: Action property AuditPlacementOwnership is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTook is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTookOver is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherCommit is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAdvancedPast is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwed is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedThenTaken is violated."' \
+  'echo "Error: Action property AuditAppliedRisesOnlyByTakeAdvanceOrRecovery is violated."' \
+  'echo "Error: Action property AuditCursorsNeverFall is violated."' \
+  'echo "Error: Action property AuditCommitClosesTheCarry is violated."' \
+  'echo "Error: Action property AuditCarryTakesNothing is violated."' \
+  'echo "Error: Action property AuditOutstandingAnswerMovesNothing is violated."' \
+  'echo "Error: Invariant AuditUntakenEndIsListedToEveryOtherRun is violated."' \
+  'echo "Error: Invariant AuditOneArmAnswers is violated."' \
+  'echo "Error: Invariant AuditOwedExactlyWhileAnEndIsCarriedAndNotTaken is violated."' \
   'echo "Error: Action property NotAuditWitnessChainReachesTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessReservationReachesTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessTurnWhileAttached is violated."' \
@@ -1682,7 +1701,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-as audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

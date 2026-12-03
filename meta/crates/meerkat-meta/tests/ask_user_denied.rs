@@ -37,7 +37,8 @@ const NO_SUCH_TOOL: &str = "no_such_tool_lima";
 const NO_SUCH_TOOL_CALL_ID: &str = "call-no-such-tool";
 /// The tools every member of these mobs has: the handover tool of a member
 /// that can be compacted, and the comms tools.
-const OWN_TOOLS: [&str; 6] = [
+const OWN_TOOLS: [&str; 7] = [
+    "acknowledge_arrival",
     meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
     "peers",
     "reply_to_peer",

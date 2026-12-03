@@ -208,6 +208,15 @@ async fn answer(
     call: &ScheduleCall<'_>,
     schedules: &AttachedConsoleSchedules,
 ) -> Result<Value, JsonRpcError> {
+    // A schedule defines a later send, and a later send carries no urgent
+    // notice: a schedule that names one is refused, never defined and sent
+    // later as ordinary work.
+    if matches!(method, "meta/schedule/create" | "meta/schedule/update")
+        && let Some(refusal) =
+            crate::operator_notice::refusal_on_method_without_notice(method, call.params)
+    {
+        return Err(invalid(refusal));
+    }
     let identity = required_string(call.params, "identity")?;
     crate::member_comms_id::validate_public_member_alias("identity", &identity).map_err(invalid)?;
     match method {
@@ -1269,6 +1278,8 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
             side_chat_owner: None,
             sender: Some(scheduled_sender(sender, &self.decisions)),
             served_mob: ServedMob::default(),
+            // A scheduled send is ordinary work: it carries no urgent notice.
+            operator_notice: super::ConsoleSendNotice::Unmarked,
         };
         let request = ConsoleSendRequest {
             identity: send.identity.clone(),

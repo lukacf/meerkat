@@ -943,6 +943,88 @@ async fn host_human_requester_reaches_the_member_input_and_its_turn() {
     fixture.finish().await;
 }
 
+/// The operator's urgent mark a host sets on its host human input reaches
+/// the member's admitted runtime input: the stored row reads as a notice the
+/// member was told of. Work that is not host human input refuses the mark
+/// before any admission, rather than delivering the turn without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_human_urgent_notice_reaches_the_member_input_and_other_work_refuses_the_mark() {
+    let fixture = Fixture::new().await;
+    let urgent = delivery("urgent-notice-human");
+    let turn = fixture
+        .start(
+            WorkSpec::new(HUMAN, WorkOrigin::External)
+                .with_interaction_id(interaction(&urgent))
+                .with_operator_notice(meerkat_runtime::OperatorNoticeMark::Urgent),
+            HandlingMode::Queue,
+            urgent.clone(),
+        )
+        .await
+        .expect("host human input carries the operator's notice mark");
+    completed(turn).await;
+    let observed = fixture.input_for_delivery(&urgent).await;
+    let notice = observed.state().state.operator_notice;
+    assert!(
+        notice.is_some_and(|notice| notice.told_at.is_some()),
+        "the member's admitted input is a notice its turn told the member of: {notice:?}"
+    );
+
+    // Host human input without the mark stays ordinary.
+    let plain = delivery("plain-human");
+    let turn = fixture
+        .start(
+            WorkSpec::new("ordinary question", WorkOrigin::External)
+                .with_interaction_id(interaction(&plain)),
+            HandlingMode::Queue,
+            plain.clone(),
+        )
+        .await
+        .expect("ordinary host human input");
+    completed(turn).await;
+    assert_eq!(
+        fixture
+            .input_for_delivery(&plain)
+            .await
+            .state()
+            .state
+            .operator_notice,
+        None
+    );
+
+    let rows_before = fixture.input_count().await;
+    let scope = fixture
+        .handle
+        .capture_member_delivery_scope(&fixture.entry.agent_identity)
+        .await
+        .expect("capture the member's delivery scope");
+    let refused = fixture
+        .handle
+        .submit_work_with_mode_and_delivery_identity_bounded(
+            &scope,
+            WorkSpec::new("generic work", WorkOrigin::External)
+                .with_operator_notice(meerkat_runtime::OperatorNoticeMark::Urgent),
+            HandlingMode::Queue,
+            delivery("urgent-notice-generic"),
+            deadline(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(MobError::UnsupportedForMode { reason, .. })
+                if reason == "an operator notice rides only host human input"
+        ),
+        "generic work refuses the operator's notice mark: {:?}",
+        refused.as_ref().map(|_| ())
+    );
+    assert_eq!(
+        fixture.input_count().await,
+        rows_before,
+        "the refused work admitted nothing"
+    );
+    fixture.finish().await;
+}
+
 const SECTION: &str = "Operator records: prefers terse status notes";
 
 fn section(text: &str) -> TurnRequestContext {

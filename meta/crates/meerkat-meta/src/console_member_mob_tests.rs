@@ -1911,6 +1911,7 @@ const METHODS_OF_ONE_MEMBER: &[(&str, Takes)] = &[
     ("meta/identity/routing_status", Takes::Nothing),
     ("meta/identity/warm", Takes::Nothing),
     ("meta/send_status", Takes::Nothing),
+    ("meta/input_facts", Takes::Nothing),
     ("meta/registered_spec", Takes::Nothing),
     ("meta/completion_cursor", Takes::Nothing),
     ("meta/wait_for_completion", Takes::Nothing),
@@ -2739,7 +2740,7 @@ fn request_of(method: &str, name: &str) -> Value {
         "meta/tool_grants/revoke" => return json!({ "grant_id": NO_SUCH }),
         "meta/stop_member_run" => json!({ "run_id": NO_SUCH, "reason": "a row asks" }),
         "meta/cancel_flow" => json!({ "run_id": NO_SUCH }),
-        "meta/send_status" => json!({ "input_id": NO_SUCH }),
+        "meta/send_status" | "meta/input_facts" => json!({ "input_id": NO_SUCH }),
         "meta/schedule/create" => json!({
             "content": "a word.",
             "trigger": { "type": "once", "due_at_utc": "2099-01-01T00:00:00Z" },

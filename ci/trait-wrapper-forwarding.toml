@@ -89,6 +89,13 @@ name = "WorkGraphStore"
 file = "crates/meerkat-workgraph/src/store.rs"
 min_methods = 76
 
+# The schedule host's mob side. Meta's own implementors lie outside the scan
+# roots and are not read.
+[[trait]]
+name = "SurfaceScheduleMobHost"
+file = "crates/meerkat/src/surface/schedule_host.rs"
+min_methods = 8
+
 [[impl]]
 trait = "CommsRuntime"
 target = "CommsRuntime"
@@ -413,6 +420,45 @@ trait = "GatewayHostComposition"
 target = "InstalledWorkflowHost"
 file = "connect/crates/meerkat-connect/src/application_acquisition/workflow/installed.rs"
 role = "wrapper"
+
+[[impl]]
+trait = "SurfaceScheduleMobHost"
+target = "NoopScheduleMobHost"
+file = "crates/meerkat/src/surface/schedule_host.rs"
+role = "base"
+reason = "the host that answers every mob target with one fixed refusal: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SurfaceScheduleMobHost"
+target = "MobMcpScheduleHost"
+file = "crates/meerkat-mob-mcp/src/schedule_host.rs"
+role = "base"
+reason = "the mob surface's schedule host itself, over the mob runtime: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SurfaceScheduleMobHost"
+target = "HostObservationScheduleMobHost"
+file = "crates/meerkat-mob/src/runtime/host_schedule.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "deliver_existing_mob_target", also_default_in = "NoopScheduleMobHost", reason = "the default answers from deliver_mob_target, which this impl defines by handing the target to the refusing host it holds; that host keeps this method at the default as well, so a forward would answer the same" },
+  { method = "identity_holding", also_default_in = "NoopScheduleMobHost", reason = "the one implementor it holds is the refusing host for ordinary mob targets, which keeps this method at the default as well: a forward would state no fact, as the default does" },
+]
+
+[[impl]]
+trait = "SurfaceScheduleMobHost"
+target = "RpcScheduleMobHost"
+file = "crates/meerkat-rpc/src/session_runtime/schedule_host.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "SurfaceScheduleMobHost"
+target = "CliScheduleMobHost"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "resolve_identity_target", also_default_in = "MobMcpScheduleHost", reason = "the mob surface's host this wrapper asks keeps this method at the default as well, and the wrapper reaches it only by loading the CLI's mob state: a forward would load a mob for the answer the default already gives" },
+]
 
 [[impl]]
 trait = "WorkGraphStore"

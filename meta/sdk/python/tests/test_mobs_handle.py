@@ -157,7 +157,7 @@ WIRE_METHODS = frozenset(
 IDENTITY_FIRST_WIRE_METHODS = frozenset(
     """
     meta/compact_member meta/completion_cursor meta/delete_identity meta/dispatch
-    meta/inspect_identity meta/instruction_status
+    meta/input_facts meta/inspect_identity meta/instruction_status
     meta/member_activate_instruction meta/member_instruction_activations
     meta/prune_member_system_rows meta/reconcile_identity meta/recover_delivery
     meta/registered_spec meta/reset meta/respawn meta/retire
@@ -173,7 +173,7 @@ IDENTITY_FIRST_WIRE_METHODS = frozenset(
 # own name ...
 FORWARDED = frozenset(
     """
-    send_status dispatch dispatch_text recover_delivery turn_result subscribe
+    send_status input_facts dispatch dispatch_text recover_delivery turn_result subscribe
     registered_spec inspect_identity completion_cursor respawn retire reset
     delete_identity compact_member wait_until_ready identity_bootstrap_status
     wait_identity_bootstrap activate_member_instruction
@@ -655,7 +655,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
     assert len(WIRE_METHODS) == 161
-    assert len(IDENTITY_FIRST_WIRE_METHODS) == 29
+    assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 
 

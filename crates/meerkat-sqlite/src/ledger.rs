@@ -829,6 +829,289 @@ pub fn apply_domain_migrations(
     })
 }
 
+/// Steps above a domain's head that a store takes only when it first needs
+/// them.
+///
+/// Every open brings a domain to its head (`domain.supported_version()`)
+/// and no further. A store that needs what a lazy step marks raises itself
+/// with [`raise_lazy_domain`], once, and from then on its ledger row says
+/// the step's version. A binary that does not know the step knows the
+/// domain only up to its head, so it refuses the raised store before it
+/// reads or writes a row ([`SqliteStoreError::SchemaFromTheFuture`]); a
+/// store that never took the step stays one it opens.
+///
+/// A lazy step may write rows. It may not change the domain's catalog: the
+/// catalog of a raised store is verified exactly as the head's is, and a
+/// step that leaves another catalog is refused and rolled back.
+///
+/// The entry points that know the steps are
+/// [`preflight_lazy_domain_version`], [`apply_lazy_domain_migrations`],
+/// [`raise_lazy_domain`] and [`crate::profile::open_with_lazy_steps`].
+/// Every other entry point takes the domain alone and therefore refuses a
+/// raised store as from the future: a call site that was not taught the
+/// steps fails closed.
+#[derive(Debug)]
+pub struct LazySchemaSteps {
+    /// The domain, as every open brings it up to date.
+    pub domain: &'static SchemaDomain,
+    /// The ordered lazy steps. Versions are contiguous and continue the
+    /// domain's: the first is the domain's head plus one.
+    pub steps: &'static [Migration],
+}
+
+impl LazySchemaSteps {
+    /// The highest version this binary knows for the domain: its head, or
+    /// its last lazy step.
+    pub fn highest_version(&self) -> i64 {
+        self.steps
+            .last()
+            .map_or_else(|| self.domain.supported_version(), |step| step.version)
+    }
+
+    fn validate(&self) -> Result<(), SqliteStoreError> {
+        self.domain.validate()?;
+        let head = self.domain.supported_version();
+        for (idx, step) in self.steps.iter().enumerate() {
+            let expected = head + idx as i64 + 1;
+            if step.version != expected {
+                return Err(SqliteStoreError::InvalidMigrationList {
+                    domain: self.domain.name.to_string(),
+                    detail: format!(
+                        "lazy step at position {idx} has version {}, expected {expected} \
+                         (lazy steps continue the domain's versions)",
+                        step.version
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn schema_from_the_future(&self, found: i64) -> SqliteStoreError {
+        SqliteStoreError::SchemaFromTheFuture {
+            domain: self.domain.name.to_string(),
+            found,
+            supported: self.highest_version(),
+        }
+    }
+
+    /// The version of a store that stands on a lazy step this binary knows,
+    /// its catalog verified as the head's; `None` for a store at or below
+    /// the domain's head and for a domain with no row. A version above the
+    /// last step is refused as from the future. The caller holds the
+    /// snapshot the reads share.
+    fn raised_version(&self, conn: &Connection) -> Result<Option<i64>, SqliteStoreError> {
+        let head = self.domain.supported_version();
+        match domain_version(conn, self.domain.name)? {
+            Some(found) if found > self.highest_version() => {
+                Err(self.schema_from_the_future(found))
+            }
+            Some(found) if found > head => self
+                .domain
+                .verify_stamped_version(conn, head)
+                .map(|()| Some(found)),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// [`preflight_domain_version`] for a domain with lazy steps: a store that
+/// stands on a lazy step this binary knows is eligible, and its version is
+/// returned; a version above the last step is refused as from the future;
+/// every other shape is judged exactly as [`preflight_domain_version`]
+/// judges it. The ledger and the catalog are read in one snapshot.
+pub fn preflight_lazy_domain_version(
+    conn: &Connection,
+    lazy: &LazySchemaSteps,
+) -> Result<Option<i64>, SqliteStoreError> {
+    lazy.validate()?;
+    with_read_snapshot(conn, |conn| match lazy.raised_version(conn)? {
+        Some(found) => Ok(Some(found)),
+        None => preflight_domain_version(conn, lazy.domain),
+    })
+}
+
+/// [`apply_domain_migrations`] for a domain with lazy steps: the domain is
+/// brought to its head and no further. A store that already stands on a
+/// lazy step is verified and left where it is. No lazy step runs here.
+pub fn apply_lazy_domain_migrations(
+    conn: &mut Connection,
+    lazy: &LazySchemaSteps,
+) -> Result<LedgerReport, SqliteStoreError> {
+    lazy.validate()?;
+    let standing = |conn: &Connection| with_read_snapshot(conn, |conn| lazy.raised_version(conn));
+    if let Some(found) = standing(conn)? {
+        return Ok(LedgerReport {
+            from_version: found,
+            to_version: found,
+        });
+    }
+    match apply_domain_migrations(conn, lazy.domain) {
+        // Another connection took a lazy step between the read above and
+        // the migration's own read: the store is raised, not from the
+        // future, when the step is one this binary knows.
+        Err(SqliteStoreError::SchemaFromTheFuture {
+            domain,
+            found,
+            supported,
+        }) if found <= lazy.highest_version() => match standing(conn)? {
+            Some(found) => Ok(LedgerReport {
+                from_version: found,
+                to_version: found,
+            }),
+            None => Err(SqliteStoreError::SchemaFromTheFuture {
+                domain,
+                found,
+                supported,
+            }),
+        },
+        other => other,
+    }
+}
+
+/// The checks of a lazy raise that read no store: the steps are well formed
+/// and `to` names one of them.
+fn lazy_raise_target(lazy: &LazySchemaSteps, to: i64) -> Result<(), SqliteStoreError> {
+    lazy.validate()?;
+    let domain = lazy.domain;
+    let head = domain.supported_version();
+    let highest = lazy.highest_version();
+    if to <= head || to > highest {
+        return Err(SqliteStoreError::InvalidMigrationList {
+            domain: domain.name.to_string(),
+            detail: format!(
+                "lazy step target {to} is outside the domain's lazy steps {}..={highest}",
+                head + 1
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Take the lazy steps of a domain up to version `to`, per the pinned
+/// protocol: one IMMEDIATE transaction, the version re-read inside it, a
+/// future version refused before any mutation, the steps and the ledger
+/// update committed together.
+///
+/// The store must stand at the domain's head or on an earlier lazy step: a
+/// domain with no row, or one below its head, is refused
+/// ([`SqliteStoreError::UnsupportedSchemaPredecessor`], `found` 0 for no
+/// row) and must be opened first. A store already at `to` or above it (on a
+/// step this binary knows) is left as it is, so the call is safe to repeat
+/// and two connections that race take each step once.
+pub fn raise_lazy_domain(
+    conn: &mut Connection,
+    lazy: &LazySchemaSteps,
+    to: i64,
+) -> Result<LedgerReport, SqliteStoreError> {
+    lazy_raise_target(lazy, to)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let report = raise_lazy_domain_within(&tx, lazy, to)?;
+    if report.from_version == report.to_version {
+        tx.rollback()?;
+    } else {
+        tx.commit()?;
+    }
+    Ok(report)
+}
+
+/// [`raise_lazy_domain`] inside a transaction the caller already holds, so
+/// that the step and the first write that needs it commit together or not
+/// at all: a store never holds what the step marks below the step's
+/// version, and a write that is refused or rolled back leaves the store
+/// where it stood.
+///
+/// The transaction must be a writer's (BEGIN IMMEDIATE): the version is
+/// read in it and the ledger row updated in it. A deferred transaction
+/// whose snapshot another writer has passed is refused by SQLite at that
+/// update. Nothing is committed here. After an error the caller rolls the
+/// transaction back: a step that failed may have left it part way.
+pub fn raise_lazy_domain_in(
+    tx: &Transaction<'_>,
+    lazy: &LazySchemaSteps,
+    to: i64,
+) -> Result<LedgerReport, SqliteStoreError> {
+    lazy_raise_target(lazy, to)?;
+    raise_lazy_domain_within(tx, lazy, to)
+}
+
+fn raise_lazy_domain_within(
+    tx: &Transaction<'_>,
+    lazy: &LazySchemaSteps,
+    to: i64,
+) -> Result<LedgerReport, SqliteStoreError> {
+    let domain = lazy.domain;
+    let head = domain.supported_version();
+    let highest = lazy.highest_version();
+    let current = if ledger_table_exists(tx)? {
+        validate_ledger_shape(tx)?;
+        read_version(tx, domain.name)?
+    } else {
+        None
+    };
+    let current = match current {
+        Some(found) if found > highest => return Err(lazy.schema_from_the_future(found)),
+        Some(found) if found >= head => found,
+        other => {
+            return Err(SqliteStoreError::UnsupportedSchemaPredecessor {
+                domain: domain.name.to_string(),
+                found: other.unwrap_or(0),
+                supported: highest,
+                allowed: (head..=highest).collect(),
+            });
+        }
+    };
+    domain.verify_stamped_version(tx, head)?;
+    if current >= to {
+        return Ok(LedgerReport {
+            from_version: current,
+            to_version: current,
+        });
+    }
+
+    for step in lazy
+        .steps
+        .iter()
+        .filter(|step| step.version > current && step.version <= to)
+    {
+        tx.execute_batch(CUSTODY_SAVEPOINT_SQL)?;
+        (step.apply)(tx).map_err(|source| SqliteStoreError::MigrationFailed {
+            domain: domain.name.to_string(),
+            version: step.version,
+            name: step.name.to_string(),
+            source,
+        })?;
+        // Custody as in `apply_domain_migrations`: a step that ended the
+        // runner's transaction is refused, whether or not it began another.
+        if tx.is_autocommit() || tx.execute_batch(CUSTODY_RELEASE_SQL).is_err() {
+            return Err(SqliteStoreError::MigrationBrokeTransaction {
+                domain: domain.name.to_string(),
+                version: step.version,
+                name: step.name.to_string(),
+            });
+        }
+    }
+    // A lazy step changes no catalog object: the raised store's catalog is
+    // the head's.
+    verify_current_schema_fingerprint(tx, domain).map_err(|detail| {
+        SqliteStoreError::SchemaFingerprintMismatch {
+            domain: domain.name.to_string(),
+            version: to,
+            detail,
+        }
+    })?;
+    tx.execute(
+        "UPDATE main.meerkat_schema SET version = ?2 WHERE domain = ?1",
+        rusqlite::params![domain.name, to],
+    )?;
+    verify_ledger_stamp(tx, domain.name, to)?;
+
+    Ok(LedgerReport {
+        from_version: current,
+        to_version: to,
+    })
+}
+
 /// Offline preparation callback retained under the ledger migration transaction.
 pub type MaintenancePrepareFn =
     for<'connection> fn(
@@ -1007,6 +1290,79 @@ pub fn bridge_unledgered_domain(
         prepared,
         refused,
     })
+}
+
+/// [`bridge_unledgered_domain`] for a domain with lazy steps, to the
+/// domain's head.
+///
+/// A store that stands on a lazy step this binary knows is no historical
+/// store: an ordinary open brought it to the domain's head and a write of
+/// its own took the step. Under one `BEGIN IMMEDIATE` transaction its
+/// catalog is verified as the head's, `prepare` (when supplied) runs with
+/// the custody it has for a store at the head, and the ledger row stays the
+/// step's version: the bridge never takes a store back below a step. A
+/// version above the last step is refused as from the future before any
+/// mutation. Every other store is bridged exactly as
+/// [`bridge_unledgered_domain`] bridges it to the head. No lazy step runs
+/// here.
+pub fn bridge_unledgered_lazy_domain(
+    conn: &mut Connection,
+    lazy: &LazySchemaSteps,
+    recoverable_source_versions: &[i64],
+    prepare: Option<MaintenancePrepareFn>,
+) -> Result<MaintenanceBridgeReport, SqliteStoreError> {
+    lazy.validate()?;
+    let domain = lazy.domain;
+    let head = domain.supported_version();
+    validate_recoverable_source_versions(domain, head, recoverable_source_versions)?;
+    {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = if ledger_table_exists(&tx)? {
+            validate_ledger_shape(&tx)?;
+            read_version(&tx, domain.name)?
+        } else {
+            None
+        };
+        match current {
+            Some(found) if found > lazy.highest_version() => {
+                return Err(lazy.schema_from_the_future(found));
+            }
+            Some(found) if found > head => {
+                domain.verify_stamped_version(&tx, head)?;
+                validate_domain_trigger_isolation(&tx, domain, found)?;
+                let (prepared, refused) = match prepare {
+                    Some(prepare) => {
+                        let report =
+                            run_with_custody(&tx, domain, found, "maintenance-prepare", prepare)?;
+                        (report.changed, report.refused)
+                    }
+                    None => (0, Vec::new()),
+                };
+                // The preparation changes no catalog object either: the
+                // raised store's catalog is still the head's.
+                verify_current_schema_fingerprint(&tx, domain).map_err(|detail| {
+                    SqliteStoreError::SchemaFingerprintMismatch {
+                        domain: domain.name.to_string(),
+                        version: found,
+                        detail,
+                    }
+                })?;
+                verify_ledger_stamp(&tx, domain.name, found)?;
+                tx.commit()?;
+                return Ok(MaintenanceBridgeReport {
+                    from_version: found,
+                    to_version: found,
+                    prepared,
+                    refused,
+                });
+            }
+            // At or below the head, or no row: the transaction is dropped
+            // with nothing written and the domain's own bridge judges the
+            // store under a transaction of its own.
+            _ => {}
+        }
+    }
+    bridge_unledgered_domain(conn, domain, head, recoverable_source_versions, prepare)
 }
 
 fn validate_recoverable_source_versions(
@@ -4132,5 +4488,661 @@ mod tests {
             );
             tx.commit().expect("the caller ends its own transaction");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod lazy_step_tests {
+    use super::*;
+    use crate::profile::{ConnectionProfile, OpenOptions, open, open_with, open_with_lazy_steps};
+
+    fn create_rows(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS lazy_rows (x INTEGER)")
+    }
+
+    fn add_column(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        let has_column = tx
+            .prepare("PRAGMA table_info(lazy_rows)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "y");
+        if !has_column {
+            tx.execute_batch("ALTER TABLE lazy_rows ADD COLUMN y TEXT")?;
+        }
+        Ok(())
+    }
+
+    fn initialize(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        create_rows(tx)?;
+        add_column(tx)
+    }
+
+    const OBJECTS: &[SchemaObject] = &[SchemaObject {
+        kind: SchemaObjectKind::Table,
+        name: "lazy_rows",
+    }];
+
+    fn verify_v1(conn: &Connection) -> Result<(), String> {
+        verify_released_schema_fingerprint(conn, &DOMAIN, OBJECTS, create_rows)
+    }
+
+    /// A domain whose head is version 2.
+    const DOMAIN: SchemaDomain = SchemaDomain {
+        name: "lazy-test-domain",
+        migrations: &[
+            Migration {
+                version: 1,
+                name: "base",
+                apply: create_rows,
+            },
+            Migration {
+                version: 2,
+                name: "add-y",
+                apply: add_column,
+            },
+        ],
+        initialize_current: initialize,
+        allowed_existing_versions: &[1, 2],
+        bridge_recoverable_versions: &[],
+        released_predecessors: &[SchemaPredecessor {
+            version: 1,
+            verify: verify_v1,
+        }],
+        owned_objects: OBJECTS,
+        retired_objects: &[],
+    };
+
+    /// The first lazy step writes one row, so a row tells how often it ran.
+    fn mark(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        tx.execute("INSERT INTO lazy_rows (x) VALUES (3)", [])
+            .map(|_| ())
+    }
+
+    fn nothing(_tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        Ok(())
+    }
+
+    /// Two lazy steps above the head: versions 3 and 4.
+    const LAZY: LazySchemaSteps = LazySchemaSteps {
+        domain: &DOMAIN,
+        steps: &[
+            Migration {
+                version: 3,
+                name: "mark",
+                apply: mark,
+            },
+            Migration {
+                version: 4,
+                name: "boundary",
+                apply: nothing,
+            },
+        ],
+    };
+
+    fn db(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dir.path().join("db.sqlite3")
+    }
+
+    fn primary(dir: &tempfile::TempDir) -> Connection {
+        open(&db(dir), ConnectionProfile::PRIMARY).expect("open")
+    }
+
+    fn version(conn: &Connection) -> Option<i64> {
+        domain_version(conn, DOMAIN.name).expect("the ledger's version")
+    }
+
+    fn marks(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM lazy_rows WHERE x = 3", [], |row| {
+            row.get(0)
+        })
+        .expect("the rows the first lazy step wrote")
+    }
+
+    fn moved(report: LedgerReport) -> (i64, i64) {
+        (report.from_version, report.to_version)
+    }
+
+    fn assert_from_the_future<T: std::fmt::Debug>(
+        result: Result<T, SqliteStoreError>,
+        found_expected: i64,
+        supported_expected: i64,
+    ) {
+        match result {
+            Err(SqliteStoreError::SchemaFromTheFuture {
+                domain,
+                found,
+                supported,
+            }) => assert_eq!(
+                (domain.as_str(), found, supported),
+                (DOMAIN.name, found_expected, supported_expected)
+            ),
+            other => panic!("expected the refusal of a schema from the future: {other:?}"),
+        }
+    }
+
+    fn stamp(conn: &Connection, version: i64) {
+        let changed = conn
+            .execute(
+                "UPDATE main.meerkat_schema SET version = ?2 WHERE domain = ?1",
+                rusqlite::params![DOMAIN.name, version],
+            )
+            .expect("the ledger row");
+        assert_eq!(changed, 1);
+    }
+
+    /// A fresh file is built at the domain's head: no lazy step runs, and a
+    /// binary that knows the domain without its steps takes the file as
+    /// its current schema.
+    #[test]
+    fn a_fresh_file_of_a_domain_with_lazy_steps_is_built_at_the_domains_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        assert_eq!(
+            preflight_lazy_domain_version(&conn, &LAZY).expect("a fresh domain is eligible"),
+            None
+        );
+        let report = apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        assert_eq!(moved(report), (0, 2));
+        assert_eq!(version(&conn), Some(2));
+        assert_eq!(marks(&conn), 0);
+        assert_eq!(
+            preflight_lazy_domain_version(&conn, &LAZY).expect("the head is eligible"),
+            Some(2)
+        );
+        let plain = apply_domain_migrations(&mut conn, &DOMAIN)
+            .expect("a binary without the steps opens a store that took none");
+        assert_eq!(moved(plain), (2, 2));
+        assert_eq!(
+            preflight_domain_version(&conn, &DOMAIN).expect("eligible without the steps"),
+            Some(2)
+        );
+    }
+
+    /// A released predecessor is moved to the head by the open, as without
+    /// lazy steps, and no further.
+    #[test]
+    fn an_open_moves_a_predecessor_to_the_head_and_takes_no_lazy_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        const AT_ONE: SchemaDomain = SchemaDomain {
+            name: "lazy-test-domain",
+            migrations: &[Migration {
+                version: 1,
+                name: "base",
+                apply: create_rows,
+            }],
+            initialize_current: create_rows,
+            allowed_existing_versions: &[1],
+            bridge_recoverable_versions: &[],
+            released_predecessors: &[],
+            owned_objects: OBJECTS,
+            retired_objects: &[],
+        };
+        apply_domain_migrations(&mut conn, &AT_ONE).expect("a store at version 1");
+        assert_eq!(version(&conn), Some(1));
+        let report = apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        assert_eq!(moved(report), (1, 2));
+        assert_eq!(version(&conn), Some(2));
+        assert_eq!(marks(&conn), 0);
+    }
+
+    /// A lazy step runs when it is asked for, once: an open after it leaves
+    /// the store where it stands, a second raise to the same version runs
+    /// nothing, and the next step is taken from there.
+    #[test]
+    fn a_lazy_step_runs_once_and_only_when_it_is_asked_for() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        let again = apply_lazy_domain_migrations(&mut conn, &LAZY).expect("a second open");
+        assert_eq!(moved(again), (2, 2));
+        assert_eq!(marks(&conn), 0);
+
+        let raised = raise_lazy_domain(&mut conn, &LAZY, 3).expect("the first lazy step");
+        assert_eq!(moved(raised), (2, 3));
+        assert_eq!(version(&conn), Some(3));
+        assert_eq!(marks(&conn), 1);
+
+        let repeated = raise_lazy_domain(&mut conn, &LAZY, 3).expect("the same raise again");
+        assert_eq!(moved(repeated), (3, 3));
+        assert_eq!(marks(&conn), 1, "the step ran a second time");
+
+        let opened = apply_lazy_domain_migrations(&mut conn, &LAZY).expect("an open after it");
+        assert_eq!(moved(opened), (3, 3));
+        assert_eq!(
+            preflight_lazy_domain_version(&conn, &LAZY).expect("a raised store is eligible"),
+            Some(3)
+        );
+
+        let last = raise_lazy_domain(&mut conn, &LAZY, 4).expect("the second lazy step");
+        assert_eq!(moved(last), (3, 4));
+        assert_eq!(version(&conn), Some(4));
+        assert_eq!(marks(&conn), 1);
+        let below =
+            raise_lazy_domain(&mut conn, &LAZY, 3).expect("a raise to a step already taken");
+        assert_eq!(moved(below), (4, 4));
+    }
+
+    /// Both steps are taken by one raise to the last of them.
+    #[test]
+    fn a_raise_takes_every_step_up_to_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        let raised = raise_lazy_domain(&mut conn, &LAZY, 4).expect("both steps");
+        assert_eq!(moved(raised), (2, 4));
+        assert_eq!(marks(&conn), 1);
+    }
+
+    /// A binary that knows the domain without the step refuses the raised
+    /// store as from the future through every entry it has: the preflight,
+    /// the migration and the open's own preflight. Nothing of the store
+    /// changes.
+    #[test]
+    fn a_binary_without_the_step_refuses_a_raised_store_as_from_the_future() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        raise_lazy_domain(&mut conn, &LAZY, 3).expect("the first lazy step");
+
+        assert_from_the_future(preflight_domain_version(&conn, &DOMAIN), 3, 2);
+        assert_from_the_future(apply_domain_migrations(&mut conn, &DOMAIN), 3, 2);
+        assert_from_the_future(
+            open_with(
+                &db(&dir),
+                ConnectionProfile::PRIMARY,
+                OpenOptions {
+                    schema_preflight: &[&DOMAIN],
+                    ..OpenOptions::default()
+                },
+            ),
+            3,
+            2,
+        );
+        assert_eq!(version(&conn), Some(3));
+        assert_eq!(marks(&conn), 1);
+    }
+
+    /// A version above the last lazy step is from the future for every
+    /// entry that knows the steps, and none of them changes the store.
+    #[test]
+    fn a_version_above_the_last_lazy_step_is_refused_as_from_the_future() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        stamp(&conn, 5);
+
+        assert_from_the_future(preflight_lazy_domain_version(&conn, &LAZY), 5, 4);
+        assert_from_the_future(apply_lazy_domain_migrations(&mut conn, &LAZY), 5, 4);
+        assert_from_the_future(raise_lazy_domain(&mut conn, &LAZY, 3), 5, 4);
+        assert_from_the_future(
+            open_with_lazy_steps(
+                &db(&dir),
+                ConnectionProfile::PRIMARY,
+                OpenOptions::default(),
+                &[&LAZY],
+            ),
+            5,
+            4,
+        );
+        assert_eq!(version(&conn), Some(5));
+        assert_eq!(marks(&conn), 0);
+    }
+
+    /// A lazy step is taken from the domain's head: a domain with no row
+    /// and a store below the head are refused, typed, and nothing is
+    /// written, not even the ledger table. A target outside the steps is
+    /// refused before the store is read.
+    #[test]
+    fn a_raise_is_refused_where_the_domain_is_not_at_its_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        match raise_lazy_domain(&mut conn, &LAZY, 3) {
+            Err(SqliteStoreError::UnsupportedSchemaPredecessor {
+                found,
+                supported,
+                allowed,
+                ..
+            }) => assert_eq!((found, supported, allowed), (0, 4, vec![2, 3, 4])),
+            other => panic!("a domain with no row must be opened first: {other:?}"),
+        }
+        assert!(!ledger_table_exists(&conn).expect("the catalog"));
+
+        {
+            let tx = conn.transaction().expect("transaction");
+            create_rows(&tx).expect("the version 1 schema");
+            tx.execute_batch(CREATE_LEDGER_SQL).expect("the ledger");
+            tx.execute(
+                "INSERT INTO main.meerkat_schema (domain, version) VALUES (?1, 1)",
+                [DOMAIN.name],
+            )
+            .expect("the ledger row");
+            tx.commit().expect("commit");
+        }
+        match raise_lazy_domain(&mut conn, &LAZY, 3) {
+            Err(SqliteStoreError::UnsupportedSchemaPredecessor { found, .. }) => {
+                assert_eq!(found, 1);
+            }
+            other => panic!("a store below the head must be opened first: {other:?}"),
+        }
+        assert_eq!(version(&conn), Some(1));
+
+        for target in [2, 5] {
+            assert!(
+                matches!(
+                    raise_lazy_domain(&mut conn, &LAZY, target),
+                    Err(SqliteStoreError::InvalidMigrationList { .. })
+                ),
+                "target {target} is not a lazy step"
+            );
+        }
+    }
+
+    /// A lazy step may not change the catalog: one that does is refused and
+    /// rolled back, the version with it.
+    #[test]
+    fn a_lazy_step_that_changes_the_catalog_is_refused_and_rolled_back() {
+        fn adds_a_column(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+            tx.execute_batch("ALTER TABLE lazy_rows ADD COLUMN w TEXT")
+        }
+        const CHANGES_THE_CATALOG: LazySchemaSteps = LazySchemaSteps {
+            domain: &DOMAIN,
+            steps: &[Migration {
+                version: 3,
+                name: "adds-a-column",
+                apply: adds_a_column,
+            }],
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &CHANGES_THE_CATALOG).expect("the open");
+        let error = raise_lazy_domain(&mut conn, &CHANGES_THE_CATALOG, 3)
+            .expect_err("a step that changes the catalog");
+        assert!(
+            matches!(
+                error,
+                SqliteStoreError::SchemaFingerprintMismatch { version: 3, .. }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(version(&conn), Some(2));
+        let columns = conn
+            .prepare("PRAGMA table_info(lazy_rows)")
+            .expect("the table")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("its columns")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the column names");
+        assert_eq!(columns, ["x", "y"]);
+    }
+
+    /// A lazy step that ends the runner's transaction is refused, as a
+    /// migration is, and the ledger is not stamped.
+    #[test]
+    fn a_lazy_step_that_ends_the_transaction_is_refused() {
+        fn commits(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+            tx.execute_batch("COMMIT")
+        }
+        const ENDS_THE_TRANSACTION: LazySchemaSteps = LazySchemaSteps {
+            domain: &DOMAIN,
+            steps: &[Migration {
+                version: 3,
+                name: "commits",
+                apply: commits,
+            }],
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &ENDS_THE_TRANSACTION).expect("the open");
+        let error = raise_lazy_domain(&mut conn, &ENDS_THE_TRANSACTION, 3)
+            .expect_err("a step that ends the transaction");
+        assert!(
+            matches!(
+                error,
+                SqliteStoreError::MigrationBrokeTransaction { version: 3, .. }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(version(&conn), Some(2));
+    }
+
+    /// Lazy steps continue the domain's versions: a list that does not is
+    /// refused by every entry before the store is read.
+    #[test]
+    fn lazy_steps_must_continue_the_domains_versions() {
+        const SKIPS_A_VERSION: LazySchemaSteps = LazySchemaSteps {
+            domain: &DOMAIN,
+            steps: &[Migration {
+                version: 4,
+                name: "skips",
+                apply: nothing,
+            }],
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        assert!(matches!(
+            preflight_lazy_domain_version(&conn, &SKIPS_A_VERSION),
+            Err(SqliteStoreError::InvalidMigrationList { .. })
+        ));
+        assert!(matches!(
+            apply_lazy_domain_migrations(&mut conn, &SKIPS_A_VERSION),
+            Err(SqliteStoreError::InvalidMigrationList { .. })
+        ));
+        assert!(matches!(
+            raise_lazy_domain(&mut conn, &SKIPS_A_VERSION, 4),
+            Err(SqliteStoreError::InvalidMigrationList { .. })
+        ));
+        assert!(!ledger_table_exists(&conn).expect("the catalog"));
+    }
+
+    /// The open that knows the steps takes a raised store, refuses a store
+    /// above the last step before any mutating pragma (the journal mode of
+    /// the refused file is what it was), and refuses the online existing
+    /// writer profile, which takes no lazy steps.
+    #[test]
+    fn the_open_with_lazy_steps_takes_a_raised_store_and_refuses_one_above_the_last_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let mut conn = primary(&dir);
+            apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+            raise_lazy_domain(&mut conn, &LAZY, 3).expect("the first lazy step");
+        }
+        let conn = open_with_lazy_steps(
+            &db(&dir),
+            ConnectionProfile::PRIMARY,
+            OpenOptions::default(),
+            &[&LAZY],
+        )
+        .expect("a raised store opens");
+        assert_eq!(version(&conn), Some(3));
+        drop(conn);
+        match open_with_lazy_steps(
+            &db(&dir),
+            ConnectionProfile::OnlineExistingWriter,
+            OpenOptions {
+                busy_timeout: Some(std::time::Duration::ZERO),
+                ..OpenOptions::default()
+            },
+            &[&LAZY],
+        ) {
+            Err(SqliteStoreError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            other => panic!("the online existing writer takes no lazy steps: {other:?}"),
+        }
+
+        let future = dir.path().join("future.sqlite3");
+        {
+            let raw = rusqlite::Connection::open(&future).expect("a file in rollback-journal mode");
+            raw.execute_batch(CREATE_LEDGER_SQL).expect("the ledger");
+            raw.execute(
+                "INSERT INTO main.meerkat_schema (domain, version) VALUES (?1, 9)",
+                [DOMAIN.name],
+            )
+            .expect("a version above the last step");
+        }
+        assert_from_the_future(
+            open_with_lazy_steps(
+                &future,
+                ConnectionProfile::PRIMARY,
+                OpenOptions::default(),
+                &[&LAZY],
+            ),
+            9,
+            4,
+        );
+        let raw = rusqlite::Connection::open(&future).expect("the refused file");
+        let mode: String = raw
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("its journal mode");
+        assert_eq!(
+            mode, "delete",
+            "the refused open converted the journal mode"
+        );
+    }
+
+    /// A raise inside a transaction its caller holds belongs to that
+    /// transaction. Until the caller commits, no other connection sees the
+    /// step. A caller that rolls back leaves the store at its head with
+    /// nothing of the step, and a binary without the steps still opens it.
+    /// A caller that commits commits the step and its own write together.
+    #[test]
+    fn a_raise_inside_a_callers_transaction_commits_and_rolls_back_with_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        let outside = open(&db(&dir), ConnectionProfile::ReadOnly).expect("a second connection");
+
+        {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("the caller's transaction");
+            let raised = raise_lazy_domain_in(&tx, &LAZY, 3).expect("the step in the transaction");
+            assert_eq!(moved(raised), (2, 3));
+            assert_eq!(version(&tx), Some(3));
+            assert_eq!(marks(&tx), 1);
+            assert_eq!(
+                version(&outside),
+                Some(2),
+                "the step was seen before its commit"
+            );
+            // The caller's own write is refused: it drops the transaction.
+        }
+        assert_eq!(version(&conn), Some(2));
+        assert_eq!(marks(&conn), 0, "a step that was rolled back left its row");
+        let plain = apply_domain_migrations(&mut conn, &DOMAIN)
+            .expect("a binary without the steps still opens the store");
+        assert_eq!(moved(plain), (2, 2));
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("the caller's transaction");
+        let raised = raise_lazy_domain_in(&tx, &LAZY, 3).expect("the step in the transaction");
+        assert_eq!(moved(raised), (2, 3));
+        tx.execute("INSERT INTO lazy_rows (x) VALUES (7)", [])
+            .expect("the caller's own write");
+        let again = raise_lazy_domain_in(&tx, &LAZY, 3).expect("the same raise again");
+        assert_eq!(moved(again), (3, 3));
+        tx.commit().expect("the caller's commit");
+        assert_eq!(version(&outside), Some(3));
+        assert_eq!(marks(&outside), 1);
+        let written: i64 = outside
+            .query_row("SELECT COUNT(*) FROM lazy_rows WHERE x = 7", [], |row| {
+                row.get(0)
+            })
+            .expect("the caller's row");
+        assert_eq!(written, 1);
+        assert_from_the_future(apply_domain_migrations(&mut conn, &DOMAIN), 3, 2);
+
+        // A target that is no lazy step is refused, as outside a transaction.
+        let tx = conn.transaction().expect("a transaction");
+        assert!(matches!(
+            raise_lazy_domain_in(&tx, &LAZY, 2),
+            Err(SqliteStoreError::InvalidMigrationList { .. })
+        ));
+    }
+
+    /// The preparation writes one row, so a row tells how often it ran.
+    fn prepare_one_row(tx: &Transaction<'_>) -> Result<MaintenancePrepareReport, rusqlite::Error> {
+        tx.execute("INSERT INTO lazy_rows (x) VALUES (9)", [])?;
+        Ok(MaintenancePrepareReport::rewrote(1))
+    }
+
+    fn prepared_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM lazy_rows WHERE x = 9", [], |row| {
+            row.get(0)
+        })
+        .expect("the rows the preparation wrote")
+    }
+
+    /// THE OFFLINE BRIDGE OF A DOMAIN WITH LAZY STEPS LEAVES A RAISED STORE
+    /// ON ITS STEP. The domain's own bridge knows the domain only up to its
+    /// head and refuses the raised store. The bridge that knows the steps
+    /// verifies it, runs the preparation as it does for a store at the
+    /// head, and leaves the ledger row at the step: no step runs again and
+    /// the store is never taken back. A store at the head is bridged as
+    /// before and takes no step. A version above the last step is refused
+    /// before the preparation writes a row.
+    #[test]
+    fn the_bridge_of_a_domain_with_lazy_steps_leaves_a_raised_store_on_its_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&dir);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        raise_lazy_domain(&mut conn, &LAZY, 3).expect("the step");
+        assert_eq!((version(&conn), marks(&conn)), (Some(3), 1));
+
+        assert_from_the_future(
+            bridge_unledgered_domain(&mut conn, &DOMAIN, 2, &[], Some(prepare_one_row)),
+            3,
+            2,
+        );
+        assert_eq!(prepared_rows(&conn), 0, "the refused bridge wrote a row");
+
+        let bridged =
+            bridge_unledgered_lazy_domain(&mut conn, &LAZY, &[], None).expect("the raised store");
+        assert_eq!(
+            (bridged.from_version, bridged.to_version, bridged.prepared),
+            (3, 3, 0)
+        );
+        let prepared = bridge_unledgered_lazy_domain(&mut conn, &LAZY, &[], Some(prepare_one_row))
+            .expect("the raised store, with a preparation");
+        assert_eq!(
+            (
+                prepared.from_version,
+                prepared.to_version,
+                prepared.prepared
+            ),
+            (3, 3, 1)
+        );
+        assert_eq!(
+            (version(&conn), marks(&conn), prepared_rows(&conn)),
+            (Some(3), 1, 1),
+            "the bridge moved the store, ran a step again or lost the preparation"
+        );
+
+        stamp(&conn, 9);
+        assert_from_the_future(
+            bridge_unledgered_lazy_domain(&mut conn, &LAZY, &[], Some(prepare_one_row)),
+            9,
+            4,
+        );
+        assert_eq!(prepared_rows(&conn), 1, "the refused bridge wrote a row");
+
+        let at_head = tempfile::tempdir().expect("tempdir");
+        let mut conn = primary(&at_head);
+        apply_lazy_domain_migrations(&mut conn, &LAZY).expect("the open");
+        let bridged = bridge_unledgered_lazy_domain(&mut conn, &LAZY, &[], Some(prepare_one_row))
+            .expect("the store at the head");
+        assert_eq!(
+            (bridged.from_version, bridged.to_version, bridged.prepared),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            (version(&conn), marks(&conn), prepared_rows(&conn)),
+            (Some(2), 0, 1),
+            "the bridge took a lazy step"
+        );
     }
 }

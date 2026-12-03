@@ -31,7 +31,7 @@ const UNCLAIMED_TRANSITIONS: &[(&str, usize)] = &[
     ("DetachedJobMachine", 36),
     ("ForkedParticipantLifecycleMachine", 103),
     ("GrantAuthorityMachine", 2),
-    ("MeerkatMachine", 3061),
+    ("MeerkatMachine", 3104),
     ("MobMachine", 1779),
     ("OccurrenceLifecycleMachine", 180),
     ("RuntimeDeliveryMachine", 15),

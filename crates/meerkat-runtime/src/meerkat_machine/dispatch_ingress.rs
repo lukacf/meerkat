@@ -2418,6 +2418,7 @@ impl MeerkatMachine {
                 member_residency,
                 expected_attachment,
                 peer_message_marks,
+                operator_notice,
             } => {
                 // Bound before every native guard of this admission so that it
                 // drops after them: a queued input this admission coalesces or
@@ -2706,6 +2707,24 @@ impl MeerkatMachine {
                         .with_admission_requirement(admission_requirement)
                         .with_peer_message_marks(peer_message_marks)
                         .with_admitted_turn_context(admitted_turn_context.take());
+                    // An urgent operator notice: the host's entry handed the
+                    // mark beside the input, and the resolution carries it to
+                    // the driver. It is refused here on an input that cannot
+                    // be a notice.
+                    let resolved = match operator_notice {
+                        Some(mark) => match resolved.with_operator_notice(&input, mark) {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                crate::hook_observation::dispatch_runtime_input_error(
+                                    &post_commit_hooks,
+                                    &hook_input,
+                                    &error,
+                                );
+                                return Err(error);
+                            }
+                        },
+                        None => resolved,
+                    };
                     let flags = resolved.coarse_flags();
                     let stages_run_boundary = resolved.stages_run_boundary();
                     self.preview_session_dsl_input(

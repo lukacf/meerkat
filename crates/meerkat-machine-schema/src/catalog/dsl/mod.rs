@@ -2136,6 +2136,17 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "QueuedInputAbandonDisposition",
                 &["Abandoned", "NotQueued", "AlreadyTerminal", "Untracked"],
             ),
+            NamedTypeBinding::string_enum("OperatorNoticePhase", &["Pending", "Told"]),
+            NamedTypeBinding::string_enum(
+                "InputAcknowledgeDisposition",
+                &[
+                    "Acknowledged",
+                    "AlreadyAcknowledged",
+                    "NotTold",
+                    "Untracked",
+                    "Closed",
+                ],
+            ),
             NamedTypeBinding::string_enum(
                 "InputPhase",
                 &[
@@ -3726,6 +3737,15 @@ runtime_internal_inputs!(
         // model request. No caller can ask for either.
         DeclareNoAction,
         ResumeDeclaredNoAction,
+        // The urgent operator notice and the acknowledgement of an input,
+        // applied by the session's driver: the notice's admission beside
+        // the queue admission, the acknowledgement
+        // (`MeerkatMachine::acknowledge_input`), and the two recovery
+        // inputs when a stored row carries the facts.
+        AdmitUrgentOperatorNotice,
+        AcknowledgeInput,
+        RecoverOperatorNotice,
+        RecoverInputAcknowledgement,
     ]
 );
 

@@ -87,7 +87,7 @@ min_methods = 24
 [[trait]]
 name = "WorkGraphStore"
 file = "crates/meerkat-workgraph/src/store.rs"
-min_methods = 76
+min_methods = 84
 
 # The schedule host's mob side. Meta's own implementors lie outside the scan
 # roots and are not read.

@@ -811,6 +811,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The delivery owner now hears those ends on every gateway and asks again
   for what it holds back at each of them; a delivery that still cannot be
   admitted stays where it is. No request, answer or SDK type changes.
+- The Console acceptance fixture (the example `console_acceptance_fixture`)
+  runs on the runtime the shipped gateways build
+  (`gateway_composition::gateway_tokio_runtime`), with their worker stacks
+  and worker count. It ran on Tokio's default runtime, whose smaller worker
+  stacks no shipped gateway has, and a development build of it could
+  overflow one when a restart restored a member. The shipped gateways are
+  unchanged.
 
 ### Security
 

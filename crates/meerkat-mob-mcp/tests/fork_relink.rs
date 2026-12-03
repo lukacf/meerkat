@@ -5301,9 +5301,8 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// the run loop, the run's failure handling and the session task's commands
 /// that are not a turn awaited through boxed forms. This target is that need
 /// plus 28,672 bytes, so the path keeps 348,160 bytes (22%) under the budget.
-/// The need is that of a build of Core's whole selection with its test
-/// features, the form of the `closure-tests` rows; a build of this package
-/// alone needs 1,191,936.
+/// The need is that of a build of this package alone with its test features,
+/// the build the figure below was measured in.
 ///
 /// At this change the scenario needs 1,196,032 bytes in a package-alone
 /// build, 28,672 under this target: the notices refresh of the agent's model

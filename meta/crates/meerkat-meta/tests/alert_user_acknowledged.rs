@@ -657,6 +657,10 @@ fn boot(
                 "auth_config": {
                     "provider": "jwt",
                     "shared_secret": SECRET,
+                    // One token per person: a `jwt` front counts as a shared
+                    // account unless it says so, and a shared account's
+                    // caller is no person and decides nothing.
+                    "accounts": "personal",
                     "email_allowlist": [ADMIN_EMAIL, VIEWER_EMAIL, OUTSIDER_EMAIL]
                 }
             }

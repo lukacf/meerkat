@@ -9772,6 +9772,11 @@ mod tests {
             "the wake names the schedule, its revision, its expiry and its end: {context}"
         );
         assert!(expired.expiry_told(), "the telling is recorded");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the host states no standing of the target and delivers the wake all the same"
+        );
 
         visit(&service, &schedule_id).await;
         assert_eq!(sessions.wakes().len(), 1, "later visits wake nobody again");
@@ -9956,6 +9961,115 @@ mod tests {
             sessions.standing_asks().is_empty(),
             "no session's standing is asked: the target names none"
         );
+    }
+
+    /// A session host that delivers no wake outside a fired occurrence: it
+    /// leaves the trait's own refusal of such a wake in place. It states no
+    /// standing of a session either, and counts each time it is asked for
+    /// one, which is once for each telling it is asked to take.
+    #[derive(Default)]
+    struct NoWakeSessionHost {
+        standing_asks: Mutex<Vec<SessionId>>,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for NoWakeSessionHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            self.standing_asks
+                .lock()
+                .expect("standing lock")
+                .push(session_id.clone());
+            Ok(WakeSessionStanding::Unclassified)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+    }
+
+    /// A session host that states it delivers no wake outside a fired
+    /// occurrence is not asked again and again. The target's standing is
+    /// asked and the wake is asked for; the host's answer is the trait's
+    /// own refusal, which is a statement and not a failed delivery, so the
+    /// expiry stays recorded with nobody told and the schedule asks for no
+    /// further visit.
+    #[tokio::test]
+    async fn an_expired_watch_on_a_host_that_delivers_no_wake_is_not_asked_for_again() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(NoWakeSessionHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch on a host with no wake", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions
+                .standing_asks
+                .lock()
+                .expect("standing lock")
+                .first(),
+            Some(&target),
+            "the host was asked to take the telling for the target"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "a wake the host does not deliver is no telling"
+        );
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "a host that states it delivers no such wake is not asked again: \
+             the schedule asks for no further visit"
+        );
+        let after = service.get(&schedule_id).await.expect("read the watch");
+        assert!(!after.expiry_told(), "nobody was told by a tick either");
     }
 
     #[tokio::test]

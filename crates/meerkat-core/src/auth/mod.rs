@@ -14,6 +14,7 @@ pub mod mcp_attachment_identity_key;
 pub mod mcp_service_secret;
 pub mod metadata;
 pub mod principal;
+pub mod shell_secret_slot;
 pub mod status;
 pub mod token_store;
 
@@ -87,6 +88,10 @@ pub use principal::{
     ActingOnBehalfOf, AuthGrant, GrantAction, GrantScope, PrincipalContractError, PrincipalId,
     PrincipalKind, PrincipalQualification, PrincipalRef, TrustDomainId, VisibilityClass,
     can_observe_visibility, metadata_grants_no_visibility,
+};
+pub use shell_secret_slot::{
+    ShellSecretSlotCustody, ShellSecretSlotGrant, ShellSecretSlotName, ShellSecretSlotNameError,
+    ShellSecretSlotPolicy, ShellSecretSlotRefusal, ShellSecretSlotSubject, ShellSecretSlotValues,
 };
 pub use status::{AuthErrorSummary, AuthStatus, AuthStatusPhase, CredentialObservation};
 pub use token_store::{

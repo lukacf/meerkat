@@ -894,4 +894,102 @@ mod platform {
             "the confined command behind the custody gate read the text given on stdin"
         );
     }
+
+    /// A custody that answers one value for every slot it is asked for.
+    struct OneValue(&'static str);
+
+    #[async_trait::async_trait]
+    impl meerkat_core::auth::ShellSecretSlotCustody for OneValue {
+        async fn resolve(
+            &self,
+            slots: &std::collections::BTreeSet<meerkat_core::auth::ShellSecretSlotName>,
+        ) -> Result<
+            meerkat_core::auth::ShellSecretSlotValues,
+            meerkat_core::auth::ShellSecretSlotRefusal,
+        > {
+            let mut values = meerkat_core::auth::ShellSecretSlotValues::new();
+            for slot in slots {
+                values.insert(slot, self.0);
+            }
+            Ok(values)
+        }
+    }
+
+    /// A confined launch of a session with secret slots receives each slot's
+    /// value and the configured variables, and nothing of the host's
+    /// environment: not a variable its host named for a launch from an empty
+    /// environment, and not any other. The slot's value is replaced in what
+    /// the call returns.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux positive confinement acceptance lane; requires an eligible host"
+    )]
+    async fn required_confinement_launch_with_a_secret_slot_takes_the_slot_and_no_host_variable() {
+        const SLOT_VALUE: &str = "confined-slot-canary-4c1e";
+        // Observed parent environment canaries, never mutated by tests: one
+        // the host names for a launch from an empty environment, one it does
+        // not.
+        assert!(
+            std::env::var_os("HOME").is_some(),
+            "parent HOME canary required"
+        );
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "parent CARGO_MANIFEST_DIR canary required"
+        );
+        let fixture = JobsFixture::new();
+        let config = configured(&fixture.work);
+        let mut slots = crate::builtin::shell::ShellSecretSlots::default();
+        slots
+            .declared
+            .insert(meerkat_core::auth::ShellSecretSlotName::parse("ROW_SLOT").unwrap());
+        slots.inherit.insert("HOME".to_owned());
+        slots.custody = Some(Arc::new(OneValue(SLOT_VALUE)));
+        let manager = Arc::new(JobManager::new(config.clone()).with_secret_slots(slots));
+        let tool = ShellTool::with_job_manager(config, manager);
+
+        let output = tool
+            .call(json!({"command": concat!(
+                "printf '%s' \"$ROW_SLOT\" > slot-value; ",
+                "printf '%s' \"${HOME+x}\" > named-home; ",
+                "printf '%s' \"${CARGO_MANIFEST_DIR+x}\" > unnamed-ambient; ",
+                "printf '%s' \"$EXPLICIT_VALUE\" > environment-value; ",
+                "printf '%s' \"$PATH\" > environment-path; ",
+                "printf 'out:%s:end' \"$ROW_SLOT\"",
+            )}))
+            .await
+            .unwrap();
+        let ToolOutput::JsonRenderedAsText { value, text } = output else {
+            panic!("shell output");
+        };
+        assert_eq!(value["exit_code"], json!(0), "the confined command ran");
+        let read = |name: &str| std::fs::read(fixture.work.join(name)).unwrap();
+        assert_eq!(
+            read("slot-value"),
+            SLOT_VALUE.as_bytes(),
+            "the confined launch received the slot's value"
+        );
+        assert_eq!(
+            read("named-home"),
+            b"",
+            "the confined launch received the host variable its host named"
+        );
+        assert_eq!(
+            read("unnamed-ambient"),
+            b"",
+            "the confined launch received a host variable its host did not name"
+        );
+        assert_eq!(read("environment-value"), b"explicit");
+        assert_eq!(read("environment-path"), b"/usr/bin:/bin");
+        let shown = format!("{value} {text}");
+        assert!(
+            shown.contains("out:[REDACTED]:end"),
+            "the slot's value is replaced in the result"
+        );
+        assert!(
+            !shown.contains(SLOT_VALUE),
+            "the result holds the slot's value"
+        );
+    }
 }

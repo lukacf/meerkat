@@ -27077,6 +27077,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
+    mod secret_slot_subject_tests;
     #[cfg(feature = "session-store")]
     mod workgraph_wait_rows;
 

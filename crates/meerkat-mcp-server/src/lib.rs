@@ -7353,6 +7353,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;
+    mod secret_slot_subject_tests;
     use meerkat::surface::{
         CancelActionInstallOutcome, SurfaceRequestExecutor, noop_request_action,
     };

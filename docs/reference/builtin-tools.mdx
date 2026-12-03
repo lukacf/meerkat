@@ -1797,6 +1797,109 @@ death; the jobs waiting for those places are judged again then.
 `crates/meerkat-jobs/src/store.rs`
 </Accordion>
 
+<Accordion title="Named secret slots for shell commands">
+A Rust host can give the shell commands of a session named secrets as
+environment variables. The values stay in a secret store the host already
+has: Meerkat keeps no slot value and adds no store for one, and no value is
+written into a configuration, a request, a session or a job record.
+
+**Default deny.** Without a host policy no session receives a slot. The stock
+hosts (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`) install none and have no
+command, flag or configuration key for one. No request, tool argument or
+stored record names a slot for a session: a restored session whose record
+names one receives none unless the policy grants it at that build.
+
+**How a host grants slots.** The host installs a policy on its agent factory,
+`AgentFactory::with_shell_secret_slot_policy`. At every build of a session
+the policy (`ShellSecretSlotPolicy::grant_for`) is asked with facts the host
+itself stamped, the realm and the session id, and answers one of three
+things:
+
+| Answer | Effect |
+|--------|--------|
+| a grant (`ShellSecretSlotGrant`) | The session's shell commands receive the grant's slots. A grant is a set of slot names and the host's custody (`ShellSecretSlotCustody`) over its own store. |
+| no grant | The session launches as a session without slots. |
+| a refusal | The build of that session fails with the refusal's kind. |
+
+Nothing of the answer is stored with the session, so a rebuild, a restored
+session and a fork child each get what the policy says at their own build. A
+slot's name is an environment variable name (letters, digits and underscores,
+not starting with a digit) other than `PWD`.
+
+**What a launch does.** At each launch (a foreground `shell` call, a
+background job, a script monitor) the session's job manager asks the custody
+for the values of exactly the granted slots, by name
+(`ShellSecretSlotCustody::resolve`), and sets each as the environment variable
+of that name. A value the host's store rotates is the next launch's value.
+A launch of a session with slots starts from an environment emptied of the
+host's. It holds `PWD`, the slot values, the configured per-agent variables,
+and the host variables the host lets through by name
+(`AgentFactory::with_shell_secret_slot_inherit`, for example `PATH`); a name
+the host does not set stays unset. A configured or host variable with a
+slot's name never replaces the slot's value. A confined launch inherits
+nothing from the host whatever that list holds. The list is the host's own:
+no request, tool argument or stored record adds a name to it.
+
+**Values are replaced in output.** Every slot value a launch set is replaced
+by `[REDACTED]` in the command's output, in a background job's stored result
+and status, and in what a monitor keeps, before the output is shortened to
+its bound. Exact text only. A monitor's standard output is read line by
+line: a value that holds line ends is replaced on each line where the split
+of the stream at its line ends left a line of it, and the text of a frame is
+replaced again after the frame is decoded. A
+background command, or its standard-input text, that contains a slot's value
+is refused before anything is stored.
+
+**Refusals.** A launch that cannot have its slots does not run. The tool
+error carries typed data, `{"kind": "shell_secret_slot_refused", "refusal":
+..., "slot": ...}`:
+
+| `refusal` | Meaning | `slot` |
+|-----------|---------|--------|
+| `not_stored` | The custody holds no value for a granted slot. | the slot's name |
+| `no_custody` | The session holds slots and nothing serves their custody. | absent |
+| `unavailable` | The custody could not answer. | absent |
+
+The result an agent reads holds the kind, the slot's name where the launch
+asked for that slot, and a fixed sentence. Nothing a custody or a policy
+writes reaches a tool result, a build error or a record: `unavailable`
+carries no text, and a refusal that names a slot the launch did not ask for
+is taken as `unavailable`. A host that wants the cause logs it itself.
+
+**Stored jobs.** The stored specification of a background job or a monitor
+names the slots its session held, by name only. Three rules follow:
+
+- A recorded monitor is run again only by a job manager that holds every
+  recorded slot, and it then launches under that manager's grant at that
+  moment. The session's own tools end a recorded monitor they cannot launch
+  with (their grant lacks a recorded slot, or the slot has no value): it ends
+  as needing attention with the code `shell_secret_slot_refused`. A host's own
+  monitor route holds no slot and leaves such a record exactly as stored, for
+  the session's own tools. A custody that cannot answer decides nothing.
+- A background job that waited under a limit on running processes reads its
+  slot values when it starts, not when it was submitted. If the session's
+  tools were built again meanwhile and no longer hold a slot the job was
+  stored under, or its slots do not resolve at that moment, the job ends as
+  failed to start with the code `shell_secret_slot_refused` and its command
+  never runs.
+- A host of release 0.9.19 ignores the slot names in a stored specification:
+  it runs a recorded monitor again with its own environment.
+
+**Rust surface.** `meerkat_core::auth`: `ShellSecretSlotName`,
+`ShellSecretSlotNameError`, `ShellSecretSlotValues`,
+`ShellSecretSlotRefusal`, `ShellSecretSlotCustody`, `ShellSecretSlotSubject`,
+`ShellSecretSlotGrant`, `ShellSecretSlotPolicy`.
+`meerkat_tools::builtin::shell`: `ShellSecretSlots`,
+`JobManager::with_secret_slots`, `JobManager::secret_slots`, and
+`CompositeDispatcher::new_with_ops_lifecycle_durable_shell_and_secret_slots`
+for a host that composes the dispatcher itself. `ShellSecretSlotName` and
+`ShellSecretSlotValues` have private fields; every other new struct and enum
+is non-exhaustive.
+
+**Source:** `crates/meerkat-core/src/auth/shell_secret_slot.rs`,
+`crates/meerkat-tools/src/builtin/shell/custody_spawn.rs`
+</Accordion>
+
 <Accordion title="Shell security modes">
 The `SecurityEngine` validates commands before execution using POSIX-compliant word splitting (`shlex`) and glob pattern matching (`globset`).
 

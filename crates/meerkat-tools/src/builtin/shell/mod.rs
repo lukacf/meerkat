@@ -42,6 +42,7 @@ mod types;
 pub use config::{
     ShellCapacityRefusal, ShellCapacityRefusalCause, ShellConfig, ShellConfinement, ShellError,
     ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+    ShellSecretSlots,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use custody::{
@@ -76,6 +77,10 @@ pub use types::{
 #[cfg(all(test, unix))]
 mod confinement_tests;
 #[cfg(all(test, unix))]
+mod output_replacement_tests;
+#[cfg(all(test, unix))]
 mod own_jobs_tests;
 #[cfg(all(test, feature = "integration-real-tests"))]
 mod real_shell_job_fixture;
+#[cfg(all(test, unix))]
+mod secret_slot_tests;

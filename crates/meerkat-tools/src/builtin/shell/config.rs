@@ -4,13 +4,15 @@
 //! and [`ShellError`] for shell-related errors.
 
 use super::security::SecurityEngine;
+use meerkat_core::auth::{ShellSecretSlotCustody, ShellSecretSlotName};
 use meerkat_core::types::SecurityMode;
 use meerkat_core::{ExecutionPlacement, ShellDefaults};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Errors that can occur during shell operations
@@ -68,6 +70,15 @@ impl From<ShellError> for crate::builtin::BuiltinToolError {
             })
         {
             return Self::EntryRefused(Box::new(refusal.0.clone()));
+        }
+        // A secret-slot refusal comes before the launch: the call's effect
+        // did not run, and the agent reads which slot has no value.
+        if let ShellError::Io(io_error) = &error
+            && let Some(refused) = io_error.get_ref().and_then(|source| {
+                source.downcast_ref::<super::custody_spawn::SecretSlotsRefused>()
+            })
+        {
+            return Self::EntryRefused(Box::new(refused.tool_error()));
         }
         // A capacity refusal is no IO failure: the model reads its own text.
         if let Some(refusal) = ShellCapacityRefusal::of(&error) {
@@ -182,6 +193,53 @@ pub enum ShellConfinement {
     Required {
         requirement: meerkat_core::confinement::ExecutionConfinement,
     },
+}
+
+/// The named secret slots of a session's shell commands.
+///
+/// It holds names, never a value. A session with slots launches
+/// every command from an empty environment: the launch sets the working
+/// directory, the configured per-agent variables, the host variables named
+/// in `inherit` and each declared slot's value, which `custody` (the host's
+/// own, over a secret store the host already has) answers again at every
+/// launch. No slot value comes from the caller or from the host's
+/// environment, and a declared slot the custody has no value for refuses the
+/// launch before a process exists. A session that declares none launches as
+/// before.
+///
+/// Slot values are replaced in the command's output by exact text.
+///
+/// Built from `Default` and assigned: the struct is non-exhaustive, so a
+/// later member is not a source break. It is not configuration: a job
+/// manager holds it ([`super::JobManager::with_secret_slots`]), never a
+/// [`ShellConfig`], and it is never serialized.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct ShellSecretSlots {
+    /// The slots the session's commands receive, by name.
+    pub declared: BTreeSet<ShellSecretSlotName>,
+
+    /// Host environment variables a launch that starts from an empty
+    /// environment still takes from the host, by name (`PATH`, for one). A
+    /// name the host does not set is left unset. Not read for a session that
+    /// declares no slot, and never for a confined launch, which takes
+    /// nothing from the host's environment.
+    pub inherit: BTreeSet<String>,
+
+    /// What reads the declared slots' values at each launch. The host
+    /// installs it. Without it a session that declares slots launches
+    /// nothing.
+    pub custody: Option<Arc<dyn ShellSecretSlotCustody>>,
+}
+
+impl fmt::Debug for ShellSecretSlots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShellSecretSlots")
+            .field("declared", &self.declared)
+            .field("inherit", &self.inherit)
+            .field("custody", &self.custody.is_some())
+            .finish()
+    }
 }
 
 /// Configuration for the shell tool

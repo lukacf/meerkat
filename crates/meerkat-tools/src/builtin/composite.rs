@@ -1,7 +1,7 @@
 //! Composite dispatcher that combines multiple dispatchers into one.
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::builtin::shell::{DurableShellJobRuntime, JobManager, ShellConfig};
+use crate::builtin::shell::{DurableShellJobRuntime, JobManager, ShellConfig, ShellSecretSlots};
 #[cfg(feature = "skills")]
 use crate::builtin::skills::SkillToolSet;
 use crate::builtin::store::TaskStore;
@@ -300,6 +300,36 @@ impl CompositeDispatcher {
         ops_lifecycle: Option<Arc<dyn OpsLifecycleRegistry>>,
         durable_shell_runtime: Option<DurableShellJobRuntime>,
     ) -> Result<Self, CompositeDispatcherError> {
+        Self::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+            task_store,
+            config,
+            project_root,
+            shell_config,
+            external,
+            session_id,
+            ops_lifecycle,
+            durable_shell_runtime,
+            ShellSecretSlots::default(),
+        )
+    }
+
+    /// [`Self::new_with_ops_lifecycle_and_durable_shell`] for a session whose
+    /// shell commands receive named secret slots: the shell tools' one job
+    /// manager carries `shell_secret_slots`, so the foreground tool and the
+    /// detached jobs resolve the same slots at each launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ops_lifecycle_durable_shell_and_secret_slots(
+        task_store: Arc<dyn TaskStore>,
+        config: &BuiltinToolConfig,
+        project_root: Option<PathBuf>,
+        shell_config: Option<ShellConfig>,
+        external: Option<Arc<dyn AgentToolDispatcher>>,
+        session_id: Option<String>,
+        ops_lifecycle: Option<Arc<dyn OpsLifecycleRegistry>>,
+        durable_shell_runtime: Option<DurableShellJobRuntime>,
+        shell_secret_slots: ShellSecretSlots,
+    ) -> Result<Self, CompositeDispatcherError> {
         let mut builtin_tools: Vec<Arc<dyn BuiltinTool>> = Vec::new();
         let shell_session_id = session_id.clone();
         // The project root is a concrete authority threaded by the caller (the
@@ -347,7 +377,8 @@ impl CompositeDispatcher {
         // Add shell tools if enabled
         let job_manager = if let Some(ref cfg) = shell_config {
             if cfg.enabled {
-                let mut manager = JobManager::new(cfg.clone());
+                let mut manager =
+                    JobManager::new(cfg.clone()).with_secret_slots(shell_secret_slots);
                 if let Some(session_id) = shell_session_id
                     .as_deref()
                     .and_then(|id| meerkat_core::types::SessionId::parse(id).ok())
@@ -1470,18 +1501,28 @@ impl AgentToolDispatcher for CompositeDispatcher {
                 return Err(OpsLifecycleBindError::Unsupported);
             }
 
+            // The rebuilt shell job manager resolves the same named secret
+            // slots: they live on the manager, the one carrier, so the
+            // rebuild reads them there.
+            let shell_secret_slots = owned
+                .job_manager
+                .as_ref()
+                .map(|manager| manager.secret_slots().clone())
+                .unwrap_or_default();
             #[cfg_attr(not(feature = "skills"), allow(unused_mut))]
-            let mut rebound = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
-                Arc::clone(&owned.task_store),
-                &owned.builtin_config,
-                owned.project_root.clone(),
-                owned.shell_config.clone(),
-                rebound_external,
-                Some(owner_bridge_session_id.to_string()),
-                Some(registry),
-                owned.durable_shell_runtime.clone(),
-            )
-            .map_err(|_| OpsLifecycleBindError::Unsupported)?;
+            let mut rebound =
+                CompositeDispatcher::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+                    Arc::clone(&owned.task_store),
+                    &owned.builtin_config,
+                    owned.project_root.clone(),
+                    owned.shell_config.clone(),
+                    rebound_external,
+                    Some(owner_bridge_session_id.to_string()),
+                    Some(registry),
+                    owned.durable_shell_runtime.clone(),
+                    shell_secret_slots,
+                )
+                .map_err(|_| OpsLifecycleBindError::Unsupported)?;
 
             // The rebuilt shell job manager must keep the durable process
             // custody the host bound to the original one; otherwise shell
@@ -1581,6 +1622,8 @@ mod builtin_owner_tests;
 mod shell_beside_file_tools_tests;
 #[cfg(all(test, unix))]
 mod shell_job_limits_tests;
+#[cfg(all(test, unix))]
+mod shell_waiting_job_slot_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

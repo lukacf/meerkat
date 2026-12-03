@@ -32,7 +32,11 @@ async fn the_wait_host(scope: &RuntimeScope) -> WaitHost {
     let (manifest, persistence) = create_persistence_bundle(scope)
         .await
         .expect("the realm's persistence opens");
-    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
     let surface = the_persistent_surface_over(scope, manifest, persistence).await;
     WaitHost {
@@ -180,7 +184,11 @@ async fn rkat_offers_the_wait_once_its_schedule_host_runs() {
     let (manifest, persistence) = create_persistence_bundle(&scope)
         .await
         .expect("the realm's persistence opens");
-    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        &scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     assert!(
         !wait_is_offered(&workgraph),
         "no host serves the realm's waits before rkat's schedule host starts"
@@ -338,7 +346,11 @@ async fn a_wake_for_the_session_of_a_run_in_the_same_process_is_delivered_into_i
     let (manifest, persistence) = create_persistence_bundle(&scope)
         .await
         .expect("the realm's persistence opens");
-    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        &scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
     let (surface, run) = a_run_and_the_surface_it_builds(&scope, manifest, persistence).await;
     let registration = surface.state.run_sessions.register(
@@ -398,7 +410,11 @@ async fn the_tools_of_the_turn_a_wake_starts(
     let (manifest, persistence) = create_persistence_bundle(scope)
         .await
         .expect("the realm's persistence opens");
-    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
     let offered = Arc::new(Mutex::new(Vec::<String>::new()));
     let model: Arc<dyn LlmClient> = Arc::new(CapturingLlmClient::new(
@@ -916,7 +932,11 @@ async fn on_a_realm_without_hosting_claims_a_stored_sessions_wake_stays_owed_and
         ),
     )
     .expect("the realm composed over a store without hosting claims");
-    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        &scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
     let (surface, run) = a_run_and_the_surface_it_builds(&scope, manifest, persistence).await;
     let registration = surface.state.run_sessions.register(
@@ -1152,7 +1172,11 @@ async fn the_wait_host_observing_at(
     let (_manifest, persistence) = create_persistence_bundle(scope)
         .await
         .expect("the realm's persistence opens");
-    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
     let schedule_service = persistence.schedule_service();
     let workgraph_store = persistence.workgraph_store();

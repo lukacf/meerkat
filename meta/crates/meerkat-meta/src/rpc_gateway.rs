@@ -201,6 +201,11 @@ struct GatewayRuntimeOptions {
     /// refuses init; `None` keeps `Config::default()`. A native realm's
     /// effective configuration takes this slot when the launch names one.
     host_config: Option<Config>,
+    /// What the host configuration states about the WorkGraph attention
+    /// weighing ledger: the two `[tools]` keys, read from the same file as
+    /// `host_config` (or from the native realm's documents) at init. The
+    /// typed `host_config` does not carry them. The default states neither.
+    host_workgraph_attention: meerkat::WorkGraphAttentionHostKeys,
     /// The files `runtime_options.meerkat_config_path`,
     /// `routing_config_path`, `gating_config_path` and `console_config_path`
     /// name, kept beside what was read from them: the launch declares each
@@ -531,6 +536,7 @@ impl Default for GatewayRuntimeOptions {
             composition_authority: crate::mob_composition_manifest::CompositionAuthority::default(),
             compaction: None,
             host_config: None,
+            host_workgraph_attention: meerkat::WorkGraphAttentionHostKeys::default(),
             named_config_files: Vec::new(),
             native_realm: None,
             member_auth_binding: None,
@@ -9003,6 +9009,25 @@ comms = true
         }
     }
 
+    /// The pursuit line's launch key is gone: the host's switch for the
+    /// attention ledger is the one opt-in, and a launch that names the
+    /// key is refused as naming a field this gateway does not know.
+    #[test]
+    fn gateway_runtime_options_refuse_the_removed_workgraph_pursuit_key() {
+        for value in [json!(true), json!(false)] {
+            let error = parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "workgraph_pursuit": value } }),
+                Some(std::path::Path::new("/var/lib/meta/state")),
+            )
+            .map(|_| ())
+            .expect_err("the removed key is refused");
+            assert!(
+                error.contains("unsupported runtime_options fields: workgraph_pursuit"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn gateway_identity_bootstrap_mode_parse_matrix_is_strict() {
         use crate::IdentityBootstrapMode;
@@ -11483,6 +11508,13 @@ fn parse_gateway_runtime_options(
             crate::gateway_composition::load_gateway_host_config(std::path::Path::new(path))
                 .map_err(|error| format!("runtime_options.meerkat_config_path: {error}"))?,
         );
+        // The two keys about the WorkGraph attention ledger, from the same
+        // file: the typed configuration above does not carry them.
+        parsed.host_workgraph_attention =
+            crate::gateway_composition::load_gateway_host_workgraph_attention(
+                std::path::Path::new(path),
+            )
+            .map_err(|error| format!("runtime_options.meerkat_config_path: {error}"))?;
         parsed.named_config_files.push(PathBuf::from(path));
     }
     if let Some(value) = runtime_options.get("http_listen") {
@@ -20463,10 +20495,11 @@ external_addressable = true
     // anything durable is touched or any factory is built, and neither falls
     // back to the default configuration or the default binding.
     if let Some(realm) = gateway_options.native_realm.as_ref() {
-        let config = crate::native_realm::read_native_realm_config(realm)
+        let (config, workgraph_attention) = crate::native_realm::read_native_realm_host(realm)
             .await
             .map_err(|refusal| fail_member_route(&request_id, &refusal))?;
         gateway_options.host_config = Some(config);
+        gateway_options.host_workgraph_attention = workgraph_attention;
     }
     if let Some(binding) = gateway_options.member_auth_binding.clone() {
         let recorded = crate::native_realm::validate_member_auth_binding(
@@ -21253,7 +21286,7 @@ external_addressable = true
         // inheritance), the schedule host, and the RPC surface. The
         // state dir travels along for the cross-process admission
         // sidecar (a durable store is shareable across processes).
-        let (workgraph, workgraph_slot) = match &gateway_options.workgraph {
+        let (mut workgraph, workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
                 None,
                 crate::storage_health::StorageSlotSummary::declared_ephemeral(
@@ -21263,10 +21296,11 @@ external_addressable = true
                 ),
             ),
             GatewayWorkgraphOption::Enabled => {
-                match crate::workgraph_wiring::attach_workgraph_tools_reporting(
+                match crate::workgraph_wiring::attach_workgraph_tools_for_host(
                     &inner_builder,
                     storage_layout.state_dir(),
                     &schedule_owner_id,
+                    &gateway_options.host_workgraph_attention,
                 ) {
                     Ok((service, slot)) => (
                         Some((service, slot, storage_layout.state_dir().to_path_buf())),
@@ -21289,10 +21323,11 @@ external_addressable = true
                 // Open failure keeps the boot-without-workgraph posture
                 // (health-visible as a degraded slot).
                 let _ = std::fs::create_dir_all(dir);
-                match crate::workgraph_wiring::attach_workgraph_tools_reporting(
+                match crate::workgraph_wiring::attach_workgraph_tools_for_host(
                     &inner_builder,
                     dir,
                     &schedule_owner_id,
+                    &gateway_options.host_workgraph_attention,
                 ) {
                     Ok((service, slot)) => (
                         Some((service, slot, dir.clone())),
@@ -21310,6 +21345,24 @@ external_addressable = true
                     ),
                 }
             }
+        };
+        // Every launch that has a WorkGraph makes a pursuit over it and
+        // goes on with the pursuit's value of the service: the tool
+        // slot, the bootstrap spec and the `meta/workgraph/*` methods
+        // read and write through it, and it answers the goal status
+        // read's start-pass member. Whether the pursuit weighs
+        // committed writes is the host's one switch, which the pursuit
+        // reads from the service; a launch that does not speak for its
+        // mob's composition opens and attaches nothing (it acts
+        // nowhere).
+        let workgraph_pursuit = if let Some((service, _, workgraph_state_dir)) = workgraph.take() {
+            let pursuit = crate::workgraph_pursuit::launch_pursuit(service);
+            let told = pursuit.workgraph_service().clone();
+            let slot = crate::workgraph_wiring::install_workgraph_tools(&inner_builder, &told);
+            workgraph = Some((told, slot, workgraph_state_dir));
+            Some(pursuit)
+        } else {
+            None
         };
         let workgraph_service = workgraph.as_ref().map(|(service, _, _)| service.clone());
         let agent_mob_tools_slot = Arc::clone(&inner_builder.default_mob_tools);
@@ -21509,6 +21562,7 @@ external_addressable = true
             spec = spec.with_session_identity_config_root(root.clone());
         }
         spec.controller_pin_source = Some(controller_pin_source);
+        spec.workgraph_pursuit = workgraph_pursuit;
         if let Some((_, admission_slot, workgraph_state_dir)) = &workgraph {
             // Durable (cross-process shareable) store: register the
             // tool-plane admission slot and the sidecar lock beside it.
@@ -21758,9 +21812,10 @@ external_addressable = true
             GatewayWorkgraphOption::DurableDir(dir) => {
                 let _ = std::fs::create_dir_all(dir);
                 workgraph_sidecar_dir = Some(dir.clone());
-                match crate::workgraph_wiring::open_workgraph_service_reporting(
+                match crate::workgraph_wiring::open_workgraph_service_for_host(
                     dir,
                     &schedule_owner_id,
+                    &gateway_options.host_workgraph_attention,
                 ) {
                     Ok(service) => (
                         Some(service),
@@ -21778,9 +21833,15 @@ external_addressable = true
                     ),
                 }
             }
+            // The memory store of an ephemeral launch keeps no attention
+            // ledger. The host's statement goes with its service all the
+            // same, as with every WorkGraph service of a gateway: an
+            // opted-in host's start then answers `not_taken` for it.
             GatewayWorkgraphOption::Enabled => (
-                Some(crate::workgraph_wiring::ephemeral_workgraph_service(
-                    &schedule_owner_id,
+                Some(crate::workgraph_wiring::with_host_workgraph_attention(
+                    crate::workgraph_wiring::ephemeral_workgraph_service(&schedule_owner_id),
+                    None,
+                    &gateway_options.host_workgraph_attention,
                 )),
                 crate::storage_health::StorageSlotSummary::declared_ephemeral(
                     "workgraph",

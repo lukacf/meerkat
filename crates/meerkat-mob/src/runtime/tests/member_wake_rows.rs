@@ -506,6 +506,35 @@ impl WakeFixture {
         .await
     }
 
+    /// [`Self::new`], for a mob whose workers have the WorkGraph tools of
+    /// the mob's realm in `host_workgraph`'s store, with the mob's wake
+    /// retry backoff when one is given.
+    async fn with_workgraph(
+        label: &str,
+        host_workgraph: meerkat::WorkGraphService,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+    ) -> Self {
+        Self::build_with_storage_and_workgraph(
+            label,
+            |_| {},
+            |definition| {
+                definition
+                    .profiles
+                    .get_mut(&ProfileName::from("worker"))
+                    .and_then(ProfileBinding::as_inline_mut)
+                    .expect("inline worker")
+                    .tools
+                    .workgraph = true;
+            },
+            false,
+            wake_retry_backoff,
+            MobStorage::in_memory(),
+            Some(host_workgraph),
+            |store| store,
+        )
+        .await
+    }
+
     /// [`Self::build_with_storage`], with the realm's runtime store passed
     /// through `wrap` (a row that injects a runtime store fault wraps it and
     /// keeps the wrapper).
@@ -516,6 +545,34 @@ impl WakeFixture {
         member_seats: bool,
         wake_retry_backoff: Option<(Duration, Duration)>,
         storage: MobStorage,
+        wrap: impl FnOnce(
+            Arc<dyn meerkat_runtime::RuntimeStore>,
+        ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
+        Self::build_with_storage_and_workgraph(
+            label,
+            configure,
+            edit,
+            member_seats,
+            wake_retry_backoff,
+            storage,
+            None,
+            wrap,
+        )
+        .await
+    }
+
+    /// [`Self::build_with_runtime_store`], with the host's WorkGraph service
+    /// the mob is given (none: the mob has no WorkGraph).
+    #[allow(clippy::too_many_arguments)]
+    async fn build_with_storage_and_workgraph(
+        label: &str,
+        configure: impl FnOnce(&mut meerkat::Config),
+        edit: impl FnOnce(&mut MobDefinition),
+        member_seats: bool,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+        storage: MobStorage,
+        host_workgraph: Option<meerkat::WorkGraphService>,
         wrap: impl FnOnce(
             Arc<dyn meerkat_runtime::RuntimeStore>,
         ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
@@ -567,7 +624,8 @@ impl WakeFixture {
             .with_session_service(service.clone())
             .with_default_llm_client(Arc::new(client.clone()))
             .with_member_build_preparer(preparer.clone())
-            .with_spawn_member_customizer(customizer.clone());
+            .with_spawn_member_customizer(customizer.clone())
+            .with_workgraph_service(host_workgraph);
         if let Some((initial, max)) = wake_retry_backoff {
             mob = mob.with_member_wake_retry_backoff(initial, max);
         }
@@ -7631,4 +7689,767 @@ async fn a_retire_after_a_failed_close_answers_the_unregisters_failure_while_the
          registration stood: {leftover}; with the store writing a retire answered {retired:?}"
     );
     closed.fixture.finish().await;
+}
+
+/// How the notice of a turn under a WorkGraph attention projection begins.
+const ATTENTION_NOTICE: &str = "Continue from the WorkGraph attention projection";
+
+/// A host's WorkGraph service over a store of its own, for a row's mob.
+fn attention_rows_host_workgraph() -> meerkat::WorkGraphService {
+    meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "wake-attention-realm",
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    )
+}
+
+/// A pursuit of a host that opted in to the attention ledger, for the
+/// bindings `pursues` says yes to: the host's WorkGraph is a SQLite store
+/// with its continuity witness held and its ledger made. Answers the
+/// pursuit and the host's two directories, which the row keeps.
+async fn opted_in_pursuit(
+    pursues: crate::WorkGraphPursuitPredicate,
+) -> (
+    crate::WorkGraphPursuit,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
+    let (service, directories) = super::workgraph_pursuit_rows::opted_in_host_service().await;
+    let pursuit = crate::WorkGraphPursuit::new(service, pursues);
+    assert!(
+        pursuit.weighs_writes(),
+        "the pursuit of a host that opted in is told of its writes"
+    );
+    (pursuit, directories)
+}
+
+/// A goal in the realm of the fixture's mob whose attention is bound to
+/// `member` in the pursue mode, and the projection of that binding as the
+/// store holds it. On a host that opted in to the attention ledger its
+/// creation owes the member the first turn.
+async fn bound_goal_projection(
+    fixture: &WakeFixture,
+    host_workgraph: &meerkat::WorkGraphService,
+    member: &AgentIdentity,
+) -> meerkat::AttentionContextProjection {
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let goal = mob_workgraph
+        .create_goal(meerkat::GoalCreateRequest {
+            failed_child_join_policy: Default::default(),
+            cancelled_child_join_policy: Default::default(),
+            priority: Default::default(),
+            labels: Default::default(),
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+            evidence_refs: Vec::new(),
+            status: None,
+            realm_id: None,
+            namespace: None,
+            title: "A goal the member is bound to".to_string(),
+            description: None,
+            target: crate::lower_agent_identity_attention_target(fixture.handle.mob_id(), member)
+                .expect("the member's owner target"),
+            mode: meerkat::WorkAttentionMode::Pursue,
+            completion_policy: meerkat::WorkCompletionPolicy::SelfAttest,
+            delegated_authority: meerkat::AttentionDelegatedAuthority::AddEvidence,
+            projection_policy: meerkat::AttentionProjectionPolicy::default(),
+        })
+        .await
+        .expect("create the goal the member is bound to");
+    mob_workgraph
+        .attention_projection(meerkat::AttentionProjectionRequest {
+            binding_id: goal.attention.binding_id,
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the binding's projection")
+        .projection
+}
+
+/// Hand the continuation of `projection` to `member` and answer what the
+/// one who hands it over is answered.
+async fn hand_over(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    projection: &meerkat::AttentionContextProjection,
+) -> Result<crate::MemberTurnHandle, MobError> {
+    // The mob's door takes an attention continuation only as the
+    // hand-over of a started turn. Each row hands over the same start, so
+    // a second hand-over of a row is the same input to the session.
+    let continuation = super::as_a_started_attention_turn(
+        meerkat::surface::workgraph_attention_continuation(projection)
+            .expect("the projection's continuation"),
+        projection,
+        1,
+    );
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .start_attention_continuation(member, continuation),
+    )
+    .await
+    .expect("the handover answers")
+}
+
+/// A WorkGraph attention continuation handed to a member that is seated and
+/// not materialized brings it up: the member is live afterwards, the host
+/// prepared its build exactly once, and the member takes one turn that
+/// starts from the continuation's notice, with WorkGraph tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_wakes_a_released_member_once_and_it_takes_one_turn() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture = WakeFixture::with_workgraph("wake-attention", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-member").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    let turn = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    let admission = turn
+        .admission()
+        .expect("the one who handed it over is answered with the admission");
+    assert!(
+        !admission.deduplicated,
+        "the first handover of a continuation matches no earlier one"
+    );
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live),
+        "the continuation brought the member up"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        1,
+        "the member's build was prepared exactly once"
+    );
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once for the continuation"
+    );
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "that call starts from the continuation's notice"
+    );
+    let tools = fixture.client.tools_of_request_mentioning(ATTENTION_NOTICE);
+    assert!(
+        tools.iter().any(|tool| tool.starts_with("workgraph_")),
+        "the turn has WorkGraph tools: {tools:?}"
+    );
+    fixture.finish().await;
+}
+
+/// An opened pursuit that is not bound to its mob materializes nobody. A
+/// goal is bound to a member, the member is released (seated, not
+/// materialized) and the pursuit of the mob's realm is opened. The bound
+/// item is then written, which the opened pursuit is told: the member stays
+/// Dormant, the host prepares no build and no model is called. Bound to the
+/// mob, the pursuit makes its start-time pass, which starts the turn that
+/// write owes: the member is brought up and takes one turn from the notice.
+/// The notice that waited is weighed after it and finds that start
+/// outstanding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opened_pursuit_that_is_not_bound_materializes_nobody() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_: &meerkat::WorkAttentionBinding| true)).await;
+    let host_workgraph = pursuit.workgraph_service().clone();
+    let fixture =
+        WakeFixture::with_workgraph("wake-opened-pursuit", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("opened-pursuit-member").await;
+    // Bound before the pursuit is opened: the goal's own creation is told
+    // to nobody.
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let prepared_before = fixture.preparer.prepared_count();
+    let started_before = fixture.client.started_count();
+
+    let opened = pursuit
+        .open(fixture.handle.mob_id())
+        .expect("open the pursuit");
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(&host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let revision: meerkat::UpdateWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": projection.work_ref.item_id,
+        "expected_revision": projection.item_revision,
+        "description": "revised while the pursuit is open and not bound",
+    }))
+    .expect("an item revision");
+    mob_workgraph
+        .update(revision)
+        .await
+        .expect("revise the bound item");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "an opened pursuit that is not bound leaves a member that is not materialized as it is"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        prepared_before,
+        "an opened pursuit that is not bound has no build prepared"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "an opened pursuit that is not bound calls no model"
+    );
+
+    opened
+        .bind(&fixture.handle)
+        .expect("bind the opened pursuit");
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "bound, the pursuit starts the turn the write owes and the member takes it from \
+         the notice"
+    );
+    fixture.finish().await;
+}
+
+/// The same continuation handed over a second time while its turn runs is
+/// one input: the second handover is answered with the admission of the
+/// first, and the member takes one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_attention_continuation_handed_over_twice_is_one_turn() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture =
+        WakeFixture::with_workgraph("wake-attention-twice", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-twice").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.client.block();
+    let first = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    fixture.client.wait_started(started_before + 1).await;
+    let second = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the second handover is answered");
+    let first_admission = first.admission().expect("the first handover's admission");
+    let second_admission = second.admission().expect("the second handover's admission");
+    assert!(
+        !first_admission.deduplicated,
+        "the first handover matches no earlier one"
+    );
+    assert!(
+        second_admission.deduplicated,
+        "the second handover is matched to the first"
+    );
+    assert_eq!(
+        second_admission.input_id, first_admission.input_id,
+        "both are answered with the one input the session admitted"
+    );
+
+    fixture.client.release();
+    tokio::time::timeout(WAIT, first.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once for the two handovers"
+    );
+    assert_eq!(fixture.client.requests_mentioning(ATTENTION_NOTICE), 1);
+    fixture.finish().await;
+}
+
+/// A continuation for a released member whose wake is refused is answered
+/// with the wake's typed refusal, and nothing was handed over: the member
+/// stays dormant, its model is not called, and the same continuation handed
+/// over again once the host prepares the member's build is admitted as a
+/// first handover and runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_whose_wake_is_refused_is_answered_with_the_refusal() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture = WakeFixture::with_workgraph(
+        "wake-attention-refused",
+        host_workgraph.clone(),
+        Some((PREPARATION_RETRY, PREPARATION_RETRY)),
+    )
+    .await;
+    let member = fixture.spawn("attention-refused").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Retryable);
+    let refused = hand_over(&fixture, &member, &projection).await.map(|_| ());
+    assert!(
+        refused_for_build_preparation_retry(&refused),
+        "the one who handed the continuation over is answered with the wake's refusal: \
+         {refused:?}"
+    );
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "a refused wake leaves the member dormant"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a refused continuation"
+    );
+
+    // The host prepares the build now; the retry it asked for ends first.
+    fixture
+        .wait_host_preparation(
+            &member,
+            Some(mob_dsl::HostPreparationCause::BuildPreparationRetry),
+        )
+        .await;
+    fixture.preparer.answer_with(PreparerAnswer::Prepared);
+    fixture.wait_host_preparation(&member, None).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the refused continuation left nothing that wakes the member later"
+    );
+    let turn = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    assert!(
+        !turn
+            .admission()
+            .expect("the handover's admission")
+            .deduplicated,
+        "the refused handover left no input: this one is a first handover"
+    );
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once"
+    );
+    fixture.finish().await;
+}
+
+/// A continuation for a released member whose wake fails for good is
+/// answered with the wake's failure, and nothing was handed over: the
+/// member's model is not called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_whose_wake_fails_is_answered_with_the_failure() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture =
+        WakeFixture::with_workgraph("wake-attention-failed", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-failed").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Final);
+    let failed = hand_over(&fixture, &member, &projection).await.map(|_| ());
+    assert!(
+        matches!(failed, Err(MobError::MemberRestoreFailed { ref member_id, .. }) if member_id == &member),
+        "the one who handed the continuation over is answered with the wake's failure: \
+         {failed:?}"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a continuation whose wake failed"
+    );
+    fixture.finish().await;
+}
+
+/// With pursuit attached, a write to the item of a released member's
+/// pursued binding wakes that member exactly once and it takes one turn
+/// that starts from the continuation's notice. A released member whose
+/// binding the host does not state is not woken by a write to its item.
+/// The write is the goal's own creation: a goal the host binds to a member
+/// owes that member its first turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_wakes_a_released_member_whose_binding_is_pursued_and_no_other() {
+    let not_pursued = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let excluded = Arc::clone(&not_pursued);
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(move |binding: &meerkat::WorkAttentionBinding| {
+            !excluded
+                .lock()
+                .expect("not pursued")
+                .contains(&binding.target.target_key())
+        }))
+        .await;
+    let fixture =
+        WakeFixture::with_workgraph("wake-pursuit", pursuit.workgraph_service().clone(), None)
+            .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let stated = fixture.spawn("pursuit-stated").await;
+    let unstated = fixture.spawn("pursuit-unstated").await;
+    not_pursued.lock().expect("not pursued").insert(
+        crate::lower_agent_identity_attention_target(fixture.handle.mob_id(), &unstated)
+            .expect("the member's owner target")
+            .to_attention_target()
+            .target_key(),
+    );
+    fixture.release(&stated).await;
+    fixture.release(&unstated).await;
+    let started_before = fixture.client.started_count();
+
+    // The host binds a goal to each: two writes each, told in this order.
+    bound_goal_projection(&fixture, pursuit.workgraph_service(), &unstated).await;
+    bound_goal_projection(&fixture, pursuit.workgraph_service(), &stated).await;
+
+    fixture
+        .wait_residency(&stated, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fixture.residency(&unstated),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "a member whose binding is not stated is not woken"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        1,
+        "exactly one member was woken, once"
+    );
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the woken member's model is called once"
+    );
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "that call starts from the continuation's notice"
+    );
+    fixture.finish().await;
+}
+
+/// A start the pursuit could not hand over, because the member's wake was
+/// refused, is taken back: the wake's refusal is the mob's typed answer
+/// that nothing was delivered, the pursuit reports it to the start entry
+/// as a refusal, and the entry withdraws the start, so the turn is owed
+/// again and its count is spent. The same write told again, once the host
+/// prepares the member's build, starts the turn under the next count and
+/// wakes the member. Told once more after that, it starts no second turn.
+/// The write is the goal's own creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_whose_wake_was_refused_starts_its_turn_when_it_is_told_again() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-refused",
+        pursuit.workgraph_service().clone(),
+        Some((PREPARATION_RETRY, PREPARATION_RETRY)),
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let member = fixture.spawn("pursuit-refused").await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Retryable);
+    // The goal is made through a copy of the pursuit's service that keeps
+    // the notice of its creation, so that the row can tell it again.
+    let (retelling, host_writes) =
+        super::workgraph_pursuit_rows::Retelling::before(pursuit.workgraph_service());
+    let retelling = retelling.expect("the pursuit's service has its observer");
+    let projection = bound_goal_projection(&fixture, &host_writes, &member).await;
+    fixture
+        .wait_host_preparation(
+            &member,
+            Some(mob_dsl::HostPreparationCause::BuildPreparationRetry),
+        )
+        .await;
+    // The refused start is taken back: the record is not "started", and
+    // its one start stays counted.
+    let record = || async {
+        let read = crate::mob_scoped_workgraph_service(
+            pursuit.workgraph_service(),
+            fixture.handle.mob_id(),
+        )
+        .expect("mob realm")
+        .expect("the mob's WorkGraph service")
+        .goal_attention_status(meerkat::GoalStatusRequest {
+            binding_id: projection.binding_id.clone(),
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the goal status read")
+        .attention_weighing;
+        match read {
+            Some(meerkat::AttentionWeighingView::Row { record, starts, .. }) => (record, starts),
+            other => panic!("expected the binding's row, got {other:?}"),
+        }
+    };
+    tokio::time::timeout(WAIT, async {
+        while record().await.0 == meerkat::AttentionWeighingRecordValue::Started {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the refused start is taken back");
+    // Each notice of the goal's creation (told twice) is weighed while the
+    // wake is refused, and each one that finds the turn owed spends a
+    // start that is taken back: at least one.
+    let refused_starts = record().await.1;
+    assert!(
+        refused_starts >= 1,
+        "the start that was taken back stays counted: {refused_starts}"
+    );
+    fixture.preparer.answer_with(PreparerAnswer::Prepared);
+    fixture.wait_host_preparation(&member, None).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the refused continuation left nothing that wakes the member later"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a continuation whose wake was refused"
+    );
+
+    // Told again by a copy of the notice of the goal's own creation: a
+    // row cannot make a notice.
+    let told_again = || retelling.tell_again_of(&projection.work_ref.item_id);
+    told_again();
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    told_again();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the refused start was taken back, so the write told again starts the turn; told \
+         once more, it starts no second one"
+    );
+    assert_eq!(fixture.client.requests_mentioning(ATTENTION_NOTICE), 1);
+    let starts = record().await.1;
+    assert!(
+        starts > refused_starts,
+        "the turn that ran is a start of its own, after the ones that were taken back: \
+         {starts} after {refused_starts}"
+    );
+    fixture.finish().await;
+}
+
+/// The host revises the item of `projection`, in the realm of the fixture's
+/// mob.
+async fn revise_bound_item(
+    host_workgraph: &meerkat::WorkGraphService,
+    fixture: &WakeFixture,
+    projection: &meerkat::AttentionContextProjection,
+    text: &str,
+) {
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let item = mob_workgraph
+        .get(None, None, projection.work_ref.item_id.clone())
+        .await
+        .expect("read the item");
+    let revision: meerkat::UpdateWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": item.id,
+        "expected_revision": item.revision,
+        "description": text,
+    }))
+    .expect("an item revision");
+    mob_workgraph
+        .update(revision)
+        .await
+        .expect("the host revises the item");
+}
+
+/// What the member of a pursued binding does with a peer's message and a
+/// write that both arrive while its turn runs. The peer's message waits in
+/// the member's session. The write finds the running turn in its way: the
+/// ledger records no second start while one is outstanding, and the
+/// pursuit asks the start entry once more when that turn ends, which hands
+/// over one continuation for the item as revised.
+///
+/// Whether the session takes up the peer's message together with that
+/// continuation or before it is not fixed: the continuation is handed over
+/// once the held turn's end is told, which can come before or after the
+/// session starts its next run. The row asserts what holds either way: the
+/// peer's message reaches the member's transcript once, the revision
+/// reaches the model in a turn that starts from the notice, and the member
+/// takes one or two turns after the held one, never more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_and_a_write_that_arrive_during_a_turn_are_both_taken_up_once() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-beside-peer",
+        pursuit.workgraph_service().clone(),
+        None,
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let sender = fixture.spawn("pursuit-peer-sender").await;
+    let recipient = fixture.spawn("pursuit-peer-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let started_before = fixture.client.started_count();
+
+    // The recipient's first turn, for its goal's creation, is held open.
+    fixture.client.block();
+    let projection = bound_goal_projection(&fixture, pursuit.workgraph_service(), &recipient).await;
+    fixture.client.wait_started(started_before + 1).await;
+
+    // A peer's message and a revision arrive while it runs.
+    let body = token("pursuit-beside-peer");
+    let revision = token("pursuit-beside-peer-revision");
+    fixture
+        .raw_peer_send(&sender, &recipient, &body)
+        .await
+        .expect("the peer's message is accepted");
+    revise_bound_item(
+        pursuit.workgraph_service(),
+        &fixture,
+        &projection,
+        &revision,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fixture.client.requests_mentioning(&revision),
+        0,
+        "no continuation is handed over for the revision while the held turn's start is \
+         outstanding"
+    );
+
+    fixture.client.release();
+    let delivered = fixture.delivered_count(&recipient, &body).await;
+    tokio::time::timeout(WAIT, async {
+        while fixture.client.requests_mentioning(&revision) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revision reaches the model in a turn of its own start");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls_after_the_held_turn = fixture.client.started_count() - started_before - 1;
+    let calls_holding_the_revision_and_the_notice = fixture
+        .client
+        .requests_mentioning_all(&[&revision, ATTENTION_NOTICE]);
+    assert_eq!(
+        delivered, 1,
+        "the peer's message reaches the member's transcript once"
+    );
+    assert!(
+        calls_holding_the_revision_and_the_notice >= 1,
+        "the revision reaches the model in a turn that starts from the notice"
+    );
+    assert!(
+        (1..=2).contains(&calls_after_the_held_turn),
+        "after the held turn the member takes one turn for both or one for each, never \
+         more: {calls_after_the_held_turn}"
+    );
+    fixture.finish().await;
+}
+
+/// What the member of a pursued binding does with a peer's message that
+/// arrives beside TWO revisions of its item while its turn runs. Neither
+/// revision is handed over while the running turn's start is outstanding;
+/// when the turn ends the pursuit asks the start entry once, and the one
+/// continuation it hands over is for the item as last revised. The earlier
+/// revision's text never reaches the model by itself: every model call
+/// that holds it also holds the later one.
+///
+/// As in the row before, whether the session takes up the peer's message
+/// together with that continuation or before it is not fixed. The row
+/// asserts what holds either way: the peer's message reaches the member's
+/// transcript once, the later revision reaches the model in a turn that
+/// starts from the notice, no call holds the earlier revision without the
+/// later one, and the member takes one or two turns after the held one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_beside_two_writes_during_a_turn_meets_one_continuation_for_the_later() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-peer-two",
+        pursuit.workgraph_service().clone(),
+        None,
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let sender = fixture.spawn("pursuit-two-sender").await;
+    let recipient = fixture.spawn("pursuit-two-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let started_before = fixture.client.started_count();
+
+    // The recipient's first turn, for its goal's creation, is held open.
+    fixture.client.block();
+    let projection = bound_goal_projection(&fixture, pursuit.workgraph_service(), &recipient).await;
+    fixture.client.wait_started(started_before + 1).await;
+
+    let body = token("pursuit-peer-two");
+    let earlier = token("pursuit-peer-two-earlier-revision");
+    let later = token("pursuit-peer-two-later-revision");
+    fixture
+        .raw_peer_send(&sender, &recipient, &body)
+        .await
+        .expect("the peer's message is accepted");
+    revise_bound_item(pursuit.workgraph_service(), &fixture, &projection, &earlier).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    revise_bound_item(pursuit.workgraph_service(), &fixture, &projection, &later).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    fixture.client.release();
+    let delivered = fixture.delivered_count(&recipient, &body).await;
+    tokio::time::timeout(WAIT, async {
+        while fixture.client.requests_mentioning(&later) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the later revision reaches the model");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls_after_the_held_turn = fixture.client.started_count() - started_before - 1;
+    let calls_holding_the_later_revision_and_the_notice = fixture
+        .client
+        .requests_mentioning_all(&[&later, ATTENTION_NOTICE]);
+    let calls_holding_the_earlier_revision = fixture.client.requests_mentioning(&earlier);
+    let calls_holding_both_revisions = fixture.client.requests_mentioning_all(&[&earlier, &later]);
+    assert_eq!(
+        delivered, 1,
+        "the peer's message reaches the member's transcript once"
+    );
+    assert!(
+        calls_holding_the_later_revision_and_the_notice >= 1,
+        "the later revision reaches the model in a turn that starts from the notice"
+    );
+    assert_eq!(
+        calls_holding_the_earlier_revision, calls_holding_both_revisions,
+        "no continuation is made for the earlier revision: it reaches the model only beside \
+         the later one"
+    );
+    assert!(
+        (1..=2).contains(&calls_after_the_held_turn),
+        "after the held turn the member takes one turn for both or one for each, never \
+         more: {calls_after_the_held_turn}"
+    );
+    fixture.finish().await;
 }

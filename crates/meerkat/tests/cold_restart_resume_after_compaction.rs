@@ -2263,6 +2263,13 @@ mod tests {
         > {
             self.inner.transcript_notice_handle()
         }
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &meerkat_core::lifecycle::RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.inner.state_first_dispatch(run_id, first_dispatch);
+        }
         async fn apply(
             &mut self,
             run_id: meerkat_core::lifecycle::RunId,

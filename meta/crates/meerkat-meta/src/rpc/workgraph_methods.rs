@@ -9,8 +9,11 @@
 //!   and `attention/reassign` is fetched server-side from `binding_id`;
 //!   wire-supplied witnesses are rejected (they are unforgeable by design).
 //! - Attention targets accept an additional `{kind:"identity", identity}`
-//!   form, lowered through `meerkat_mob::lower_agent_identity_attention_target`
-//!   with this runtime's mob id, and `{kind:"lowered_owner", owner_key}` as
+//!   form, which takes an identity's name: the name is mapped to its member
+//!   id and lowered through `meerkat_mob::lower_agent_identity_attention_target`
+//!   with this runtime's mob id, so the stored key is the member's own (a
+//!   name that begins with the marker of an encoded member id is refused),
+//!   and `{kind:"lowered_owner", owner_key}` as
 //!   an alias of `owner` — the spelling results serialize, so a result's
 //!   `attention.target` round-trips verbatim into params. Session targets
 //!   that resolve to a member (roster, or the shared session store's
@@ -100,8 +103,14 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
 /// reassignment is an operator recovery act (upstream ask 23): its principal
 /// is the AUTHENTICATED console principal, so the method does not exist on
 /// the host stdin surface, which carries no wire principal to attribute.
-pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] =
-    &["meta/workgraph/attention/break_glass_reassign"];
+/// The reconciliation of an attention ledger record is the same kind of
+/// act: it records the authenticated console principal in its receipt, and
+/// it is an access admin's alone (see its arm in
+/// [`handle_workgraph_method`]).
+pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] = &[
+    "meta/workgraph/attention/break_glass_reassign",
+    "meta/workgraph/attention/reconcile",
+];
 
 /// Whether `method` belongs to the workgraph RPC namespace (known or not).
 pub(crate) fn is_workgraph_method(method: &str) -> bool {
@@ -207,6 +216,39 @@ fn workgraph_error_to_rpc(error: WorkGraphError) -> JsonRpcError {
                 "detail": detail,
             })),
         },
+    }
+}
+
+/// `data.kind` of a refused `attention/reconcile`. The refusal itself, the
+/// store's or the machine's own by its kind, is under `data.refusal`.
+pub(crate) const ATTENTION_RECONCILIATION_REFUSED_KIND: &str = "attention_reconciliation_refused";
+
+/// Map a refused reconciliation onto the wire taxonomy by its variant: a
+/// statement the store refuses before the machine is asked reads as invalid
+/// params; the machine's refusal and a row another writer moved are the
+/// typed conflict (the statement differs from what the store holds, or the
+/// record is not one a reconciliation takes: read it again); everything
+/// else is a workgraph error. Each carries the typed refusal. No text is
+/// read.
+fn reconciliation_refusal_to_rpc(refusal: meerkat::AttentionReconciliationRefusal) -> JsonRpcError {
+    use meerkat::AttentionReconciliationRefusal as Refusal;
+    let detail = refusal.to_string();
+    let (code, message) = match &refusal {
+        Refusal::InvalidInput { .. } => (-32602, format!("Invalid params: {detail}")),
+        Refusal::MachineRefused { .. } | Refusal::StaleRow => (
+            WORKGRAPH_CONFLICT_CODE,
+            format!("workgraph conflict: {detail}"),
+        ),
+        _ => (WORKGRAPH_ERROR_CODE, detail.clone()),
+    };
+    JsonRpcError {
+        code,
+        message,
+        data: Some(serde_json::json!({
+            "kind": ATTENTION_RECONCILIATION_REFUSED_KIND,
+            "refusal": refusal,
+            "detail": detail,
+        })),
     }
 }
 
@@ -350,6 +392,22 @@ fn reject_non_default_namespace(
 /// binding target is a `WorkAttentionTarget`, whose owner arm is
 /// `LoweredOwner`) — so a result's `attention.target` round-trips verbatim
 /// back into `goal/create`/`attention/reassign` params.
+///
+/// The identity form takes an identity's NAME. The name is mapped to its
+/// member id, the roster's spelling of the member seated for that name
+/// ([`crate::member_comms_id::roster_member_id_for_identity`]), before it is
+/// lowered, so the stored key is the member's own: the key the session form
+/// stores for that member and the one the member's own writes carry. A
+/// string that begins with the marker of an encoded member id is no name
+/// and is refused, as every top-level member field refuses it
+/// ([`crate::member_comms_id::validate_public_member_alias`]): encoded as a
+/// name it would name no member, and decoded it would be a second spelling
+/// of one. A name that holds a `/` is refused as it was before the name was
+/// mapped, with the same answer: the name is first put to the validation a
+/// member owner key gives its last segment
+/// ([`WorkOwnerKey::mob_agent`]), which is what refused it when the name
+/// itself was that segment. The `session` and `owner` forms are other forms:
+/// a session id, and an owner key taken as it is written.
 fn resolve_goal_target(
     mob_id: &meerkat_mob::MobId,
     value: &Value,
@@ -369,9 +427,15 @@ fn resolve_goal_target(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| invalid_params("target.identity must be a non-empty string"))?;
+            // What was refused when the name itself was the key's last
+            // segment stays refused, with the same answer: a name that
+            // holds a `/`, or a mob id that does.
+            WorkOwnerKey::mob_agent(mob_id.as_str(), identity).map_err(invalid_params)?;
+            crate::member_comms_id::validate_public_member_alias("target.identity", identity)
+                .map_err(invalid_params)?;
             meerkat_mob::lower_agent_identity_attention_target(
                 mob_id,
-                &meerkat_mob::AgentIdentity::from(identity),
+                &crate::member_comms_id::roster_member_id_for_identity(identity),
             )
             .map_err(invalid_params)
         }
@@ -1295,6 +1359,29 @@ async fn workgraph_method_answer(
     let Some(service) = service else {
         return Err(workgraph_unavailable_error());
     };
+    // The one place a host operator is named as the origin of a WorkGraph
+    // write. The name is the principal this door authenticated for the
+    // connection, and nothing a request carries is read for it. The host's
+    // stdin door authenticates nobody, and so does a console whose caller
+    // presented no token: their writes stay attributed to nobody. The
+    // service made here is used for this one call; every copy the handler
+    // makes of it below carries the same origin.
+    let operators_service;
+    let service = match surface {
+        WorkgraphSurface::Console {
+            authenticated_principal: Some(principal),
+            ..
+        } if !principal.trim().is_empty() => {
+            operators_service =
+                service
+                    .clone()
+                    .with_commit_origin(meerkat::WorkGraphCommitOrigin::Operator {
+                        principal: principal.trim().to_string(),
+                    });
+            &operators_service
+        }
+        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => service,
+    };
     let mob_id = &admission.mob_handle().definition().id;
     let object = params_object(params)?;
     // The service is realm-scoped at construction; a caller-supplied realm
@@ -1379,9 +1466,11 @@ async fn workgraph_method_answer(
             Ok(to_result_value(&result))
         }
         "meta/workgraph/goal/status" => {
+            // The goal status with its item's targets and, beside them, what
+            // the attention weighing ledger holds for the binding.
             let request: GoalStatusRequest = parse_request(object)?;
             let result = service
-                .goal_status_view(request)
+                .goal_attention_status(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
@@ -1999,6 +2088,106 @@ async fn workgraph_method_answer(
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
         }
+        "meta/workgraph/attention/reconcile" => {
+            // The online form of the operator's reconciliation of one
+            // attention ledger record (the offline form is `meta_gateway
+            // storage-reconcile-attention`). Console surface only (the
+            // HostStdin gate above). The act carries the host's grant, so
+            // this door says who the host's operator is: an access admin
+            // under the configuration committed now. A caller that holds
+            // `workgraph.manage` and is no access admin is refused, and so
+            // is every caller of a console with no access configuration:
+            // such a host's operator reconciles offline. The principal is
+            // the authenticated console principal, never a wire parameter;
+            // it and the mandatory reason are kept in the receipt. One
+            // named record per request. The handler compares nothing: the
+            // store's machine checks the statement against what the store
+            // holds.
+            reject_non_default_namespace(service, &object)?;
+            let WorkgraphSurface::Console {
+                authenticated_principal,
+                access,
+                ..
+            } = surface
+            else {
+                return Err(method_not_found());
+            };
+            let denied = |message: &str| JsonRpcError {
+                code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+                message: message.to_string(),
+                data: Some(serde_json::json!({ "kind": "access_denied" })),
+            };
+            let Some(principal) = authenticated_principal
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(denied(
+                    "an attention reconciliation requires an authenticated console principal: \
+                     its receipt records who reconciled",
+                ));
+            };
+            if !access
+                .map(crate::access::AccessView::refreshed)
+                .as_ref()
+                .is_some_and(crate::access::AccessView::can_administer)
+            {
+                return Err(denied(
+                    "only an access admin reconciles an attention record; nothing was written",
+                ));
+            }
+            if object.contains_key("principal") {
+                return Err(invalid_params(
+                    "principal is not accepted; the authenticated console principal is recorded",
+                ));
+            }
+            if object.contains_key("scope") {
+                return Err(invalid_params(
+                    "scope is not accepted; a request reconciles the one record it names",
+                ));
+            }
+            let binding_id = parse_binding_id(&object)?;
+            let binding_revision = parse_expected_revision(&object)?;
+            let stated = |field: &str| {
+                object.get(field).and_then(Value::as_u64).ok_or_else(|| {
+                    invalid_params(format!("{field} must be a non-negative integer"))
+                })
+            };
+            let item_revision = stated("item_revision")?;
+            let starts = stated("starts")?;
+            let reason = object
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid_params("reason is required and must be non-empty"))?
+                .to_string();
+            let namespace = parse_namespace(&object)?;
+            // The binding as this mob's graph holds it: a graph without it
+            // answers as it answers every read of that binding.
+            service
+                .goal_status(GoalStatusRequest {
+                    binding_id: binding_id.clone(),
+                    realm_id: None,
+                    namespace,
+                })
+                .await
+                .map_err(workgraph_error_to_rpc)?;
+            let reconciled = service
+                .reconcile_attention_ledger_record(
+                    &binding_id,
+                    &meerkat::AttentionOperatorReconciliation {
+                        scope: meerkat::AttentionReconciliationScope::NamedRecord,
+                        binding_revision,
+                        item_revision,
+                        starts,
+                        principal: principal.to_string(),
+                        reason,
+                    },
+                )
+                .await
+                .map_err(reconciliation_refusal_to_rpc)?;
+            Ok(serde_json::json!({ "reconciled": reconciled }))
+        }
         _ => Err(method_not_found()),
     }
 }
@@ -2313,6 +2502,143 @@ mod tests {
             .expect_err("unknown kinds stay rejected");
         assert_eq!(error.code, -32602);
         assert!(error.message.contains("lowered_owner"), "{}", error.message);
+    }
+
+    /// The owner key the identity form of `identity` lowers to.
+    fn identity_form_key(mob_id: &meerkat_mob::MobId, identity: &str) -> WorkOwnerKey {
+        resolve_goal_target(
+            mob_id,
+            &serde_json::json!({ "kind": "identity", "identity": identity }),
+        )
+        .expect("the identity form parses")
+        .to_attention_target()
+        .owner_key()
+        .expect("the identity form lowers to an owner key")
+    }
+
+    /// The identity form names a member by its name. The key it lowers to
+    /// holds the member id, the one every other writer of a member's key
+    /// writes: the name itself where the name is its own member id, and
+    /// its encoding where it is not. The mapping is applied once.
+    #[test]
+    fn resolve_goal_target_identity_form_keys_the_member_id() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+
+        // A name that is its own member id.
+        assert_eq!(
+            identity_form_key(&mob_id, "helper").id,
+            "mob/identity-form-mob/agent/helper"
+        );
+
+        // A name that is not: the key holds the member id.
+        let key = identity_form_key(&mob_id, "team:helper");
+        assert_eq!(key.kind, meerkat::WorkOwnerKind::Agent);
+        assert_eq!(key.id, "mob/identity-form-mob/agent/mk--team_chelper");
+        // It is the key the member's own lowering writes (a session form,
+        // a member's own commit origin).
+        assert_eq!(
+            key,
+            meerkat_mob::lower_agent_identity_owner_key(
+                &mob_id,
+                &meerkat_mob::AgentIdentity::from("mk--team_chelper"),
+            )
+            .expect("the member's own key"),
+        );
+        // The name is trimmed.
+        assert_eq!(identity_form_key(&mob_id, "  team:helper  "), key);
+    }
+
+    /// The identity form takes names. A string that begins with the marker
+    /// of an encoded member id is refused there as it is in every
+    /// top-level member field: encoded as a name it would name no member,
+    /// and decoded it would be a second spelling of one.
+    #[test]
+    fn resolve_goal_target_identity_form_refuses_the_encoded_spelling() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+        for identity in ["mk--team_chelper", "  mk--team_chelper", "mk--helper"] {
+            let error = resolve_goal_target(
+                &mob_id,
+                &serde_json::json!({ "kind": "identity", "identity": identity }),
+            )
+            .expect_err("the encoded spelling is no name");
+            assert_eq!(error.code, -32602, "{identity:?}");
+            assert!(error.data.is_none(), "{identity:?}");
+            assert_eq!(
+                error.message,
+                "Invalid params: target.identity may not use the reserved encoded roster-id \
+                 namespace",
+                "{identity:?}"
+            );
+        }
+    }
+
+    /// A generated runtime alias in the identity form is a name like any
+    /// other: it is never reduced to the identity it was generated for.
+    #[test]
+    fn resolve_goal_target_identity_form_never_reduces_a_generated_alias() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+        assert_eq!(
+            identity_form_key(&mob_id, "rt:team:helper:0").id,
+            "mob/identity-form-mob/agent/mk--rt_cteam_chelper_c0"
+        );
+    }
+
+    /// A run that executes under a goal made in the identity form is its
+    /// worker's own to the resume gate, which knows a worker by the key
+    /// its member id lowers to.
+    #[tokio::test]
+    async fn the_resume_gate_knows_the_worker_of_an_identity_form_goal() {
+        use crate::workgraph_resume_gate::{ResumeCheck, ResumingWorker, WorkGraphResumeGate};
+        use meerkat::GoalCreateRequest;
+
+        const MOB: &str = "identity-form-resume";
+        let mob_id = meerkat_mob::MobId::from(MOB);
+        let service = WorkGraphService::with_scope(
+            std::sync::Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            meerkat_core::mob_realm_id(MOB)
+                .expect("mob realm")
+                .as_str()
+                .to_string(),
+            WorkNamespace::default(),
+        );
+        let target = resolve_goal_target(
+            &mob_id,
+            &serde_json::json!({ "kind": "identity", "identity": "team:helper" }),
+        )
+        .expect("the identity form parses");
+        let request: GoalCreateRequest = serde_json::from_value(serde_json::json!({
+            "title": "durable work",
+            "target": target,
+        }))
+        .expect("goal request");
+        let created = service.create_goal(request).await.expect("create goal");
+        let projection = service
+            .attention_projection(AttentionProjectionRequest {
+                binding_id: created.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("attention projection")
+            .projection;
+
+        // The worker as a resume request names it: by its member id.
+        let member = meerkat_mob::AgentIdentity::from("mk--team_chelper");
+        let session_id = meerkat_core::SessionId::new();
+        let run_id = meerkat_core::lifecycle::RunId::new();
+        let gate = WorkGraphResumeGate::new(service);
+        assert_eq!(
+            gate.check_worker(ResumingWorker {
+                mob_id: &mob_id,
+                agent_identity: &member,
+                session_id: &session_id,
+                run_id: &run_id,
+                attention_projection: Some(&projection),
+                attention_projection_unreadable: None,
+            })
+            .await,
+            ResumeCheck::Continue
+        );
     }
 
     #[test]

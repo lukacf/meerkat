@@ -66,6 +66,7 @@ async fn submit(
         sender_label: None,
         operator_notice: None,
         governed_input: None,
+        attention_continuation: None,
         expected_session_id: None,
     });
     handle

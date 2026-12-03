@@ -5820,7 +5820,7 @@ export type WireToolAccessConstraint = WireToolAccessConstraintAllowNames | Wire
 
 export type AttentionDelegatedAuthority = "add_evidence" | "close_own_review_item" | "request_closure" | "close_if_policy_allows";
 
-export type AttentionContinuityVerdict = "carried" | "not_carried" | "announcement_outstanding" | string;
+export type AttentionContinuityVerdict = "carried" | "not_carried" | "store_written_past" | "announcement_outstanding" | string;
 
 export interface AttentionContinuityViewNoHead {
   continuity: "no_head";
@@ -5964,8 +5964,18 @@ export interface AttentionStartPassDecisionOfferRefused {
   kind: "offer_refused";
 }
 
+export interface AttentionStartPassDecisionExchangeLimit {
+  kind: "exchange_limit";
+  limit: number;
+  starts: number;
+}
+
 export interface AttentionStartPassDecisionContinuityNotCarried {
   kind: "continuity_not_carried";
+}
+
+export interface AttentionStartPassDecisionStoreWrittenPastTheLedger {
+  kind: "store_written_past_the_ledger";
 }
 
 export interface AttentionStartPassDecisionNoLedger {
@@ -6002,7 +6012,7 @@ export interface AttentionStartPassDecisionStoreError {
 }
 
 /** The variants this SDK knows. A later host may send another: its parser keeps an object whose tag it does not know as it came. */
-export type AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError;
+export type AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionExchangeLimit | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionStoreWrittenPastTheLedger | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError;
 
 export type AttentionStartPassNotRunReason = "no_pass_began" | "host_does_not_act" | string;
 
@@ -9925,9 +9935,19 @@ export function parseAttentionStartPassDecision(value: unknown): AttentionStartP
       return {
         kind: "offer_refused",
       };
+    case "exchange_limit":
+      return {
+        kind: "exchange_limit",
+        limit: expectWireInteger(requireWireField(data, "limit", "AttentionStartPassDecision"), "AttentionStartPassDecision.exchange_limit.limit"),
+        starts: expectWireInteger(requireWireField(data, "starts", "AttentionStartPassDecision"), "AttentionStartPassDecision.exchange_limit.starts"),
+      };
     case "continuity_not_carried":
       return {
         kind: "continuity_not_carried",
+      };
+    case "store_written_past_the_ledger":
+      return {
+        kind: "store_written_past_the_ledger",
       };
     case "no_ledger":
       return {

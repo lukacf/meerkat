@@ -711,6 +711,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         UnknownMob::Foreign,
     ),
     (
+        "meta/workgraph/attention/reconcile",
+        true,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
         "meta/workgraph/attention/resume",
         true,
         true,
@@ -1876,6 +1882,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/prune",
     "meta/workgraph/attention/reassign",
+    "meta/workgraph/attention/reconcile",
     "meta/workgraph/attention/resume",
     "meta/workgraph/block",
     "meta/workgraph/claim",

@@ -1419,6 +1419,9 @@ enum StartFailure {
     Refused,
     /// A failed apply of the same kind and text that carries no refusal.
     NotARefusal,
+    /// Refused by the executor before anything of the request ran, said
+    /// with the executor's own kind and no typed reason.
+    RefusedByKind,
 }
 
 /// Executor whose first apply waits for one permit. An apply that carries
@@ -1521,6 +1524,11 @@ impl CoreExecutor for RefusingExecutor {
                     },
                 ),
                 StartFailure::NotARefusal => cause,
+                StartFailure::RefusedByKind => {
+                    meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::request_refused(
+                        "refused before anything of the request ran",
+                    )
+                }
             }));
         }
         Ok(CoreApplyOutput::with_run_result(
@@ -1929,6 +1937,79 @@ async fn a_turn_refused_at_its_start_ends_once_with_the_refusal_and_is_not_start
             ),
             "persistent {persistent}: the refused input's stored record (phase, terminal \
              record, attempts counted)"
+        );
+    }
+}
+
+/// A turn its executor refused before anything of it ran, said with the
+/// executor's own kind (`RequestRefused`) and no typed reason, ends as the
+/// turn refused for its reasoning effort level does: it is handed to the
+/// executor once and never again, its stored record says it was never
+/// executed after that one attempt, the runtime that refused it is kept, and
+/// the turns around it run in their order.
+///
+/// Red form: with the kind mapped onto the rejected primitive's cause this
+/// row fails by its own assertions (three starts and the attempt cap in
+/// place of one start and "never executed"; the form that was run); with
+/// the mapping's arm removed the runtime's loop panics in the mapping's
+/// wildcard arm instead.
+#[tokio::test]
+async fn a_turn_its_executor_refused_by_kind_ends_once_as_never_executed() {
+    for persistent in [true, false] {
+        let end = a_turn_failing_at_its_start(persistent, StartFailure::RefusedByKind, false).await;
+        assert_eq!(
+            end.batches,
+            vec![
+                vec![end.running.clone()],
+                vec![end.refused.clone()],
+                vec![end.behind.clone()],
+                vec![end.later.clone()]
+            ],
+            "persistent {persistent}: the inputs of each start, in order: the refused turn is \
+             started once"
+        );
+        assert_eq!(
+            end.stored,
+            (
+                "Abandoned".to_string(),
+                serde_json::json!({"outcome_type": "abandoned", "reason": "never_executed"}),
+                1,
+            ),
+            "persistent {persistent}: the refused input's stored record (phase, terminal \
+             record, attempts counted)"
+        );
+        assert_eq!(
+            end.relay,
+            vec![
+                Ok((Outcome::Abandoned, Action::RetainRuntime)),
+                Ok((Outcome::Abandoned, Action::RetainRuntime)),
+                Ok((Outcome::Abandoned, Action::CleanupRuntime)),
+            ],
+            "persistent {persistent}: what the refused turn's relay is told, with the live \
+             session present, not observed and absent"
+        );
+        assert_eq!(
+            (
+                end.refused_answer["completion_type"].as_str(),
+                end.running_answer.as_str(),
+                end.behind_answer.as_str(),
+                end.later_answer.as_str()
+            ),
+            (
+                Some("abandoned_with_error"),
+                "completed",
+                "completed",
+                "completed"
+            ),
+            "persistent {persistent}: (the refused turn's answer, the turn that ran ahead, the \
+             turn queued behind, a turn accepted later): {}",
+            end.refused_answer
+        );
+        assert_eq!(
+            end.refused_in_a_lane,
+            (false, false),
+            "persistent {persistent}: the refused input is in a lane (when its turn was \
+             answered, after every turn)"
         );
     }
 }

@@ -34,6 +34,9 @@ mod resumed_run_tests;
 mod schedule_host;
 pub mod served_hosts;
 pub mod webhook;
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod workgraph_pursuit_host_start_tests;
 
 use axum::{
     Json, Router,
@@ -714,11 +717,6 @@ impl AppState {
             .await?;
         let session_store = persistence.session_store();
         let schedule_service = ScheduleService::new(persistence.schedule_store());
-        let workgraph_service = WorkGraphService::with_scope(
-            persistence.workgraph_store(),
-            realm.to_string(),
-            meerkat::WorkNamespace::default(),
-        );
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head
@@ -815,6 +813,35 @@ impl AppState {
         // when its stores cannot provide it.
         persistence
             .require_hosting_mode(config.storage.hosting_mode())
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+        // The host's WorkGraph service: the realm's store, carrying what the
+        // realm's configuration documents state about the attention ledger
+        // (the opt-in and the place of its continuity witness). The two
+        // keys are read from the documents: the typed configuration does
+        // not carry them.
+        let workgraph_attention_keys =
+            meerkat_core::EffectiveConfigReader::new(Arc::clone(&realm_config_source))
+                .workgraph_attention_host_keys(&realm)
+                .await
+                .map_err(|err| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "failed to read the WorkGraph attention keys of realm '{realm}': {err}"
+                        ),
+                    )) as Box<dyn std::error::Error>
+                })?;
+        let workgraph_service = meerkat::surface::host_workgraph_service(
+            persistence.workgraph_store(),
+            realm.as_str(),
+            &workgraph_attention_keys,
+            Some(&realm_paths.root),
+        );
+        // The attention ledger's step of this host's start: the realm's
+        // lease is held, no mob set is composed and no session is loaded
+        // yet. A failed step fails the start.
+        meerkat::surface::run_host_workgraph_start(&workgraph_service)
+            .await
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
         let store_path = persistence
@@ -948,9 +975,9 @@ impl AppState {
         );
         meerkat::surface::set_default_workgraph_tools(
             &builder,
-            Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+            Some(meerkat::surface::session_workgraph_tools(
                 workgraph_service.clone(),
-            ))),
+            )),
         );
         meerkat::surface::set_default_workgraph_namespace_grant(
             &builder,
@@ -1026,7 +1053,12 @@ impl AppState {
                     meerkat_mob::MobControlPrincipal::Owner,
                 )?
                 .with_persistent_storage_root(Some(realm_paths.root.clone()))
-                .with_workgraph_service(Some(workgraph_service.clone()));
+                // The service comes with the host's pursuit over it: each
+                // mob of this host is asked once, when it comes up in this
+                // process, what attention turn its members are owed.
+                .with_workgraph_host_start_pursuit(Some(workgraph_service.clone()))
+                // This host ran the ledger's step above, where it started.
+                .with_workgraph_ledger_host_start_run();
                 if let Some(acceptor) = controlling_acceptor {
                     state = state.with_controlling_acceptor(acceptor);
                 }
@@ -2265,7 +2297,7 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         )
         .with_typed_turn_appends(typed_turn_appends.clone()),
     };
-    meerkat::surface::inject_workgraph_attention_turn_overlay(
+    let attention_turn = meerkat::surface::prepare_workgraph_attention_turn(
         context.session_service.as_ref(),
         Some(&context.workgraph_service),
         session_id,
@@ -2344,6 +2376,9 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
     };
 
     let result = apply_result;
+    attention_turn
+        .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&result))
+        .await;
 
     drop(event_tx);
     drain_event_forwarder(session_id, forwarder).await;
@@ -2959,7 +2994,7 @@ pub fn router(state: AppState) -> Router {
         .route("/comms/peers", get(comms_peers))
         .route(
             "/config",
-            get(get_config).put(set_config).patch(patch_config),
+            get(get_config).put(put_config).patch(patch_config),
         )
         .route("/health", get(health_check))
         .route("/skills", get(list_skills))
@@ -5058,6 +5093,61 @@ async fn get_config(State(state): State<AppState>) -> Result<Json<ConfigEnvelope
             ConfigEnvelopePolicy::Public
         },
     )))
+}
+
+/// `PUT /config` as the route takes it: the request as sent.
+///
+/// A full replace writes the typed configuration, which cannot state the
+/// two keys of the WorkGraph attention ledger and would drop them without a
+/// word. So a payload that names either key, on or off, wrapped or direct,
+/// is refused with the key's name, and one that names neither is the
+/// replace it always was ([`set_config`]) and keeps what the document
+/// states.
+///
+/// The typed reader of the route reads the request first, in its own
+/// order and on the body as it was sent: its judgment of the headers, the
+/// body under the route's limit, then the typed parse of the sent bytes.
+/// A request it refuses is answered with its refusal, whether or not the
+/// body names a key. Only a body it took is read a second time, from the
+/// same bytes, for a key's name.
+async fn put_config(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Result<Json<ConfigEnvelope>, Response> {
+    use axum::extract::FromRequest;
+    use axum::extract::rejection::JsonRejection;
+
+    let (parts, body) = request.into_parts();
+    // The typed reader judges the headers before it reads a body. Asked
+    // with the same headers and no body, only that judgment is its answer
+    // here; what it says of the empty body is not.
+    let mut unread = axum::extract::Request::new(axum::body::Body::empty());
+    unread.headers_mut().clone_from(&parts.headers);
+    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+        Json::<SetConfigRequest>::from_request(unread, &state).await
+    {
+        return Err(rejection.into_response());
+    }
+    let sent =
+        axum::body::Bytes::from_request(axum::extract::Request::from_parts(parts, body), &state)
+            .await
+            .map_err(|rejection| JsonRejection::from(rejection).into_response())?;
+    let request =
+        Json::<SetConfigRequest>::from_bytes(&sent).map_err(IntoResponse::into_response)?;
+    if let Ok(payload) = serde_json::from_slice::<Value>(&sent)
+        && let Some(key) = [payload.get("config"), Some(&payload)]
+            .into_iter()
+            .flatten()
+            .find_map(meerkat_core::WorkGraphAttentionHostKeys::named_in_json)
+    {
+        return Err(ApiError::BadRequest(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key),
+        )
+        .into_response());
+    }
+    set_config(State(state), request)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 /// Replace the current config
@@ -11484,6 +11574,192 @@ mod tests {
         unregister_rest_runtime_until_terminal(&state.runtime_adapter, &session_id).await;
     }
 
+    /// A model that counts its requests and answers text.
+    struct CountingLlmClient {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for CountingLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        provider_for_successful_rest_test_model(&request.model),
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A MARKED ATTENTION TURN IS NOT RUN BY THE REST EXECUTOR. The REST
+    /// executor makes no pre-dispatch check of a WorkGraph attention turn,
+    /// so it runs no turn that carries a started attention turn: the turn's
+    /// preparation refuses it before the session service is asked for a
+    /// turn. The row drives the executor through the session's runtime: an
+    /// ordinary prompt is applied and reaches the model once; a WorkGraph
+    /// attention continuation whose overlay carries a started attention
+    /// turn is offered up to the runtime's attempt cap, is refused each
+    /// time, ends without completing, and the model sees no request of it.
+    #[tokio::test]
+    async fn rest_executor_runs_no_turn_that_carries_a_started_attention_turn() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ConversationAppend, ConversationAppendRole, CoreRenderable,
+        };
+        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        use meerkat_runtime::completion::CompletionOutcome;
+
+        const DEADLINE: std::time::Duration = std::time::Duration::from_mins(1);
+        const KEY: &str = "a-started-attention-turn";
+
+        let temp = TempDir::new().unwrap();
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let model = Arc::new(CountingLlmClient {
+            calls: AtomicUsize::new(0),
+        });
+        state.llm_client_override = Some(model.clone());
+        let session_id = create_deferred_rest_runtime_session(&state).await;
+        ensure_rest_session_runtime_executor(&state, &session_id)
+            .await
+            .expect("prepare REST runtime executor");
+
+        // An ordinary prompt: the executor applies it, one request.
+        let (_, completion) = state
+            .runtime_adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(
+                    "an ordinary turn",
+                    None,
+                )),
+            )
+            .await
+            .expect("the runtime accepts the prompt");
+        let outcome = tokio::time::timeout(DEADLINE, completion.expect("a completion").wait())
+            .await
+            .expect("the ordinary turn ends in time");
+        assert!(
+            matches!(outcome, Ok(CompletionOutcome::Completed(_))),
+            "the ordinary turn completes: {outcome:?}"
+        );
+        assert_eq!(
+            model.calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the ordinary turn reached the model once"
+        );
+
+        // A WorkGraph attention continuation that carries a started
+        // attention turn, as a start's hand-over makes it.
+        let mut marked = meerkat_core::service::TurnToolOverlay::default();
+        marked.dispatch_context.insert(
+            meerkat::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            json!({
+                "version": 1,
+                "attempt": {
+                    "realm_id": "realm",
+                    "namespace": "default",
+                    "binding_id": "attention_of_the_row",
+                    "starts": 1,
+                },
+                "item_revision": 7,
+            }),
+        );
+        let continuation = meerkat_runtime::ContinuationInput::workgraph_attention(
+            meerkat_runtime::IdempotencyKey::new(KEY),
+            meerkat_runtime::SupersessionKey::new("a-binding"),
+            marked,
+            ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content: CoreRenderable::Text {
+                    text: "attention turn".to_string(),
+                },
+                identity: None,
+            },
+        );
+        let (_, completion) = state
+            .runtime_adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Continuation(continuation),
+            )
+            .await
+            .expect("the runtime accepts the continuation");
+        let outcome = tokio::time::timeout(DEADLINE, completion.expect("a completion").wait())
+            .await
+            .expect("the marked turn's waiter is answered in time");
+        assert!(
+            !matches!(outcome, Ok(CompletionOutcome::Completed(_))),
+            "a marked turn must not complete on an executor that makes no check: {outcome:?}"
+        );
+
+        // The runtime offers the input again up to its cap; it is refused
+        // each time. Read the input's record until it holds a terminal.
+        let ended = tokio::time::Instant::now() + DEADLINE;
+        let stored = loop {
+            let stored = state
+                .runtime_adapter
+                .input_state_by_idempotency_key(&session_id, KEY)
+                .await
+                .expect("read the input's record")
+                .expect("the input is on record");
+            if stored.seed.terminal_outcome.is_some() {
+                break stored;
+            }
+            assert!(
+                tokio::time::Instant::now() < ended,
+                "the marked input reaches a terminal in time; attempts so far: {}",
+                stored.seed.attempt_count
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(
+            matches!(
+                stored.seed.terminal_outcome,
+                Some(meerkat_runtime::InputTerminalOutcome::Abandoned { .. })
+            ),
+            "the marked input ends abandoned, never consumed: {:?}",
+            stored.seed.terminal_outcome
+        );
+        assert_eq!(
+            model.calls.load(AtomicOrdering::SeqCst),
+            1,
+            "no request of the marked turn reached the model (stage attempts {})",
+            stored.seed.attempt_count
+        );
+        unregister_rest_runtime_until_terminal(&state.runtime_adapter, &session_id).await;
+    }
+
     #[tokio::test]
     async fn rest_cold_start_materializes_before_non_empty_compaction_outbox_validation() {
         let temp = TempDir::new().unwrap();
@@ -15793,6 +16069,257 @@ auth_profile = "openai_key"
         .await
         .expect("config patch");
         assert_eq!(after_patch.config.max_tokens, Some(3072));
+    }
+
+    /// The REST configuration door and the two keys of the WorkGraph
+    /// attention ledger, which are read from the realm's document and are
+    /// not members of the typed configuration. A patch writes them into the
+    /// document; a read and every answer of the door show neither; a full
+    /// replace of the typed configuration keeps what the document states
+    /// when its payload names neither key, and refuses a payload that names
+    /// one, on or off: the keys are set by patch.
+    #[tokio::test]
+    async fn test_config_door_writes_keeps_and_does_not_show_the_attention_keys() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let document = std::path::PathBuf::from(
+            state
+                .config_store
+                .metadata()
+                .and_then(|metadata| metadata.resolved_paths)
+                .expect("the realm's paths")
+                .config_path,
+        );
+        let stated = || {
+            meerkat_core::WorkGraphAttentionHostKeys::from_toml_str(
+                &std::fs::read_to_string(&document).unwrap_or_default(),
+            )
+            .expect("the document's keys")
+        };
+        let shows = |answer: &ConfigEnvelope| {
+            serde_json::to_string(answer)
+                .expect("the answer")
+                .contains("workgraph_attention")
+        };
+
+        let Json(patched) = patch_config(
+            State(state.clone()),
+            Json(PatchConfigRequest::Wrapped {
+                patch: serde_json::json!({"tools": {
+                    "workgraph_attention_ledger_enabled": true,
+                    "workgraph_attention_continuity_witness_dir": "/var/lib/witness",
+                }}),
+                expected_generation: None,
+            }),
+        )
+        .await
+        .expect("config patch");
+        let after_patch = stated();
+        assert!(after_patch.ledger_enabled, "the patch wrote the opt-in");
+        assert_eq!(
+            after_patch.continuity_witness_dir,
+            Some(std::path::PathBuf::from("/var/lib/witness"))
+        );
+        assert!(!shows(&patched), "the patch's answer shows neither key");
+
+        let Json(read) = get_config(State(state.clone())).await.unwrap();
+        assert!(!shows(&read), "a read shows neither key");
+
+        // A full replace of what was read, with another key changed, through
+        // the route's own entry: the request as sent.
+        let put = |payload: Value| {
+            put_config(
+                State(state.clone()),
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/config")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .expect("a request"),
+            )
+        };
+        let mut whole = serde_json::to_value(&read.config).expect("serialize config");
+        whole["max_tokens"] = serde_json::json!(2048);
+        let Json(replaced) = put(serde_json::json!({"config": whole.clone()}))
+            .await
+            .expect("config set");
+        assert_eq!(replaced.config.max_tokens, Some(2048));
+        assert!(!shows(&replaced), "the replace's answer shows neither key");
+        assert_eq!(stated(), after_patch, "a full replace keeps both keys");
+
+        // A full replace that names a key is refused, on and off, wrapped
+        // and direct: the typed configuration has no such member and would
+        // drop the statement without a word. The refusal names the key and
+        // the way to set it, and nothing is written.
+        for (key, value) in [
+            (
+                "workgraph_attention_ledger_enabled",
+                serde_json::json!(false),
+            ),
+            (
+                "workgraph_attention_ledger_enabled",
+                serde_json::json!(true),
+            ),
+            (
+                "workgraph_attention_continuity_witness_dir",
+                serde_json::json!("/other/witness"),
+            ),
+        ] {
+            let mut naming = whole.clone();
+            naming["max_tokens"] = serde_json::json!(4096);
+            naming["tools"][key] = value.clone();
+            for payload in [
+                serde_json::json!({"config": naming.clone()}),
+                naming.clone(),
+            ] {
+                let refused = put(payload)
+                    .await
+                    .expect_err("a full replace that names a key is refused");
+                assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{key} = {value}");
+                let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+                    .await
+                    .expect("the refusal's body");
+                let said = String::from_utf8_lossy(&body);
+                assert!(
+                    said.contains(key) && said.contains("by patch"),
+                    "{key} = {value}: the refusal names the key and the patch: {said}"
+                );
+            }
+        }
+        assert_eq!(stated(), after_patch, "a refused replace writes no key");
+        let Json(unchanged) = get_config(State(state.clone())).await.unwrap();
+        assert_eq!(
+            (unchanged.config.max_tokens, unchanged.generation),
+            (Some(2048), replaced.generation),
+            "a refused replace writes nothing"
+        );
+
+        // A patch with a null removes a key.
+        let Json(removed) = patch_config(
+            State(state.clone()),
+            Json(PatchConfigRequest::Wrapped {
+                patch: serde_json::json!({"tools": {"workgraph_attention_ledger_enabled": null}}),
+                expected_generation: None,
+            }),
+        )
+        .await
+        .expect("config patch");
+        assert!(!shows(&removed), "the patch's answer shows neither key");
+        assert!(!stated().ledger_enabled);
+        assert_eq!(
+            stated().continuity_witness_dir,
+            after_patch.continuity_witness_dir
+        );
+    }
+
+    /// `PUT /config` answers a malformed body as the typed reader of the
+    /// route answers it. The typed reader takes the body as it was sent,
+    /// and its own refusal is the answer, whether or not the body names a
+    /// key of the WorkGraph attention ledger. Only a body the typed reader
+    /// took is read a second time, from the same text, for a key's name.
+    ///
+    /// A body that states one member twice is refused by the typed reader;
+    /// a read through an untyped value would keep the last value and take
+    /// the body. A body of the wrong shape and a body that is not JSON,
+    /// each sent on several lines, are answered with the typed reader's own
+    /// text for the body as sent; for the body that is not JSON that text
+    /// names the place in it. Nothing of any of them is written.
+    ///
+    /// Only the member stated twice was ever answered otherwise. The other
+    /// two are pinned as they always were: the route's request type is
+    /// untagged, so its refusal of a wrong shape names no place in the text
+    /// and cannot differ between the body as sent and a rewritten one.
+    #[tokio::test]
+    async fn put_config_answers_a_malformed_body_as_the_typed_reader_answers_it() {
+        use axum::body::Body;
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let put = |body: &str| {
+            let app = app.clone();
+            let body = body.to_string();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PUT")
+                            .uri("/config")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        // The typed reader's own answer for a text: `None` when it takes it.
+        let typed = |body: &str| {
+            let read = Json::<SetConfigRequest>::from_bytes(body.as_bytes());
+            async move {
+                match read {
+                    Ok(_) => None,
+                    Err(rejection) => {
+                        let response = rejection.into_response();
+                        let status = response.status();
+                        let body = response.into_body().collect().await.unwrap().to_bytes();
+                        Some((status, String::from_utf8_lossy(&body).into_owned()))
+                    }
+                }
+            }
+        };
+        let Json(before) = get_config(State(state.clone())).await.unwrap();
+
+        // A member stated twice, without and with a key of the ledger.
+        for repeated in [
+            r#"{"max_tokens": 1024, "max_tokens": 2048}"#,
+            r#"{"max_tokens": 1024, "max_tokens": 2048, "tools": {"workgraph_attention_ledger_enabled": true}}"#,
+        ] {
+            let refusal = typed(repeated)
+                .await
+                .expect("the typed reader refuses a member stated twice");
+            let answered = put(repeated).await;
+            assert_eq!(answered, refusal, "{repeated}");
+            assert!(
+                !answered.1.contains("by patch"),
+                "the typed reader's refusal comes before the key's: {answered:?}"
+            );
+        }
+
+        // A body of the wrong shape and a body that is not JSON, each on
+        // several lines: the typed reader's own answer for the text as sent.
+        // The second names its place in that text.
+        let misshaped = "{\n  \"max_tokens\": \"many\"\n}\n";
+        let refusal = typed(misshaped)
+            .await
+            .expect("the typed reader refuses the shape");
+        assert_eq!(put(misshaped).await, refusal);
+        let broken = "{\n  \"config\": {\n    \"max_tokens\":\n  }\n}\n";
+        let refusal = typed(broken)
+            .await
+            .expect("the typed reader refuses a body that is not JSON");
+        assert!(
+            refusal.1.contains("line 4"),
+            "the refusal names the place in the body as sent: {refusal:?}"
+        );
+        assert_eq!(put(broken).await, refusal);
+
+        let Json(after) = get_config(State(state.clone())).await.unwrap();
+        assert_eq!(
+            (after.config.max_tokens, after.generation),
+            (before.config.max_tokens, before.generation),
+            "a refused body writes nothing"
+        );
     }
 
     #[tokio::test]

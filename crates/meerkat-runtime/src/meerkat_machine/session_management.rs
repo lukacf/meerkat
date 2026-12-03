@@ -671,6 +671,18 @@ struct MachineManagedPostStopExecutor {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl meerkat_core::lifecycle::CoreExecutor for MachineManagedPostStopExecutor {
+    // The loop speaks to this decorator; the executor inside it is the one
+    // that reads which dispatch an apply is. The body is the bare call: the
+    // effect-authority audit reads a pure forward as one tail call.
+    #[allow(clippy::semicolon_if_nothing_returned)]
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.inner.state_first_dispatch(run_id, first_dispatch)
+    }
+
     fn supports_work_authorization(&self) -> bool {
         self.inner.supports_work_authorization()
     }
@@ -986,6 +998,101 @@ mod machine_managed_executor_forwarding_tests {
         assert_eq!(reconciles.load(Ordering::SeqCst), 1);
         assert_eq!(compaction_aborts.load(Ordering::SeqCst), 1);
         assert_eq!(rejected_run_aborts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Keeps what it is told of a dispatch, with the run it names.
+    struct FirstDispatchProbe {
+        stated: Arc<
+            std::sync::Mutex<
+                Vec<(
+                    meerkat_core::RunId,
+                    meerkat_core::lifecycle::RunFirstDispatch,
+                )>,
+            >,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::lifecycle::CoreExecutor for FirstDispatchProbe {
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &meerkat_core::RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.stated
+                .lock()
+                .expect("the stated dispatches")
+                .push((run_id.clone(), first_dispatch));
+        }
+
+        async fn apply(
+            &mut self,
+            _run_id: meerkat_core::RunId,
+            _primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+        ) -> Result<
+            meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+            meerkat_core::lifecycle::CoreExecutorError,
+        > {
+            Err(meerkat_core::lifecycle::CoreExecutorError::Internal(
+                "the first dispatch probe applies no turn".to_string(),
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    /// The executor the machine wraps for its post-stop cleanup is the one
+    /// the loop speaks to. What the loop states of a dispatch reaches the
+    /// executor inside it, for the run it names: without that the inner
+    /// executor reads every dispatch as one that cannot be shown first.
+    #[test]
+    fn machine_managed_post_stop_decorator_hands_on_what_the_loop_states_of_a_dispatch() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let stated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = MachineManagedPostStopExecutor {
+            inner: Box::new(FirstDispatchProbe {
+                stated: Arc::clone(&stated),
+            }),
+            machine: std::sync::Weak::new(),
+            session_id: SessionId::new(),
+            attachment_id: RuntimeLoopAttachmentId::new(),
+            post_stop_fence: MachineManagedPostStopFence::AwaitingStop,
+        };
+        let first_run = meerkat_core::RunId::new();
+        let later_run = meerkat_core::RunId::new();
+
+        meerkat_core::lifecycle::CoreExecutor::state_first_dispatch(
+            &mut executor,
+            &first_run,
+            RunFirstDispatch::Shown,
+        );
+        meerkat_core::lifecycle::CoreExecutor::state_first_dispatch(
+            &mut executor,
+            &later_run,
+            RunFirstDispatch::NotShown,
+        );
+
+        assert_eq!(
+            *stated.lock().expect("the stated dispatches"),
+            vec![
+                (first_run, RunFirstDispatch::Shown),
+                (later_run, RunFirstDispatch::NotShown)
+            ],
+            "the inner executor is told each statement, with its run"
+        );
     }
 }
 

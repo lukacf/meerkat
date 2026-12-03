@@ -253,7 +253,10 @@ pub fn compose_rpc_mob_state(
     // disabled WorkGraph backend supplies nothing: members then build without
     // WorkGraph tools and live delegation takes its serial path, instead of
     // every mob operation failing against a store that supports no operation.
-    .with_workgraph_service(
+    // The service comes with the host's pursuit over it: each mob of this
+    // host is asked once, when it comes up in this process, what attention
+    // turn its members are owed (`MobMcpState::with_workgraph_host_start_pursuit`).
+    .with_workgraph_host_start_pursuit(
         (runtime.workgraph_store().kind() != meerkat::WorkGraphStoreKind::Disabled).then(|| {
             runtime
                 .workgraph_service()
@@ -270,6 +273,13 @@ pub fn compose_rpc_mob_state(
     )));
     if let Some(acceptor) = controlling_acceptor {
         state = state.with_controlling_acceptor(acceptor);
+    }
+    // A host that ran the attention ledger's step where it started (rkat-rpc
+    // does, before this composition) says so: the set runs none. A runtime
+    // whose host ran none leaves the step to the set, before its first
+    // create or load.
+    if runtime.workgraph_host_start_ran() {
+        state = state.with_workgraph_ledger_host_start_run();
     }
     // Shared with its self-reference installed, as every other host shares
     // it: each mob create and resume then runs to its managed-set insertion

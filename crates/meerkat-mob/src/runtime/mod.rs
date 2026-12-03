@@ -433,6 +433,8 @@ mod uncertain_durability;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub(crate) mod upcall_responder;
 mod work_guard;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub mod workgraph_pursuit;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -476,6 +478,10 @@ pub fn mob_scoped_workgraph_service(
         realm.as_str(),
         host_service.default_namespace().clone(),
     )
+    // The host's opt-in to the attention weighing ledger (and the durable
+    // store the host opened) is a fact of the host, not of a realm: the
+    // rescoped copy carries it as the host put it on its service.
+    .with_attention_ledger_host(host_service.attention_ledger_host().clone())
     // The members' tools run on this value. It takes the host's membership
     // source, bound to no caller, and never a grant the host set for its
     // own reads: a host's standing is not a member's. Bound to no caller it
@@ -483,8 +489,21 @@ pub fn mob_scoped_workgraph_service(
     .with_audience_membership_of(host_service);
     // The host's session-to-member resolver (if any) keeps `Session` attention
     // targets under the same realm rule as `Owner` targets on the rescoped copy.
-    Ok(Some(match host_service.attention_realm_resolver() {
+    let scoped = match host_service.attention_realm_resolver() {
         Some(resolver) => scoped.with_attention_realm_resolver(resolver),
+        None => scoped,
+    };
+    // The host's commit observer (if any) is told of the writes made through
+    // the rescoped copy too: a mob's members and its host write there.
+    let scoped = match host_service.commit_observer() {
+        Some(observer) => scoped.with_commit_observer(observer),
+        None => scoped,
+    };
+    // The host's source of start-time passes (if any) answers the goal
+    // status read of the rescoped copy too: the read of a mob's goal is
+    // made there, and the pass was made for that mob's realm.
+    Ok(Some(match host_service.attention_start_pass_source() {
+        Some(source) => scoped.with_attention_start_pass_source(source),
         None => scoped,
     }))
 }

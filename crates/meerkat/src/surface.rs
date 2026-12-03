@@ -38,12 +38,14 @@ pub use meerkat_runtime::queued_input_recall_wire::{
 pub use meerkat_runtime::run_stop_wire::{parse_wire_run_id, wire_run_stop_receipt};
 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
 pub use runtime_delivery::{SessionServiceDeliveryHost, SessionServiceDeliverySink};
+mod host_workgraph;
 #[cfg(feature = "session-store")]
 mod runtime_schedule_host;
 mod schedule_host;
 #[cfg(not(target_arch = "wasm32"))]
 mod stdio_json;
 mod wake_delivery;
+mod workgraph_attention_turn_end;
 
 #[cfg(all(
     feature = "session-store",
@@ -58,6 +60,10 @@ pub use embedded::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use fatal_error::{FatalErrorReport, report_fatal_error};
+pub use host_workgraph::{
+    SessionOwnedWorkGraphTools, host_workgraph_service, run_host_workgraph_start,
+    session_workgraph_tools,
+};
 #[cfg(all(
     feature = "session-store",
     feature = "live-webrtc",
@@ -181,6 +187,10 @@ pub use stdio_json::{StdioJsonWriter, spawn_stdio_json_writer};
 #[cfg(feature = "session-store")]
 pub use wake_delivery::observed_wake_session_standing;
 pub use wake_delivery::{admit_wake_prompt, wake_prompt_runtime_input};
+pub use workgraph_attention_turn_end::{
+    WorkGraphAttentionTurnRunEndOffer, WorkGraphAttentionTurnRunRead,
+    record_workgraph_attention_turn_run_end, workgraph_attention_turn_run_read,
+};
 
 use meerkat_contracts::{
     CapabilitiesResponse, CapabilityEntry, ContractVersion, RuntimeHostCapabilities,
@@ -224,6 +234,406 @@ pub enum WorkGraphAttentionTurnOverlayError {
     ConflictingToolChoicePlan,
 }
 
+/// Why a turn was not prepared under WorkGraph attention
+/// ([`prepare_workgraph_attention_turn`]): one of the composition's own
+/// errors, or one of the two refusals of a turn that carries a started
+/// attention turn.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkGraphAttentionTurnPreparationError {
+    /// The session could not be read, the WorkGraph answered an error, or
+    /// two overlays conflict.
+    #[error(transparent)]
+    Overlay(#[from] WorkGraphAttentionTurnOverlayError),
+    /// The turn's overlay carries the carrier of a started attention turn
+    /// that this build cannot read. The turn is not run.
+    #[error("the turn carries a started attention turn that cannot be read: {0:?}")]
+    StartedTurnCarrier(crate::AttentionTurnCarrierRefusal),
+    /// The turn's overlay carries a started attention turn and the caller
+    /// holds no proof of the pre-dispatch check
+    /// ([`WorkGraphAttentionTurnChecked`]). The turn is not run: an executor
+    /// that does not make the check runs no turn that was started through
+    /// the attention weighing ledger.
+    #[error(
+        "the turn carries a started WorkGraph attention turn and was prepared without the \
+         pre-dispatch check: it is not run"
+    )]
+    StartedTurnNotChecked,
+}
+
+impl From<crate::WorkGraphError> for WorkGraphAttentionTurnPreparationError {
+    fn from(error: crate::WorkGraphError) -> Self {
+        Self::Overlay(WorkGraphAttentionTurnOverlayError::WorkGraph(error))
+    }
+}
+
+impl WorkGraphAttentionTurnPreparationError {
+    /// This error as the released entries answer it
+    /// ([`inject_workgraph_attention_turn_overlay`] and its `from_labels`
+    /// form): a composition error is itself, and each refusal of a turn
+    /// that carries a started attention turn is a WorkGraph error of
+    /// invalid input whose text is the refusal's own.
+    fn into_overlay_error(self) -> WorkGraphAttentionTurnOverlayError {
+        match self {
+            Self::Overlay(error) => error,
+            refusal @ (Self::StartedTurnCarrier(_) | Self::StartedTurnNotChecked) => {
+                WorkGraphAttentionTurnOverlayError::WorkGraph(crate::WorkGraphError::InvalidInput(
+                    refusal.to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// The proof that an executor made the pre-dispatch check of a turn
+/// ([`validate_workgraph_attention_turn_overlay`]) and that the check let
+/// the turn through. Only the check makes one. It holds the dispatch the
+/// check was made for and, for a started attention turn the check let
+/// through on a stated first dispatch, that start and the projection the
+/// store answered current for it. The preparation of a turn that carries a
+/// started attention turn asks for it
+/// ([`inject_checked_workgraph_attention_turn_overlay`]).
+#[derive(Debug)]
+#[must_use = "the proof of the pre-dispatch check is handed to the turn's preparation"]
+pub struct WorkGraphAttentionTurnChecked {
+    dispatch: WorkGraphAttentionTurnDispatch,
+    /// Set by the check alone, on its passing arm for a first dispatch. A
+    /// proof for any other dispatch holds none: the check lets no started
+    /// attention turn through there.
+    passed_start: Option<WorkGraphAttentionCheckedStart>,
+}
+
+/// A started attention turn the check let through on its first dispatch:
+/// the start as the turn's overlay carried it, and the projection the
+/// check compared and the store answered current.
+#[derive(Debug)]
+struct WorkGraphAttentionCheckedStart {
+    turn: crate::StartedAttentionTurn,
+    projection: crate::AttentionContextProjection,
+}
+
+/// What a turn owes the WorkGraph at its end.
+///
+/// A turn that was started through the attention weighing ledger carries
+/// that start on its overlay, and the start is completed when the turn has
+/// run. Every executor gets this value where it prepares a turn
+/// ([`prepare_workgraph_attention_turn`]) and gives it back with the
+/// turn's result ([`Self::ended`]). A turn that carries no start owes
+/// nothing: its end reads no ledger and writes nothing.
+#[must_use = "a turn prepared under WorkGraph attention is ended with `ended`, or a started attention turn is never completed"]
+pub struct WorkGraphAttentionTurnEnd {
+    started: Option<(crate::WorkGraphService, crate::StartedAttentionTurn)>,
+}
+
+/// How a prepared turn ended, as its executor knows it. An executor reads it
+/// from a typed result and never from a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkGraphAttentionTurnOutcome {
+    /// The turn ran and returned a result.
+    Ran,
+    /// The executor refused the turn before any of it ran, and knows so as a
+    /// typed fact of its own refusal.
+    RefusedBeforeItRan,
+    /// The turn returned an error that does not say whether it ran.
+    Unknown,
+}
+
+impl WorkGraphAttentionTurnOutcome {
+    /// The outcome of a turn that was run: a result means it ran, an error
+    /// says nothing about how far it got.
+    pub fn of<T, E>(result: &Result<T, E>) -> Self {
+        if result.is_ok() {
+            Self::Ran
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// What became of a turn's end ([`WorkGraphAttentionTurnEnd::ended`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WorkGraphAttentionTurnEnded {
+    /// The turn carried no started attention turn: nothing was read or
+    /// written.
+    NothingOwed,
+    /// The turn ran and its start is completed.
+    Completed,
+    /// The turn was refused before it ran and its start is taken back: the
+    /// turn is owed again.
+    Withdrawn,
+    /// The turn returned an error that does not say whether it ran. Nothing
+    /// was written: the record of its start stays as it is, and nothing
+    /// starts the turn again.
+    LeftStarted,
+    /// The completion, or the withdrawal, of the turn's start was refused.
+    /// The record is as it was.
+    Refused(crate::AttentionTurnRefusal),
+}
+
+impl WorkGraphAttentionTurnEnd {
+    fn nothing_owed() -> Self {
+        Self { started: None }
+    }
+
+    /// The same run is prepared again by another path of the executor, which
+    /// gets a value of its own for it: this one owes nothing any more.
+    pub fn prepared_again(mut self) {
+        self.started = None;
+    }
+
+    /// The turn has returned, and `outcome` says how, as its executor knows
+    /// it. Nothing here changes the turn's result; what was not completed is
+    /// logged.
+    ///
+    /// The completion is recorded when the executor's turn returns, which is
+    /// before the runtime commits the run's boundary. If the process ends in
+    /// between, the run is resumed and applied again while its start already
+    /// reads completed: that second completion is refused and logged, and
+    /// nothing is started by it. The other place for it would be an observer
+    /// in the runtime that is told after the commit; none exists.
+    pub async fn ended(
+        mut self,
+        outcome: WorkGraphAttentionTurnOutcome,
+    ) -> WorkGraphAttentionTurnEnded {
+        let Some((workgraph_service, turn)) = self.started.take() else {
+            return WorkGraphAttentionTurnEnded::NothingOwed;
+        };
+        let (written, ended) = match outcome {
+            WorkGraphAttentionTurnOutcome::Ran => (
+                workgraph_service.complete_attention_turn(&turn).await,
+                WorkGraphAttentionTurnEnded::Completed,
+            ),
+            // The executor says, as a typed fact, that the turn was refused
+            // before it ran: the attempt started nothing, so its start is
+            // taken back and the turn is owed again.
+            WorkGraphAttentionTurnOutcome::RefusedBeforeItRan => (
+                workgraph_service.withdraw_attention_turn_start(&turn).await,
+                WorkGraphAttentionTurnEnded::Withdrawn,
+            ),
+            // An error that does not say whether the turn ran, a timeout and
+            // a crash write nothing: the start stays as it is, for the
+            // explicit reconciliation.
+            WorkGraphAttentionTurnOutcome::Unknown => {
+                tracing::warn!(
+                    binding_id = %turn.binding_id(),
+                    starts = turn.starts(),
+                    "a turn that was started through the attention weighing ledger ended without saying whether it ran; its start stays recorded"
+                );
+                return WorkGraphAttentionTurnEnded::LeftStarted;
+            }
+        };
+        match written {
+            Ok(()) => ended,
+            Err(refusal) => {
+                tracing::warn!(
+                    binding_id = %turn.binding_id(),
+                    starts = turn.starts(),
+                    error = %refusal,
+                    "the end of an attention turn was not recorded; its start stays recorded"
+                );
+                WorkGraphAttentionTurnEnded::Refused(refusal)
+            }
+        }
+    }
+}
+
+impl Drop for WorkGraphAttentionTurnEnd {
+    /// A prepared turn that is given up before it runs (a later step of its
+    /// preparation failed) drops this value without an end. If it carried a
+    /// start, nothing was written for it here, and that is said.
+    fn drop(&mut self) {
+        if let Some((_, turn)) = self.started.take() {
+            tracing::warn!(
+                binding_id = %turn.binding_id(),
+                starts = turn.starts(),
+                "a turn that carried a started attention turn was given up before it ran; nothing was written for its start here"
+            );
+        }
+    }
+}
+
+/// The overlay a request carries: the one on its turn metadata, or else the
+/// one on its runtime semantics.
+fn request_turn_tool_overlay(
+    request: &meerkat_core::StartTurnRequest,
+) -> Option<&meerkat_core::service::TurnToolOverlay> {
+    request
+        .runtime
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .or(request.runtime.turn_tool_overlay.as_ref())
+}
+
+/// The started attention turn the request's overlay carries, with the
+/// service that completes it.
+fn workgraph_attention_turn_end(
+    workgraph_service: &crate::WorkGraphService,
+    request: &meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    workgraph_attention_turn_end_of(workgraph_service, request_turn_tool_overlay(request))
+}
+
+/// What a turn with `overlay` owes at its end: the started attention turn
+/// the overlay carries, with the service that ends it.
+fn workgraph_attention_turn_end_of(
+    workgraph_service: &crate::WorkGraphService,
+    overlay: Option<&meerkat_core::service::TurnToolOverlay>,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    let started = crate::workgraph_attention_started_turn_from_overlay(overlay)
+        .map_err(WorkGraphAttentionTurnPreparationError::StartedTurnCarrier)?;
+    Ok(WorkGraphAttentionTurnEnd {
+        started: started.map(|turn| (workgraph_service.clone(), turn)),
+    })
+}
+
+/// Which dispatch of a turn's inputs an apply is: the typed facts the
+/// runtime states to the executor it hands the primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkGraphAttentionTurnDispatch {
+    /// The runtime stated that a first dispatch of the turn's inputs is
+    /// shown, and the run is no resumed one: nothing of the turn ran before
+    /// this apply.
+    First,
+    /// A first dispatch cannot be shown. The inputs were staged before this
+    /// apply (a failed apply returned them to their lane, a restart rolled
+    /// a staged input back, or a staging was refused), or the run is
+    /// resumed (from a committed round, or from its inputs after a stop or
+    /// a store fence gap before its first round commit), or the runtime
+    /// stated nothing of this dispatch at all. An earlier apply may have
+    /// run some of the turn, and what it sent is not known here. The
+    /// runtime logs, for the run, which of these it knew.
+    ///
+    /// The runtime counts more than dispatches, so a turn of which nothing
+    /// ran can read so too. It is then refused like the others, and its
+    /// start waits for the ledger's reconciliation.
+    StagedBefore,
+}
+
+impl WorkGraphAttentionTurnDispatch {
+    /// Read the dispatch from what the runtime's loop stated of it to the
+    /// executor (`CoreExecutor::state_first_dispatch`; `None` when the loop
+    /// stated nothing for the run of this apply) and from the execution
+    /// kind it stamped on the primitive. One arm for each kind. Only a
+    /// stated, shown first dispatch is one: for an apply the loop stated
+    /// nothing of (an executor that was not told, a wrapper that did not
+    /// hand the statement on) a first dispatch cannot be shown.
+    pub fn of(
+        first_dispatch: Option<meerkat_core::lifecycle::RunFirstDispatch>,
+        primitive: &meerkat_core::lifecycle::run_primitive::RunPrimitive,
+    ) -> Self {
+        use meerkat_core::lifecycle::{RunFirstDispatch, RuntimeExecutionKind};
+
+        let resumed_run = match primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.execution_kind)
+        {
+            Some(RuntimeExecutionKind::ResumeRun) => true,
+            Some(RuntimeExecutionKind::ContentTurn | RuntimeExecutionKind::ResumePending)
+            | None => false,
+        };
+        // No statement is no statement, and never a first dispatch.
+        let shown_first = matches!(first_dispatch, Some(RunFirstDispatch::Shown));
+        if resumed_run || !shown_first {
+            Self::StagedBefore
+        } else {
+            Self::First
+        }
+    }
+}
+
+/// What the runtime's loop stated of the dispatch of one run, kept by an
+/// executor between `CoreExecutor::state_first_dispatch` and the `apply` of
+/// that run.
+#[derive(Debug, Default)]
+pub struct StatedRunFirstDispatch {
+    stated: Option<(
+        meerkat_core::lifecycle::RunId,
+        meerkat_core::lifecycle::RunFirstDispatch,
+    )>,
+}
+
+impl StatedRunFirstDispatch {
+    /// Keep the statement for `run_id`, in place of any earlier one.
+    pub fn state(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated = Some((run_id.clone(), first_dispatch));
+    }
+
+    /// Take what was stated for the apply of `run_id`: `None` when nothing
+    /// was stated, or what was stated names another run. The statement is
+    /// spent either way, so no later apply reads it.
+    pub fn take_for(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+    ) -> Option<meerkat_core::lifecycle::RunFirstDispatch> {
+        self.stated
+            .take()
+            .filter(|(stated_for, _)| stated_for == run_id)
+            .map(|(_, first_dispatch)| first_dispatch)
+    }
+}
+
+/// Check, before a turn runs, that the attention projection it carries is
+/// still its binding's current one.
+///
+/// A stale projection refuses the turn. That answer is typed
+/// (`AttentionProjectionCurrency::Stale`) and is given before this apply
+/// ran anything. On a first dispatch that is all of the turn: the start
+/// the turn carried on `overlay`, if it carried one, is taken back before
+/// the refusal is returned, because the attempt started nothing and the
+/// turn is owed again. On a later dispatch nothing is taken back: that
+/// nothing of the turn ran is not known of inputs that were staged before.
+/// A projection that could not be compared is an error that says nothing of
+/// the kind, and takes nothing back.
+pub async fn validate_workgraph_attention_turn_projection(
+    workgraph_service: &crate::WorkGraphService,
+    overlay: Option<&meerkat_core::service::TurnToolOverlay>,
+    projection: &crate::AttentionContextProjection,
+    dispatch: WorkGraphAttentionTurnDispatch,
+) -> Result<(), crate::WorkGraphError> {
+    workgraph_attention_turn_projection_currency(workgraph_service, overlay, projection, dispatch)
+        .await?
+        .into_result(projection)
+}
+
+/// The typed answer of [`validate_workgraph_attention_turn_projection`]:
+/// whether the projection is current, after a start the overlay carries was
+/// taken back for a stale one on a first dispatch.
+async fn workgraph_attention_turn_projection_currency(
+    workgraph_service: &crate::WorkGraphService,
+    overlay: Option<&meerkat_core::service::TurnToolOverlay>,
+    projection: &crate::AttentionContextProjection,
+    dispatch: WorkGraphAttentionTurnDispatch,
+) -> Result<crate::AttentionProjectionCurrency, crate::WorkGraphError> {
+    let currency =
+        crate::workgraph_attention_projection_currency(workgraph_service, projection).await?;
+    if matches!(currency, crate::AttentionProjectionCurrency::Stale { .. })
+        && dispatch == WorkGraphAttentionTurnDispatch::First
+    {
+        match workgraph_attention_turn_end_of(workgraph_service, overlay) {
+            Ok(turn_end) => {
+                turn_end
+                    .ended(WorkGraphAttentionTurnOutcome::RefusedBeforeItRan)
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "a turn refused as stale carried a started attention turn that cannot be read; nothing is taken back"
+                );
+            }
+        }
+    }
+    Ok(currency)
+}
+
 impl From<meerkat_core::service::TurnToolOverlayComposeError>
     for WorkGraphAttentionTurnOverlayError
 {
@@ -239,14 +649,595 @@ impl From<meerkat_core::service::TurnToolOverlayComposeError>
     }
 }
 
+/// Refuse a turn whose own overlay carries a WorkGraph attention projection
+/// that the store no longer holds as current.
+///
+/// An executor calls this with the overlay the run's input was stored with,
+/// before it starts the turn: a projection is a statement of the binding and
+/// the item at the time it was made, and a turn under one that has since been
+/// stopped, paused, reassigned or revised would call the model with authority
+/// and context the store has withdrawn. An overlay with no attention
+/// projection and no started attention turn passes, on a host with a
+/// WorkGraph and on one without. The answer of a turn that passes is the
+/// proof of the check ([`WorkGraphAttentionTurnChecked`]), which the
+/// turn's preparation asks for.
+///
+/// Two inputs are refused whatever their projection says, because the
+/// identity the check needs is not there:
+///
+/// - A turn that carries a started attention turn, readable or not, on an
+///   executor that holds no WorkGraph: there is nothing to check it
+///   against, so it is not run. A rejected primitive on every dispatch.
+/// - On a host whose attention ledger is opted in, a turn whose overlay
+///   holds an attention projection and no started attention turn. Every
+///   attention turn of such a host starts through the ledger and carries
+///   its start, so this one has no identity: it is refused on every
+///   dispatch (a refused request on a first dispatch, a rejected
+///   primitive on a later one) and never falls through as an ordinary
+///   input that is sent again. On a host that did not opt in such a turn
+///   is checked as it always was.
+///
+/// A turn the check let through can still be refused by its preparation,
+/// when its item is written in between. When the preparation's entry
+/// holds this check's proof for the start the request carries and the
+/// store then answers the checked projection stale, that refusal is
+/// treated as the stale answer here is, so both halves of that race
+/// agree: the start is taken back and the refusal is a refused request
+/// ([`inject_checked_workgraph_attention_turn_overlay`]). The turn that
+/// is owed afterwards is a new one, started by the ordinary decision
+/// under a new count with an input of its own; nothing of the refused
+/// turn is sent again.
+///
+/// Starts that stay recorded with nothing written, on a first dispatch.
+/// None of them is taken back, because at none does the executor hold a
+/// typed fact that nothing of the turn, and nothing for it, was done:
+///
+/// - A preparation that fails while the store still answers the turn's
+///   projection current, or cannot answer.
+/// - The mob executor's reconfiguration of the member's LLM identity for
+///   the turn, which runs after the preparation and before the turn
+///   (`MobSessionRuntimeExecutor::apply`). By reading, a turn that
+///   carries a start can reach it: an attention continuation is queued
+///   as a content turn that is no prompt
+///   (`ResolveAdmissionPlanWorkgraphAttentionContinuation`), the queue
+///   lane's batch joins consecutive such inputs of one batch key
+///   (`select_queue_batch`), and a flow step among them can name a model,
+///   a provider or a reasoning effort level, which the batch's merged
+///   metadata then carries (`merge_batch_turn_metadata`). No row drives
+///   it. A reconfiguration that fails answers one error type for a
+///   refusal before anything was staged (its reads, the machine's note of
+///   the session's LLM state, the host's judgement of the target) and
+///   for a failure after it applied the live identity, the tool
+///   visibility or the session's save (each rolled back on a later
+///   failure). The executor cannot tell them apart, so it takes nothing
+///   back and returns the reconfiguration's error as it is. The turn's
+///   end is dropped unended, which is logged as a warning: "a turn that
+///   carried a started attention turn was given up before it ran;
+///   nothing was written for its start here".
+/// - Open: the same apply dropped while it waits for that
+///   reconfiguration (a cancelled apply). Nothing shows what the
+///   reconfiguration had done, nothing is taken back, and that warning
+///   is all an operator sees of it.
+/// - The facade executor's refusal of a peer response's terminal apply
+///   intent, after the check and before the preparation.
+/// - A session that lost its host's runtime, which the facade executor
+///   and the mob executor refuse before the check is made.
+///
+/// What the runtime is told of a refusal, and what a caller may conclude
+/// from the end of the turn's input:
+///
+/// - A stale projection on a first dispatch is a refused request
+///   (`CoreApplyFailureCauseKind::RequestRefused`). Nothing of the turn ran
+///   under this apply or an earlier one, and the same turn would be refused
+///   again, so the runtime ends the input after this one apply as abandoned,
+///   never executed, and keeps the runtime that refused it. A caller that
+///   is answered this cause kind for the turn may conclude that no model
+///   request and no tool call of that turn was made. The stored reason
+///   alone does not say so: the runtime stores "never executed" for other
+///   ends too (a run that never began executing, a request refused for its
+///   reasoning effort level).
+/// - Every other refusal is a rejected primitive, which the runtime treats
+///   as it treats every other failed apply: the input goes back to its lane,
+///   is offered again up to the runtime's attempt cap, and then ends as
+///   abandoned by that cap. This holds for every refusal of a turn whose
+///   inputs were staged before, and for a projection that could not be read
+///   or compared. A caller that reads the attempt cap on the input may
+///   conclude only that the turn was not run by those applies. Whether an
+///   earlier apply ran some of it is not said.
+///
+/// `dispatch` is which dispatch of the turn's inputs this apply is
+/// ([`WorkGraphAttentionTurnDispatch::of`] what the runtime stated of it
+/// and the primitive). A turn that
+/// carries a start recorded by the attention weighing ledger and whose
+/// inputs were staged before is refused whatever its projection says: an
+/// earlier apply may have sent the turn's model request, so the turn is not
+/// run again, and nothing is written to the ledger, because neither "it
+/// never ran" nor "it ended" is known here. Its start stays recorded for
+/// the ledger's reconciliation. The same holds when the carrier of such a
+/// turn cannot be read. The refusal is a rejected primitive: the runtime
+/// offers the input again up to its attempt cap, each time with the same
+/// answer and nothing written, and then abandons it.
+pub async fn validate_workgraph_attention_turn_overlay(
+    workgraph_service: Option<&crate::WorkGraphService>,
+    overlay: Option<&meerkat_core::service::TurnToolOverlay>,
+    dispatch: WorkGraphAttentionTurnDispatch,
+) -> Result<WorkGraphAttentionTurnChecked, meerkat_core::lifecycle::core_executor::CoreExecutorError>
+{
+    use meerkat_core::lifecycle::core_executor::CoreExecutorError;
+
+    let started = crate::workgraph_attention_started_turn_from_overlay(overlay);
+    let Some(workgraph_service) = workgraph_service else {
+        // An executor that holds no WorkGraph has nothing to check a
+        // started attention turn against, so it runs none. Only a turn
+        // that carries no start passes.
+        return match started {
+            Ok(None) => Ok(WorkGraphAttentionTurnChecked {
+                dispatch,
+                passed_start: None,
+            }),
+            Ok(Some(turn)) => {
+                tracing::warn!(
+                    binding_id = %turn.binding_id(),
+                    starts = turn.starts(),
+                    "a turn that carries a started attention turn was offered to an executor that holds no WorkGraph; it is not run, nothing is written and its start stays recorded"
+                );
+                Err(CoreExecutorError::apply_failed_primitive_rejected(
+                    "the turn carries a started WorkGraph attention turn and this executor \
+                     holds no WorkGraph to check it against: it is not run"
+                        .to_string(),
+                ))
+            }
+            Err(refusal) => {
+                tracing::warn!(
+                    ?refusal,
+                    "a turn whose started attention turn cannot be read was offered to an executor that holds no WorkGraph; it is not run and nothing is written"
+                );
+                Err(CoreExecutorError::apply_failed_primitive_rejected(
+                    "the turn carries a started WorkGraph attention turn that cannot be read, \
+                     and this executor holds no WorkGraph: it is not run"
+                        .to_string(),
+                ))
+            }
+        };
+    };
+    // Whether the overlay carries no start at all: read here, for the
+    // check of an attention continuation further down.
+    let carries_no_start = matches!(started, Ok(None));
+    // The start a first dispatch carries: for the one line logged when the
+    // check lets that turn through, and for the proof the check answers.
+    let passing_start = if dispatch == WorkGraphAttentionTurnDispatch::First {
+        started.as_ref().ok().and_then(Option::as_ref).cloned()
+    } else {
+        None
+    };
+    if dispatch == WorkGraphAttentionTurnDispatch::StagedBefore {
+        match started {
+            // Not started through the ledger: the checks below.
+            Ok(None) => {}
+            Ok(Some(turn)) => {
+                tracing::warn!(
+                    binding_id = %turn.binding_id(),
+                    starts = turn.starts(),
+                    "a turn that carries a started attention turn is not on a first dispatch (its inputs were staged before, the run is resumed, or the runtime stated no first dispatch; the runtime's line for the run says which); it is not run again, nothing is written and its start stays recorded"
+                );
+                return Err(CoreExecutorError::apply_failed_primitive_rejected(
+                    "the turn carries a started WorkGraph attention turn and is not on a first \
+                     dispatch: it is not run again, and its start stays recorded"
+                        .to_string(),
+                ));
+            }
+            Err(refusal) => {
+                tracing::warn!(
+                    ?refusal,
+                    "a turn that is not on a first dispatch carries a started attention turn that cannot be read; it is not run again and nothing is written"
+                );
+                return Err(CoreExecutorError::apply_failed_primitive_rejected(
+                    "the turn carries a started WorkGraph attention turn that cannot be read, \
+                     and is not on a first dispatch: it is not run again"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let projection = crate::workgraph_attention_projection_from_overlay(overlay)
+        .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))?;
+    let Some(projection) = projection else {
+        return Ok(workgraph_attention_turn_checked(
+            passing_start,
+            None,
+            dispatch,
+        ));
+    };
+    // An attention continuation of a host whose ledger is opted in is
+    // started through the ledger and carries its start. One that carries
+    // none has no identity to check: it is refused on every dispatch and
+    // never falls through as an ordinary input that is sent again. On a
+    // host that did not opt in nothing changes.
+    if carries_no_start && workgraph_service.attention_ledger_opt_in().is_opted_in() {
+        tracing::warn!(
+            "an attention continuation that carries no started attention turn was offered on a host whose attention ledger is opted in; it is not run and nothing is written"
+        );
+        let refusal = "the turn carries a WorkGraph attention projection and no started \
+                       attention turn on a host whose attention ledger is opted in: it is \
+                       not run"
+            .to_string();
+        return Err(match dispatch {
+            // Nothing of it ran, and it would be refused again.
+            WorkGraphAttentionTurnDispatch::First => {
+                CoreExecutorError::apply_failed_request_refused(refusal)
+            }
+            // That nothing of it ran is not known of inputs that were
+            // staged before.
+            WorkGraphAttentionTurnDispatch::StagedBefore => {
+                CoreExecutorError::apply_failed_primitive_rejected(refusal)
+            }
+        });
+    }
+    // A projection that is no longer current is refused. On a first
+    // dispatch a start the overlay carries is withdrawn first: the turn did
+    // not run.
+    let currency = workgraph_attention_turn_projection_currency(
+        workgraph_service,
+        overlay,
+        &projection,
+        dispatch,
+    )
+    .await
+    .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))?;
+    let stale = match currency {
+        crate::AttentionProjectionCurrency::Current => {
+            return Ok(workgraph_attention_turn_checked(
+                passing_start,
+                Some(&projection),
+                dispatch,
+            ));
+        }
+        stale @ crate::AttentionProjectionCurrency::Stale { .. } => stale,
+    };
+    let refusal = match stale.into_result(&projection) {
+        // No current answer of the store stands behind this arm: the proof
+        // holds no projection.
+        Ok(()) => {
+            return Ok(workgraph_attention_turn_checked(
+                passing_start,
+                None,
+                dispatch,
+            ));
+        }
+        Err(refusal) => refusal.to_string(),
+    };
+    Err(match dispatch {
+        // Nothing of the turn ran, and it would be refused again: the
+        // runtime ends its input as never executed after this one apply.
+        WorkGraphAttentionTurnDispatch::First => {
+            CoreExecutorError::apply_failed_request_refused(refusal)
+        }
+        // That nothing of the turn ran is not known of inputs that were
+        // staged before, so "never executed" is not said of them.
+        WorkGraphAttentionTurnDispatch::StagedBefore => {
+            CoreExecutorError::apply_failed_primitive_rejected(refusal)
+        }
+    })
+}
+
+/// The check let the turn through. When the turn carries a started
+/// attention turn and this is its first dispatch, one line says so, with
+/// the binding and the start's count and nothing of the turn's content.
+/// The line is written here and nowhere else, so a log that holds it shows
+/// that an executor that makes the check ran that start. It is evidence
+/// for a reader of the log only: no code reads it.
+///
+/// The proof holds the start with `current_projection`, the projection the
+/// store has just answered current for it, when the turn has both. A start
+/// without such a projection is let through with a proof that holds no
+/// start: nothing a failed preparation could be measured against.
+fn workgraph_attention_turn_checked(
+    passing_start: Option<crate::StartedAttentionTurn>,
+    current_projection: Option<&crate::AttentionContextProjection>,
+    dispatch: WorkGraphAttentionTurnDispatch,
+) -> WorkGraphAttentionTurnChecked {
+    if let Some(turn) = &passing_start {
+        tracing::info!(
+            binding_id = %turn.binding_id(),
+            starts = turn.starts(),
+            "a started attention turn passed the pre-dispatch check on its first dispatch"
+        );
+    }
+    let passed_start = match (passing_start, current_projection) {
+        (Some(turn), Some(projection)) => Some(WorkGraphAttentionCheckedStart {
+            turn,
+            projection: projection.clone(),
+        }),
+        (Some(_), None) | (None, Some(_) | None) => None,
+    };
+    WorkGraphAttentionTurnChecked {
+        dispatch,
+        passed_start,
+    }
+}
+
+/// The continuation that gives the session a binding targets a turn of its
+/// own under `projection`.
+///
+/// It is built from the projection alone: the key that names this
+/// projection (so the same projection handed over twice is one input), the
+/// key of its binding, the turn's overlay, which carries the projection and
+/// the tools of a turn under it, and the notice the turn starts from. The
+/// executor that applies it refuses it when the store no longer holds the
+/// projection as current ([`validate_workgraph_attention_turn_overlay`]).
+/// Building it starts nothing: the caller hands it to the session's runtime.
+pub fn workgraph_attention_continuation(
+    projection: &crate::AttentionContextProjection,
+) -> Result<meerkat_runtime::ContinuationInput, crate::WorkGraphError> {
+    Ok(meerkat_runtime::ContinuationInput::workgraph_attention(
+        meerkat_runtime::IdempotencyKey::new(crate::workgraph_attention_continuation_key(
+            projection,
+        )?),
+        meerkat_runtime::SupersessionKey::new(crate::workgraph_attention_supersession_key(
+            projection,
+        )),
+        crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(projection)?,
+        crate::workgraph_attention_turn_append(projection),
+    ))
+}
+
+/// Refuse a request that carries a started attention turn: what the
+/// preparation does for a caller that holds no proof of the pre-dispatch
+/// check. A carrier that cannot be read is refused as it always was.
+fn refuse_an_unchecked_started_turn(
+    request: &meerkat_core::StartTurnRequest,
+) -> Result<(), WorkGraphAttentionTurnPreparationError> {
+    match crate::workgraph_attention_started_turn_from_overlay(request_turn_tool_overlay(request)) {
+        Ok(None) => Ok(()),
+        Ok(Some(turn)) => {
+            tracing::warn!(
+                binding_id = %turn.binding_id(),
+                starts = turn.starts(),
+                "a turn that carries a started attention turn was prepared by an executor that made no pre-dispatch check; it is not run, nothing is written and its start stays recorded"
+            );
+            Err(WorkGraphAttentionTurnPreparationError::StartedTurnNotChecked)
+        }
+        Err(refusal) => Err(WorkGraphAttentionTurnPreparationError::StartedTurnCarrier(
+            refusal,
+        )),
+    }
+}
+
+/// Prepare a turn of `session_id`: put the projection of the session's
+/// attention binding on the request's overlay, when it has one. The answer
+/// is what the turn owes at its end and must be given back with the turn's
+/// result ([`WorkGraphAttentionTurnEnd::ended`]).
+///
+/// This is the entry of a caller that made no pre-dispatch check. It
+/// prepares no turn that carries a started attention turn: such a request
+/// is refused
+/// ([`WorkGraphAttentionTurnPreparationError::StartedTurnNotChecked`])
+/// before anything is composed, on a host with a WorkGraph and on one
+/// without, so the turn is not run. A turn that carries no start is
+/// prepared as it always was, and its end owes nothing. An executor that
+/// makes the check prepares the turn with
+/// [`inject_checked_workgraph_attention_turn_overlay`].
+pub async fn prepare_workgraph_attention_turn(
+    session_service: &dyn meerkat_core::SessionService,
+    workgraph_service: Option<&crate::WorkGraphService>,
+    session_id: &meerkat_core::SessionId,
+    request: &mut meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    refuse_an_unchecked_started_turn(request)?;
+    prepare_workgraph_attention_turn_overlay(
+        session_service,
+        workgraph_service,
+        session_id,
+        request,
+    )
+    .await
+}
+
+/// [`prepare_workgraph_attention_turn`] with its released name, signature
+/// and error: it answers nothing for a prepared turn.
+///
+/// It prepares exactly the turns [`prepare_workgraph_attention_turn`]
+/// prepares, and none of them carries a started attention turn, so the end
+/// it does not return owes nothing. A request that carries a started
+/// attention turn is refused here as there; this entry answers that refusal
+/// as [`WorkGraphAttentionTurnOverlayError::WorkGraph`] with an invalid
+/// input error whose text is the refusal's. A caller that wants the refusal
+/// typed, or that ends its turns, calls [`prepare_workgraph_attention_turn`].
 pub async fn inject_workgraph_attention_turn_overlay(
     session_service: &dyn meerkat_core::SessionService,
     workgraph_service: Option<&crate::WorkGraphService>,
     session_id: &meerkat_core::SessionId,
     request: &mut meerkat_core::StartTurnRequest,
 ) -> Result<(), WorkGraphAttentionTurnOverlayError> {
+    match prepare_workgraph_attention_turn(session_service, workgraph_service, session_id, request)
+        .await
+    {
+        // The unchecked entry refuses every request that carries a start,
+        // so this end owes nothing: there is no turn to end with it. It is
+        // dropped as it is: an end that carried a start would say so where
+        // it is dropped.
+        Ok(nothing_owed) => {
+            drop(nothing_owed);
+            Ok(())
+        }
+        Err(error) => Err(error.into_overlay_error()),
+    }
+}
+
+/// [`prepare_workgraph_attention_turn`] for an executor that made
+/// the pre-dispatch check of the turn and hands in its proof: the one
+/// entry that prepares a turn that carries a started attention turn.
+///
+/// A preparation that fails here fails after the check let the turn
+/// through, and the answer is the executor's own error for its apply. The
+/// failure is before any dispatch: the preparation reads the session and
+/// the store and merges two overlays, and the request it was given reaches
+/// a session service only after this entry has answered with a prepared
+/// turn.
+///
+/// The start the turn carries is taken back in one case only, when three
+/// typed facts are held together at the failure:
+///
+/// 1. The proof holds a start: this apply's check let that start through
+///    on a first dispatch the runtime stated, so no earlier apply held the
+///    turn's input.
+/// 2. The request carries that same start (its attempt and its item
+///    revision, compared as values).
+/// 3. The store answers now that the projection the check compared is no
+///    longer its binding's current one
+///    (`AttentionProjectionCurrency::Stale`): the item was written between
+///    the check and this preparation, which is why the binding's
+///    projection did not compose over the stored one.
+///
+/// That is the answer the check itself gives a write that came before it,
+/// read a moment later, and it is treated as that answer is: the start is
+/// taken back through the check's own stale arm and the executor answers a
+/// refused request, so the old input ends after this one apply. The taking
+/// back is the ledger machine's to accept: it takes back the outstanding
+/// start at that start's item revision and count and no other, so a start
+/// that a later decision replaced stays as it is.
+///
+/// What follows a taking back is a new turn, not the old one again: the
+/// turn is owed again, the ordinary decision starts it under a new count
+/// at the item's revision then, and its input is a new continuation with a
+/// key of its own. Nothing of the old turn (its input, its prompt, its
+/// request) is sent again.
+///
+/// In every other case nothing is written and the answer is a rejected
+/// primitive, as it always was: a turn that carries no start, a dispatch
+/// that is not a stated first one, a start the proof does not hold, and a
+/// preparation that failed while the store still answers the projection
+/// current or could not answer (a session that cannot be read, a store
+/// error, another conflict).
+pub async fn inject_checked_workgraph_attention_turn_overlay(
+    checked: WorkGraphAttentionTurnChecked,
+    session_service: &dyn meerkat_core::SessionService,
+    workgraph_service: Option<&crate::WorkGraphService>,
+    session_id: &meerkat_core::SessionId,
+    request: &mut meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+    match prepare_workgraph_attention_turn_overlay(
+        session_service,
+        workgraph_service,
+        session_id,
+        request,
+    )
+    .await
+    {
+        Ok(turn_end) => Ok(turn_end),
+        Err(error) => Err(workgraph_attention_turn_preparation_refused(
+            workgraph_service,
+            request,
+            checked,
+            &error,
+        )
+        .await),
+    }
+}
+
+/// The executor's error for a preparation that failed after the check let
+/// the turn through: see [`inject_checked_workgraph_attention_turn_overlay`]
+/// for the three facts that take a start back. Every other case answers a
+/// rejected primitive and writes nothing.
+async fn workgraph_attention_turn_preparation_refused(
+    workgraph_service: Option<&crate::WorkGraphService>,
+    request: &meerkat_core::StartTurnRequest,
+    checked: WorkGraphAttentionTurnChecked,
+    error: &WorkGraphAttentionTurnPreparationError,
+) -> meerkat_core::lifecycle::core_executor::CoreExecutorError {
+    use meerkat_core::lifecycle::core_executor::CoreExecutorError;
+
+    let refusal = error.to_string();
+    let WorkGraphAttentionTurnChecked {
+        dispatch,
+        passed_start,
+    } = checked;
+    // 1. This apply's check let a start through on a stated first dispatch.
+    let (workgraph_service, passed) = match (workgraph_service, dispatch, passed_start) {
+        (Some(workgraph_service), WorkGraphAttentionTurnDispatch::First, Some(passed)) => {
+            (workgraph_service, passed)
+        }
+        // The check let no start through (the turn carries none, or one
+        // without a projection the store answered current), or the
+        // dispatch is not a stated first one, or there is no WorkGraph.
+        // Nothing is known of a start here and nothing is written.
+        (Some(_), WorkGraphAttentionTurnDispatch::First, None)
+        | (Some(_), WorkGraphAttentionTurnDispatch::StagedBefore, Some(_) | None)
+        | (
+            None,
+            WorkGraphAttentionTurnDispatch::First | WorkGraphAttentionTurnDispatch::StagedBefore,
+            Some(_) | None,
+        ) => return CoreExecutorError::apply_failed_primitive_rejected(refusal),
+    };
+    // 2. The request carries that same start.
+    let overlay = request_turn_tool_overlay(request);
+    let carries_the_passed_start =
+        match crate::workgraph_attention_started_turn_from_overlay(overlay) {
+            Ok(Some(carried)) => carried == passed.turn,
+            Ok(None) | Err(_) => false,
+        };
+    if !carries_the_passed_start {
+        tracing::warn!(
+            binding_id = %passed.turn.binding_id(),
+            starts = passed.turn.starts(),
+            %refusal,
+            "the preparation of a turn failed and the request does not carry the start its check let through; nothing is taken back"
+        );
+        return CoreExecutorError::apply_failed_primitive_rejected(refusal);
+    }
+    // 3. The store's answer now for the projection the check compared. A
+    // stale one takes the start back, through the check's own arm.
+    match workgraph_attention_turn_projection_currency(
+        workgraph_service,
+        overlay,
+        &passed.projection,
+        WorkGraphAttentionTurnDispatch::First,
+    )
+    .await
+    {
+        Ok(crate::AttentionProjectionCurrency::Stale { .. }) => {
+            tracing::warn!(
+                binding_id = %passed.turn.binding_id(),
+                starts = passed.turn.starts(),
+                %refusal,
+                "the preparation of a started attention turn failed on its first dispatch and the store answers its projection stale; nothing of the turn was dispatched, so its start was offered back and the turn's input ends here"
+            );
+            CoreExecutorError::apply_failed_request_refused(format!(
+                "the turn's WorkGraph attention projection is no longer its binding's current \
+                 one, found at the turn's preparation: {refusal}"
+            ))
+        }
+        Ok(crate::AttentionProjectionCurrency::Current) => {
+            tracing::warn!(
+                binding_id = %passed.turn.binding_id(),
+                starts = passed.turn.starts(),
+                %refusal,
+                "the preparation of a started attention turn failed while the store answers its projection current; nothing is taken back and its start stays recorded"
+            );
+            CoreExecutorError::apply_failed_primitive_rejected(refusal)
+        }
+        Err(unread) => {
+            tracing::warn!(
+                binding_id = %passed.turn.binding_id(),
+                starts = passed.turn.starts(),
+                %refusal,
+                %unread,
+                "the preparation of a started attention turn failed and its projection could not be compared; nothing is taken back and its start stays recorded"
+            );
+            CoreExecutorError::apply_failed_primitive_rejected(refusal)
+        }
+    }
+}
+
+/// The preparation both entries share.
+async fn prepare_workgraph_attention_turn_overlay(
+    session_service: &dyn meerkat_core::SessionService,
+    workgraph_service: Option<&crate::WorkGraphService>,
+    session_id: &meerkat_core::SessionId,
+    request: &mut meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
     let Some(workgraph_service) = workgraph_service else {
-        return Ok(());
+        return Ok(WorkGraphAttentionTurnEnd::nothing_owed());
     };
     let session = session_service.read(session_id).await.map_err(|source| {
         WorkGraphAttentionTurnOverlayError::SessionRead {
@@ -254,7 +1245,7 @@ pub async fn inject_workgraph_attention_turn_overlay(
             source,
         }
     })?;
-    inject_workgraph_attention_turn_overlay_from_labels(
+    prepare_workgraph_attention_turn_overlay_from_labels(
         workgraph_service,
         session_service,
         session_id,
@@ -264,6 +1255,32 @@ pub async fn inject_workgraph_attention_turn_overlay(
     .await
 }
 
+/// [`prepare_workgraph_attention_turn`] for a caller that holds the
+/// session's labels. Like it, this is the entry of a caller that made no
+/// pre-dispatch check: a request that carries a started attention turn is
+/// refused and the turn is not run.
+pub async fn prepare_workgraph_attention_turn_from_labels(
+    workgraph_service: &crate::WorkGraphService,
+    session_service: &dyn meerkat_core::SessionService,
+    session_id: &meerkat_core::SessionId,
+    labels: &BTreeMap<String, String>,
+    request: &mut meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    refuse_an_unchecked_started_turn(request)?;
+    prepare_workgraph_attention_turn_overlay_from_labels(
+        workgraph_service,
+        session_service,
+        session_id,
+        labels,
+        request,
+    )
+    .await
+}
+
+/// [`prepare_workgraph_attention_turn_from_labels`] with its released name,
+/// signature and error: it answers nothing for a prepared turn, and a
+/// refused request that carries a started attention turn as
+/// [`inject_workgraph_attention_turn_overlay`] answers it.
 pub async fn inject_workgraph_attention_turn_overlay_from_labels(
     workgraph_service: &crate::WorkGraphService,
     session_service: &dyn meerkat_core::SessionService,
@@ -271,6 +1288,39 @@ pub async fn inject_workgraph_attention_turn_overlay_from_labels(
     labels: &BTreeMap<String, String>,
     request: &mut meerkat_core::StartTurnRequest,
 ) -> Result<(), WorkGraphAttentionTurnOverlayError> {
+    match prepare_workgraph_attention_turn_from_labels(
+        workgraph_service,
+        session_service,
+        session_id,
+        labels,
+        request,
+    )
+    .await
+    {
+        // As in `inject_workgraph_attention_turn_overlay`: this end owes
+        // nothing, and is dropped as it is.
+        Ok(nothing_owed) => {
+            drop(nothing_owed);
+            Ok(())
+        }
+        Err(error) => Err(error.into_overlay_error()),
+    }
+}
+
+/// The preparation from a session's labels, shared by the entries.
+async fn prepare_workgraph_attention_turn_overlay_from_labels(
+    workgraph_service: &crate::WorkGraphService,
+    session_service: &dyn meerkat_core::SessionService,
+    session_id: &meerkat_core::SessionId,
+    labels: &BTreeMap<String, String>,
+    request: &mut meerkat_core::StartTurnRequest,
+) -> Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError> {
+    // Read before anything is composed: a carrier this build cannot read
+    // ends the preparation, and the turn is not run. The value that ends
+    // the turn is made only once the preparation has succeeded, so a
+    // preparation that fails drops no unended turn; its caller says what
+    // becomes of a start the request carries.
+    workgraph_attention_turn_end(workgraph_service, request)?.prepared_again();
     let existing_overlay = request
         .runtime
         .turn_metadata
@@ -286,13 +1336,14 @@ pub async fn inject_workgraph_attention_turn_overlay_from_labels(
     )
     .await?
     else {
-        return Ok(());
+        return workgraph_attention_turn_end(workgraph_service, request);
     };
+    let turn_end = workgraph_attention_turn_end(workgraph_service, request)?;
     if let Some(metadata) = request.runtime.turn_metadata.as_mut() {
         metadata.turn_tool_overlay = Some(overlay.clone());
     }
     request.runtime.turn_tool_overlay = Some(overlay);
-    Ok(())
+    Ok(turn_end)
 }
 
 async fn compose_workgraph_attention_turn_overlay_from_labels(
@@ -2590,7 +3641,7 @@ mod tests {
         };
         let workgraph_service = owner_scoped_workgraph_service().await;
         let mut request = empty_start_turn_request();
-        inject_workgraph_attention_turn_overlay(
+        let _turn_end = prepare_workgraph_attention_turn(
             &session_service,
             Some(&workgraph_service),
             &session_id,
@@ -2602,6 +3653,372 @@ mod tests {
             .runtime
             .turn_tool_overlay
             .expect("the bound session receives the attention overlay")
+    }
+
+    /// The bound session of [`bound_attention_overlay`] with its services,
+    /// and a request that carries `overlay`.
+    async fn prepare_bound_turn(
+        workgraph_service: Option<&crate::WorkGraphService>,
+        overlay: Option<meerkat_core::service::TurnToolOverlay>,
+    ) -> (
+        Result<WorkGraphAttentionTurnEnd, WorkGraphAttentionTurnPreparationError>,
+        meerkat_core::StartTurnRequest,
+    ) {
+        let labels = mob_owner_labels();
+        let session_id = meerkat_core::SessionId::new();
+        let session_service = RespawnOverlapSessionService {
+            summaries: vec![respawn_summary(
+                session_id.clone(),
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+                &labels,
+            )],
+            labels: labels.clone(),
+        };
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = overlay;
+        let prepared = prepare_workgraph_attention_turn(
+            &session_service,
+            workgraph_service,
+            &session_id,
+            &mut request,
+        )
+        .await;
+        (prepared, request)
+    }
+
+    /// As [`prepare_bound_turn`] through the two entries of the released
+    /// names: the answer of each, and the request the first was given.
+    async fn inject_bound_turn(
+        workgraph_service: Option<&crate::WorkGraphService>,
+        overlay: Option<meerkat_core::service::TurnToolOverlay>,
+    ) -> (
+        Result<(), WorkGraphAttentionTurnOverlayError>,
+        Option<Result<(), WorkGraphAttentionTurnOverlayError>>,
+        meerkat_core::StartTurnRequest,
+    ) {
+        let labels = mob_owner_labels();
+        let session_id = meerkat_core::SessionId::new();
+        let session_service = RespawnOverlapSessionService {
+            summaries: vec![respawn_summary(
+                session_id.clone(),
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+                &labels,
+            )],
+            labels: labels.clone(),
+        };
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = overlay.clone();
+        let by_session = inject_workgraph_attention_turn_overlay(
+            &session_service,
+            workgraph_service,
+            &session_id,
+            &mut request,
+        )
+        .await;
+        let by_labels = match workgraph_service {
+            Some(workgraph_service) => {
+                let mut request = empty_start_turn_request();
+                request.runtime.turn_tool_overlay = overlay;
+                Some(
+                    inject_workgraph_attention_turn_overlay_from_labels(
+                        workgraph_service,
+                        &session_service,
+                        &session_id,
+                        &labels,
+                        &mut request,
+                    )
+                    .await,
+                )
+            }
+            None => None,
+        };
+        (by_session, by_labels, request)
+    }
+
+    /// THE ENTRIES OF THE RELEASED NAMES ANSWER AS RELEASED. They prepare
+    /// what the entries that return the turn's end prepare and answer
+    /// nothing for it. A request that carries a started attention turn, or
+    /// a carrier this build cannot read, is refused by them too: they
+    /// answer it as a WorkGraph error of invalid input, whose text is the
+    /// refusal's own, since their error has no member for it.
+    #[tokio::test]
+    async fn the_released_overlay_entries_answer_as_released() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+
+        // A turn that carries no start: prepared, nothing answered.
+        let (by_session, by_labels, request) =
+            inject_bound_turn(Some(&workgraph_service), None).await;
+        by_session.expect("an unmarked turn is prepared");
+        by_labels
+            .expect("a host with a WorkGraph")
+            .expect("an unmarked turn is prepared from its labels");
+        assert!(
+            request
+                .runtime
+                .turn_tool_overlay
+                .expect("the bound session receives the attention overlay")
+                .dispatch_context
+                .contains_key("workgraph.attention_projection")
+        );
+        let (by_session, by_labels, request) = inject_bound_turn(None, None).await;
+        by_session.expect("an unmarked turn is prepared without a WorkGraph");
+        assert!(by_labels.is_none() && request.runtime.turn_tool_overlay.is_none());
+
+        // The two refusals of a turn that carries a started attention turn,
+        // each on a released member with the refusal's own text.
+        let typed = |refusal: WorkGraphAttentionTurnPreparationError| refusal.to_string();
+        for (case, overlay, text) in [
+            (
+                "a started turn without the check",
+                overlay_carrying(started_turn_carrier(1)),
+                typed(WorkGraphAttentionTurnPreparationError::StartedTurnNotChecked),
+            ),
+            (
+                "a carrier of a later version",
+                overlay_carrying(started_turn_carrier(2)),
+                typed(WorkGraphAttentionTurnPreparationError::StartedTurnCarrier(
+                    crate::AttentionTurnCarrierRefusal::UnknownVersion { found: 2 },
+                )),
+            ),
+        ] {
+            let (by_session, by_labels, _) =
+                inject_bound_turn(Some(&workgraph_service), Some(overlay)).await;
+            for (entry, answer) in [("by session", Some(by_session)), ("from labels", by_labels)] {
+                match answer {
+                    Some(Err(WorkGraphAttentionTurnOverlayError::WorkGraph(
+                        crate::WorkGraphError::InvalidInput(said),
+                    ))) => assert_eq!(said, text, "{case}, {entry}"),
+                    other => panic!("{case}, {entry}: expected the refusal, got {other:?}"),
+                }
+            }
+        }
+
+        // A composition error is itself on both.
+        let composed = WorkGraphAttentionTurnPreparationError::from(
+            WorkGraphAttentionTurnOverlayError::ConflictingToolChoicePlan,
+        );
+        assert!(matches!(
+            composed.into_overlay_error(),
+            WorkGraphAttentionTurnOverlayError::ConflictingToolChoicePlan
+        ));
+    }
+    /// As [`prepare_bound_turn`] for an executor that made the pre-dispatch
+    /// check: the real check of a first dispatch answers its proof, and the
+    /// turn that carries `overlay` is prepared with it.
+    async fn prepare_checked_bound_turn(
+        workgraph_service: &crate::WorkGraphService,
+        overlay: meerkat_core::service::TurnToolOverlay,
+    ) -> (
+        Result<
+            WorkGraphAttentionTurnEnd,
+            meerkat_core::lifecycle::core_executor::CoreExecutorError,
+        >,
+        meerkat_core::StartTurnRequest,
+    ) {
+        let checked = validate_workgraph_attention_turn_overlay(
+            Some(workgraph_service),
+            Some(&overlay),
+            WorkGraphAttentionTurnDispatch::First,
+        )
+        .await
+        .expect("the check lets the turn through on its first dispatch");
+        let labels = mob_owner_labels();
+        let session_id = meerkat_core::SessionId::new();
+        let session_service = RespawnOverlapSessionService {
+            summaries: vec![respawn_summary(
+                session_id.clone(),
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+                &labels,
+            )],
+            labels: labels.clone(),
+        };
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = Some(overlay);
+        let prepared = inject_checked_workgraph_attention_turn_overlay(
+            checked,
+            &session_service,
+            Some(workgraph_service),
+            &session_id,
+            &mut request,
+        )
+        .await;
+        (prepared, request)
+    }
+
+    /// The durable form of a started attention turn, as a start writes it.
+    fn started_turn_carrier(version: u64) -> serde_json::Value {
+        serde_json::json!({
+            "version": version,
+            "attempt": {
+                "realm_id": "realm",
+                "namespace": "default",
+                "binding_id": "attention_of_the_row",
+                "starts": 1,
+            },
+            "item_revision": 7,
+        })
+    }
+
+    fn overlay_carrying(carrier: serde_json::Value) -> meerkat_core::service::TurnToolOverlay {
+        let mut overlay = meerkat_core::service::TurnToolOverlay::default();
+        overlay.dispatch_context.insert(
+            crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            carrier,
+        );
+        overlay
+    }
+
+    /// A turn that carries no started attention turn is prepared as before
+    /// and owes nothing at its end: nothing is asked of the WorkGraph, on a
+    /// host with one and on a host with none. The store here has no weighing
+    /// ledger, so an end that asked it anything would answer with a refusal.
+    #[tokio::test]
+    async fn a_turn_that_carries_no_started_attention_turn_owes_nothing_at_its_end() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+        let (prepared, request) = prepare_bound_turn(Some(&workgraph_service), None).await;
+        let turn_end = prepared.expect("prepare the bound session's turn");
+        let overlay = request
+            .runtime
+            .turn_tool_overlay
+            .expect("the bound session receives the attention overlay");
+        assert!(
+            overlay
+                .dispatch_context
+                .contains_key("workgraph.attention_projection"),
+            "the bound session's turn carries the binding's projection as before"
+        );
+        assert!(
+            !overlay
+                .dispatch_context
+                .contains_key(crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY),
+            "preparing a turn puts no started turn on it"
+        );
+        for outcome in [
+            WorkGraphAttentionTurnOutcome::Ran,
+            WorkGraphAttentionTurnOutcome::RefusedBeforeItRan,
+            WorkGraphAttentionTurnOutcome::Unknown,
+        ] {
+            let (prepared, _) = prepare_bound_turn(Some(&workgraph_service), None).await;
+            let ended = prepared.expect("prepare").ended(outcome).await;
+            assert!(
+                matches!(ended, WorkGraphAttentionTurnEnded::NothingOwed),
+                "expected nothing owed, got {ended:?}"
+            );
+        }
+        assert!(matches!(
+            turn_end.ended(WorkGraphAttentionTurnOutcome::Ran).await,
+            WorkGraphAttentionTurnEnded::NothingOwed
+        ));
+
+        let (prepared, request) = prepare_bound_turn(None, None).await;
+        assert!(request.runtime.turn_tool_overlay.is_none());
+        assert!(matches!(
+            prepared
+                .expect("prepare without a WorkGraph")
+                .ended(WorkGraphAttentionTurnOutcome::Ran)
+                .await,
+            WorkGraphAttentionTurnEnded::NothingOwed
+        ));
+    }
+
+    /// A turn that carries a started attention turn, prepared by an executor
+    /// that made the pre-dispatch check, keeps the start on its overlay
+    /// beside the projection. Its end asks for the completion when the turn
+    /// ran, for the withdrawal when the turn was refused before it ran, and
+    /// for nothing when its error does not say whether it ran. The store
+    /// here has no record of that start, so what is asked for is refused,
+    /// which is how the row tells an end that asked from one that did not.
+    #[tokio::test]
+    async fn a_turn_that_carries_a_started_attention_turn_ends_it_only_when_the_turn_ran() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+        let carried = overlay_carrying(started_turn_carrier(1));
+
+        let (prepared, request) =
+            prepare_checked_bound_turn(&workgraph_service, carried.clone()).await;
+        let overlay = request
+            .runtime
+            .turn_tool_overlay
+            .expect("the prepared overlay");
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY),
+            Some(&started_turn_carrier(1)),
+            "the started turn stays on the overlay"
+        );
+        assert!(
+            overlay
+                .dispatch_context
+                .contains_key("workgraph.attention_projection"),
+            "the projection is composed beside it"
+        );
+        let ended = prepared
+            .expect("prepare")
+            .ended(WorkGraphAttentionTurnOutcome::of(&Ok::<(), ()>(())))
+            .await;
+        assert!(
+            matches!(ended, WorkGraphAttentionTurnEnded::Refused(_)),
+            "a turn that ran asks for its completion, got {ended:?}"
+        );
+
+        // A turn that was refused before it ran asks for the withdrawal of
+        // its start, which this store, having no record of it, refuses too.
+        let (prepared, _) = prepare_checked_bound_turn(&workgraph_service, carried.clone()).await;
+        let ended = prepared
+            .expect("prepare")
+            .ended(WorkGraphAttentionTurnOutcome::RefusedBeforeItRan)
+            .await;
+        assert!(
+            matches!(ended, WorkGraphAttentionTurnEnded::Refused(_)),
+            "a turn refused before it ran asks for its withdrawal, got {ended:?}"
+        );
+
+        // An error that does not say whether the turn ran asks nothing.
+        let (prepared, _) = prepare_checked_bound_turn(&workgraph_service, carried).await;
+        let ended = prepared
+            .expect("prepare")
+            .ended(WorkGraphAttentionTurnOutcome::of(&Err::<(), ()>(())))
+            .await;
+        assert!(
+            matches!(ended, WorkGraphAttentionTurnEnded::LeftStarted),
+            "a turn that may or may not have run asks nothing, got {ended:?}"
+        );
+    }
+
+    /// A turn whose carried start this build cannot read is not prepared:
+    /// a carrier of a later version and a value that is no carrier both end
+    /// the preparation, so the turn is not run.
+    #[tokio::test]
+    async fn a_turn_whose_carried_start_cannot_be_read_is_not_prepared() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+        let (prepared, _) = prepare_bound_turn(
+            Some(&workgraph_service),
+            Some(overlay_carrying(started_turn_carrier(2))),
+        )
+        .await;
+        assert!(
+            matches!(
+                prepared,
+                Err(WorkGraphAttentionTurnPreparationError::StartedTurnCarrier(
+                    crate::AttentionTurnCarrierRefusal::UnknownVersion { found: 2 }
+                ))
+            ),
+            "expected a refusal of the later version"
+        );
+        let (prepared, _) = prepare_bound_turn(
+            Some(&workgraph_service),
+            Some(overlay_carrying(serde_json::json!("not a carrier"))),
+        )
+        .await;
+        assert!(
+            matches!(
+                prepared,
+                Err(WorkGraphAttentionTurnPreparationError::StartedTurnCarrier(
+                    crate::AttentionTurnCarrierRefusal::Unreadable { .. }
+                ))
+            ),
+            "expected a refusal of a value that is no carrier"
+        );
     }
 
     /// The tools the overlay's deferred-tool authorities name.
@@ -2944,7 +4361,7 @@ mod tests {
         let workgraph_service = owner_scoped_workgraph_service().await;
 
         let mut older_request = empty_start_turn_request();
-        inject_workgraph_attention_turn_overlay(
+        let _turn_end = prepare_workgraph_attention_turn(
             &session_service,
             Some(&workgraph_service),
             &older_id,
@@ -2958,7 +4375,7 @@ mod tests {
         );
 
         let mut newer_request = empty_start_turn_request();
-        inject_workgraph_attention_turn_overlay(
+        let _turn_end = prepare_workgraph_attention_turn(
             &session_service,
             Some(&workgraph_service),
             &newer_id,
@@ -2975,6 +4392,85 @@ mod tests {
                 .dispatch_context
                 .contains_key("workgraph.attention_projection"),
             "attention overlay must carry the projection dispatch context"
+        );
+    }
+
+    /// The continuation built for a binding's projection is an attention
+    /// continuation of the system. It carries the projection in its turn's
+    /// overlay, the notice the turn starts from, the key that names this
+    /// projection and no other, and the key of its binding.
+    #[tokio::test]
+    async fn attention_continuation_carries_the_projection_its_keys_and_the_notice() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+        let binding = workgraph_service
+            .list_attention(crate::AttentionListRequest::default())
+            .await
+            .expect("list attention")
+            .attention
+            .into_iter()
+            .next()
+            .expect("the fixture's binding");
+        let projection = workgraph_service
+            .attention_projection(crate::AttentionProjectionRequest {
+                binding_id: binding.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("the binding's projection")
+            .projection;
+
+        let continuation =
+            workgraph_attention_continuation(&projection).expect("build the continuation");
+
+        assert_eq!(
+            continuation.continuation_kind,
+            meerkat_runtime::ContinuationKind::WorkgraphAttention
+        );
+        assert_eq!(
+            continuation.header.source,
+            meerkat_runtime::InputOrigin::System
+        );
+        assert_eq!(
+            continuation.header.idempotency_key,
+            Some(meerkat_runtime::IdempotencyKey::new(
+                crate::workgraph_attention_continuation_key(&projection)
+                    .expect("the projection's continuation key")
+            )),
+            "the key that names this projection"
+        );
+        assert_eq!(
+            continuation.header.supersession_key,
+            Some(meerkat_runtime::SupersessionKey::new(
+                crate::workgraph_attention_supersession_key(&projection)
+            )),
+            "the key of the projection's binding"
+        );
+        let carried = crate::workgraph_attention_projection_from_overlay(
+            continuation.turn_tool_overlay.as_ref(),
+        )
+        .expect("decode the overlay's projection");
+        assert_eq!(
+            carried.as_ref(),
+            Some(&projection),
+            "the turn's overlay carries the projection"
+        );
+        let expected_overlay =
+            crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)
+                .expect("the projection's turn overlay");
+        assert_eq!(
+            continuation
+                .turn_tool_overlay
+                .as_ref()
+                .and_then(|overlay| overlay.allowed_tools.clone()),
+            expected_overlay.allowed_tools,
+            "the turn's tools are the projection's"
+        );
+        assert_eq!(
+            serde_json::to_value(&continuation.turn_append).expect("encode the notice"),
+            serde_json::to_value(Some(crate::workgraph_attention_turn_append(&projection)))
+                .expect("encode the expected notice"),
+            "the notice the turn starts from is the projection's"
         );
     }
 
@@ -3049,7 +4545,7 @@ mod tests {
             labels: BTreeMap::new(),
         };
         let mut request = empty_start_turn_request();
-        inject_workgraph_attention_turn_overlay(
+        let _turn_end = prepare_workgraph_attention_turn(
             &session_service,
             Some(&workgraph_service),
             &session_id,
@@ -3079,7 +4575,7 @@ mod tests {
         let workgraph_service = owner_scoped_workgraph_service().await;
 
         let mut request = empty_start_turn_request();
-        inject_workgraph_attention_turn_overlay_from_labels(
+        let _turn_end = prepare_workgraph_attention_turn_from_labels(
             &workgraph_service,
             &session_service,
             &mid_creation_id,
@@ -3386,6 +4882,1548 @@ reasoning_effort_levels = ["low", "high"]
         let restored: meerkat_contracts::CatalogModelEntry =
             serde_json::from_value(wire).expect("old shape");
         assert_eq!(restored.max_input_tokens, None);
+    }
+
+    // --- the attention check, by which dispatch of the turn's inputs it is ---
+
+    /// A hand-over that takes every turn.
+    struct TakesTheTurn;
+
+    #[async_trait::async_trait]
+    impl crate::AttentionTurnHandOver for TakesTheTurn {
+        type Error = std::convert::Infallible;
+
+        async fn hand_over(
+            &self,
+            _turn: &crate::StartedAttentionTurn,
+        ) -> Result<(), crate::AttentionTurnHandOverError<Self::Error>> {
+            Ok(())
+        }
+    }
+
+    /// A host that opted in to the attention ledger, with one pursued goal
+    /// whose turn is started and handed over: the service, the binding, the
+    /// item as the start read it, the overlay stored with the turn's input
+    /// (the projection and the carrier of the start), and the host's two
+    /// directories, kept for the row's life.
+    struct StartedTurnScene {
+        service: crate::WorkGraphService,
+        binding: crate::WorkAttentionBinding,
+        item: crate::WorkItem,
+        /// The session the goal's attention is bound to.
+        session_id: meerkat_core::SessionId,
+        overlay: meerkat_core::service::TurnToolOverlay,
+        _directories: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl StartedTurnScene {
+        async fn new() -> Self {
+            let state = tempfile::tempdir().expect("the host's state directory");
+            let witness = tempfile::tempdir().expect("the witness's directory");
+            let store = std::sync::Arc::new(
+                crate::SqliteWorkGraphStore::open(state.path().join("workgraph.sqlite"))
+                    .expect("open the host's WorkGraph store"),
+            );
+            let host = crate::AttentionLedgerHost::of_sqlite_store(
+                std::sync::Arc::clone(&store),
+                crate::AttentionLedgerOptIn::OptedIn,
+            )
+            .with_continuity_witness_place(Some(
+                crate::AttentionContinuityWitnessPlace::in_directory(
+                    witness.path(),
+                    state.path(),
+                    "surface-rows",
+                ),
+            ));
+            let service = crate::WorkGraphService::with_scope(
+                store,
+                "surface-rows-realm",
+                crate::WorkNamespace::default(),
+            )
+            .with_attention_ledger_host(host);
+            service
+                .run_attention_ledger_host_start()
+                .await
+                .expect("the ledger's host start step");
+
+            let session_id = meerkat_core::SessionId::new();
+            // Made by an operator of the host for the session: another than
+            // the target makes a pursuing binding, so its first turn is
+            // owed. A value bound to nobody states no creator, and a
+            // binding it makes owes no start. The scene's own value stays
+            // bound to nobody.
+            let goal = service
+                .clone()
+                .with_commit_origin(crate::WorkGraphCommitOrigin::Operator {
+                    principal: "surface-rows-operator".to_string(),
+                })
+                .create_goal(crate::GoalCreateRequest {
+                    failed_child_join_policy: Default::default(),
+                    cancelled_child_join_policy: Default::default(),
+                    priority: Default::default(),
+                    labels: Default::default(),
+                    due_at: None,
+                    not_before: None,
+                    snoozed_until: None,
+                    external_refs: Vec::new(),
+                    evidence_refs: Vec::new(),
+                    status: None,
+                    realm_id: None,
+                    namespace: None,
+                    title: "a pursued goal".to_string(),
+                    description: None,
+                    target: crate::GoalAttentionTarget::Session {
+                        session_id: session_id.clone(),
+                    },
+                    mode: crate::WorkAttentionMode::Pursue,
+                    completion_policy: crate::WorkCompletionPolicy::SelfAttest,
+                    delegated_authority: crate::AttentionDelegatedAuthority::AddEvidence,
+                    projection_policy: crate::AttentionProjectionPolicy::default(),
+                })
+                .await
+                .expect("create the goal");
+            let projection = service
+                .attention_projection(crate::AttentionProjectionRequest {
+                    binding_id: goal.attention.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .expect("the binding's projection")
+                .projection;
+            let target = crate::workgraph_attention_session_handover_target(&session_id);
+            let turn = match service
+                .offer_owed_attention_turn(&goal.item, &goal.attention, &target, &TakesTheTurn)
+                .await
+            {
+                Ok(crate::AttentionTurnStart::HandedOver(turn)) => turn,
+                other => panic!("expected the turn started and handed over, got {other:?}"),
+            };
+            let overlay = crate::workgraph_attention_overlay_with_started_turn(
+                crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)
+                    .expect("the projection's overlay"),
+                &turn,
+            );
+            let scene = Self {
+                service,
+                binding: goal.attention,
+                item: goal.item,
+                session_id,
+                overlay,
+                _directories: (state, witness),
+            };
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1)
+            );
+            scene
+        }
+
+        /// The binding's record and its count of starts, as the goal status
+        /// reads them.
+        async fn record(&self) -> (crate::AttentionWeighingRecordValue, u64) {
+            let status = self
+                .service
+                .goal_attention_status(crate::GoalStatusRequest {
+                    binding_id: self.binding.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .expect("the goal status");
+            match status.attention_weighing {
+                Some(crate::AttentionWeighingView::Row { record, starts, .. }) => (record, starts),
+                other => panic!("expected the binding's ledger row, got {other:?}"),
+            }
+        }
+
+        /// Somebody writes the item: the stored projection is stale.
+        async fn move_the_item(&self) {
+            self.service
+                .update(crate::UpdateWorkItemRequest {
+                    id: self.item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: self.item.revision,
+                    title: Some("a pursued goal (moved)".to_string()),
+                    description: None,
+                    priority: None,
+                    completion_policy: None,
+                    labels: None,
+                    due_at: None,
+                    not_before: None,
+                    snoozed_until: None,
+                    external_refs: Vec::new(),
+                })
+                .await
+                .expect("the write to the item");
+        }
+
+        /// The item as the store holds it now.
+        async fn item_now(&self) -> crate::WorkItem {
+            self.service
+                .get(None, None, self.item.id.clone())
+                .await
+                .expect("the item as it is now")
+        }
+
+        /// The ordinary decision, as the pursuit makes it: the owed turn is
+        /// started from the item and the binding as the store holds them
+        /// now, and handed over.
+        async fn start_the_owed_turn(&self) -> crate::StartedAttentionTurn {
+            let item = self.item_now().await;
+            let binding = self
+                .service
+                .attention_binding(crate::AttentionBindingRequest {
+                    binding_id: self.binding.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .expect("the binding as it is now")
+                .attention;
+            let target = crate::workgraph_attention_session_handover_target(&self.session_id);
+            match self
+                .service
+                .offer_owed_attention_turn(&item, &binding, &target, &TakesTheTurn)
+                .await
+            {
+                Ok(crate::AttentionTurnStart::HandedOver(turn)) => turn,
+                other => panic!("expected the owed turn started and handed over, got {other:?}"),
+            }
+        }
+
+        /// The start the scene's stored overlay carries.
+        fn stored_start(&self) -> crate::StartedAttentionTurn {
+            crate::workgraph_attention_started_turn_from_overlay(Some(&self.overlay))
+                .expect("the stored start's carrier")
+                .expect("the stored overlay carries its start")
+        }
+
+        /// The projection the scene's stored overlay carries.
+        fn stored_projection(&self) -> crate::AttentionContextProjection {
+            crate::workgraph_attention_projection_from_overlay(Some(&self.overlay))
+                .expect("the stored overlay's projection")
+                .expect("the stored overlay carries a projection")
+        }
+
+        /// The binding's projection as the store holds it now.
+        async fn projection_now(&self) -> crate::AttentionContextProjection {
+            self.service
+                .attention_projection(crate::AttentionProjectionRequest {
+                    binding_id: self.binding.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .expect("the binding's projection now")
+                .projection
+        }
+
+        async fn check(
+            &self,
+            overlay: &meerkat_core::service::TurnToolOverlay,
+            dispatch: WorkGraphAttentionTurnDispatch,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            validate_workgraph_attention_turn_overlay(Some(&self.service), Some(overlay), dispatch)
+                .await
+                .map(|_checked| ())
+        }
+    }
+
+    /// A FIRST DISPATCH REFUSED AS STALE. Nothing of the turn ran: the check
+    /// refuses the turn and takes its start back, so the record no longer
+    /// reads started and the turn is owed again.
+    #[tokio::test]
+    async fn a_first_dispatch_refused_as_stale_takes_the_start_back() {
+        let scene = StartedTurnScene::new().await;
+        scene.move_the_item().await;
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect_err("a stale projection refuses the turn");
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::NeverWeighed, 1)
+        );
+    }
+
+    /// A TURN THAT WAS STAGED BEFORE, ITS PROJECTION STALE. That nothing of
+    /// it ran is not known: the check refuses the turn and writes nothing.
+    /// The record still reads started under the same count, however often
+    /// the same input is offered again.
+    #[tokio::test]
+    async fn a_stale_turn_that_was_staged_before_is_refused_and_nothing_is_written() {
+        let scene = StartedTurnScene::new().await;
+        scene.move_the_item().await;
+        for _attempt in 2..=3 {
+            scene
+                .check(&scene.overlay, WorkGraphAttentionTurnDispatch::StagedBefore)
+                .await
+                .expect_err("a turn that was staged before is not run again");
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1)
+            );
+        }
+    }
+
+    /// A TURN THAT WAS STAGED BEFORE, ITS PROJECTION CURRENT. An earlier
+    /// apply may have sent the turn's model request, so the turn is not run
+    /// again whatever its projection says: the check refuses it and writes
+    /// nothing. The same overlay passes on a first dispatch.
+    #[tokio::test]
+    async fn a_current_turn_that_was_staged_before_is_not_run_again() {
+        let scene = StartedTurnScene::new().await;
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect("a current projection passes on a first dispatch");
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::StagedBefore)
+            .await
+            .expect_err("a turn that was staged before is not run again");
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1)
+        );
+    }
+
+    /// A CARRIER THAT CANNOT BE READ, STAGED BEFORE. It is not a turn that
+    /// carries no start: the check refuses it and writes nothing.
+    #[tokio::test]
+    async fn an_unreadable_carrier_on_a_turn_that_was_staged_before_is_refused() {
+        let scene = StartedTurnScene::new().await;
+        let mut unreadable = scene.overlay.clone();
+        unreadable.dispatch_context.insert(
+            crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            started_turn_carrier(2),
+        );
+        scene
+            .check(&unreadable, WorkGraphAttentionTurnDispatch::StagedBefore)
+            .await
+            .expect_err("an unreadable carrier is not a turn without a start");
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1)
+        );
+    }
+
+    /// THE PROJECTION CHECK ALONE. Called for a later dispatch, the check of
+    /// the projection refuses a stale one and takes nothing back, also when
+    /// the overlay carries a start. Called for a first dispatch it takes the
+    /// start back.
+    #[tokio::test]
+    async fn the_projection_check_takes_a_start_back_only_on_a_first_dispatch() {
+        let scene = StartedTurnScene::new().await;
+        scene.move_the_item().await;
+        let projection = crate::workgraph_attention_projection_from_overlay(Some(&scene.overlay))
+            .expect("the overlay's projection")
+            .expect("a projection");
+        validate_workgraph_attention_turn_projection(
+            &scene.service,
+            Some(&scene.overlay),
+            &projection,
+            WorkGraphAttentionTurnDispatch::StagedBefore,
+        )
+        .await
+        .expect_err("a stale projection is refused");
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1)
+        );
+        validate_workgraph_attention_turn_projection(
+            &scene.service,
+            Some(&scene.overlay),
+            &projection,
+            WorkGraphAttentionTurnDispatch::First,
+        )
+        .await
+        .expect_err("a stale projection is refused");
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::NeverWeighed, 1)
+        );
+    }
+
+    /// A host that did NOT opt in to the attention ledger, with one goal
+    /// bound to a session: the service, the item, and the overlay of a
+    /// continuation made from the binding's projection, which carries no
+    /// started attention turn (nothing starts through a ledger here).
+    struct NotOptedInScene {
+        service: crate::WorkGraphService,
+        item: crate::WorkItem,
+        /// The session the goal's attention is bound to.
+        session_id: meerkat_core::SessionId,
+        overlay: meerkat_core::service::TurnToolOverlay,
+        _directory: tempfile::TempDir,
+    }
+
+    impl NotOptedInScene {
+        async fn new() -> Self {
+            let state = tempfile::tempdir().expect("the host's state directory");
+            let store = std::sync::Arc::new(
+                crate::SqliteWorkGraphStore::open(state.path().join("workgraph.sqlite"))
+                    .expect("open the host's WorkGraph store"),
+            );
+            let service = crate::WorkGraphService::with_scope(
+                store,
+                "surface-rows-realm",
+                crate::WorkNamespace::default(),
+            );
+            assert!(
+                !service.attention_ledger_opt_in().is_opted_in(),
+                "the host did not opt in"
+            );
+            let session_id = meerkat_core::SessionId::new();
+            let goal = service
+                .create_goal(crate::GoalCreateRequest {
+                    failed_child_join_policy: Default::default(),
+                    cancelled_child_join_policy: Default::default(),
+                    priority: Default::default(),
+                    labels: Default::default(),
+                    due_at: None,
+                    not_before: None,
+                    snoozed_until: None,
+                    external_refs: Vec::new(),
+                    evidence_refs: Vec::new(),
+                    status: None,
+                    realm_id: None,
+                    namespace: None,
+                    title: "a pursued goal".to_string(),
+                    description: None,
+                    target: crate::GoalAttentionTarget::Session {
+                        session_id: session_id.clone(),
+                    },
+                    mode: crate::WorkAttentionMode::Pursue,
+                    completion_policy: crate::WorkCompletionPolicy::SelfAttest,
+                    delegated_authority: crate::AttentionDelegatedAuthority::AddEvidence,
+                    projection_policy: crate::AttentionProjectionPolicy::default(),
+                })
+                .await
+                .expect("create the goal");
+            let projection = service
+                .attention_projection(crate::AttentionProjectionRequest {
+                    binding_id: goal.attention.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                })
+                .await
+                .expect("the binding's projection")
+                .projection;
+            let overlay =
+                crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection)
+                    .expect("the projection's overlay");
+            Self {
+                service,
+                item: goal.item,
+                session_id,
+                overlay,
+                _directory: state,
+            }
+        }
+
+        /// Somebody writes the item: the stored projection is stale.
+        async fn move_the_item(&self) {
+            self.service
+                .update(crate::UpdateWorkItemRequest {
+                    id: self.item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: self.item.revision,
+                    title: Some("a pursued goal (moved)".to_string()),
+                    description: None,
+                    priority: None,
+                    completion_policy: None,
+                    labels: None,
+                    due_at: None,
+                    not_before: None,
+                    snoozed_until: None,
+                    external_refs: Vec::new(),
+                })
+                .await
+                .expect("the write to the item");
+        }
+
+        async fn check(
+            &self,
+            dispatch: WorkGraphAttentionTurnDispatch,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            validate_workgraph_attention_turn_overlay(
+                Some(&self.service),
+                Some(&self.overlay),
+                dispatch,
+            )
+            .await
+            .map(|_checked| ())
+        }
+    }
+
+    /// AN ATTENTION CONTINUATION WITHOUT ITS START, ON A HOST THAT OPTED IN.
+    /// Every attention turn of such a host starts through the ledger and
+    /// carries its start. A continuation that holds the binding's
+    /// projection and no start has no identity to check, so the check
+    /// refuses it on every dispatch, with the projection current: on a first
+    /// dispatch as a refused request (nothing of it ran), on a later one as
+    /// a rejected primitive. It never falls through to the ordinary check
+    /// and runs. Nothing is written: the binding's record is as it was.
+    #[tokio::test]
+    async fn an_attention_continuation_without_its_start_is_refused_on_a_host_that_opted_in() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        assert!(scene.service.attention_ledger_opt_in().is_opted_in());
+        let mut without_the_start = scene.overlay.clone();
+        without_the_start
+            .dispatch_context
+            .remove(crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY);
+        for (dispatch, kind) in [
+            (
+                WorkGraphAttentionTurnDispatch::First,
+                CoreApplyFailureCauseKind::RequestRefused,
+            ),
+            (
+                WorkGraphAttentionTurnDispatch::StagedBefore,
+                CoreApplyFailureCauseKind::PrimitiveRejected,
+            ),
+        ] {
+            let answer = scene.check(&without_the_start, dispatch).await;
+            let refusal = match answer {
+                Err(refusal) => refusal,
+                Ok(()) => panic!(
+                    "{dispatch:?}: a continuation without its start ran on a host that opted in"
+                ),
+            };
+            assert_eq!(refusal_kind(&refusal), kind, "{dispatch:?}");
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1),
+                "{dispatch:?}: nothing is written"
+            );
+        }
+        // The same continuation WITH its start passes on a first dispatch.
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect("the started turn passes on its first dispatch");
+    }
+
+    /// THE SAME CONTINUATION ON A HOST THAT DID NOT OPT IN: AS BEFORE. No
+    /// ledger starts anything there, and the check is the one it always
+    /// was, on every dispatch, restaged ones included: a current projection
+    /// passes, a stale one is refused (a refused request on a first
+    /// dispatch, a rejected primitive on a later one).
+    #[tokio::test]
+    async fn an_attention_continuation_without_its_start_is_checked_as_before_on_a_host_that_did_not_opt_in()
+     {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = NotOptedInScene::new().await;
+        for dispatch in [
+            WorkGraphAttentionTurnDispatch::First,
+            WorkGraphAttentionTurnDispatch::StagedBefore,
+        ] {
+            scene
+                .check(dispatch)
+                .await
+                .expect("a current projection passes on a host that did not opt in");
+        }
+        scene.move_the_item().await;
+        for (dispatch, kind) in [
+            (
+                WorkGraphAttentionTurnDispatch::First,
+                CoreApplyFailureCauseKind::RequestRefused,
+            ),
+            (
+                WorkGraphAttentionTurnDispatch::StagedBefore,
+                CoreApplyFailureCauseKind::PrimitiveRejected,
+            ),
+        ] {
+            let refusal = scene
+                .check(dispatch)
+                .await
+                .expect_err("a stale projection refuses the turn");
+            assert_eq!(refusal_kind(&refusal), kind, "{dispatch:?}");
+        }
+    }
+
+    /// A MARKED TURN AND AN EXECUTOR THAT HOLDS NO WORKGRAPH. Such an
+    /// executor has nothing to check a started attention turn against, so
+    /// it runs none: the check refuses a turn that carries a start, readable
+    /// or not, on every dispatch, as a rejected primitive. A turn that
+    /// carries no start passes as it always did.
+    #[tokio::test]
+    async fn a_marked_attention_turn_is_refused_by_an_executor_that_holds_no_workgraph() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let marked = overlay_carrying(started_turn_carrier(1));
+        let unreadable = overlay_carrying(started_turn_carrier(2));
+        for dispatch in [
+            WorkGraphAttentionTurnDispatch::First,
+            WorkGraphAttentionTurnDispatch::StagedBefore,
+        ] {
+            for (case, overlay) in [
+                ("a started turn", &marked),
+                ("an unreadable one", &unreadable),
+            ] {
+                let answer =
+                    validate_workgraph_attention_turn_overlay(None, Some(overlay), dispatch)
+                        .await
+                        .map(|_checked| ());
+                let refusal = match answer {
+                    Err(refusal) => refusal,
+                    Ok(()) => panic!(
+                        "{dispatch:?}: a turn that carries {case} passed an executor with no WorkGraph"
+                    ),
+                };
+                assert_eq!(
+                    refusal_kind(&refusal),
+                    CoreApplyFailureCauseKind::PrimitiveRejected,
+                    "{dispatch:?}, {case}"
+                );
+            }
+            let unmarked = meerkat_core::service::TurnToolOverlay::default();
+            for overlay in [None, Some(&unmarked)] {
+                validate_workgraph_attention_turn_overlay(None, overlay, dispatch)
+                    .await
+                    .map(|_checked| ())
+                    .expect("a turn that carries no start passes");
+            }
+        }
+    }
+
+    /// THE PREPARATION REFUSES A MARKED TURN THAT WAS NOT CHECKED. Every
+    /// executor prepares a turn through the same entry. The entry for an
+    /// executor that made no pre-dispatch check prepares no turn that
+    /// carries a started attention turn, on a host with a WorkGraph and on
+    /// one without: the turn is not run. A turn that carries no start is
+    /// prepared exactly as before.
+    #[tokio::test]
+    async fn a_marked_attention_turn_is_not_prepared_without_the_check() {
+        let workgraph_service = owner_scoped_workgraph_service().await;
+        let marked = overlay_carrying(started_turn_carrier(1));
+        for workgraph in [Some(&workgraph_service), None] {
+            let (prepared, _) = prepare_bound_turn(workgraph, Some(marked.clone())).await;
+            assert!(
+                matches!(
+                    prepared,
+                    Err(WorkGraphAttentionTurnPreparationError::StartedTurnNotChecked)
+                ),
+                "a marked turn was prepared without the check (WorkGraph: {})",
+                workgraph.is_some()
+            );
+        }
+        // Unmarked: as before, with the binding's projection composed on a
+        // host with a WorkGraph and nothing composed on one without.
+        let (prepared, request) = prepare_bound_turn(Some(&workgraph_service), None).await;
+        drop(prepared.expect("an unmarked turn is prepared"));
+        assert!(
+            request
+                .runtime
+                .turn_tool_overlay
+                .expect("the bound session receives the attention overlay")
+                .dispatch_context
+                .contains_key("workgraph.attention_projection")
+        );
+        let (prepared, request) = prepare_bound_turn(None, None).await;
+        drop(prepared.expect("an unmarked turn is prepared without a WorkGraph"));
+        assert!(request.runtime.turn_tool_overlay.is_none());
+    }
+
+    /// The lines a row's own thread logs, kept as text.
+    #[derive(Clone, Default)]
+    struct LoggedLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LoggedLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LoggedLines {
+        type Writer = LoggedLines;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LoggedLines {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned()
+        }
+    }
+
+    /// THE LINE OF A STARTED TURN THAT PASSES. When a turn that carries a
+    /// started attention turn passes the check on its first dispatch, the
+    /// check logs one line that names the binding and the start's count. The
+    /// line is written by the check and by nothing else, so a log that holds
+    /// it shows that an executor that makes the check ran that start. A
+    /// refused turn and a turn that carries no start log no such line.
+    #[tokio::test]
+    async fn a_started_attention_turn_that_passes_its_first_dispatch_is_logged() {
+        const LINE: &str =
+            "a started attention turn passed the pre-dispatch check on its first dispatch";
+
+        let scene = StartedTurnScene::new().await;
+        let plain = NotOptedInScene::new().await;
+        let lines = LoggedLines::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(lines.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        // Refused, and a turn that carries no start: no line.
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::StagedBefore)
+            .await
+            .expect_err("a turn that was staged before is not run again");
+        plain
+            .check(WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect("a turn that carries no start passes on a host that did not opt in");
+        assert_eq!(
+            lines.text().matches(LINE).count(),
+            0,
+            "no line for a refused turn or for a turn that carries no start: {}",
+            lines.text()
+        );
+
+        // The started turn on its first dispatch: one line, with its
+        // binding and its count.
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect("the started turn passes on its first dispatch");
+        let logged = lines.text();
+        assert_eq!(
+            logged.matches(LINE).count(),
+            1,
+            "one line for the started turn that passed: {logged}"
+        );
+        let line = logged
+            .lines()
+            .find(|line| line.contains(LINE))
+            .expect("the line");
+        assert!(
+            line.contains(&format!("binding_id={}", scene.binding.binding_id))
+                && line.contains("starts=1"),
+            "the line names the binding and the start's count: {line}"
+        );
+    }
+
+    /// A session service that knows the scene's session: what the turn's
+    /// preparation reads the session from.
+    fn scene_session_service(session_id: &meerkat_core::SessionId) -> RespawnOverlapSessionService {
+        let labels = mob_owner_labels();
+        RespawnOverlapSessionService {
+            summaries: vec![respawn_summary(
+                session_id.clone(),
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+                &labels,
+            )],
+            labels,
+        }
+    }
+
+    /// WHICH STEP REFUSES WHEN THE ITEM MOVES AFTER THE CHECK. The check
+    /// lets a started attention turn through on its first dispatch while
+    /// the projection its input was stored with is current. Then the item
+    /// is written. The turn's preparation composes the binding's projection
+    /// as the store holds it now over the stored one; the two differ under
+    /// the same dispatch-context key, and the composition refuses. That is
+    /// the step: nothing else of the preparation fails, and this step
+    /// writes nothing to the ledger.
+    #[tokio::test]
+    async fn the_preparation_refuses_at_the_composition_when_the_item_moved_after_the_check() {
+        let scene = StartedTurnScene::new().await;
+        scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect("the check passes while the stored projection is current");
+        scene.move_the_item().await;
+
+        let session_service = scene_session_service(&scene.session_id);
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+        let prepared = prepare_workgraph_attention_turn_overlay(
+            &session_service,
+            Some(&scene.service),
+            &scene.session_id,
+            &mut request,
+        )
+        .await;
+        match prepared {
+            Err(WorkGraphAttentionTurnPreparationError::Overlay(
+                WorkGraphAttentionTurnOverlayError::ConflictingDispatchContext { key },
+            )) => {
+                assert_eq!(
+                    key, "workgraph.attention_projection",
+                    "the conflict is between the stored projection and the store's current one"
+                );
+            }
+            Err(other) => panic!("the preparation was refused at another step: {other:?}"),
+            Ok(turn_end) => {
+                turn_end.prepared_again();
+                panic!("the preparation composed a moved projection over the stored one");
+            }
+        }
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1),
+            "the composition writes nothing"
+        );
+    }
+
+    /// A session service that cannot read the session: the preparation's
+    /// first step fails, with nothing said of the turn's projection.
+    struct UnreadableSessionService;
+
+    #[async_trait::async_trait]
+    impl meerkat_core::SessionService for UnreadableSessionService {
+        async fn create_session(
+            &self,
+            _req: meerkat_core::service::CreateSessionRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            Err(meerkat_core::service::SessionError::Agent(
+                meerkat_core::AgentError::InternalError("not used by these rows".to_string()),
+            ))
+        }
+
+        async fn start_turn(
+            &self,
+            id: &meerkat_core::SessionId,
+            _req: meerkat_core::StartTurnRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            Err(meerkat_core::service::SessionError::NotFound { id: id.clone() })
+        }
+
+        async fn interrupt(
+            &self,
+            _id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            Ok(())
+        }
+
+        async fn read(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<meerkat_core::service::SessionView, meerkat_core::service::SessionError>
+        {
+            Err(meerkat_core::service::SessionError::NotFound { id: id.clone() })
+        }
+
+        async fn list(
+            &self,
+            _query: meerkat_core::service::SessionQuery,
+        ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn archive(
+            &self,
+            _id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            Ok(())
+        }
+    }
+
+    /// THE RACE BETWEEN THE CHECK AND THE PREPARATION, ON A FIRST DISPATCH.
+    /// The check lets a started attention turn through; the item is written
+    /// before the turn is prepared; the preparation refuses. The entry then
+    /// holds the proof of this apply's check for this start, and reads from
+    /// the store that the projection the check compared is no longer the
+    /// binding's: the same typed answer the check gives a write that came
+    /// before it. So the two halves of the race agree: the start is taken
+    /// back and the executor is answered a refused request, which ends the
+    /// old input after this one apply.
+    ///
+    /// What follows is a new turn and nothing of the old one: the ordinary
+    /// decision starts it under a new count, at the item's revision now,
+    /// and the continuation made for it has a key of its own.
+    #[tokio::test]
+    async fn a_first_dispatch_given_up_at_its_preparation_takes_the_start_back() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        let checked = validate_workgraph_attention_turn_overlay(
+            Some(&scene.service),
+            Some(&scene.overlay),
+            WorkGraphAttentionTurnDispatch::First,
+        )
+        .await
+        .expect("the check passes while the stored projection is current");
+        scene.move_the_item().await;
+
+        let session_service = scene_session_service(&scene.session_id);
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+        let prepared = inject_checked_workgraph_attention_turn_overlay(
+            checked,
+            &session_service,
+            Some(&scene.service),
+            &scene.session_id,
+            &mut request,
+        )
+        .await;
+        let refusal = match prepared {
+            Err(refusal) => refusal,
+            Ok(turn_end) => {
+                turn_end.prepared_again();
+                panic!("the preparation composed a moved projection over the stored one");
+            }
+        };
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::RequestRefused,
+            "{refusal:?}"
+        );
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::NeverWeighed, 1),
+            "the start is taken back and the turn is owed again; the preparation answered {refusal:?}"
+        );
+
+        // The turn that is owed now is a new one, started by the ordinary
+        // decision: a new count, the item's revision as it is now.
+        let item_now = scene.item_now().await;
+        assert_ne!(item_now.revision, scene.item.revision, "the item moved");
+        let old_turn = scene.stored_start();
+        let new_turn = scene.start_the_owed_turn().await;
+        assert_eq!(
+            (old_turn.starts(), new_turn.starts()),
+            (1, 2),
+            "a new start under a new count"
+        );
+        assert_eq!(new_turn.item_revision(), item_now.revision);
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 2)
+        );
+
+        // Its input is a fresh one: the continuation made from the
+        // binding's projection now has another key than the old input's.
+        assert_ne!(
+            crate::workgraph_attention_continuation_key(&scene.projection_now().await)
+                .expect("the new input's key"),
+            crate::workgraph_attention_continuation_key(&scene.stored_projection())
+                .expect("the old input's key"),
+            "the new turn's input is not the old input"
+        );
+    }
+
+    /// A PREPARATION THAT FAILS WITHOUT SHOWING THE TURN STALE TAKES NOTHING
+    /// BACK. The check lets a started attention turn through on its first
+    /// dispatch and nobody writes the item; the preparation fails at
+    /// another step (the session cannot be read). The store still holds the
+    /// turn's projection as current, so nothing shows that this turn would
+    /// be refused again: the start stays recorded, nothing is written, and
+    /// the answer is a rejected primitive, as it always was.
+    #[tokio::test]
+    async fn a_preparation_that_fails_without_showing_the_turn_stale_takes_nothing_back() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        let checked = validate_workgraph_attention_turn_overlay(
+            Some(&scene.service),
+            Some(&scene.overlay),
+            WorkGraphAttentionTurnDispatch::First,
+        )
+        .await
+        .expect("the check passes while the stored projection is current");
+
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+        let prepared = inject_checked_workgraph_attention_turn_overlay(
+            checked,
+            &UnreadableSessionService,
+            Some(&scene.service),
+            &scene.session_id,
+            &mut request,
+        )
+        .await;
+        let refusal = match prepared {
+            Err(refusal) => refusal,
+            Ok(turn_end) => {
+                turn_end.prepared_again();
+                panic!("the preparation read a session that cannot be read");
+            }
+        };
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::PrimitiveRejected,
+            "{refusal:?}"
+        );
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1),
+            "nothing is taken back; the preparation answered {refusal:?}"
+        );
+    }
+
+    /// A START THAT A LATER START REPLACED IS LEFT ALONE. The check lets
+    /// start 1 through, twice (two proofs of it). Then start 1 is taken
+    /// back elsewhere, the item is written, and the ordinary decision
+    /// starts the turn again: start 2 is the binding's outstanding start.
+    ///
+    /// The old input, with its own proof, reaches its preparation. The
+    /// store answers its projection stale, so the input is refused as a
+    /// refused request and ends; its start is offered back to the ledger
+    /// machine, which takes back the outstanding start only and refuses
+    /// this one. Start 2 stays started under its own count.
+    ///
+    /// Then a proof of start 1 meets a request that carries start 2, and
+    /// the preparation fails. The proof is not of the start the request
+    /// carries, so nothing is offered back at all, although the store
+    /// answers the proof's projection stale: start 2 is not cleared, and
+    /// it still completes.
+    #[tokio::test]
+    async fn a_start_that_a_later_start_replaced_is_left_alone_by_a_failed_preparation() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        let mut proofs_of_the_old_start = Vec::new();
+        for _proof in 0..2 {
+            proofs_of_the_old_start.push(
+                validate_workgraph_attention_turn_overlay(
+                    Some(&scene.service),
+                    Some(&scene.overlay),
+                    WorkGraphAttentionTurnDispatch::First,
+                )
+                .await
+                .expect("the check passes while the stored projection is current"),
+            );
+        }
+        let old_turn = scene.stored_start();
+        scene
+            .service
+            .withdraw_attention_turn_start(&old_turn)
+            .await
+            .expect("the old start is taken back elsewhere");
+        scene.move_the_item().await;
+        let successor = scene.start_the_owed_turn().await;
+        assert_eq!(successor.starts(), 2);
+        let successor_stands = (crate::AttentionWeighingRecordValue::Started, 2);
+        assert_eq!(scene.record().await, successor_stands);
+
+        // The old input with its own proof: refused and ended, and the
+        // machine takes nothing back for a start that is not outstanding.
+        let session_service = scene_session_service(&scene.session_id);
+        let mut old_request = empty_start_turn_request();
+        old_request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+        let refusal = match inject_checked_workgraph_attention_turn_overlay(
+            proofs_of_the_old_start
+                .pop()
+                .expect("a proof of the old start"),
+            &session_service,
+            Some(&scene.service),
+            &scene.session_id,
+            &mut old_request,
+        )
+        .await
+        {
+            Err(refusal) => refusal,
+            Ok(turn_end) => {
+                turn_end.prepared_again();
+                panic!("the preparation composed a moved projection over the stored one");
+            }
+        };
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::RequestRefused,
+            "{refusal:?}"
+        );
+        assert_eq!(
+            scene.record().await,
+            successor_stands,
+            "the later start is not cleared by the old input's failed preparation"
+        );
+
+        // A proof of the old start with a request that carries the later
+        // start: nothing is offered back.
+        let mut successor_request = empty_start_turn_request();
+        successor_request.runtime.turn_tool_overlay =
+            Some(crate::workgraph_attention_overlay_with_started_turn(
+                crate::WorkGraphToolSurface::turn_overlay_for_attention_projection(
+                    &scene.projection_now().await,
+                )
+                .expect("the projection's overlay"),
+                &successor,
+            ));
+        let refusal = match inject_checked_workgraph_attention_turn_overlay(
+            proofs_of_the_old_start
+                .pop()
+                .expect("a second proof of the old start"),
+            &UnreadableSessionService,
+            Some(&scene.service),
+            &scene.session_id,
+            &mut successor_request,
+        )
+        .await
+        {
+            Err(refusal) => refusal,
+            Ok(turn_end) => {
+                turn_end.prepared_again();
+                panic!("the preparation read a session that cannot be read");
+            }
+        };
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::PrimitiveRejected,
+            "{refusal:?}"
+        );
+        assert_eq!(
+            scene.record().await,
+            successor_stands,
+            "a proof of another start takes the later start back for nobody"
+        );
+        scene
+            .service
+            .complete_attention_turn(&successor)
+            .await
+            .expect("the later start is still the outstanding one and completes");
+    }
+
+    /// A START THE CHECK DID NOT LET THROUGH ON A FIRST DISPATCH IS LEFT
+    /// ALONE. The item moved and the store answers the turn's projection
+    /// stale, and the preparation fails. Without this apply's proof for
+    /// this start on a stated first dispatch, whether something of the turn
+    /// was issued is not known here: nothing is taken back, the start stays
+    /// recorded, and the answer is a rejected primitive. The proofs are
+    /// made by hand where the check answers no such proof (it lets no
+    /// started turn through on a dispatch that is not a stated first one).
+    #[tokio::test]
+    async fn a_started_turn_the_check_did_not_let_through_is_left_alone_by_a_failed_preparation() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Proof {
+            /// Not a stated first dispatch, and no start.
+            StagedBeforeHoldingNothing,
+            /// Not a stated first dispatch, with this very start.
+            StagedBeforeHoldingThisStart,
+            /// A first dispatch, and no start.
+            FirstHoldingNothing,
+            /// A first dispatch, and the start of another binding's turn.
+            FirstHoldingAnotherStart,
+        }
+
+        let other = StartedTurnScene::new().await;
+        for case in [
+            Proof::StagedBeforeHoldingNothing,
+            Proof::StagedBeforeHoldingThisStart,
+            Proof::FirstHoldingNothing,
+            Proof::FirstHoldingAnotherStart,
+        ] {
+            let scene = StartedTurnScene::new().await;
+            let checked = match case {
+                Proof::StagedBeforeHoldingNothing => WorkGraphAttentionTurnChecked {
+                    dispatch: WorkGraphAttentionTurnDispatch::StagedBefore,
+                    passed_start: None,
+                },
+                Proof::StagedBeforeHoldingThisStart => WorkGraphAttentionTurnChecked {
+                    dispatch: WorkGraphAttentionTurnDispatch::StagedBefore,
+                    passed_start: Some(WorkGraphAttentionCheckedStart {
+                        turn: scene.stored_start(),
+                        projection: scene.stored_projection(),
+                    }),
+                },
+                Proof::FirstHoldingNothing => WorkGraphAttentionTurnChecked {
+                    dispatch: WorkGraphAttentionTurnDispatch::First,
+                    passed_start: None,
+                },
+                Proof::FirstHoldingAnotherStart => validate_workgraph_attention_turn_overlay(
+                    Some(&other.service),
+                    Some(&other.overlay),
+                    WorkGraphAttentionTurnDispatch::First,
+                )
+                .await
+                .expect("the other turn's check passes"),
+            };
+            scene.move_the_item().await;
+
+            let session_service = scene_session_service(&scene.session_id);
+            let mut request = empty_start_turn_request();
+            request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+            let refusal = match inject_checked_workgraph_attention_turn_overlay(
+                checked,
+                &session_service,
+                Some(&scene.service),
+                &scene.session_id,
+                &mut request,
+            )
+            .await
+            {
+                Err(refusal) => refusal,
+                Ok(turn_end) => {
+                    turn_end.prepared_again();
+                    panic!("{case:?}: the preparation composed a moved projection");
+                }
+            };
+            assert_eq!(
+                refusal_kind(&refusal),
+                CoreApplyFailureCauseKind::PrimitiveRejected,
+                "{case:?}: {refusal:?}"
+            );
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1),
+                "{case:?}: nothing is taken back"
+            );
+        }
+        assert_eq!(
+            other.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1),
+            "the other binding's start is untouched"
+        );
+    }
+
+    /// A TURN WITHOUT A START WHOSE PREPARATION FAILS: AS BEFORE. On a host
+    /// that did not opt in, a continuation made from a binding's projection
+    /// carries no start. When its item moves between the check and the
+    /// preparation, the preparation refuses as it always did, on a first
+    /// dispatch and on a later one: a rejected primitive, and nothing is
+    /// written anywhere.
+    #[tokio::test]
+    async fn a_turn_without_a_start_given_up_at_its_preparation_is_refused_as_before() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        for dispatch in [
+            WorkGraphAttentionTurnDispatch::First,
+            WorkGraphAttentionTurnDispatch::StagedBefore,
+        ] {
+            let scene = NotOptedInScene::new().await;
+            let checked = validate_workgraph_attention_turn_overlay(
+                Some(&scene.service),
+                Some(&scene.overlay),
+                dispatch,
+            )
+            .await
+            .expect("the check passes while the stored projection is current");
+            scene.move_the_item().await;
+
+            let session_service = scene_session_service(&scene.session_id);
+            let mut request = empty_start_turn_request();
+            request.runtime.turn_tool_overlay = Some(scene.overlay.clone());
+            let prepared = inject_checked_workgraph_attention_turn_overlay(
+                checked,
+                &session_service,
+                Some(&scene.service),
+                &scene.session_id,
+                &mut request,
+            )
+            .await;
+            let refusal = match prepared {
+                Err(refusal) => refusal,
+                Ok(turn_end) => {
+                    turn_end.prepared_again();
+                    panic!("{dispatch:?}: the preparation composed a moved projection");
+                }
+            };
+            assert_eq!(
+                refusal_kind(&refusal),
+                CoreApplyFailureCauseKind::PrimitiveRejected,
+                "{dispatch:?}: {refusal:?}"
+            );
+        }
+    }
+
+    /// The kind of the failed apply a refusal of the check is.
+    fn refusal_kind(
+        refusal: &meerkat_core::lifecycle::core_executor::CoreExecutorError,
+    ) -> meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind {
+        refusal.apply_failure_cause().kind
+    }
+
+    /// WHAT THE RUNTIME IS TOLD OF A FIRST DISPATCH REFUSED AS STALE. Nothing
+    /// of the turn ran and the same turn would be refused again, so the
+    /// refusal is a refused request: the runtime ends the turn's input as
+    /// never executed after this one apply. The start was taken back first.
+    #[tokio::test]
+    async fn a_first_dispatch_refused_as_stale_is_a_refused_request() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        scene.move_the_item().await;
+        let refusal = scene
+            .check(&scene.overlay, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect_err("a stale projection refuses the turn");
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::RequestRefused
+        );
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::NeverWeighed, 1)
+        );
+
+        // A continuation without its start is a refused request on a first
+        // dispatch too: on this host, which opted in, it is refused
+        // whatever its projection says.
+        let scene = StartedTurnScene::new().await;
+        let mut without_the_start = scene.overlay.clone();
+        without_the_start
+            .dispatch_context
+            .remove(crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY);
+        scene.move_the_item().await;
+        let refusal = scene
+            .check(&without_the_start, WorkGraphAttentionTurnDispatch::First)
+            .await
+            .expect_err("a stale projection refuses the turn");
+        assert_eq!(
+            refusal_kind(&refusal),
+            CoreApplyFailureCauseKind::RequestRefused
+        );
+    }
+
+    /// A TURN THAT WAS STAGED BEFORE, ITS CLAIM MOVED. Another owner claims
+    /// the item while the started turn is out, and the turn's input is
+    /// staged again (a host that was killed stages it again at its next
+    /// start). The check refuses the turn at each offer and writes nothing.
+    /// In particular the start is not taken back: the turn's request may
+    /// have reached the model, so "it never ran" is not known. The record
+    /// still reads started under the same count.
+    #[tokio::test]
+    async fn a_turn_staged_before_whose_claim_moved_keeps_its_start() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let scene = StartedTurnScene::new().await;
+        scene
+            .service
+            .claim(crate::ClaimWorkItemRequest {
+                id: scene.item.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: scene.item.revision,
+                owner: crate::WorkOwner::new(
+                    crate::WorkOwnerKey::agent("another").expect("an owner key"),
+                ),
+                lease_seconds: None,
+                lease_expires_at: None,
+            })
+            .await
+            .expect("another owner's claim");
+        for _attempt in 2..=3 {
+            let refusal = scene
+                .check(&scene.overlay, WorkGraphAttentionTurnDispatch::StagedBefore)
+                .await
+                .expect_err("a turn that was staged before is not run again");
+            assert_eq!(
+                refusal_kind(&refusal),
+                CoreApplyFailureCauseKind::PrimitiveRejected
+            );
+            assert_eq!(
+                scene.record().await,
+                (crate::AttentionWeighingRecordValue::Started, 1)
+            );
+        }
+    }
+
+    /// WHAT THE RUNTIME IS TOLD OF A TURN THAT WAS STAGED BEFORE. Every
+    /// refusal of such a turn is a rejected primitive and never a refused
+    /// request: a refused request ends the input as never executed, and that
+    /// is not known of inputs an earlier apply held. So the stale turn, the
+    /// current turn that carries a start, the turn whose carrier cannot be
+    /// read and the stale turn that carries no start are each offered again
+    /// up to the runtime's attempt cap and then abandoned by that cap, which
+    /// says nothing of whether the turn ran.
+    #[tokio::test]
+    async fn no_refusal_of_a_turn_that_was_staged_before_is_a_refused_request() {
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCauseKind;
+
+        let staged_before = WorkGraphAttentionTurnDispatch::StagedBefore;
+
+        let scene = StartedTurnScene::new().await;
+        let current = scene
+            .check(&scene.overlay, staged_before)
+            .await
+            .expect_err("a turn that was staged before is not run again");
+        let mut unreadable = scene.overlay.clone();
+        unreadable.dispatch_context.insert(
+            crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            started_turn_carrier(2),
+        );
+        let unreadable = scene
+            .check(&unreadable, staged_before)
+            .await
+            .expect_err("an unreadable carrier is not a turn without a start");
+        let mut without_the_start = scene.overlay.clone();
+        without_the_start
+            .dispatch_context
+            .remove(crate::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY);
+        scene.move_the_item().await;
+        let stale = scene
+            .check(&scene.overlay, staged_before)
+            .await
+            .expect_err("a turn that was staged before is not run again");
+        let stale_without_the_start = scene
+            .check(&without_the_start, staged_before)
+            .await
+            .expect_err("a stale projection refuses the turn");
+
+        assert_eq!(
+            [
+                refusal_kind(&current),
+                refusal_kind(&unreadable),
+                refusal_kind(&stale),
+                refusal_kind(&stale_without_the_start),
+            ],
+            [CoreApplyFailureCauseKind::PrimitiveRejected; 4],
+            "(a current turn that carries a start, an unreadable carrier, a stale turn that \
+             carries a start, a stale turn that carries none)"
+        );
+        assert_eq!(
+            scene.record().await,
+            (crate::AttentionWeighingRecordValue::Started, 1)
+        );
+    }
+
+    /// A staged primitive of `kind`, for the rows on which dispatch an
+    /// apply is.
+    fn staged_primitive(
+        kind: Option<meerkat_core::lifecycle::RuntimeExecutionKind>,
+    ) -> meerkat_core::lifecycle::run_primitive::RunPrimitive {
+        use meerkat_core::lifecycle::run_primitive::{
+            RunApplyBoundary, RunPrimitive, RuntimeTurnMetadata, StagedRunInput,
+        };
+
+        RunPrimitive::StagedInput(StagedRunInput {
+            boundary: RunApplyBoundary::RunStart,
+            appends: Vec::new(),
+            contributing_input_ids: Vec::new(),
+            turn_metadata: kind.map(|kind| RuntimeTurnMetadata {
+                execution_kind: Some(kind),
+                ..Default::default()
+            }),
+        })
+    }
+
+    /// WHICH DISPATCH AN APPLY IS, BY WHAT THE RUNTIME STATED OF IT. Only a
+    /// stated, shown first dispatch is a first dispatch. One the runtime
+    /// stated as not shown is not, and an apply the runtime stated nothing
+    /// of is not either.
+    #[test]
+    fn an_apply_not_stated_as_a_first_dispatch_was_staged_before() {
+        use meerkat_core::lifecycle::{RunFirstDispatch, RuntimeExecutionKind};
+
+        let first = WorkGraphAttentionTurnDispatch::First;
+        let staged_before = WorkGraphAttentionTurnDispatch::StagedBefore;
+        for (stated, kind, expected) in [
+            (None, None, staged_before),
+            (None, Some(RuntimeExecutionKind::ContentTurn), staged_before),
+            (
+                None,
+                Some(RuntimeExecutionKind::ResumePending),
+                staged_before,
+            ),
+            (Some(RunFirstDispatch::Shown), None, first),
+            (
+                Some(RunFirstDispatch::Shown),
+                Some(RuntimeExecutionKind::ContentTurn),
+                first,
+            ),
+            (
+                Some(RunFirstDispatch::Shown),
+                Some(RuntimeExecutionKind::ResumePending),
+                first,
+            ),
+            (Some(RunFirstDispatch::NotShown), None, staged_before),
+            (
+                Some(RunFirstDispatch::NotShown),
+                Some(RuntimeExecutionKind::ContentTurn),
+                staged_before,
+            ),
+            (
+                Some(RunFirstDispatch::NotShown),
+                Some(RuntimeExecutionKind::ResumePending),
+                staged_before,
+            ),
+        ] {
+            assert_eq!(
+                WorkGraphAttentionTurnDispatch::of(stated, &staged_primitive(kind)),
+                expected,
+                "stated {stated:?}, kind {kind:?}"
+            );
+        }
+    }
+
+    /// WHICH DISPATCH AN APPLY IS, BY ITS KIND. A run resumed from a
+    /// committed round was staged before, whatever the runtime stated.
+    #[test]
+    fn a_resumed_run_was_staged_before_whatever_was_stated_of_it() {
+        use meerkat_core::lifecycle::{RunFirstDispatch, RuntimeExecutionKind};
+
+        for stated in [
+            None,
+            Some(RunFirstDispatch::Shown),
+            Some(RunFirstDispatch::NotShown),
+        ] {
+            assert_eq!(
+                WorkGraphAttentionTurnDispatch::of(
+                    stated,
+                    &staged_primitive(Some(RuntimeExecutionKind::ResumeRun))
+                ),
+                WorkGraphAttentionTurnDispatch::StagedBefore,
+                "stated {stated:?}"
+            );
+        }
+    }
+
+    /// WHAT AN EXECUTOR KEEPS OF THE STATEMENT. It is read by the apply of
+    /// the run it names and by no other apply: an apply of another run
+    /// reads nothing, a second apply of the same run reads nothing, and a
+    /// later statement replaces an earlier one that no apply read.
+    #[test]
+    fn a_stated_first_dispatch_is_read_once_by_the_apply_of_its_run() {
+        use meerkat_core::lifecycle::{RunFirstDispatch, RunId};
+
+        let run = RunId::new();
+        let another_run = RunId::new();
+        let mut stated = StatedRunFirstDispatch::default();
+        assert_eq!(stated.take_for(&run), None, "nothing was stated");
+
+        stated.state(&run, RunFirstDispatch::Shown);
+        assert_eq!(stated.take_for(&run), Some(RunFirstDispatch::Shown));
+        assert_eq!(stated.take_for(&run), None, "the statement is spent");
+
+        stated.state(&run, RunFirstDispatch::Shown);
+        assert_eq!(
+            stated.take_for(&another_run),
+            None,
+            "a statement for one run says nothing of another run's apply"
+        );
+        assert_eq!(
+            stated.take_for(&run),
+            None,
+            "and is spent by that apply, so no later one reads it"
+        );
+
+        stated.state(&run, RunFirstDispatch::Shown);
+        stated.state(&another_run, RunFirstDispatch::NotShown);
+        assert_eq!(stated.take_for(&run), None);
+        stated.state(&another_run, RunFirstDispatch::NotShown);
+        assert_eq!(
+            stated.take_for(&another_run),
+            Some(RunFirstDispatch::NotShown)
+        );
     }
 }
 

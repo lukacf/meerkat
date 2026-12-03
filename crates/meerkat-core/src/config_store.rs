@@ -269,6 +269,33 @@ impl EffectiveConfigReader {
         )?)
     }
 
+    /// What `head`'s configuration documents state about the WorkGraph
+    /// attention weighing ledger ([`crate::WorkGraphAttentionHostKeys`]).
+    ///
+    /// The two keys are not members of [`Config`], so
+    /// [`Self::effective_config`] does not answer them. They are layered
+    /// here over the raw documents of the same chain, discovered and
+    /// resolved exactly as [`Self::effective_config`] does: the root first
+    /// and the head last, each key by presence, so a document that states a
+    /// key wins over its ancestors whatever the value. A document the
+    /// source gives no raw form of ([`RealmConfigSource::raw_config_for_realm`])
+    /// states neither key here.
+    pub async fn workgraph_attention_host_keys(
+        &self,
+        head: &crate::connection::RealmId,
+    ) -> Result<crate::WorkGraphAttentionHostKeys, ConfigError> {
+        let ChainDocs { docs, raw_docs, .. } = self.chain_docs(head).await?;
+        let (_, chain) =
+            crate::config::compose_effective_config_with_chain(&docs, &raw_docs, head)?;
+        let mut keys = crate::WorkGraphAttentionHostKeys::default();
+        for member in chain.realms().iter().rev() {
+            if let Some(raw) = raw_docs.get(member) {
+                keys.layer_document(raw)?;
+            }
+        }
+        Ok(keys)
+    }
+
     /// The documents [`Self::effective_config`] composes for `head`: the head
     /// document, its `parent` edges and the implicit `global` tail.
     async fn chain_docs(
@@ -616,7 +643,20 @@ impl ConfigStore for MemoryConfigStore {
         Ok(())
     }
 
+    /// The preview of a patch answers what the patch answers: one that
+    /// names a key this store cannot keep is refused here as it is at the
+    /// write, so a surface that previews first is told at the preview.
+    async fn patch_preview(
+        &self,
+        delta: &ConfigDelta,
+    ) -> Result<(Config, Vec<ConfigWarning>), ConfigError> {
+        refuse_keys_without_a_document(delta)?;
+        apply_config_patch_preview(&self.get().await?, delta.0.clone())
+            .map(|config| (config, Vec::new()))
+    }
+
     async fn patch(&self, delta: ConfigDelta) -> Result<Config, ConfigError> {
+        refuse_keys_without_a_document(&delta)?;
         let mut config = self.config.write().await;
         let mut value = serde_json::to_value(&*config).map_err(ConfigError::Json)?;
         merge_patch(&mut value, delta.0);
@@ -641,6 +681,19 @@ impl ConfigStore for MemoryConfigStore {
         delta: ConfigDelta,
     ) -> Result<Config, ConfigError> {
         self.patch(delta).await
+    }
+}
+
+/// The two keys of the WorkGraph attention ledger live only in a
+/// configuration document. A store that holds none refuses a patch that
+/// names one, and the preview of that patch: taking it would answer a
+/// success for a key that is kept nowhere.
+fn refuse_keys_without_a_document(delta: &ConfigDelta) -> Result<(), ConfigError> {
+    match crate::WorkGraphAttentionHostKeys::named_in_json(&delta.0) {
+        Some(key) => Err(ConfigError::Validation(
+            crate::WorkGraphAttentionHostKeys::no_document_refusal(key),
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1041,6 +1094,8 @@ impl ConfigStore for FileConfigStore {
     ) -> Result<(Config, Vec<ConfigWarning>), ConfigError> {
         let patched =
             PersistedConfigDocument::patch_content(&self.read_content().await?, delta.0.clone())?;
+        // As the write judges them: see `patch_held_with_warnings`.
+        crate::WorkGraphAttentionHostKeys::from_toml_str(&patched.content)?;
         Ok((patched.config, patched.warnings))
     }
 
@@ -1099,6 +1154,11 @@ impl ConfigStore for FileConfigStore {
         let _composition = self.composition_lock().await?;
         let content = self.read_content_held(guard).await?;
         let patched = PersistedConfigDocument::patch_content(&content, delta.0)?;
+        // The two keys of the WorkGraph attention ledger are not members of
+        // the typed model the patched document was loaded into, so nothing
+        // above judged their values. A patch writes only what a host can
+        // read: a boolean for the opt-in and a path for the directory.
+        crate::WorkGraphAttentionHostKeys::from_toml_str(&patched.content)?;
         // The patch already parsed this content strictly, so this parse
         // succeeds; the comparisons are against the same bytes the patch
         // edits.
@@ -1145,8 +1205,9 @@ impl ConfigStore for FileConfigStore {
                 .await?;
         }
         config.validate_for_write(self.catalog, &self.persisted_mcp_servers_for_write().await)?;
-        let content = toml::to_string_pretty(&config).map_err(ConfigError::TomlSerialize)?;
-        self.write_content(guard, &content).await
+        let written = toml::to_string_pretty(&config).map_err(ConfigError::TomlSerialize)?;
+        let written = keep_workgraph_attention_host_keys(&content, written)?;
+        self.write_content(guard, &written).await
     }
 
     async fn patch_held(
@@ -1208,6 +1269,58 @@ impl Drop for CompositionLock {
         // spawned process holds until its exec cannot keep the lock.
         let _ = fs4::fs_std::FileExt::unlock(&self.file);
     }
+}
+
+/// What a full replace writes over the persisted document `persisted`:
+/// `written`, the typed model's text, with the document's two statements
+/// about the WorkGraph attention weighing ledger
+/// ([`crate::WorkGraphAttentionHostKeys`]) carried over as the document
+/// states them.
+///
+/// The two keys are not members of [`Config`], so the model's text never
+/// holds them, and a full replace would otherwise drop a host's opt-in and
+/// its witness directory. A full replace can therefore neither set, change
+/// nor remove them: a patch edits the document itself and can. A document
+/// that states neither key is written exactly as before.
+fn keep_workgraph_attention_host_keys(
+    persisted: &str,
+    written: String,
+) -> Result<String, ConfigError> {
+    use crate::WorkGraphAttentionHostKeys as Keys;
+
+    let persisted = crate::config_document::parse(persisted)?;
+    let stated: Vec<(&str, toml_edit::Value)> =
+        [Keys::LEDGER_ENABLED, Keys::CONTINUITY_WITNESS_DIR]
+            .into_iter()
+            .filter_map(|key| {
+                let value = persisted
+                    .get(Keys::TABLE)
+                    .and_then(toml_edit::Item::as_table_like)
+                    .and_then(|tools| tools.get(key))
+                    .and_then(toml_edit::Item::as_value)?;
+                let mut value = value.clone();
+                value.decor_mut().clear();
+                Some((key, value))
+            })
+            .collect();
+    if stated.is_empty() {
+        return Ok(written);
+    }
+    let mut document = crate::config_document::parse(&written)?;
+    let tools = document
+        .entry(Keys::TABLE)
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            ConfigError::InternalError(format!(
+                "the written document's [{}] is not a table",
+                Keys::TABLE
+            ))
+        })?;
+    for (key, value) in stated {
+        tools.insert(key, toml_edit::Item::Value(value));
+    }
+    Ok(document.to_string())
 }
 
 /// Refuse a write that would not keep `committed`, the document's governance
@@ -4829,6 +4942,408 @@ tier = \"r2\"\n";
             store.get().await.expect("config").governance,
             governed().governance
         );
+    }
+
+    const ATTENTION_ENABLED: &str = crate::WorkGraphAttentionHostKeys::LEDGER_ENABLED;
+    const ATTENTION_WITNESS: &str = crate::WorkGraphAttentionHostKeys::CONTINUITY_WITNESS_DIR;
+
+    /// A host's document that opted in to the WorkGraph attention ledger
+    /// and names its witness directory, with other keys, a comment and a
+    /// table under `[tools]`.
+    fn opted_in_document() -> String {
+        format!(
+            "max_tokens = 1024\n\n\
+             [tools]\n\
+             workgraph_enabled = true\n\
+             # The host's statements about the attention ledger.\n\
+             {ATTENTION_ENABLED} = true\n\
+             {ATTENTION_WITNESS} = \"/var/lib/witness\" # outside the state root\n\n\
+             [tools.tool_timeouts]\nshell = \"90s\"\n"
+        )
+    }
+
+    fn attention_keys_of(content: &str) -> crate::WorkGraphAttentionHostKeys {
+        crate::WorkGraphAttentionHostKeys::from_toml_str(content).expect("the document's keys")
+    }
+
+    fn opted_in_keys() -> crate::WorkGraphAttentionHostKeys {
+        attention_keys_of(&opted_in_document())
+    }
+
+    /// The typed model does not carry the two keys, so a full replace
+    /// writes a text that never holds them. The file store carries them
+    /// over from the document it replaces, as that document states them:
+    /// the opt-in and the witness directory survive every full replace, and
+    /// a document that states neither is written exactly as the model's
+    /// text.
+    #[tokio::test]
+    async fn a_full_replace_by_the_file_store_keeps_the_workgraph_attention_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        tokio::fs::write(&path, opted_in_document()).await?;
+        let store = FileConfigStore::new(
+            path.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        let read = store.get().await?;
+        assert!(
+            !serde_json::to_string(&read)?.contains("workgraph_attention"),
+            "a read of the typed model shows neither key"
+        );
+
+        for max_tokens in [2048, 4096] {
+            let mut replaced = store.get().await?;
+            replaced.max_tokens = Some(max_tokens);
+            let model_text = toml::to_string_pretty(&replaced)?;
+            assert!(!model_text.contains("workgraph_attention"));
+            store.set(replaced.clone()).await?;
+
+            let written = tokio::fs::read_to_string(&path).await?;
+            assert_eq!(
+                attention_keys_of(&written),
+                opted_in_keys(),
+                "the full replace keeps both statements: {written}"
+            );
+            let reloaded = store.get().await?;
+            assert_eq!(reloaded.max_tokens, Some(max_tokens));
+            assert!(reloaded.tools.workgraph_enabled);
+            assert_eq!(
+                reloaded.tools.tool_timeouts.get("shell"),
+                Some(&std::time::Duration::from_secs(90)),
+                "the rest of the table is the model's: {written}"
+            );
+            assert_eq!(
+                serde_json::to_value(&reloaded)?,
+                serde_json::to_value(&replaced)?,
+                "the written document loads as the model that was written"
+            );
+        }
+
+        // An explicit off and a directory alone are carried as stated.
+        tokio::fs::write(
+            &path,
+            format!("[tools]\n{ATTENTION_ENABLED} = false\n{ATTENTION_WITNESS} = \"/w\"\n"),
+        )
+        .await?;
+        store.set(store.get().await?).await?;
+        let written = tokio::fs::read_to_string(&path).await?;
+        let raw: toml::Table = toml::from_str(&written)?;
+        assert_eq!(
+            raw["tools"][ATTENTION_ENABLED].as_bool(),
+            Some(false),
+            "{written}"
+        );
+        assert_eq!(raw["tools"][ATTENTION_WITNESS].as_str(), Some("/w"));
+
+        // A document that states neither key is written as the model's text.
+        let plain = temp.path().join("plain.toml");
+        tokio::fs::write(&plain, "max_tokens = 1024\n").await?;
+        let plain_store = FileConfigStore::new(
+            plain.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        let config = plain_store.get().await?;
+        plain_store.set(config.clone()).await?;
+        assert_eq!(
+            tokio::fs::read_to_string(&plain).await?,
+            toml::to_string_pretty(&config)?
+        );
+        Ok(())
+    }
+
+    /// A patch edits the document itself: one that does not name the two
+    /// keys keeps them, one that names a key sets it, and a `null` removes
+    /// it. What the patch answers is the typed model, which shows neither.
+    #[tokio::test]
+    async fn a_patch_by_the_file_store_keeps_sets_and_removes_the_workgraph_attention_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        tokio::fs::write(&path, opted_in_document()).await?;
+        let store = FileConfigStore::new(
+            path.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+
+        let answered = store
+            .patch(ConfigDelta(serde_json::json!({ "max_tokens": 2048 })))
+            .await?;
+        assert_eq!(answered.max_tokens, Some(2048));
+        assert!(!serde_json::to_string(&answered)?.contains("workgraph_attention"));
+        let written = tokio::fs::read_to_string(&path).await?;
+        assert_eq!(attention_keys_of(&written), opted_in_keys(), "{written}");
+        assert!(
+            written.contains("# outside the state root"),
+            "the patch keeps the document's text: {written}"
+        );
+
+        let answered = store
+            .patch(ConfigDelta(serde_json::json!({
+                "tools": { ATTENTION_ENABLED: false, ATTENTION_WITNESS: "/other/witness" }
+            })))
+            .await?;
+        assert!(!serde_json::to_string(&answered)?.contains("workgraph_attention"));
+        let keys = attention_keys_of(&tokio::fs::read_to_string(&path).await?);
+        assert!(!keys.ledger_enabled, "the patch set the opt-in off");
+        assert_eq!(
+            keys.continuity_witness_dir,
+            Some(PathBuf::from("/other/witness"))
+        );
+
+        store
+            .patch(ConfigDelta(serde_json::json!({
+                "tools": { ATTENTION_ENABLED: null, ATTENTION_WITNESS: null }
+            })))
+            .await?;
+        let written = tokio::fs::read_to_string(&path).await?;
+        assert!(
+            !written.contains("workgraph_attention"),
+            "a null removes the key: {written}"
+        );
+
+        // A document that never held them gains them by a patch.
+        let fresh = temp.path().join("fresh.toml");
+        let fresh_store = FileConfigStore::new(
+            fresh.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        fresh_store
+            .patch(ConfigDelta(serde_json::json!({
+                "tools": { ATTENTION_ENABLED: true }
+            })))
+            .await?;
+        assert!(attention_keys_of(&tokio::fs::read_to_string(&fresh).await?).ledger_enabled);
+
+        // A patch writes only a value a host can read: another type is
+        // refused with the key's name and nothing is written.
+        let before = tokio::fs::read_to_string(&fresh).await?;
+        for (key, value) in [
+            (ATTENTION_ENABLED, serde_json::json!("on")),
+            (ATTENTION_WITNESS, serde_json::json!(true)),
+        ] {
+            let delta = ConfigDelta(serde_json::json!({ "tools": { key: value } }));
+            let refused = fresh_store
+                .patch_preview(&delta)
+                .await
+                .expect_err("the preview refuses the value");
+            assert!(refused.to_string().contains(key), "{refused}");
+            let refused = fresh_store
+                .patch(delta)
+                .await
+                .expect_err("the patch refuses the value");
+            assert!(refused.to_string().contains(key), "{refused}");
+            assert_eq!(tokio::fs::read_to_string(&fresh).await?, before);
+        }
+        Ok(())
+    }
+
+    /// A store that holds the typed model and no document has nowhere to
+    /// keep the two keys: a patch that names either, on or off or removed,
+    /// is refused with the key's name and changes nothing, a patch that
+    /// names neither is taken, and a full replace holds what the model
+    /// holds.
+    #[tokio::test]
+    async fn the_memory_store_holds_no_workgraph_attention_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loaded: Config = toml::from_str(&opted_in_document())?;
+        let store = MemoryConfigStore::new(
+            loaded.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        assert!(!serde_json::to_string(&store.get().await?)?.contains("workgraph_attention"));
+        let before = serde_json::to_value(store.get().await?)?;
+        for (key, value) in [
+            (ATTENTION_ENABLED, serde_json::json!(true)),
+            (ATTENTION_ENABLED, serde_json::json!(false)),
+            (ATTENTION_ENABLED, serde_json::Value::Null),
+            (ATTENTION_WITNESS, serde_json::json!("/var/lib/witness")),
+        ] {
+            let refused = store
+                .patch(ConfigDelta(serde_json::json!({
+                    "max_tokens": 77,
+                    "tools": { key: value.clone() }
+                })))
+                .await
+                .expect_err("a store without a document cannot keep the key");
+            assert!(
+                matches!(&refused, ConfigError::Validation(text) if text.contains(key)),
+                "{key} = {value}: the refusal names the key: {refused}"
+            );
+            assert_eq!(
+                serde_json::to_value(store.get().await?)?,
+                before,
+                "{key} = {value}: nothing of a refused patch is taken"
+            );
+        }
+        let answered = store
+            .patch(ConfigDelta(serde_json::json!({
+                "tools": { "workgraph_enabled": true }
+            })))
+            .await?;
+        assert!(answered.tools.workgraph_enabled);
+        store.set(loaded).await?;
+        assert!(!serde_json::to_string(&store.get().await?)?.contains("workgraph_attention"));
+        Ok(())
+    }
+
+    /// The memory store's preview of a patch answers what its patch
+    /// answers: a patch that names either key of the WorkGraph attention
+    /// ledger, on or off or removed, is refused by the preview with the
+    /// write's own text, so a surface that previews first is told at the
+    /// preview. A patch that names neither is previewed as before, and a
+    /// preview writes nothing.
+    #[tokio::test]
+    async fn the_memory_store_previews_the_refusal_of_a_workgraph_attention_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loaded: Config = toml::from_str(&opted_in_document())?;
+        let store =
+            MemoryConfigStore::new(loaded, *crate::model_profile::test_catalog::TEST_CATALOG);
+        let before = serde_json::to_value(store.get().await?)?;
+        for (key, value) in [
+            (ATTENTION_ENABLED, serde_json::json!(true)),
+            (ATTENTION_ENABLED, serde_json::json!(false)),
+            (ATTENTION_ENABLED, serde_json::Value::Null),
+            (ATTENTION_WITNESS, serde_json::json!("/var/lib/witness")),
+        ] {
+            let delta = ConfigDelta(serde_json::json!({
+                "max_tokens": 77,
+                "tools": { key: value.clone() }
+            }));
+            let written = store
+                .patch(ConfigDelta(delta.0.clone()))
+                .await
+                .expect_err("a store without a document cannot keep the key");
+            let previewed = store
+                .patch_preview(&delta)
+                .await
+                .expect_err("the preview refuses what the patch refuses");
+            assert!(
+                matches!(&previewed, ConfigError::Validation(text) if text.contains(key)),
+                "{key} = {value}: the preview's refusal names the key: {previewed}"
+            );
+            assert_eq!(
+                previewed.to_string(),
+                written.to_string(),
+                "{key} = {value}: the preview answers the write's own text"
+            );
+        }
+        let (previewed, warnings) = store
+            .patch_preview(&ConfigDelta(serde_json::json!({ "max_tokens": 77 })))
+            .await?;
+        assert_eq!(previewed.max_tokens, Some(77));
+        assert!(warnings.is_empty());
+        assert_eq!(
+            serde_json::to_value(store.get().await?)?,
+            before,
+            "a preview writes nothing"
+        );
+        Ok(())
+    }
+
+    /// The typed documents of [`PresenceDocSource`], with no raw form.
+    struct TypedOnlyDocSource(PresenceDocSource);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl RealmConfigSource for TypedOnlyDocSource {
+        async fn config_for_realm(
+            &self,
+            realm: &crate::connection::RealmId,
+        ) -> Result<Option<Config>, ConfigError> {
+            self.0.config_for_realm(realm).await
+        }
+    }
+
+    /// The realm reader answers the two keys from the raw documents of the
+    /// head's chain, by presence: a head that states neither takes its
+    /// parent's, a head that states one wins for that one (an explicit off
+    /// included) and keeps the parent's other, and the composed typed
+    /// configuration shows neither. A source that gives no raw documents
+    /// answers none.
+    #[tokio::test]
+    async fn the_realm_fold_answers_the_workgraph_attention_keys_by_presence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::connection::RealmId;
+
+        let temp = tempfile::tempdir()?;
+        let source = || PresenceDocSource {
+            root: temp.path().to_path_buf(),
+        };
+        let reader = EffectiveConfigReader::new(Arc::new(source()));
+        let child = RealmId::parse("child")?;
+        let parent = RealmId::parse("parent")?;
+        write_realm_doc(
+            temp.path(),
+            "parent",
+            &format!("{}\n[realm.parent]\n", opted_in_document()),
+        )
+        .await?;
+
+        // No document of its own and no edge: nothing is stated.
+        assert_eq!(
+            reader.workgraph_attention_host_keys(&child).await?,
+            crate::WorkGraphAttentionHostKeys::default()
+        );
+        assert_eq!(
+            reader.workgraph_attention_host_keys(&parent).await?,
+            opted_in_keys(),
+            "a realm's own document answers"
+        );
+
+        let child_path = write_realm_doc(temp.path(), "child", POLICY_CHILD_DOC).await?;
+        assert_eq!(
+            reader.workgraph_attention_host_keys(&child).await?,
+            opted_in_keys(),
+            "a head that states neither key takes its parent's"
+        );
+        let composed = reader.effective_config(&child).await?;
+        assert!(composed.tools.workgraph_enabled, "the typed fold stands");
+        assert!(!serde_json::to_string(&composed)?.contains("workgraph_attention"));
+
+        tokio::fs::write(
+            &child_path,
+            format!("{POLICY_CHILD_DOC}\n[tools]\n{ATTENTION_ENABLED} = false\n"),
+        )
+        .await?;
+        let keys = reader.workgraph_attention_host_keys(&child).await?;
+        assert!(!keys.ledger_enabled, "the head's explicit off wins");
+        assert_eq!(
+            keys.continuity_witness_dir,
+            opted_in_keys().continuity_witness_dir,
+            "the key the head does not state is its parent's"
+        );
+
+        tokio::fs::write(
+            &child_path,
+            format!("{POLICY_CHILD_DOC}\n[tools]\n{ATTENTION_WITNESS} = \"/child/witness\"\n"),
+        )
+        .await?;
+        let keys = reader.workgraph_attention_host_keys(&child).await?;
+        assert!(keys.ledger_enabled);
+        assert_eq!(
+            keys.continuity_witness_dir,
+            Some(PathBuf::from("/child/witness"))
+        );
+
+        tokio::fs::write(
+            &child_path,
+            format!("{POLICY_CHILD_DOC}\n[tools]\n{ATTENTION_ENABLED} = \"on\"\n"),
+        )
+        .await?;
+        let refused = reader
+            .workgraph_attention_host_keys(&child)
+            .await
+            .expect_err("only a boolean is the opt-in's value");
+        assert!(refused.to_string().contains(ATTENTION_ENABLED), "{refused}");
+
+        let typed_only = EffectiveConfigReader::new(Arc::new(TypedOnlyDocSource(source())));
+        assert_eq!(
+            typed_only.workgraph_attention_host_keys(&parent).await?,
+            crate::WorkGraphAttentionHostKeys::default(),
+            "a source with no raw documents answers no key"
+        );
+        Ok(())
     }
 
     /// The generation the sidecar beside `document` publishes.

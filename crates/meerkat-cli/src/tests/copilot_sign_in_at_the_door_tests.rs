@@ -306,6 +306,7 @@ impl CliRun {
             .await
             .expect("the created session has a live actor");
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&self.service) as Arc<dyn meerkat_core::service::SessionService>,
             persistent_service: Some(Arc::clone(&self.service)),
             publication_actor_witness: Some(publication_actor_witness),

@@ -55,6 +55,7 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     use dsl::session_turn_admission::SessionTurnAdmissionMachineState;
     use dsl::temporary_council_lifecycle::TemporaryCouncilLifecycleMachineState;
     use dsl::tool_grant_lifecycle::ToolGrantLifecycleMachineState;
+    use dsl::work_attention_continuity_witness::WorkAttentionContinuityWitnessMachineState;
     use dsl::work_attention_lifecycle::WorkAttentionLifecycleMachineState;
     use dsl::work_item_admission::WorkItemAdmissionMachineState;
     use dsl::work_wait_lifecycle::WorkWaitLifecycleMachineState;
@@ -135,6 +136,10 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     assert_construction_is_cached(
         WorkWaitLifecycleMachineState::schema_static,
         "WorkWaitLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        WorkAttentionContinuityWitnessMachineState::schema_static,
+        "WorkAttentionContinuityWitnessMachine",
     );
     assert_construction_is_cached(
         SessionPersistenceVersionAuthorityMachineState::schema_static,

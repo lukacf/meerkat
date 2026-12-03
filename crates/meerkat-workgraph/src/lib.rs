@@ -18,6 +18,15 @@ pub use ::tokio;
 mod attention_ledger_opt_in;
 mod attention_start_pass;
 mod attention_weighing_view;
+// The caller of the attention weighing ledger: how an owed attention turn is
+// started and its end recorded. Crate-private and reached only from its own
+// tests until a dispatcher hands a real turn through it, hence the allow.
+#[allow(dead_code)]
+mod attention_turn_start;
+// What a host's producer of owed attention turns asks for one binding: the
+// one public way into the caller above. A producer is a native host's.
+#[cfg(not(target_arch = "wasm32"))]
+mod attention_turn_producer;
 mod audience;
 mod current_session;
 mod error;
@@ -45,7 +54,9 @@ mod wait_host;
 mod wait_machine;
 mod wait_status;
 
-pub use attention_ledger_opt_in::{AttentionLedgerHost, AttentionLedgerOptIn};
+pub use attention_ledger_opt_in::{
+    AttentionContinuityWitnessPlace, AttentionLedgerHost, AttentionLedgerOptIn,
+};
 pub use attention_start_pass::{
     AttentionStartPass, AttentionStartPassDecision, AttentionStartPassNotRunReason,
     AttentionStartPassSource,
@@ -64,6 +75,20 @@ pub use audience::{
 };
 pub use current_session::CurrentSessionWorkGraphToolDispatcher;
 pub use error::WorkGraphError;
+// What a host needs around the start of an attention turn through the
+// weighing ledger: the hand-over it implements, the outcome it is answered,
+// the attempt's identity, the started turn with its carrier, and the turn's
+// end. The start entry itself is the producer's.
+pub use attention_turn_start::{
+    AttentionTurnAttempt, AttentionTurnCarrierRefusal, AttentionTurnEndRecorded,
+    AttentionTurnHandOver, AttentionTurnHandOverAgain, AttentionTurnHandOverDeduplication,
+    AttentionTurnHandOverError, AttentionTurnNotHandedOverAgain, AttentionTurnNotStarted,
+    AttentionTurnRefusal, AttentionTurnResume, AttentionTurnResumeHeld, AttentionTurnRunEnd,
+    AttentionTurnRunTerminal, AttentionTurnStart, StartedAttentionTurn,
+    WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY,
+    workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
+    workgraph_attention_session_handover_target, workgraph_attention_started_turn_from_overlay,
+};
 pub use execution_machine::{
     WorkExecutionBindCommit, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
     WorkExecutionMachine, WorkExecutionObservation, WorkExecutionObservationCommit,
@@ -83,7 +108,10 @@ pub use rest_contract::{
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
     workgraph_rest_response_schema,
 };
-pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphService};
+pub use service::{
+    AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,
+    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin, WorkGraphService,
+};
 pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
@@ -97,6 +125,13 @@ pub use store::{
     SqliteWorkGraphStore, WORKGRAPH_AUDIENCE_STEP, WORKGRAPH_DOMAIN, WORKGRAPH_LAZY_STEPS,
     WORKGRAPH_WAITS_DOMAIN, prepare_pre_0_8_10_workgraph_attention,
 };
+// The host operator's reconciliation of an attention weighing record, in a
+// statement of its own.
+pub use store::{
+    AttentionAwaitingRecordOutcome, AttentionLedgerNamespaceRows, AttentionMachineRefusal,
+    AttentionOperatorReconciliation, AttentionReconciledRecord, AttentionReconciliationRefusal,
+    AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
+};
 pub use surface::wire_workgraph_tools;
 pub use targets::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
@@ -104,10 +139,10 @@ pub use targets::{
     WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
 };
 pub use tool_surface::{
-    WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,
+    AttentionProjectionCurrency, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,
     validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,
-    workgraph_attention_projection_from_overlay, workgraph_attention_supersession_key,
-    workgraph_attention_turn_append,
+    workgraph_attention_projection_currency, workgraph_attention_projection_from_overlay,
+    workgraph_attention_supersession_key, workgraph_attention_turn_append,
 };
 pub use tools::{
     WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
@@ -241,6 +276,13 @@ pub mod machine_schema_exports {
         meerkat_machine_schema::catalog::dsl::work_attention_lifecycle_schema_metadata().attach_to(
             crate::machines::work_attention_lifecycle::WorkAttentionLifecycleMachineState::schema(),
         )
+    }
+
+    pub fn work_attention_continuity_witness_schema() -> meerkat_machine_schema::MachineSchema {
+        meerkat_machine_schema::catalog::dsl::work_attention_continuity_witness_schema_metadata()
+            .attach_to(
+                crate::machines::work_attention_continuity_witness::WorkAttentionContinuityWitnessMachineState::schema(),
+            )
     }
 
     pub fn work_wait_lifecycle_schema() -> meerkat_machine_schema::MachineSchema {
@@ -424,6 +466,31 @@ mod workgraph_workflow_skill_tests {
         assert!(
             text.contains("a ref whose `id` a later ref lists in `withdraws` is withdrawn"),
             "skill must say how a withdrawal reads"
+        );
+    }
+
+    #[test]
+    fn skill_scopes_reload_and_chaining_to_turns_without_an_attention_binding() {
+        let text = skill_text();
+        assert!(
+            text.contains("The two rules above are for ordinary tool use."),
+            "skill must keep reload and chaining for ordinary tool use"
+        );
+        assert!(
+            text.contains(
+                "every later WorkGraph call of the same turn is refused with \"stale or inactive WorkGraph attention projection\", `workgraph_get` included"
+            ),
+            "skill must say that a bound turn's first write ends its WorkGraph calls"
+        );
+        assert!(
+            text.contains("That is not a revision conflict"),
+            "skill must tell a stale projection from a revision conflict"
+        );
+        assert!(
+            text.contains(
+                "Nothing starts that turn for you: it starts when another input reaches you."
+            ),
+            "skill must not promise that a later turn starts by itself"
         );
     }
 }

@@ -217,6 +217,7 @@ pub mod types;
 #[cfg(target_arch = "wasm32")]
 mod wasm_task;
 pub mod web_search;
+mod workgraph_attention_host_keys;
 
 // Re-export main types at crate root
 pub use agent::compact::CompactionSummarySource;
@@ -802,6 +803,7 @@ pub use turn_execution_authority::{
     ContentShape, TurnExecutionEffect, TurnExecutionInput, TurnExecutionTransition, TurnPhase,
     TurnPrimitiveKind, TurnTerminalCauseKind, TurnTerminalOutcome,
 };
+pub use workgraph_attention_host_keys::WorkGraphAttentionHostKeys;
 // NOTE: `turn_terminal::TurnTerminalOutcome` (the classifier payload) is
 // deliberately NOT re-exported at the root — `turn_execution_authority::
 // TurnTerminalOutcome` already owns that root name; classifier consumers

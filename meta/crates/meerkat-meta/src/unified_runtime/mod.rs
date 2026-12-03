@@ -2592,6 +2592,25 @@ impl UnifiedRuntime {
         self.default_mob().mob_runtime.workgraph_realm_migration()
     }
 
+    /// How this runtime's start left the attention ledger of its WorkGraph
+    /// store: what the runtime obeys, as its start steps answered it, set
+    /// once at the start and never changed after. It is not what a
+    /// configuration document says: a document changed after the start is
+    /// obeyed at the next start. `None` without a WorkGraph service.
+    ///
+    /// A runtime built with
+    /// [`UnifiedRuntimeBuilder::workgraph_attention_host_keys`] answers what
+    /// that statement came to over the store it runs on (`not_taken` over a
+    /// store that keeps no attention ledger); one that was given no
+    /// statement answers `not_opted_in`.
+    pub fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.default_mob()
+            .mob_runtime
+            .workgraph_attention_ledger_start()
+    }
+
     /// Clone the runtime's lossy WorkGraph fact hub when WorkGraph is
     /// configured. Every subscriber must begin with a durable pull; the hub
     /// has no replay or state authority.

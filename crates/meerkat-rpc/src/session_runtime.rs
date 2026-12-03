@@ -603,28 +603,44 @@ fn workgraph_default_realm_id(persistence: &PersistenceBundle) -> Option<String>
     None
 }
 
+/// The host's WorkGraph service over the persistence's realm: the realm's
+/// store, carrying what `attention`, the two keys of the host's
+/// configuration documents, states about the attention ledger
+/// (`meerkat::surface::host_workgraph_service`).
+/// `None` when the persistence carries no realm identity: no scope is
+/// invented. `state_root` is the realm's root directory, when the host
+/// resolved one.
+fn host_workgraph_service(
+    persistence: &PersistenceBundle,
+    attention: &meerkat_core::WorkGraphAttentionHostKeys,
+    state_root: Option<&std::path::Path>,
+) -> Option<meerkat::WorkGraphService> {
+    let realm_id = workgraph_default_realm_id(persistence)?;
+    Some(meerkat::surface::host_workgraph_service(
+        persistence.workgraph_store(),
+        &realm_id,
+        attention,
+        state_root,
+    ))
+}
+
 fn set_default_workgraph_tools(
     builder: &FactoryAgentBuilder,
-    store: Arc<dyn meerkat::WorkGraphStore>,
-    default_realm_id: Option<String>,
+    host_service: Option<&meerkat::WorkGraphService>,
 ) {
-    let Some(default_realm_id) = default_realm_id else {
+    let Some(service) = host_service.cloned() else {
         // No realm identity: composing a dispatcher under an invented scope
         // would mint surface-owned store truth. Leave the default slot empty.
         return;
     };
-    let service = meerkat::WorkGraphService::with_scope(
-        store,
-        default_realm_id,
-        meerkat::WorkNamespace::default(),
-    );
     meerkat::surface::set_default_workgraph_namespace_grant(
         builder,
         Some(service.namespace_grant().clone()),
     );
-    let dispatcher =
-        Arc::new(meerkat::WorkGraphToolSurface::new(service)) as Arc<dyn AgentToolDispatcher>;
-    meerkat::surface::set_default_workgraph_tools(builder, Some(dispatcher));
+    meerkat::surface::set_default_workgraph_tools(
+        builder,
+        Some(meerkat::surface::session_workgraph_tools(service)),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -3345,6 +3361,12 @@ pub struct SessionRuntime {
     monitor_job_managers: Mutex<HashMap<SessionId, Arc<meerkat_tools::builtin::shell::JobManager>>>,
     schedule_service: ScheduleService,
     workgraph_store: Arc<dyn meerkat::WorkGraphStore>,
+    /// The host's WorkGraph service over the runtime's realm, built once
+    /// from the host's configuration. `None` without a realm identity.
+    workgraph_host_service: Option<meerkat::WorkGraphService>,
+    /// Whether the attention ledger's step of this host's start ran over
+    /// the host's service and finished ([`Self::run_workgraph_host_start`]).
+    workgraph_host_start_ran: std::sync::atomic::AtomicBool,
     artifact_store: Arc<dyn meerkat_core::ArtifactStore>,
     schedule_host: Mutex<Option<meerkat::surface::ScheduleHostHandle>>,
     /// Canonical staged-session authority (facade-owned). Holds sessions
@@ -4565,6 +4587,14 @@ impl SessionRuntime {
         schedule_service
             .allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
         let workgraph_store = persistence.workgraph_store();
+        // This constructor is handed no configuration documents, so its
+        // host service carries no statement about the attention ledger (not
+        // opted in) and, knowing no state root, no witness place.
+        let workgraph_host_service = host_workgraph_service(
+            &persistence,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+            None,
+        );
         let artifact_store = persistence.artifact_store();
         let factory_clone = factory.clone();
         let builder = FactoryAgentBuilder::new(factory, config);
@@ -4583,11 +4613,7 @@ impl SessionRuntime {
                 schedule_service.clone(),
             ))),
         );
-        set_default_workgraph_tools(
-            &builder,
-            workgraph_store.clone(),
-            workgraph_default_realm_id(&persistence),
-        );
+        set_default_workgraph_tools(&builder, workgraph_host_service.as_ref());
         // The persistence's one approval issuer, never a second owner over
         // its approvals file, and its one durable decision owner.
         let approval_service = persistence.approval_issuer();
@@ -4653,6 +4679,8 @@ impl SessionRuntime {
             monitor_job_managers: Mutex::new(HashMap::new()),
             schedule_service,
             workgraph_store,
+            workgraph_host_service,
+            workgraph_host_start_ran: std::sync::atomic::AtomicBool::new(false),
             artifact_store,
             schedule_host: Mutex::new(None),
             staged_sessions,
@@ -4734,10 +4762,41 @@ impl SessionRuntime {
     }
 
     /// Create a runtime that resolves config from a shared config store.
+    ///
+    /// Its WorkGraph service carries no statement about the attention
+    /// weighing ledger (not opted in, no witness directory): the two keys
+    /// are not members of `initial_config`. A host that read them from its
+    /// realm's documents hands them to
+    /// [`Self::new_with_config_store_and_workgraph_attention`].
     pub fn new_with_config_store(
         factory: AgentFactory,
         initial_config: Config,
         config_store: Arc<dyn ConfigStore>,
+        max_sessions: usize,
+        persistence: PersistenceBundle,
+        notification_sink: crate::router::NotificationSink,
+    ) -> Result<Self, meerkat::surface::RuntimeBackedCompositionError> {
+        Self::new_with_config_store_and_workgraph_attention(
+            factory,
+            initial_config,
+            config_store,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+            max_sessions,
+            persistence,
+            notification_sink,
+        )
+    }
+
+    /// [`Self::new_with_config_store`] for a host that states
+    /// `workgraph_attention` about the WorkGraph attention weighing ledger:
+    /// the two keys of its realm's configuration documents, as the host
+    /// read them where it starts
+    /// (`EffectiveConfigReader::workgraph_attention_host_keys`).
+    pub fn new_with_config_store_and_workgraph_attention(
+        factory: AgentFactory,
+        initial_config: Config,
+        config_store: Arc<dyn ConfigStore>,
+        workgraph_attention: &meerkat_core::WorkGraphAttentionHostKeys,
         max_sessions: usize,
         persistence: PersistenceBundle,
         notification_sink: crate::router::NotificationSink,
@@ -4751,6 +4810,17 @@ impl SessionRuntime {
         schedule_service
             .allow_agent_session_creation(initial_config.tools.agent_schedules_may_create_sessions);
         let workgraph_store = persistence.workgraph_store();
+        // The realm's root directory, as the config store resolved it: what
+        // the continuity witness of the attention ledger must lie outside.
+        let workgraph_state_root = config_store
+            .metadata()
+            .and_then(|metadata| metadata.resolved_paths)
+            .map(|paths| std::path::PathBuf::from(paths.root));
+        let workgraph_host_service = host_workgraph_service(
+            &persistence,
+            workgraph_attention,
+            workgraph_state_root.as_deref(),
+        );
         let artifact_store = persistence.artifact_store();
         let factory_clone = factory.clone();
         let builder =
@@ -4770,11 +4840,7 @@ impl SessionRuntime {
                 schedule_service.clone(),
             ))),
         );
-        set_default_workgraph_tools(
-            &builder,
-            workgraph_store.clone(),
-            workgraph_default_realm_id(&persistence),
-        );
+        set_default_workgraph_tools(&builder, workgraph_host_service.as_ref());
         // The persistence's one approval issuer, never a second owner over
         // its approvals file, and its one durable decision owner.
         let approval_service = persistence.approval_issuer();
@@ -4840,6 +4906,8 @@ impl SessionRuntime {
             monitor_job_managers: Mutex::new(HashMap::new()),
             schedule_service,
             workgraph_store,
+            workgraph_host_service,
+            workgraph_host_start_ran: std::sync::atomic::AtomicBool::new(false),
             artifact_store,
             schedule_host: Mutex::new(None),
             staged_sessions,
@@ -7703,6 +7771,28 @@ impl SessionRuntime {
     /// The store scope comes from the typed realm owner — never an invented
     /// `"default"` slug. A runtime without realm identity has no WorkGraph
     /// scope and fails closed.
+    /// The attention ledger's step of this host's start, over the host's
+    /// WorkGraph service (`meerkat::surface::run_host_workgraph_start`).
+    /// The host calls it once, before it composes its mob set or serves
+    /// a connection, and fails its start on an `Err`. A runtime with no
+    /// realm identity has no host service and does nothing.
+    pub async fn run_workgraph_host_start(&self) -> Result<(), meerkat::WorkGraphError> {
+        if let Some(service) = self.workgraph_host_service.as_ref() {
+            meerkat::surface::run_host_workgraph_start(service).await?;
+            self.workgraph_host_start_ran
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::run_workgraph_host_start`] ran over the host's
+    /// service and finished: the host's mob set then runs no step of its
+    /// own.
+    pub fn workgraph_host_start_ran(&self) -> bool {
+        self.workgraph_host_start_ran
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The WorkGraph store behind this runtime, for consumers that scope
     /// their own realm (the mob runtime rescopes it to `mob.<id>`).
     pub fn workgraph_store(&self) -> Arc<dyn meerkat::WorkGraphStore> {
@@ -7723,12 +7813,19 @@ impl SessionRuntime {
         // `mob_id` / `agent_identity` labels), so `Session` attention targets
         // are held to the mob-realm rule like `Owner` targets.
         let session_service: Arc<dyn meerkat_core::SessionService> = self.service.clone();
-        Ok(meerkat::WorkGraphService::with_scope(
-            self.workgraph_store.clone(),
-            realm_id,
-            meerkat::WorkNamespace::default(),
-        )
-        .with_attention_realm_resolver(Arc::new(
+        // The host's service of this realm, with what the host's
+        // configuration states about the attention ledger. A runtime whose
+        // realm identity was not the persistence's own scopes the store as
+        // before.
+        let host_service = match self.workgraph_host_service.as_ref() {
+            Some(service) if service.default_realm_id() == realm_id => service.clone(),
+            _ => meerkat::WorkGraphService::with_scope(
+                self.workgraph_store.clone(),
+                realm_id,
+                meerkat::WorkNamespace::default(),
+            ),
+        };
+        Ok(host_service.with_attention_realm_resolver(Arc::new(
             meerkat::surface::SessionServiceAttentionRealmResolver::new(session_service),
         )))
     }
@@ -11620,7 +11717,7 @@ impl SessionRuntime {
                 )
                 .with_typed_turn_appends(primitive.typed_turn_appends()),
             };
-            meerkat::surface::inject_workgraph_attention_turn_overlay(
+            let attention_turn = meerkat::surface::prepare_workgraph_attention_turn(
                 self.service.as_ref(),
                 workgraph_service.as_ref(),
                 session_id,
@@ -11650,13 +11747,24 @@ impl SessionRuntime {
                 )
                 .await?;
             match result {
-                Ok(output) => return Ok(output),
+                Ok(output) => {
+                    attention_turn
+                        .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::Ran)
+                        .await;
+                    return Ok(output);
+                }
                 Err(SessionError::NotFound { .. }) => {
+                    // The run is prepared again below, for a session that is
+                    // created first.
+                    attention_turn.prepared_again();
                     if let Some(admission) = recovered_admission {
                         pre_admission = Some(RuntimePreAdmissionGuard::new(admission));
                     }
                 }
                 Err(err) => {
+                    attention_turn
+                        .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::Unknown)
+                        .await;
                     drop(recovered_admission);
                     return Err(session_error_to_rpc(err));
                 }
@@ -11863,25 +11971,28 @@ impl SessionRuntime {
                 )
                 .with_typed_turn_appends(typed_turn_appends),
             };
+            let mut attention_turn = None;
             if let Some(workgraph_service) = workgraph_service.as_ref() {
                 let empty_labels = BTreeMap::new();
                 let attention_labels = labels.as_ref().unwrap_or(&empty_labels);
-                if let Err(error) =
-                    meerkat::surface::inject_workgraph_attention_turn_overlay_from_labels(
-                        workgraph_service,
-                        self.service.as_ref(),
-                        session_id,
-                        attention_labels,
-                        &mut start_request,
-                    )
-                    .await
+                match meerkat::surface::prepare_workgraph_attention_turn_from_labels(
+                    workgraph_service,
+                    self.service.as_ref(),
+                    session_id,
+                    attention_labels,
+                    &mut start_request,
+                )
+                .await
                 {
-                    promotion_cleanup.restore_now().await;
-                    return Err(RpcError {
-                        code: error::INTERNAL_ERROR,
-                        message: error.to_string(),
-                        data: None,
-                    });
+                    Ok(turn_end) => attention_turn = Some(turn_end),
+                    Err(error) => {
+                        promotion_cleanup.restore_now().await;
+                        return Err(RpcError {
+                            code: error::INTERNAL_ERROR,
+                            message: error.to_string(),
+                            data: None,
+                        });
+                    }
                 }
             }
             if let Err(error) = self
@@ -11908,6 +12019,11 @@ impl SessionRuntime {
             let output = self
                 .await_service_apply_runtime_turn(session_id, output_rx)
                 .await;
+            if let Some(turn_end) = attention_turn {
+                turn_end
+                    .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&output))
+                    .await;
+            }
             self.bridge_pending_session_event_streams(session_id).await;
             return output;
         }
@@ -12024,33 +12140,36 @@ impl SessionRuntime {
             )
             .with_typed_turn_appends(primitive.typed_turn_appends()),
         };
+        let mut attention_turn = None;
         if let Some(workgraph_service) = workgraph_service.as_ref() {
             let empty_labels = BTreeMap::new();
             let attention_labels = recovered_labels.as_ref().unwrap_or(&empty_labels);
-            if let Err(error) =
-                meerkat::surface::inject_workgraph_attention_turn_overlay_from_labels(
-                    workgraph_service,
-                    self.service.as_ref(),
-                    session_id,
-                    attention_labels,
-                    &mut start_request,
-                )
-                .await
+            match meerkat::surface::prepare_workgraph_attention_turn_from_labels(
+                workgraph_service,
+                self.service.as_ref(),
+                session_id,
+                attention_labels,
+                &mut start_request,
+            )
+            .await
             {
-                let primary = RpcError {
-                    code: error::INTERNAL_ERROR,
-                    message: error.to_string(),
-                    data: None,
-                };
-                return Err(if recovered_create.runtime_was_registered {
-                    primary
-                } else {
-                    staged_apply_runtime_turn_error_to_rpc(
-                        meerkat::session_runtime::staged_promotion::StagedApplyRuntimeTurnError::unavailable_teardown(
-                            primary.message,
-                        ),
-                    )
-                });
+                Ok(turn_end) => attention_turn = Some(turn_end),
+                Err(error) => {
+                    let primary = RpcError {
+                        code: error::INTERNAL_ERROR,
+                        message: error.to_string(),
+                        data: None,
+                    };
+                    return Err(if recovered_create.runtime_was_registered {
+                        primary
+                    } else {
+                        staged_apply_runtime_turn_error_to_rpc(
+                            meerkat::session_runtime::staged_promotion::StagedApplyRuntimeTurnError::unavailable_teardown(
+                                primary.message,
+                            ),
+                        )
+                    });
+                }
             }
         }
         let output_rx = self.spawn_recovered_create_and_apply_runtime_turn_with_admission_guard(
@@ -12069,8 +12188,13 @@ impl SessionRuntime {
         );
         let output = self
             .await_service_apply_runtime_turn(session_id, output_rx)
-            .await?;
-        Ok(output)
+            .await;
+        if let Some(turn_end) = attention_turn {
+            turn_end
+                .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&output))
+                .await;
+        }
+        output
     }
 
     pub fn skill_identity_registry(&self) -> SourceIdentityRegistry {
@@ -12913,25 +13037,28 @@ impl SessionRuntime {
                     turn_metadata,
                 ),
             };
+            let mut attention_turn = None;
             if let Some(workgraph_service) = workgraph_service.as_ref() {
                 let empty_labels = BTreeMap::new();
                 let attention_labels = labels.as_ref().unwrap_or(&empty_labels);
-                if let Err(error) =
-                    meerkat::surface::inject_workgraph_attention_turn_overlay_from_labels(
-                        workgraph_service,
-                        self.service.as_ref(),
-                        session_id,
-                        attention_labels,
-                        &mut start_request,
-                    )
-                    .await
+                match meerkat::surface::prepare_workgraph_attention_turn_from_labels(
+                    workgraph_service,
+                    self.service.as_ref(),
+                    session_id,
+                    attention_labels,
+                    &mut start_request,
+                )
+                .await
                 {
-                    promotion_cleanup.restore_now().await;
-                    return Err(RpcError {
-                        code: error::INTERNAL_ERROR,
-                        message: error.to_string(),
-                        data: None,
-                    });
+                    Ok(turn_end) => attention_turn = Some(turn_end),
+                    Err(error) => {
+                        promotion_cleanup.restore_now().await;
+                        return Err(RpcError {
+                            code: error::INTERNAL_ERROR,
+                            message: error.to_string(),
+                            data: None,
+                        });
+                    }
                 }
             }
             let result_rx = self.spawn_pending_create_and_start_turn_with_admission_guard(
@@ -12942,6 +13069,11 @@ impl SessionRuntime {
                 generated_machine_archived_resume_admission,
             );
             let result = Self::await_service_start_turn(session_id, result_rx).await;
+            if let Some(turn_end) = attention_turn {
+                turn_end
+                    .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&result))
+                    .await;
+            }
             self.bridge_pending_session_event_streams(session_id).await;
             return result;
         }
@@ -13056,7 +13188,7 @@ impl SessionRuntime {
                 turn_metadata,
             ),
         };
-        meerkat::surface::inject_workgraph_attention_turn_overlay(
+        let attention_turn = meerkat::surface::prepare_workgraph_attention_turn(
             self.service.as_ref(),
             workgraph_service.as_ref(),
             session_id,
@@ -13075,6 +13207,9 @@ impl SessionRuntime {
             active_turn.into_admission(),
         );
         let result = Self::await_service_start_turn(session_id, result_rx).await;
+        attention_turn
+            .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&result))
+            .await;
         match result {
             Ok(result) => Ok(result),
             Err(err) if err.code == error::SESSION_NOT_FOUND => {

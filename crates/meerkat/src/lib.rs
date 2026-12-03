@@ -314,6 +314,9 @@ pub use meerkat_core::{
     ConfigEnvelope, ConfigResolvedPaths, ConfigRuntime, ConfigRuntimeError, ConfigSnapshot,
     ConfigStore, ConfigStoreMetadata, FileConfigStore, MemoryConfigStore, TaggedConfigStore,
 };
+// What a host's configuration documents state about the WorkGraph attention
+// weighing ledger: read from the documents, not a member of `Config`.
+pub use meerkat_core::WorkGraphAttentionHostKeys;
 
 // Re-export comms types from meerkat_comms
 #[cfg(feature = "comms")]
@@ -395,46 +398,49 @@ pub use meerkat_schedule::{ReservedHostRunnable, ScheduleWake};
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
-// The WorkGraph event feed: an event as its store recorded it, the feed's
-// page and filters, and the store face that records who wrote an event.
+// The notice of a committed write, and what a host's producer of owed
+// attention turns hands over and is answered, in statements of their own:
+// the list below is rewritten by several lines of this release.
 pub use meerkat_workgraph::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionContinueOutcome, AttentionContinueResult,
-    AttentionDelegatedAuthority, AttentionListRequest, AttentionListResult, AttentionPauseRequest,
-    AttentionProjectionPolicy, AttentionProjectionRequest, AttentionProjectionResult,
-    AttentionProjectionText, AttentionPruneRequest, AttentionPruneResult, AttentionReassignRequest,
-    AttentionReassignResult, AttentionResumeRequest, AttentionTargetRealmResolver,
-    BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest, CancelledChildJoinPolicy,
-    ChildJoinDisposition, ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest,
-    DisabledWorkGraphStore, ExternalWorkRef, FailedChildJoinPolicy, GoalAttentionTarget,
-    GoalBindExistingRequest, GoalConfirmRequest, GoalConfirmResult, GoalCreateRequest,
-    GoalCreateResult, GoalRequestCloseRequest, GoalRequestCloseResult, GoalStatusRequest,
-    GoalStatusResult, GoalTerminalStatus, LinkWorkItemsRequest, MAX_WORK_CLAIM_LEASE_SECONDS,
-    MemoryWorkGraphStore, MobAgentOwner, ObserveLeaseExpiryRequest, ObserveReadinessRequest,
-    PolicyEscalateRequest, ProjectedAttentionAuthority, PublicGoalCompletionPolicy,
-    PublicGoalCreateRequest, PublicGoalRequestCloseRequest, ReadyWorkFilter,
-    ReleaseWorkItemRequest, UpdateWorkItemRequest, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY,
-    WorkAdmission, WorkAdmissionKey, WorkAdmissionOutcome, WorkAttentionBinding,
-    WorkAttentionBindingId, WorkAttentionMachine, WorkAttentionMachineState, WorkAttentionMode,
-    WorkAttentionStatus, WorkAttentionTarget, WorkClaim, WorkCompletionPolicy, WorkEdge,
-    WorkEdgeKind, WorkEvidenceRef, WorkExecutionAuthority, WorkExecutionBinding,
-    WorkExecutionBindingFilter, WorkExecutionBindingId, WorkExecutionBridge,
-    WorkExecutionEvidenceKind, WorkExecutionEvidenceProjection, WorkExecutionLifecycleEffect,
-    WorkExecutionLifecycleState, WorkExecutionMachine, WorkExecutionMachineState,
-    WorkExecutionObservation, WorkExecutionTarget, WorkExecutionTransition, WorkGraphError,
-    WorkGraphEvent, WorkGraphEventFilter, WorkGraphEventKind, WorkGraphEventsResponse,
-    WorkGraphFact, WorkGraphIdParams, WorkGraphItemsResponse, WorkGraphMachine,
-    WorkGraphMachineState, WorkGraphNamespaceRead, WorkGraphPublicErrorClass, WorkGraphRestRoute,
-    WorkGraphService, WorkGraphSnapshot, WorkGraphSnapshotFilter, WorkGraphStore,
-    WorkGraphStoreKind, WorkGraphToolCapability, WorkGraphToolContract, WorkGraphToolError,
-    WorkGraphToolErrorCode, WorkGraphToolSource, WorkGraphToolSurface, WorkItem, WorkItemFilter,
-    WorkItemId, WorkItemRef, WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind, WorkPriority,
-    WorkStatus, handle_unscoped_workgraph_tools_call, mob_agent_owner_id_parts,
-    unscoped_workgraph_tools_list, validate_workgraph_attention_projection_current,
-    workgraph_attention_continuation_key, workgraph_attention_projection_from_overlay,
-    workgraph_attention_supersession_key, workgraph_attention_turn_append,
-    workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
-    workgraph_rest_request_response_schema, workgraph_tools_list,
+    AttentionContinuityWitnessPlace, AttentionDelegatedAuthority, AttentionLedgerHost,
+    AttentionLedgerHostStart, AttentionLedgerHostStartOutcome, AttentionLedgerOptIn,
+    AttentionListRequest, AttentionListResult, AttentionPauseRequest, AttentionProjectionPolicy,
+    AttentionProjectionRequest, AttentionProjectionResult, AttentionProjectionText,
+    AttentionPruneRequest, AttentionPruneResult, AttentionReassignRequest, AttentionReassignResult,
+    AttentionResumeRequest, AttentionTargetRealmResolver, AttentionTurnsClosed,
+    AttentionWitnessPlace, BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest,
+    CancelledChildJoinPolicy, ChildJoinDisposition, ClaimWorkItemRequest, CloseWorkItemRequest,
+    CreateWorkItemRequest, DisabledWorkGraphStore, ExternalWorkRef, FailedChildJoinPolicy,
+    GoalAttentionTarget, GoalBindExistingRequest, GoalConfirmRequest, GoalConfirmResult,
+    GoalCreateRequest, GoalCreateResult, GoalRequestCloseRequest, GoalRequestCloseResult,
+    GoalStatusRequest, GoalStatusResult, GoalTerminalStatus, LinkWorkItemsRequest,
+    MAX_WORK_CLAIM_LEASE_SECONDS, MemoryWorkGraphStore, MobAgentOwner, ObserveLeaseExpiryRequest,
+    ObserveReadinessRequest, PolicyEscalateRequest, ProjectedAttentionAuthority,
+    PublicGoalCompletionPolicy, PublicGoalCreateRequest, PublicGoalRequestCloseRequest,
+    ReadyWorkFilter, ReleaseWorkItemRequest, UpdateWorkItemRequest,
+    WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkAdmission, WorkAdmissionKey,
+    WorkAdmissionOutcome, WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionMachine,
+    WorkAttentionMachineState, WorkAttentionMode, WorkAttentionStatus, WorkAttentionTarget,
+    WorkClaim, WorkCompletionPolicy, WorkEdge, WorkEdgeKind, WorkEvidenceRef,
+    WorkExecutionAuthority, WorkExecutionBinding, WorkExecutionBindingFilter,
+    WorkExecutionBindingId, WorkExecutionBridge, WorkExecutionEvidenceKind,
+    WorkExecutionEvidenceProjection, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
+    WorkExecutionMachine, WorkExecutionMachineState, WorkExecutionObservation, WorkExecutionTarget,
+    WorkExecutionTransition, WorkGraphError, WorkGraphEvent, WorkGraphEventFilter,
+    WorkGraphEventKind, WorkGraphEventsResponse, WorkGraphFact, WorkGraphIdParams,
+    WorkGraphItemsResponse, WorkGraphMachine, WorkGraphMachineState, WorkGraphNamespaceRead,
+    WorkGraphPublicErrorClass, WorkGraphRestRoute, WorkGraphService, WorkGraphSnapshot,
+    WorkGraphSnapshotFilter, WorkGraphStore, WorkGraphStoreKind, WorkGraphToolCapability,
+    WorkGraphToolContract, WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolSource,
+    WorkGraphToolSurface, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef, WorkNamespace,
+    WorkOwner, WorkOwnerKey, WorkOwnerKind, WorkPriority, WorkStatus,
+    handle_unscoped_workgraph_tools_call, mob_agent_owner_id_parts, unscoped_workgraph_tools_list,
+    validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,
+    workgraph_attention_projection_from_overlay, workgraph_attention_supersession_key,
+    workgraph_attention_turn_append, workgraph_platform_capability_manifest,
+    workgraph_rest_path_catalog, workgraph_rest_request_response_schema, workgraph_tools_list,
 };
 // A work item's targets, carried beside the released item and request types.
 pub use meerkat_workgraph::{
@@ -460,13 +466,29 @@ pub use meerkat_workgraph::{
     offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
     workgraph_hosted_tool_names,
 };
+// The notice of a committed WorkGraph write, in a statement of its own.
+pub use meerkat_workgraph::{
+    AttentionTurnResolvedNotice, WorkGraphCommitNotice, WorkGraphCommitObserver,
+    WorkGraphCommitOrigin,
+};
+// What a host needs around an attention turn that is started through the
+// WorkGraph attention weighing ledger, in a statement of its own for the
+// same reason as the next one.
+pub use meerkat_workgraph::{
+    AttentionProjectionCurrency, AttentionTurnAttempt, AttentionTurnCarrierRefusal,
+    AttentionTurnEndRecorded, AttentionTurnHandOver, AttentionTurnHandOverAgain,
+    AttentionTurnHandOverDeduplication, AttentionTurnHandOverError,
+    AttentionTurnNotHandedOverAgain, AttentionTurnNotStarted, AttentionTurnRefusal,
+    AttentionTurnResume, AttentionTurnResumeHeld, AttentionTurnRunEnd, AttentionTurnRunTerminal,
+    AttentionTurnStart, StartedAttentionTurn, WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY,
+    workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
+    workgraph_attention_projection_currency, workgraph_attention_session_handover_target,
+    workgraph_attention_started_turn_from_overlay,
+};
 pub use meerkat_workgraph::{
     WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
     WorkAudienceMembershipMarker, WorkAudienceReach, WorkGraphAudienceGrant,
     WorkGraphAudienceMembership, WorkGraphToolRefusal, answer_unscoped_workgraph_tools_call,
-};
-pub use meerkat_workgraph::{
-    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 // The attention weighing read's view types, in a statement of their own:
 // the list above is rewritten by several lines of this release, and stays
@@ -478,6 +500,18 @@ pub use meerkat_workgraph::{
     AttentionStartPassNotRunReason, AttentionStartPassSource, AttentionTurnStarts,
     AttentionWeighingReading, AttentionWeighingRecordValue, AttentionWeighingVerdictValue,
     AttentionWeighingView, AttentionWitnessView, GoalAttentionStatus,
+};
+// The host operator's reconciliation of an attention weighing record, in a
+// statement of its own for the same reason.
+pub use meerkat_workgraph::{
+    AttentionAwaitingRecordOutcome, AttentionLedgerNamespaceRows, AttentionMachineRefusal,
+    AttentionOperatorReconciliation, AttentionReconciledRecord, AttentionReconciliationRefusal,
+    AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
+};
+// The WorkGraph event feed: an event as its store recorded it, the feed's
+// page and filters, and the store face that records who wrote an event.
+pub use meerkat_workgraph::{
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 
 // AgentFactory and build_agent types

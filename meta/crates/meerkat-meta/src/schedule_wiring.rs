@@ -11637,6 +11637,135 @@ schedule = true
         }
     }
 
+    /// The whole schedule a `meerkat_schedule_get` of `schedule_id` through
+    /// `gate` answers the turn of the session `caller`.
+    async fn read_through_the_gate(
+        gate: &crate::console_schedules::ConsoleScheduleToolGate,
+        schedule_id: &str,
+        caller: &SessionId,
+    ) -> Value {
+        let args = RawValue::from_string(json!({ "schedule_id": schedule_id }).to_string())
+            .expect("the read's arguments");
+        let outcome = gate
+            .dispatch_with_context(
+                ToolCallView {
+                    id: "read-through-the-gate",
+                    name: "meerkat_schedule_get",
+                    args: &args,
+                },
+                &turn_of(caller),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the read is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "the read answers the schedule: {}",
+            outcome.result.text_content()
+        );
+        serde_json::from_str(&outcome.result.text_content()).expect("the read answers JSON")
+    }
+
+    /// WHAT A SCHEDULE'S WAKES READ IS SHOWN TO THE MEMBER ITS TARGET NAMES AND
+    /// TO NO OTHER MEMBER. The schedule tool gate asks its audience whether a
+    /// schedule's target names the calling agent, and this registry answers
+    /// for a member target, for an identity target and for a session target.
+    /// Through the gate over the schedule tools, with this registry as its
+    /// audience and a mob of two members: the member a schedule's target
+    /// names reads the list of what its wakes read; the other member, which
+    /// is shown the same schedule, reads it with no `read_at_wake` member at
+    /// all and otherwise as the named member reads it.
+    #[tokio::test]
+    async fn the_wake_reads_of_a_schedule_are_shown_to_the_member_its_target_names_and_to_no_other()
+    {
+        let fixture = HostedScheduleFixture::new(false).await;
+        let other = meerkat_mob::ids::AgentIdentity::from("other-worker");
+        fixture
+            .runtime
+            .spawn_many(vec![meerkat_mob::SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("worker"),
+                other.clone(),
+            )])
+            .await
+            .expect("spawn the other member");
+        let other_session = fixture
+            .runtime
+            .mob_handle()
+            .resolve_bridge_session_id(&other)
+            .await
+            .expect("the other member has a session");
+        let mob_state = fixture.runtime.mob_runtime().agent_mob_mcp_state();
+        assert!(
+            mob_state.is_some(),
+            "the fixture's runtime holds the mob state the registry adopts"
+        );
+        let registry = ScheduleMobTargetRegistry::default();
+        registry.set_mob_state(mob_state.clone());
+        let gate = crate::console_schedules::ConsoleScheduleToolGate::new(
+            Arc::new(InnerScheduleToolDispatcher::new(fixture.schedules.clone())),
+            fixture.schedules.clone(),
+        )
+        .with_audience(Arc::new(registry));
+        let wake_reads = json!([
+            { "kind": "work_item", "id": "made-up-item" },
+            { "kind": "file", "path": "made-up/notes.md" }
+        ]);
+
+        for (arm, kind) in [
+            ("a member target", ScheduledTargetKind::MobMember),
+            ("an identity target", ScheduledTargetKind::MemberIdentity),
+            ("a session target", ScheduledTargetKind::MemberSession),
+        ] {
+            let schedule = fixture
+                .schedules
+                .create_with_options(
+                    CreateScheduleRequest {
+                        name: None,
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: fixture.target(kind).await,
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    },
+                    &meerkat::ScheduleDefinitionOptions::default().with_read_at_wake(vec![
+                        meerkat::ScheduleWakeReference::work_item("made-up-item"),
+                        meerkat::ScheduleWakeReference::file("made-up/notes.md"),
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{arm}: the schedule is created: {error}"));
+            let schedule_id = schedule.schedule_id.to_string();
+
+            let by_the_named =
+                read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+            assert_eq!(
+                by_the_named["read_at_wake"], wake_reads,
+                "{arm}: the member the target names reads the list: {by_the_named}"
+            );
+
+            let by_the_other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
+            assert!(
+                by_the_other.get("read_at_wake").is_none(),
+                "{arm}: another member that is shown the schedule reads no read_at_wake member: \
+                 {by_the_other}"
+            );
+            let mut without_the_list = by_the_named.clone();
+            without_the_list
+                .as_object_mut()
+                .expect("the read answers an object")
+                .remove("read_at_wake");
+            assert_eq!(
+                by_the_other, without_the_list,
+                "{arm}: the other member reads the schedule otherwise as the named member does"
+            );
+        }
+    }
+
     /// A Rust host's runnables (what `GatewayHostComposition::host_runnables`
     /// hands init) register beside the SDK's callback runnables, and a fire
     /// hands one Core's invocation unchanged: its occurrence, schedule,

@@ -20,9 +20,10 @@
 //! here too: the session service wrappers' forwards, the list of every
 //! `BinaryBlobStore` implementor in this package with what it does about
 //! `stored_size`, which reads the package's source tree when it runs, and
-//! the schedule mob hosts of the schedule wiring, each of which says what
-//! it does about every method of its trait; that row reads the trait's
-//! methods from the facade file that declares it, when it runs.
+//! the schedule mob hosts of this package, each of which says what it does
+//! about every method of its trait; that row reads the package's source
+//! tree, and the trait's methods from the facade file that declares the
+//! trait, when it runs.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -889,14 +890,18 @@ fn without_method(production: &str, implementor: &str, method: &str) -> Option<S
     Some(format!("{}{}", &production[..start], &production[end..]))
 }
 
+/// This package's directory.
+fn package_dir() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || env!("CARGO_MANIFEST_DIR").into(),
+        std::path::PathBuf::from,
+    )
+}
+
 /// The text of the facade file that declares the schedule mob host trait,
 /// read when the row runs from the checkout this package stands in.
 fn schedule_mob_host_trait_source() -> String {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
-        || env!("CARGO_MANIFEST_DIR").into(),
-        std::path::PathBuf::from,
-    );
-    let path = manifest_dir.join(SCHEDULE_MOB_HOST_TRAIT_FILE);
+    let path = package_dir().join(SCHEDULE_MOB_HOST_TRAIT_FILE);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("the trait's file {}: {error}", path.display()))
 }
@@ -924,106 +929,436 @@ fn assert_the_trait_was_read(declared: &[&str]) {
     }
 }
 
-/// Every production implementor of the schedule mob host trait in the
-/// schedule wiring says what it does about every method the trait declares:
-/// it defines the method, or a comment line in its block states that it
-/// keeps the trait's default and why
+/// The `.rs` files of a source tree, each with its text.
+type Sources = std::collections::BTreeMap<std::path::PathBuf, String>;
+
+/// This package's `src` directory and every `.rs` file below it.
+fn package_sources() -> (std::path::PathBuf, Sources) {
+    let src = package_dir().join("src");
+    let mut files = Vec::new();
+    rust_sources(&src, &mut files);
+    assert!(
+        files.len() > 50,
+        "the package's sources are read: {} files below {}",
+        files.len(),
+        src.display()
+    );
+    (src, files.into_iter().collect())
+}
+
+/// The out-of-line modules a text declares: each `mod <name>;` line, at any
+/// depth, with the path its `#[path = "..."]` attribute names and whether an
+/// attribute above it compiles it for tests only (`#[cfg(test)]`,
+/// `#[cfg(all(test, ...))]`). One-line attributes and comment lines may
+/// stand between the attributes and the declaration; any other line ends
+/// them.
+fn module_declarations(text: &str) -> Vec<(&str, Option<&str>, bool)> {
+    let mut found = Vec::new();
+    let mut attributes: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("#[") && line.ends_with(']') {
+            attributes.push(line);
+            continue;
+        }
+        if line.starts_with("//") {
+            continue;
+        }
+        let item = ["pub(crate) ", "pub(super) ", "pub "]
+            .iter()
+            .find_map(|visibility| line.strip_prefix(*visibility))
+            .unwrap_or(line);
+        let name = item
+            .strip_prefix("mod ")
+            .and_then(|rest| rest.strip_suffix(';'))
+            .filter(|name| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if let Some(name) = name {
+            let path = attributes
+                .iter()
+                .find_map(|attribute| attribute.strip_prefix("#[path = \"")?.strip_suffix("\"]"));
+            let test = attributes.iter().any(|attribute| {
+                attribute.starts_with("#[cfg(test)") || attribute.starts_with("#[cfg(all(test,")
+            });
+            found.push((name, path, test));
+        }
+        attributes.clear();
+    }
+    found
+}
+
+/// The files of `sources` that the out-of-line module declarations of
+/// `file` name, each with whether it owns its directory in turn and whether
+/// the declaration compiles it for tests only. A file owns its directory
+/// when it is a crate root, a `mod.rs` or a file a `#[path]` names: its
+/// modules stand beside it. Any other file's modules stand in the directory
+/// of its own name. A `#[path]` is taken from the declaring file's
+/// directory. A declaration inside an inline module is resolved as if it
+/// stood at the file's top, so its file may not be found.
+fn declared_module_files(
+    sources: &Sources,
+    file: &std::path::Path,
+    owns_its_directory: bool,
+) -> Vec<(std::path::PathBuf, bool, bool)> {
+    let (Some(text), Some(directory)) = (sources.get(file), file.parent()) else {
+        return Vec::new();
+    };
+    let own = if owns_its_directory {
+        directory.to_path_buf()
+    } else {
+        directory.join(file.file_stem().unwrap_or_default())
+    };
+    let mut files = Vec::new();
+    for (name, path, test) in module_declarations(text) {
+        let candidates = match path {
+            Some(path) => vec![(directory.join(path), true)],
+            None => vec![
+                (own.join(format!("{name}.rs")), false),
+                (own.join(name).join("mod.rs"), true),
+            ],
+        };
+        for (candidate, owner) in candidates {
+            if sources.contains_key(&candidate) {
+                files.push((candidate, owner, test));
+            }
+        }
+    }
+    files
+}
+
+/// The out-of-line test modules among `sources`: every file a declaration
+/// compiled for tests only names, and every file such a file declares in
+/// turn, unless production declarations reach the file as well. The walk
+/// starts at the crate roots below `src` (`lib.rs`, `main.rs`, each file in
+/// `bin`). A file no declaration this reading resolves reaches is no test
+/// module here, so what it holds is read as production text.
+fn out_of_line_test_modules(
+    sources: &Sources,
+    src: &std::path::Path,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let bin = src.join("bin");
+    let mut work: Vec<_> = sources
+        .keys()
+        .filter(|file| {
+            file.parent() == Some(bin.as_path())
+                || **file == src.join("lib.rs")
+                || **file == src.join("main.rs")
+        })
+        .map(|file| (file.clone(), true))
+        .collect();
+    let mut production = std::collections::BTreeSet::new();
+    let mut test_work = Vec::new();
+    while let Some((file, owner)) = work.pop() {
+        if !production.insert(file.clone()) {
+            continue;
+        }
+        for (module, module_owner, test) in declared_module_files(sources, &file, owner) {
+            if test {
+                test_work.push((module, module_owner));
+            } else {
+                work.push((module, module_owner));
+            }
+        }
+    }
+    let mut tests = std::collections::BTreeSet::new();
+    while let Some((file, owner)) = test_work.pop() {
+        if production.contains(&file) || !tests.insert(file.clone()) {
+            continue;
+        }
+        for (module, module_owner, _) in declared_module_files(sources, &file, owner) {
+            test_work.push((module, module_owner));
+        }
+    }
+    tests
+}
+
+/// The production text of every file of `sources` that names the schedule
+/// mob host trait, by the file's path from `src`: the files that are no
+/// out-of-line test module ([`out_of_line_test_modules`]), each without its
+/// inline test modules ([`production_source`]).
+fn schedule_mob_host_production(sources: &Sources, src: &std::path::Path) -> Vec<(String, String)> {
+    let tests = out_of_line_test_modules(sources, src);
+    sources
+        .iter()
+        .filter(|(path, text)| !tests.contains(*path) && text.contains(SCHEDULE_MOB_HOST_TRAIT))
+        .map(|(path, text)| {
+            let file = path.strip_prefix(src).unwrap_or(path).display().to_string();
+            (file, production_source(text))
+        })
+        .collect()
+}
+
+/// What a package's production text holds of the schedule mob host trait.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MobHostCensus {
+    /// Every implementor found: its file, its name and what it leaves wrong
+    /// about the trait's methods.
+    implementors: Vec<(String, String, Vec<MethodFault>)>,
+    /// Every file whose production text spells `<trait> for` more often
+    /// than the reading took headers there: the file, the mentions, the
+    /// headers read.
+    unread: Vec<(String, usize, usize)>,
+}
+
+/// The census of `sources` against the `declared` methods of the trait.
+fn schedule_mob_host_census(
+    sources: &Sources,
+    src: &std::path::Path,
+    declared: &[&str],
+) -> MobHostCensus {
+    let mut census = MobHostCensus::default();
+    for (file, production) in schedule_mob_host_production(sources, src) {
+        let found = schedule_mob_host_faults(&production, declared);
+        let mentions = trait_for_mentions(&production, SCHEDULE_MOB_HOST_TRAIT).len();
+        if mentions != found.len() {
+            census.unread.push((file.clone(), mentions, found.len()));
+        }
+        census.implementors.extend(
+            found
+                .into_iter()
+                .map(|(name, faults)| (file.clone(), name, faults)),
+        );
+    }
+    census
+}
+
+/// Every production implementor of the schedule mob host trait in this
+/// package says what it does about every method the trait declares: it
+/// defines the method, or a comment line in its block states that it keeps
+/// the trait's default and why
 /// (``// Keeps the trait's default for `<method>`: <reason>``). The trait's
 /// provided methods answer for one host alone (no session, no fact held, a
 /// delivery without its wake, a late redelivery never admitted), which is
 /// wrong for a host that wraps another: such a wrapper compiles without the
 /// method and keeps the question from the host it wraps. A method the trait
 /// gains later is provided, or every implementor would stop compiling, so
-/// each wrapper here takes its default in silence until this row names it.
+/// each wrapper takes its default in silence until this row asks for it.
 ///
-/// The implementors are found by their headers, not by a list of names, and
-/// the trait's methods are read from the facade file that declares the
-/// trait, when the row runs. The two lanes are among the implementors.
+/// The implementors are found by their headers in every file below the
+/// package's `src`, not by a list of names or of files; inline test modules
+/// and out-of-line test modules are left out. The trait's methods are read
+/// from the facade file that declares the trait. Both are read when the row
+/// runs. Every `<trait> for` the production text spells is a header the row
+/// read, so a header the reading cannot take fails the row. The two lanes
+/// are among the implementors of the schedule wiring.
 ///
-/// Not seen: an implementor in another file of this package (the wiring's
-/// out-of-line test modules hold doubles) or in another package; the trait
-/// imported under another name; an impl written by a macro call; and
-/// whether a method that is defined hands its question on rightly (the
-/// lanes' forwards are the row below, the behavior is in the lane rows and
-/// the rows of each wrapper).
+/// Not seen: an implementor in another package, or in this package's
+/// `tests` or `examples`; the trait imported under another name; an impl
+/// written by a macro call; and whether a method that is defined hands its
+/// question on rightly (the lanes' forwards are the row below, the behavior
+/// is in the lane rows and the rows of each wrapper). A test module's file
+/// that the reading of module declarations does not reach is read as
+/// production text: its double then fails the row until the reading
+/// reaches the file.
 #[test]
-fn every_schedule_mob_host_of_the_wiring_decides_every_method_the_trait_declares() {
+fn every_schedule_mob_host_of_the_package_decides_every_method_the_trait_declares() {
     let trait_source = schedule_mob_host_trait_source();
     let declared = declared_trait_methods(&trait_source, SCHEDULE_MOB_HOST_TRAIT);
     assert_the_trait_was_read(&declared);
-    let production = production_source(SCHEDULE_WIRING_SOURCE);
-    let found = schedule_mob_host_faults(&production, &declared);
-    assert_eq!(
-        trait_for_mentions(&production, SCHEDULE_MOB_HOST_TRAIT).len(),
-        found.len(),
-        "every `{SCHEDULE_MOB_HOST_TRAIT} for` in the wiring's production text is the header of \
-         an implementor this row reads; a comment that spells one, or a header the reading does \
-         not take, is counted here and not read"
+    let (src, sources) = package_sources();
+    let census = schedule_mob_host_census(&sources, &src, &declared);
+    assert!(
+        census.unread.is_empty(),
+        "every `{SCHEDULE_MOB_HOST_TRAIT} for` in the package's production text is the header \
+         of an implementor this row reads; a comment that spells one, or a header the reading \
+         does not take, is counted here and not read (file, mentions, headers read): {:?}",
+        census.unread
     );
     for lane in LANE_WRAPPERS {
         assert!(
-            found.iter().any(|(name, _)| name == lane),
-            "{lane} is among the implementors found: {found:?}"
+            census
+                .implementors
+                .iter()
+                .any(|(file, name, _)| file == "schedule_wiring.rs" && name == lane),
+            "{lane} is among the implementors found in the schedule wiring: {:?}",
+            census.implementors
         );
     }
-    let undecided: Vec<_> = found
+    let undecided: Vec<_> = census
+        .implementors
         .iter()
-        .filter(|(_, faults)| !faults.is_empty())
+        .filter(|(_, _, faults)| !faults.is_empty())
         .collect();
     assert!(
         undecided.is_empty(),
-        "an implementor of {SCHEDULE_MOB_HOST_TRAIT} in the schedule wiring does not say what it \
-         does about a method the trait declares. Define the method (a host that wraps another \
-         hands the question on), or state in the implementor's block, as a comment line, \
-         \"{KEEPS_DEFAULT}<method>`: <reason>\": {undecided:#?}"
+        "an implementor of {SCHEDULE_MOB_HOST_TRAIT} in this package does not say what it does \
+         about a method the trait declares. Define the method (a host that wraps another hands \
+         the question on), or state in the implementor's block, as a comment line, \
+         \"{KEEPS_DEFAULT}<method>`: <reason>\" (file, implementor, faults): {undecided:#?}"
     );
 }
 
-/// The wiring with any one method cut from any one implementor is refused,
-/// for exactly that implementor and that method: the copy is made of the
-/// production text itself, one for every method every implementor defines.
+/// The package's production text is refused when a wrapper is silent about
+/// a method: a copy of each file without any one method of any one
+/// implementor is refused for exactly that implementor and that method,
+/// and with one more method among the trait's, which no implementor names,
+/// every implementor is refused for it.
 #[test]
-fn the_wiring_without_any_one_method_of_any_one_schedule_mob_host_is_refused() {
+fn the_package_without_any_one_method_of_any_one_schedule_mob_host_is_refused() {
+    const GAINED: &str = "a_method_the_trait_gains_later";
     let trait_source = schedule_mob_host_trait_source();
     let declared = declared_trait_methods(&trait_source, SCHEDULE_MOB_HOST_TRAIT);
     assert_the_trait_was_read(&declared);
-    let production = production_source(SCHEDULE_WIRING_SOURCE);
-    let whole = schedule_mob_host_faults(&production, &declared);
-    let implementors = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT);
-    assert!(
-        implementors.len() >= LANE_WRAPPERS.len(),
-        "the implementors are read: {whole:?}"
-    );
-    for (index, implementor) in implementors.iter().enumerate() {
-        let defined = methods_at(
-            &production[implementor.block.clone()],
-            &format!("{}    ", implementor.indentation),
-        );
-        let mut copies = 0;
-        for method in defined.iter().filter(|method| declared.contains(*method)) {
-            let copy = without_method(&production, implementor.name, method)
-                .unwrap_or_else(|| panic!("{}'s definition of {method}", implementor.name));
-            let mut expected = whole.clone();
-            expected[index]
-                .1
-                .push(MethodFault::Undecided((*method).to_string()));
-            expected[index].1.sort();
-            let mut read = schedule_mob_host_faults(&copy, &declared);
-            read[index].1.sort();
-            assert_eq!(
-                read, expected,
-                "the wiring without {}'s {method} is refused for that method alone",
+    let mut with_one_more = declared.clone();
+    with_one_more.push(GAINED);
+    let (src, sources) = package_sources();
+    let mut implementors_read = 0;
+    for (file, production) in schedule_mob_host_production(&sources, &src) {
+        let whole = schedule_mob_host_faults(&production, &declared);
+        for (index, implementor) in trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT)
+            .iter()
+            .enumerate()
+        {
+            let defined = methods_at(
+                &production[implementor.block.clone()],
+                &format!("{}    ", implementor.indentation),
+            );
+            let mut copies = 0;
+            for method in defined.iter().filter(|method| declared.contains(*method)) {
+                let copy = without_method(&production, implementor.name, method)
+                    .unwrap_or_else(|| panic!("{}'s definition of {method}", implementor.name));
+                let mut expected = whole.clone();
+                expected[index]
+                    .1
+                    .push(MethodFault::Undecided((*method).to_string()));
+                expected[index].1.sort();
+                let mut read = schedule_mob_host_faults(&copy, &declared);
+                read[index].1.sort();
+                assert_eq!(
+                    read, expected,
+                    "{file} without {}'s {method} is refused for that method alone",
+                    implementor.name
+                );
+                copies += 1;
+            }
+            // The trait's required methods are defined by every implementor.
+            assert!(
+                copies > 0,
+                "a copy was read for every method {} defines",
                 implementor.name
             );
-            copies += 1;
+            implementors_read += 1;
         }
-        // The trait's required methods are defined by every implementor.
-        assert!(
-            copies > 0,
-            "a copy was read for every method {} defines",
-            implementor.name
-        );
+        for (name, faults) in schedule_mob_host_faults(&production, &with_one_more) {
+            assert!(
+                faults.contains(&MethodFault::Undecided(GAINED.to_string())),
+                "{file}: {name} is refused for a method the trait gains and it does not name: \
+                 {faults:?}"
+            );
+        }
     }
+    assert!(
+        implementors_read >= LANE_WRAPPERS.len(),
+        "the implementors are read: {implementors_read}"
+    );
+}
+
+/// The census on a source tree of its own. Read: the implementors of the
+/// library's modules and of a binary's, in a file beside its parent, in a
+/// `mod.rs` and below one, and in a file no declaration reaches. Left out:
+/// an inline test module's double; a file a test-only declaration names,
+/// with a `#[path]` and further attributes or without; and the files such a
+/// file declares in turn, by path or by name. A file both a test-only and a
+/// production declaration name is read. A comment that spells a header is
+/// counted and not read, which the census reports for its file.
+#[test]
+fn the_schedule_mob_hosts_of_a_source_tree_are_read_without_its_test_modules() {
+    fn host(name: &str) -> String {
+        format!(
+            "#[async_trait]\nimpl SurfaceScheduleMobHost for {name} {{\n    \
+             async fn probe(&self) -> Probe {{\n        Probe::Ready\n    }}\n}}\n"
+        )
+    }
+    let src = std::path::Path::new("/package/src");
+    let sources: Sources = [
+        (
+            "lib.rs",
+            "mod wiring;\npub mod other;\n#[cfg(test)]\nmod lib_rows;\n\
+             #[cfg(all(test, not(target_arch = \"wasm32\")))]\npub(crate) mod shared;\n"
+                .to_string(),
+        ),
+        (
+            "wiring.rs",
+            format!(
+                "{}mod shared_too;\n\n#[cfg(test)]\n\
+                 #[cfg(any(not(feature = \"unit-split\"), feature = \"unit-part-1\"))]\n\
+                 // The rows of the wiring.\n#[path = \"wiring_rows.rs\"]\nmod rows;\n\n\
+                 #[cfg(test)]\nmod tests {{\n    impl SurfaceScheduleMobHost for InlineDouble {{\n        \
+                 async fn probe(&self) -> Probe {{\n            Probe::Ready\n        }}\n    }}\n}}\n",
+                host("Lane")
+            ),
+        ),
+        (
+            "wiring_rows.rs",
+            format!(
+                "#[path = \"wiring_wake_rows.rs\"]\nmod wake_rows;\n{}",
+                host("RowDouble")
+            ),
+        ),
+        ("wiring_wake_rows.rs", host("WakeDouble")),
+        ("wiring/shared_too.rs", host("SharedToo")),
+        ("lib_rows.rs", format!("mod helpers;\n{}", host("LibDouble"))),
+        ("lib_rows/helpers.rs", host("HelperDouble")),
+        (
+            "shared.rs",
+            format!(
+                "#[path = \"wiring/shared_too.rs\"]\nmod shared_too;\n{}",
+                host("SharedDouble")
+            ),
+        ),
+        ("other/mod.rs", format!("mod inner;\n{}", host("Guard"))),
+        (
+            "other/inner.rs",
+            format!(
+                "// A guard: impl SurfaceScheduleMobHost for Mentioned\n{}",
+                host("Inner")
+            ),
+        ),
+        ("bin/gateway.rs", format!("mod helper;\n{}", host("BinHost"))),
+        ("bin/helper.rs", host("BinHelper")),
+        ("stray.rs", host("Stray")),
+        ("unrelated.rs", "pub fn nothing() {}\n".to_string()),
+    ]
+    .into_iter()
+    .map(|(file, text)| (src.join(file), text))
+    .collect();
+
+    assert_eq!(
+        out_of_line_test_modules(&sources, src),
+        [
+            "lib_rows.rs",
+            "lib_rows/helpers.rs",
+            "shared.rs",
+            "wiring_rows.rs",
+            "wiring_wake_rows.rs",
+        ]
+        .into_iter()
+        .map(|file| src.join(file))
+        .collect::<std::collections::BTreeSet<_>>()
+    );
+
+    let undecided = |file: &str, name: &str| {
+        (
+            file.to_string(),
+            name.to_string(),
+            vec![MethodFault::Undecided("holding".to_string())],
+        )
+    };
+    assert_eq!(
+        schedule_mob_host_census(&sources, src, &["probe", "holding"]),
+        MobHostCensus {
+            implementors: vec![
+                undecided("bin/gateway.rs", "BinHost"),
+                undecided("bin/helper.rs", "BinHelper"),
+                undecided("other/inner.rs", "Inner"),
+                undecided("other/mod.rs", "Guard"),
+                undecided("stray.rs", "Stray"),
+                undecided("wiring/shared_too.rs", "SharedToo"),
+                undecided("wiring.rs", "Lane"),
+            ],
+            unread: vec![("other/inner.rs".to_string(), 2, 1)],
+        }
+    );
 }
 
 /// The reading on a text of its own: an implementor that defines every

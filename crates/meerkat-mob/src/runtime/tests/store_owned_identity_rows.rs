@@ -12381,3 +12381,460 @@ async fn an_authoritative_start_finishes_an_owed_ending() {
         CreatedIdentityPresence::Archived { .. }
     ));
 }
+
+// ---------------------------------------------------------------------------
+// A composition that is not authoritative carries out nothing of the rows
+// ---------------------------------------------------------------------------
+
+/// The work guard the start's owed role migrations hold.
+const OWED_ROLE_MIGRATIONS: &str = "store_owned_role_migrations";
+
+/// Write `name`'s row as `forge` makes it from the row read, checked against
+/// that row, with no change and no journal row: what a crash leaves between
+/// a change's commit and its follow-up.
+async fn write_row_as(
+    handle: &MobHandle,
+    name: &str,
+    forge: impl FnOnce(crate::identity::CreatedIdentityRecord) -> crate::identity::CreatedIdentityRecord,
+) {
+    let store = handle
+        .identity_member
+        .clone()
+        .expect("the built-in identity store");
+    let before = match crate::store::MobIdentityMemberStore::observe_created_identity(
+        store.as_ref(),
+        handle.mob_id(),
+        &id(name),
+    )
+    .await
+    .expect("the row reads")
+    {
+        Some(CreatedIdentityObservation::Created(row)) => row,
+        other => panic!("{name} has no readable row: {other:?}"),
+    };
+    let expected = crate::store::CreatedIdentityRowExpectation::Current {
+        authority_digest: before.authority_digest.clone(),
+    };
+    let landed = crate::store::MobIdentityMemberStore::settle_created_identity_row(
+        store.as_ref(),
+        &crate::store::CreatedIdentityRowWrite {
+            record: forge(before),
+            expected,
+        },
+    )
+    .await
+    .expect("the row write");
+    assert!(landed, "{name}'s row was written");
+}
+
+/// Wait, within one step, until `name`'s row reads as `settled` says.
+async fn row_within(
+    mob: &StoreOwnedMob,
+    name: &str,
+    what: &str,
+    settled: impl Fn(&crate::identity::CreatedIdentityRecord) -> bool,
+) -> crate::identity::CreatedIdentityRecord {
+    let deadline = tokio::time::Instant::now() + STEP;
+    loop {
+        let row = mob.row(name).await;
+        if settled(&row) {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{name}'s row never read {what}: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait, within one step, until no work guard labelled `label` is open:
+/// whatever the start sent off under it has ended.
+async fn guard_closed_within(mob: &StoreOwnedMob, label: &'static str) {
+    let deadline = tokio::time::Instant::now() + STEP;
+    while mob.handle.work_guards.open_labels().contains(&label) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the work under {label} never ended: {:?}",
+            mob.handle.work_guards.open_labels()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The wire rows of the mob's journal.
+async fn wire_rows(mob: &StoreOwnedMob) -> usize {
+    mob.journal()
+        .await
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                MobEventKind::MembersWired { .. } | MobEventKind::MembersWiredBatch { .. }
+            )
+        })
+        .count()
+}
+
+/// A mob with one seated store-owned identity whose row reads pending a
+/// constructed preparation, and the identity's name: what a crash leaves
+/// after a held construction was published (its member is in the journal)
+/// and before its row was settled.
+async fn mob_with_a_published_construction_row_pending(label: &str) -> (StoreOwnedMob, String) {
+    let mob = StoreOwnedMob::new(label).await;
+    let name = unique("construction-published");
+    committed(
+        mob.create(
+            host_create("create-construction-published", &[&name]),
+            ALLOW,
+        )
+        .await,
+    );
+    write_row_as(&mob.handle, &name, |row| {
+        row.with_presence(CreatedIdentityPresence::PendingPreparation {
+            attempt: 1,
+            constructed: true,
+        })
+        .expect("the row pending its construction")
+    })
+    .await;
+    (mob, name)
+}
+
+/// What both construction rows assert. Over a store whose row is pending a
+/// published construction, a non-authoritative composition's start leaves
+/// the row as it is and the journal's kinds as they are; the authoritative
+/// start after it settles the row present. `stopped` stops the mob before
+/// the candidate resumes its store.
+async fn a_candidates_start_settles_no_published_construction_row(label: &str, stopped: bool) {
+    let (mut mob, name) = mob_with_a_published_construction_row_pending(label).await;
+    if stopped {
+        mob.handle.stop().await.expect("stop the mob");
+    }
+    let pending = mob.row(&name).await;
+    let stored = journal_kinds(&mob).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    let phase = mob.handle.status().await.expect("the mob's phase");
+    assert_eq!(
+        phase == MobState::Stopped,
+        stopped,
+        "the candidate reads the stored mob's phase: {phase:?}"
+    );
+    assert!(
+        mob.is_member(&name).await,
+        "the candidate reads the published member"
+    );
+    let after = mob.row(&name).await;
+    assert_eq!(
+        after.presence, pending.presence,
+        "the candidate's start settled the row"
+    );
+    assert_eq!(
+        after.authority_digest, pending.authority_digest,
+        "the candidate's start wrote the row"
+    );
+    assert_eq!(
+        journal_kinds(&mob).await,
+        stored,
+        "the journal's kinds moved under the candidate"
+    );
+
+    // The control: the authoritative start settles the same row.
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    row_within(&mob, &name, "present", |row| {
+        row.presence == CreatedIdentityPresence::Present
+    })
+    .await;
+    assert!(mob.is_member(&name).await);
+}
+
+/// Row: a non-authoritative composition's start over a running mob settles
+/// no published construction row (see
+/// [`a_candidates_start_settles_no_published_construction_row`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_start_settles_no_published_construction_row_on_a_running_mob() {
+    a_candidates_start_settles_no_published_construction_row("pass-construction-running", false)
+        .await;
+}
+
+/// Row: a non-authoritative composition's start over a stopped mob settles
+/// no published construction row (see
+/// [`a_candidates_start_settles_no_published_construction_row`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_start_settles_no_published_construction_row_on_a_stopped_mob() {
+    a_candidates_start_settles_no_published_construction_row("pass-construction-stopped", true)
+        .await;
+}
+
+/// A mob with two seated store-owned identities, the first's row owning an
+/// edge to the second that no wire row realizes, and their names: what a
+/// crash leaves between the commit of a change that declares an edge and
+/// the edge's realization.
+async fn mob_with_an_owned_edge_unrealized(label: &str) -> (StoreOwnedMob, String, String) {
+    let mob = StoreOwnedMob::new(label).await;
+    let owner = unique("edge-owner");
+    let peer = unique("edge-peer");
+    committed(
+        mob.create(host_create("create-edge-ends", &[&owner, &peer]), ALLOW)
+            .await,
+    );
+    write_row_as(&mob.handle, &owner, |row| {
+        row.with_owned_edges(vec![crate::identity::OwnedIdentityEdge::new(
+            peer.as_str(),
+            crate::identity::OwnedEdgeAdmission::rule("team-peers").expect("a peer rule id"),
+        )])
+        .expect("the row with its owned edge")
+    })
+    .await;
+    assert!(
+        !mob.wired_to(&owner).await.contains(&id(&peer)),
+        "the edge is unrealized in the store"
+    );
+    (mob, owner, peer)
+}
+
+/// Row: a non-authoritative composition's start over a running mob realizes
+/// no owned edge: no wire row is appended and the ends stay unwired. The
+/// authoritative start after it realizes the edge with one wire row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_start_realizes_no_owned_edge() {
+    let (mut mob, owner, peer) = mob_with_an_owned_edge_unrealized("pass-edge-start").await;
+    let stored = journal_kinds(&mob).await;
+    let wires = wire_rows(&mob).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    assert_eq!(
+        wire_rows(&mob).await,
+        wires,
+        "the candidate's start appended a wire row"
+    );
+    assert!(
+        !mob.wired_to(&owner).await.contains(&id(&peer)),
+        "the candidate's start wired the owned edge"
+    );
+    assert_eq!(
+        journal_kinds(&mob).await,
+        stored,
+        "the journal's kinds moved under the candidate"
+    );
+
+    // The control: the authoritative start realizes the edge, once.
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !mob.wired_to(&owner).await.contains(&id(&peer)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the authoritative start never realized the edge: {owner} is wired to {:?}",
+            mob.wired_to(&owner).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        wire_rows(&mob).await,
+        wires + 1,
+        "the authoritative start realizes the edge with one wire row"
+    );
+}
+
+/// Row: a non-authoritative composition that is asked to seat what is owed
+/// over a running mob carries out nothing: the released answer (an empty
+/// list), no wire row and the ends unwired. An authoritative composition
+/// realizes the edge at its start, and its own call then answers the empty
+/// list with the edge wired once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_call_to_seat_what_is_owed_carries_out_nothing() {
+    let (mut mob, owner, peer) = mob_with_an_owned_edge_unrealized("pass-edge-call").await;
+    let stored = journal_kinds(&mob).await;
+    let wires = wire_rows(&mob).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    let phase = mob.handle.status().await.expect("the mob's phase");
+    assert_eq!(
+        phase,
+        MobState::Running,
+        "the candidate reads a running mob"
+    );
+    let owed = tokio::time::timeout(STEP, mob.handle.seat_owed_store_owned_identities())
+        .await
+        .expect("the candidate's call answers");
+    assert!(
+        owed.is_empty(),
+        "the released answer under a candidate: {owed:?}"
+    );
+    assert_eq!(
+        wire_rows(&mob).await,
+        wires,
+        "the candidate's call appended a wire row"
+    );
+    assert!(
+        !mob.wired_to(&owner).await.contains(&id(&peer)),
+        "the candidate's call wired the owned edge"
+    );
+    assert_eq!(
+        journal_kinds(&mob).await,
+        stored,
+        "the journal's kinds moved under the candidate"
+    );
+
+    // The control: an authoritative composition.
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    let owed = tokio::time::timeout(STEP, mob.handle.seat_owed_store_owned_identities())
+        .await
+        .expect("the authoritative call answers");
+    assert!(owed.is_empty(), "no seat is owed: {owed:?}");
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !mob.wired_to(&owner).await.contains(&id(&peer)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the authoritative composition never realized the edge: {owner} is wired to {:?}",
+            mob.wired_to(&owner).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        wire_rows(&mob).await,
+        wires + 1,
+        "the edge is realized with one wire row"
+    );
+}
+
+/// A mob with one seated store-owned identity whose row keeps a pending
+/// role migration its member's seat already settles (the member holds the
+/// row's profile), with an owed label restamp too when `labels_owed`, and
+/// the identity's name: what a crash leaves after an update's restamp and
+/// before the row let go of it.
+async fn mob_with_a_role_migration_owed(label: &str, labels_owed: bool) -> (StoreOwnedMob, String) {
+    let mob = StoreOwnedMob::new(label).await;
+    let name = unique("migration-owed");
+    committed(
+        mob.create(host_create("create-migration-owed", &[&name]), ALLOW)
+            .await,
+    );
+    write_row_as(&mob.handle, &name, |row| {
+        let row = row
+            .with_pending_role_migration(Some(crate::identity::PendingRoleMigration::new("lead")))
+            .expect("the row with its pending role migration");
+        if labels_owed {
+            row.with_label_restamp_owed(true)
+                .expect("the row with its owed label restamp")
+        } else {
+            row
+        }
+    })
+    .await;
+    (mob, name)
+}
+
+/// What both restamp rows assert. Over a running mob whose row keeps a
+/// pending role migration (and an owed label restamp when `labels_owed`), a
+/// non-authoritative composition's start declares no role migration again
+/// and leaves the row as it is; the authoritative start after it lets the
+/// row go of what its member's seat settles.
+async fn a_candidates_start_settles_no_restamp(label: &str, labels_owed: bool) {
+    let (mut mob, name) = mob_with_a_role_migration_owed(label, labels_owed).await;
+    let owed = mob.row(&name).await;
+    assert!(owed.pending_role_migration.is_some());
+    assert_eq!(owed.label_restamp_owed, labels_owed);
+    let stored = journal_kinds(&mob).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    let phase = mob.handle.status().await.expect("the mob's phase");
+    assert_eq!(
+        phase,
+        MobState::Running,
+        "the candidate reads a running mob"
+    );
+    // Whatever the start sent off has ended before the row is read.
+    guard_closed_within(&mob, OWED_ROLE_MIGRATIONS).await;
+    let after = mob.row(&name).await;
+    assert_eq!(
+        after.pending_role_migration, owed.pending_role_migration,
+        "the candidate's start let the pending role migration go"
+    );
+    assert_eq!(
+        after.label_restamp_owed, owed.label_restamp_owed,
+        "the candidate's start let the owed label restamp go"
+    );
+    assert_eq!(
+        after.authority_digest, owed.authority_digest,
+        "the candidate's start wrote the row"
+    );
+    assert!(
+        !mob.handle
+            .work_guards
+            .taken_labels()
+            .contains(&OWED_ROLE_MIGRATIONS),
+        "the candidate's start declared a role migration again: {:?}",
+        mob.handle.work_guards.taken_labels()
+    );
+    assert_eq!(
+        journal_kinds(&mob).await,
+        stored,
+        "the journal's kinds moved under the candidate"
+    );
+
+    // The control: the authoritative start lets the row go of both.
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    row_within(&mob, &name, "settled", |row| {
+        row.pending_role_migration.is_none() && !row.label_restamp_owed
+    })
+    .await;
+}
+
+/// Row: a non-authoritative composition's start over a running mob settles
+/// no pending role migration (see [`a_candidates_start_settles_no_restamp`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_start_settles_no_role_migration() {
+    a_candidates_start_settles_no_restamp("pass-migration", false).await;
+}
+
+/// Row: a non-authoritative composition's start over a running mob settles
+/// no owed label restamp (see [`a_candidates_start_settles_no_restamp`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidates_start_settles_no_owed_label_restamp() {
+    a_candidates_start_settles_no_restamp("pass-label-restamp", true).await;
+}
+
+/// Row: a member step the declared apply refuses settles nothing of the
+/// row. Under a non-authoritative composition over a running mob the
+/// declared apply refuses the identity; declaring it again then leaves its
+/// pending role migration and its owed label restamp as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_member_step_settles_nothing_of_the_row() {
+    let (mut mob, name) = mob_with_a_role_migration_owed("pass-refused-step", true).await;
+    let owed = mob.row(&name).await;
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+    guard_closed_within(&mob, OWED_ROLE_MIGRATIONS).await;
+    assert_eq!(
+        mob.row(&name).await.authority_digest,
+        owed.authority_digest,
+        "the candidate's start left the row as it was"
+    );
+    let owner = mob.handle.non_owning().with_command_authority(
+        crate::control_policy::CommandAuthority::principal(
+            crate::control_policy::MobControlPrincipal::Owner,
+        ),
+    );
+    let declared = tokio::time::timeout(STEP, owner.redeclare_store_owned_identity(&id(&name)))
+        .await
+        .expect("the declaration answers");
+    assert!(
+        declared.is_ok(),
+        "a refused member step is no failure: {declared:?}"
+    );
+    let after = mob.row(&name).await;
+    assert_eq!(
+        after.pending_role_migration, owed.pending_role_migration,
+        "a refused member step let the pending role migration go"
+    );
+    assert_eq!(
+        after.label_restamp_owed, owed.label_restamp_owed,
+        "a refused member step let the owed label restamp go"
+    );
+    assert_eq!(
+        after.authority_digest, owed.authority_digest,
+        "a refused member step wrote the row"
+    );
+}

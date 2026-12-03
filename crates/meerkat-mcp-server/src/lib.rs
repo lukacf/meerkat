@@ -8834,6 +8834,68 @@ mod tests {
         );
     }
 
+    /// A session id that does not parse is refused as invalid parameters,
+    /// before any session is read.
+    #[tokio::test]
+    async fn test_no_action_record_refuses_a_session_id_that_does_not_parse() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+
+        let refused = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_no_action_record",
+            &json!({ "session_id": "not-a-session" }),
+        ))
+        .await
+        .expect_err("a malformed session id is refused");
+        assert_eq!(refused.code, -32602, "invalid parameters: {refused:?}");
+        assert!(
+            refused.message.contains("Invalid session ID"),
+            "the refusal says what is wrong: {refused:?}"
+        );
+    }
+
+    /// A session the server does not hold is not answered `record: null`:
+    /// the read fails and the failure names the session, as the history
+    /// tool's does.
+    #[tokio::test]
+    async fn test_no_action_record_of_a_session_that_does_not_exist_fails() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        // A run on record, so that a read which fell back to some other
+        // session would have a record to answer.
+        let held = session_run_once(&state, &llm, Some("nothing_to_do")).await;
+        let missing = meerkat::SessionId::new();
+        assert_ne!(missing, held);
+
+        let failed = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_no_action_record",
+            &json!({ "session_id": missing.to_string() }),
+        ))
+        .await
+        .expect_err("a session the server does not hold has no answer");
+        assert_eq!(failed.code, -32603, "a failed read: {failed:?}");
+        assert!(
+            failed
+                .message
+                .contains("Failed to read the session's no-action record"),
+            "the failure says what was read: {failed:?}"
+        );
+        assert!(
+            failed
+                .message
+                .contains(&format!("session not found: {missing}")),
+            "the failure names the session: {failed:?}"
+        );
+    }
+
     struct OwnershipCheckingLlmClient {
         old_executor_stopped: Arc<AtomicBool>,
         turn_started: Arc<AtomicBool>,

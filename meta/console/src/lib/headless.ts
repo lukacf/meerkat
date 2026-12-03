@@ -164,6 +164,7 @@ export const CONSOLE_COMMAND_NAMES = {
   listGatingAudit: "listGatingAudit",
   decideGating: "decideGating",
   listQuestionSets: "listQuestionSets",
+  listAlerts: "listAlerts",
   listDecisions: "listDecisions",
   getDecisionRendering: "getDecisionRendering",
   listConsoleAttention: "listConsoleAttention",
@@ -363,6 +364,12 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   // through decideGating.
   [CONSOLE_COMMAND_NAMES.listQuestionSets]: {
     method: CONSOLE_RPC_METHODS.gatingQuestions,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/gating"]),
+  },
+  // The open alerts agents raised; an alert is acknowledged through
+  // decideGating.
+  [CONSOLE_COMMAND_NAMES.listAlerts]: {
+    method: CONSOLE_RPC_METHODS.gatingAlerts,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/gating"]),
   },
   [CONSOLE_COMMAND_NAMES.listDecisions]: {

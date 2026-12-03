@@ -49,7 +49,7 @@ use crate::ask_user::{
 };
 use crate::durable_decisions::{DecisionEventBinding, RuntimeDecisions};
 
-fn internal_error(response_id: Value, message: String) -> Value {
+pub(super) fn internal_error(response_id: Value, message: String) -> Value {
     response_value(
         response_id,
         None,
@@ -106,7 +106,7 @@ pub(super) fn named(
 
 /// Why the person who decides was not eligible when the decision
 /// committed.
-enum Ineligible {
+pub(super) enum Ineligible {
     /// A check of an approval's decide failed: its refusal is the route's
     /// answer.
     Refused(ConsoleDecideRefusal),
@@ -119,15 +119,17 @@ enum Ineligible {
 /// decide pass under the access fence and the person is still shown the
 /// asking member, by the rule an approval's decide asks of its origin when
 /// it is applied ([`gating_origin_shown_when_applied`]). What failed is
-/// kept for the route's answer.
-struct FencedPerson<'a, 'fence> {
-    decider: &'a ConsoleApprovalDecider,
-    fence: Option<&'a AccessDecisionFence<'fence>>,
-    access_view: Option<&'a AccessView>,
-    asker: &'a str,
+/// kept for the route's answer. The alert branch of the decide
+/// ([`super::alerts`]) builds the same eligibility for the member that
+/// raised the alert.
+pub(super) struct FencedPerson<'a, 'fence> {
+    pub(super) decider: &'a ConsoleApprovalDecider,
+    pub(super) fence: Option<&'a AccessDecisionFence<'fence>>,
+    pub(super) access_view: Option<&'a AccessView>,
+    pub(super) asker: &'a str,
     /// When the set was asked.
-    asked_at_ms: u64,
-    ineligible: OnceLock<Ineligible>,
+    pub(super) asked_at_ms: u64,
+    pub(super) ineligible: OnceLock<Ineligible>,
 }
 
 impl ConsentEligibility for FencedPerson<'_, '_> {

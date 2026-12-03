@@ -892,6 +892,7 @@ test("contract v0.6.0 gives every method one scope, and the methods of the host 
     CONSOLE_RPC_METHODS.gatingAudit,
     CONSOLE_RPC_METHODS.gatingDecide,
     CONSOLE_RPC_METHODS.gatingQuestions,
+    CONSOLE_RPC_METHODS.gatingAlerts,
   ]) {
     assert.equal(methods[method]?.mob_scope, "host", method);
   }
@@ -1394,9 +1395,15 @@ test("contract v0.6.0 serves the host's lists per mob only to a request that ask
     [...CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS].sort(),
   );
   assert.match(addressing.mobs_selector.host_lists, /Without it/);
-  // Five lists take the selector, the console audit read among them; a
+  // Six lists take the selector, the console audit read among them; a
   // decision row names no member and no mob, so its list does not.
-  assert.equal(CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS.length, 5);
+  assert.equal(CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS.length, 6);
+  // The alerts agents raised are one of them, beside their question sets.
+  assert.equal(CONSOLE_RPC_METHODS.gatingAlerts, "meta/gating/alerts");
+  assert.equal(
+    (CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.gatingAlerts),
+    true,
+  );
   assert.equal(
     (CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.decisionsList),
     false,

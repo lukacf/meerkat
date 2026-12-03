@@ -4,6 +4,17 @@
 
 ### Added
 
+- Alerts: `MobHandle.gatingAlerts()` lists the open alerts agents raised
+  with `alert_user` (`meta/gating/alerts`) as `GatingAlert` (`pendingId`,
+  `origin`, `text`, `createdAtMs`, `deadlineAtMs`, `subjectDigest`).
+  `MobHandle.gatingAcknowledge(pendingId, { approverId, presentedDigest })`
+  acknowledges one through `meta/gating/decide` and returns a
+  `GatingAlertResult` (`pendingId`, `kind`, `outcome`, `decidedAtMs`,
+  `acknowledged`: true only for kind `alert` with outcome `acknowledged`).
+  An alert takes no other decision: no call rejects or dismisses one.
+  `parseGatingAlert` and `parseGatingAlertResult` are exported.
+  `gatingPending()` and `gatingQuestions()` do not list alerts. A gateway
+  older than alerts answers method not found.
 - Agent memory: `recordId`, the id that names a record across its updates
   (`memoryId` names one version and changes with every update). With a
   gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,

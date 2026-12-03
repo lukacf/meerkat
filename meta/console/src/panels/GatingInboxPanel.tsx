@@ -1,8 +1,10 @@
 import React from "react";
 import { ApprovalCard, DepartedApprovalCard, HostAttentionCard, PrivateReplyCard, deadlineWords, useApprovalClock, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
 import { QuestionSetList, type QuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
+import { AlertList, type AlertsView } from "../../../packages/console-components/src/conversation/alert-card";
 import { approvalAudience } from "../../../packages/console-core/src/pending-approvals";
 import { countedQuestionSets } from "../../../packages/console-core/src/pending-questions";
+import { countedAlerts } from "../../../packages/console-core/src/pending-alerts";
 import type { GatingAuditEntryView } from "../../../packages/console-core/src/control-plane";
 import type { ConsoleAttentionItem, ConsoleAttentionSnapshot } from "../../../packages/console-core/src/console-attention";
 import { hostDecideLinks, type HostAttentionSnapshot, type HostAttentionSourceConfig } from "../../../packages/console-core/src/host-attention";
@@ -64,7 +66,7 @@ import {
   type RawRecord,
 } from "./gating-model";
 import { DecisionCardList } from "./DecisionCard";
-import { decisionCardsBesideQuestions, type DecisionCardView, type OwnDecisionWithdrawal } from "./decision-cards";
+import { decisionCardsBesideAlerts, decisionCardsBesideQuestions, type DecisionCardView, type OwnDecisionWithdrawal } from "./decision-cards";
 
 interface GatingInboxPanelProps {
   pending: unknown[];
@@ -76,6 +78,10 @@ interface GatingInboxPanelProps {
    *  listed on Pending above the approvals. A gateway without question
    *  sets, a denied read and a read still loading show nothing. */
   questions?: QuestionSetsView;
+  /** The alerts agents raised and how this console acknowledges them,
+   *  listed on Pending above the question sets. A gateway without alerts, a
+   *  denied read and a read still loading show nothing. */
+  alerts?: AlertsView;
   /** Refreshes the pending queue (the Pending tab). */
   onRefresh?: () => void;
   /** Refreshes the recorded approvals (the Audit and Auto tabs). */
@@ -477,6 +483,7 @@ export function GatingInboxPanel({
   readOnly = false,
   resource,
   questions,
+  alerts,
   onRefresh,
   onRefreshAudit,
   auditUpdatedAtMs,
@@ -559,8 +566,11 @@ export function GatingInboxPanel({
   // Durable decisions follow the approvals too, read only: each one is
   // decided where it was presented. "Load more" follows the list's cursor.
   // A question set the question list holds is not among them: it is
-  // answered on its own card above, and listed once.
-  const decisionCards = tab === "pending" ? decisionCardsBesideQuestions(durableDecisions ?? [], questions?.snapshot) : [];
+  // answered on its own card above, and listed once. An alert the alert
+  // list holds is not among them either, by the same rule.
+  const decisionCards = tab === "pending"
+    ? decisionCardsBesideAlerts(decisionCardsBesideQuestions(durableDecisions ?? [], questions?.snapshot), alerts?.snapshot)
+    : [];
   const decisionCursor = tab === "pending" && onLoadMoreDecisions ? decisionsNextAfter : undefined;
   const hostCardsShown = hostItems.length > 0 || hostFailedSources.length > 0;
   const hostShown = replyItems.length > 0 || hostCardsShown || decisionCards.length > 0
@@ -611,6 +621,17 @@ export function GatingInboxPanel({
   const questionList = questions !== undefined ? (
     <QuestionSetList view={questions} readOnly={readOnly} className="gating-inbox__cards gating-inbox__questions" testId="question-set-list" onContent={setQuestionListShows} />
   ) : null;
+  // The agents' alerts stand first on Pending, above the question sets, by
+  // the same rules: each is acknowledged on its card; the open ones count
+  // once their list was read; an alert the gateway no longer lists leaves
+  // one line where its card was.
+  const openAlerts = countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0);
+  const [alertListShows, setAlertListShows] = React.useState(false);
+  const alertsShown = alerts !== undefined && alertListShows;
+  const alertList = alerts !== undefined ? (
+    <AlertList view={alerts} readOnly={readOnly} className="gating-inbox__cards gating-inbox__questions gating-inbox__alerts" testId="alert-list" onContent={setAlertListShows} />
+  ) : null;
+  const listsShown = questionsShown || alertsShown;
 
   let content: React.ReactNode;
   if (tab === "pending" && resource) {
@@ -623,20 +644,21 @@ export function GatingInboxPanel({
     const departed = (resource.departed ?? []).filter((item) => !viewer || approvalAudience(item.request, viewer).kind === "you");
     content = (
       <>
+        {alertList}
         {questionList}
         {state && resource.requests.length === 0 ? (
           resource.status === "loading"
             ? <LoadingState variant="cards" rows={2} label={state.text} />
-            : <EmptyState kind={state.empty} role="status" title={state.text} inline={hostShown || questionsShown} />
+            : <EmptyState kind={state.empty} role="status" title={state.text} inline={hostShown || listsShown} />
         ) : state ? (
           <Notice tone={state.tone} role="status">{state.text}</Notice>
         ) : null}
         {resource.status === "ready" && pendingRequests?.length === 0 ? (
           <EmptyState
-            illustration={hostShown || questionsShown ? undefined : "approvals-clear"}
+            illustration={hostShown || listsShown ? undefined : "approvals-clear"}
             title="No pending approvals."
             body="Requests that need a decision appear here, soonest deadline first."
-            inline={hostShown || questionsShown}
+            inline={hostShown || listsShown}
           />
         ) : null}
         {cards.length ? (
@@ -677,9 +699,10 @@ export function GatingInboxPanel({
     const showActions = !readOnly;
     content = (
       <>
+        {alertList}
         {questionList}
         {rows.length === 0 ? (
-          <EmptyState title="No pending items." inline={hostShown || questionsShown} />
+          <EmptyState title="No pending items." inline={hostShown || listsShown} />
         ) : (
           <RowList>
             {rows.map(({ raw, record, index }) => {
@@ -790,6 +813,7 @@ export function GatingInboxPanel({
     ? [{ key: "unsupported", text: "Not available on this connection", announce: false }]
     : [
       pendingKnown ? { key: "pending", text: `${pendingCount} pending`, tone: pendingCount > 0 ? "warn" : undefined, testId: "gating-summary-pending" } : null,
+      openAlerts > 0 ? { key: "alerts", text: plural(openAlerts, "alert"), tone: "warn", testId: "gating-summary-alerts" } : null,
       openQuestions > 0 ? { key: "questions", text: plural(openQuestions, "question set"), tone: "warn", testId: "gating-summary-questions" } : null,
       { key: "auto", text: automaticWords },
       nextWords ? { key: "deadline", text: nextWords.past ? "a deadline has passed" : `next deadline ${nextWords.text}`, announce: false, testId: "gating-summary-deadline" } : null,
@@ -877,7 +901,7 @@ export function GatingInboxPanel({
         active={tab}
         onSelect={setTab}
         tabs={[
-          { id: "pending", label: "Pending", count: pendingKnown ? pendingCount + openQuestions : null, testId: "gating-tab:pending" },
+          { id: "pending", label: "Pending", count: pendingKnown ? pendingCount + openQuestions + openAlerts : null, testId: "gating-tab:pending" },
           { id: "auto", label: "Auto", count: automaticCount, testId: "gating-tab:auto" },
           { id: "audit", label: "Audit", count: audit.length, testId: "gating-tab:audit" },
           { id: "policies", label: "Policies", testId: "gating-tab:policies" },

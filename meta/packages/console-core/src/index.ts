@@ -505,6 +505,7 @@ export type {
 
 export * from "./pending-approvals";
 export * from "./pending-questions";
+export * from "./pending-alerts";
 export * from "./host-attention";
 export * from "./console-attention";
 

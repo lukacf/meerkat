@@ -2601,3 +2601,560 @@ async fn the_console_gateway_profile_keeps_requests_and_replies_across_restarts(
     let _ = owner.shutdown().await;
     Ok(())
 }
+
+mod alert_rows {
+    //! The alerts a member raises to a person (`crate::ask_user::alerts`),
+    //! at the Console's door: the read `meta/gating/alerts` and the alert
+    //! branch of `meta/gating/decide`. An alert is held as the member's own
+    //! tool host holds one; the rows judge what the door answers and what
+    //! the decision then records.
+
+    use meerkat_core::approval::decision::{DecisionId, DecisionPhase, StoredDecision};
+
+    use super::*;
+    use crate::ask_user::alerts::{alert_user_notice_key, hold_alert_for_tests, open_alerts};
+    use crate::ask_user::{
+        EndedPrivateMemberQuestionSets, QuestionSetAsker, question_set_asker, question_set_askers,
+    };
+    use crate::durable_decisions::RuntimeDecisions;
+    use crate::private_owners::{EndedPrivateMember, PrivateMemberEndFollower};
+
+    const ALERTS: &str = "meta/gating/alerts";
+    const QUESTIONS: &str = "meta/gating/questions";
+    const DECIDE: &str = "meta/gating/decide";
+
+    /// What the alert says. No frame of a send or a turn carries it.
+    const ALERT_TEXT: &str = "The nightly export failed twice (alert marker 51c9).";
+
+    /// An id of a decision's shape that no decision has.
+    const NO_SUCH_ALERT: &str =
+        "decision:0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Alice may do everything to every agent; Alice and Bob may both read
+    /// and decide the gating lists. So Bob is signed in, holds the gating
+    /// rights and sees no agent: the outsider of the rows. Root is the
+    /// admin.
+    fn only_alice_sees_the_agents() -> AccessController {
+        AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ROOT.to_string()],
+            rules: vec![
+                AccessRule {
+                    id: "alice-drives-every-agent".to_string(),
+                    subjects: vec![ALICE.to_string()],
+                    actions: vec!["agent.*".to_string()],
+                    agents: vec!["*".to_string()],
+                    ..AccessRule::default()
+                },
+                AccessRule {
+                    id: "alice-and-bob-read-and-decide-gating".to_string(),
+                    subjects: vec![ALICE.to_string(), BOB.to_string()],
+                    actions: vec!["gating.view".to_string(), "gating.decide".to_string()],
+                    ..AccessRule::default()
+                },
+            ],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("access controller")
+    }
+
+    /// The console of the rows, and the durable decisions its members'
+    /// alerts are held in: the runtime's own, in the slot its members'
+    /// tools and its doors read. The fixture's launch has no roster, so the
+    /// rows fill the slot themselves, as a launch with one fills it; the
+    /// doors read the slot's decisions and nothing else of it.
+    async fn console(mob_id: &str) -> Result<(Fixture, RuntimeDecisions), BoxError> {
+        let fixture = Fixture::new(mob_id, true, Some(only_alice_sees_the_agents())).await?;
+        let slot = fixture.owner.ask_user_slot();
+        if slot.decisions().is_none() {
+            slot.fill(crate::ask_user::AskUserSurface::new(
+                fixture.owner.durable_decisions().clone(),
+                crate::console_schedules::ConsoleScheduleDoorSlot::default().served(),
+                mob_id,
+            ));
+        }
+        let decisions = slot
+            .decisions()
+            .ok_or("the slot holds the runtime's durable decisions")?;
+        if !decisions.is_available() {
+            return Err("the runtime keeps durable decisions".into());
+        }
+        Ok((fixture, decisions))
+    }
+
+    /// The alert `alpha` raises in the call `call`, as its tool's host
+    /// holds it.
+    fn raise(decisions: &RuntimeDecisions, mob_id: &str, call: &str) -> StoredDecision {
+        hold_alert_for_tests(decisions, mob_id, "alpha", ALERT_TEXT, call)
+            .unwrap_or_else(|error| panic!("the alert is held: {error}"))
+    }
+
+    fn stored(decisions: &RuntimeDecisions, alert: &StoredDecision) -> StoredDecision {
+        decisions
+            .owner()
+            .get(&alert.decision_id)
+            .unwrap_or_else(|error| panic!("the alert's decision is read: {error}"))
+    }
+
+    /// The door's params that acknowledge `alert` as it was presented.
+    fn acknowledge(alert: &StoredDecision) -> Value {
+        json!({
+            "pending_id": alert.decision_id.as_str(),
+            "decision": "approve",
+            "presented_digest": alert.descriptor.subject_digest.to_string(),
+        })
+    }
+
+    /// One request at the Console's door as the holder of `bearer`. Shortly
+    /// after a start the door answers a caller who is no administrator that
+    /// it cannot say yet whose a gating entry is (`-32052`, retryable): the
+    /// rows ask again until it can.
+    async fn rpc(app: &Router, bearer: &str, method: &str, params: Value) -> Value {
+        for _ in 0..100 {
+            let answer = console_rpc_as(app, Some(bearer), method, params.clone()).await;
+            if answer["error"]["code"] != json!(-32052) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        console_rpc_as(app, Some(bearer), method, params).await
+    }
+
+    /// An open alert is listed to a person who may see the member that
+    /// raised it, with these members and no other, under the id the tool
+    /// answered; the question read does not hold it; the selector of every
+    /// mob changes nothing.
+    #[tokio::test]
+    async fn an_alert_is_listed_to_who_may_see_its_raiser_and_is_no_question_set() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-listed").await?;
+        let alert = raise(&decisions, "w5-alert-listed", "call-1");
+        let alice = alice();
+        let list = rpc(&fixture.app, &alice, ALERTS, json!({})).await;
+        assert_eq!(
+            list["result"],
+            json!({ "alerts": [{
+                "pending_id": alert.decision_id.as_str(),
+                "origin": { "identity": "alpha" },
+                "text": ALERT_TEXT,
+                "created_at_ms": alert.descriptor.created_at_ms,
+                "deadline_at_ms": alert.descriptor.deadline_at_ms,
+                "subject_digest": alert.descriptor.subject_digest.to_string(),
+            }] }),
+            "{list:#}"
+        );
+        let waits_ms = alert
+            .descriptor
+            .deadline_at_ms
+            .saturating_sub(alert.descriptor.created_at_ms);
+        assert!(
+            (3_590_000..=3_610_000).contains(&waits_ms),
+            "the deadline is the call's timeout after the hold: {waits_ms} ms"
+        );
+        let every_mob = rpc(&fixture.app, &alice, ALERTS, json!({ "mobs": "*" })).await;
+        assert_eq!(every_mob["result"], list["result"], "{every_mob:#}");
+        let questions = rpc(&fixture.app, &alice, QUESTIONS, json!({})).await;
+        assert_eq!(
+            questions["result"],
+            json!({ "question_sets": [] }),
+            "an alert is no question set: {questions:#}"
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// A signed-in person who holds the gating rights and may not see the
+    /// raising member reads an empty list, with no count; its
+    /// acknowledgement is answered byte for byte as that of an id nobody
+    /// holds, and changes nothing.
+    #[tokio::test]
+    async fn an_outsider_reads_no_alert_and_its_decide_is_an_id_nobody_holds() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-outsider").await?;
+        let alert = raise(&decisions, "w5-alert-outsider", "call-1");
+        let (alice, bob) = (alice(), bob());
+        let list = rpc(&fixture.app, &bob, ALERTS, json!({})).await;
+        assert_eq!(list["result"], json!({ "alerts": [] }), "{list:#}");
+        let tried = rpc(&fixture.app, &bob, DECIDE, acknowledge(&alert)).await;
+        let mut of_none = acknowledge(&alert);
+        of_none["pending_id"] = json!(NO_SUCH_ALERT);
+        let tried_of_none = rpc(&fixture.app, &bob, DECIDE, of_none).await;
+        assert_eq!(
+            tried["error"],
+            json!({ "code": -32602, "message": "gating decision failed" }),
+            "{tried:#}"
+        );
+        assert_eq!(
+            tried
+                .to_string()
+                .replace(alert.decision_id.as_str(), NO_SUCH_ALERT),
+            tried_of_none.to_string(),
+            "the outsider cannot tell the alert from an id nobody holds"
+        );
+        assert_eq!(
+            stored(&decisions, &alert).state.phase,
+            DecisionPhase::Open,
+            "the outsider's request decided nothing"
+        );
+        let still = rpc(&fixture.app, &alice, ALERTS, json!({})).await;
+        assert_eq!(
+            still["result"]["alerts"].as_array().map(Vec::len),
+            Some(1),
+            "{still:#}"
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// An alert takes one decision. A reject, its alias, an escalation, a
+    /// request with answers, one without the digest and one that names an
+    /// approver are invalid params, and none decides anything.
+    #[tokio::test]
+    async fn an_alert_takes_no_decision_but_its_acknowledgement() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-refusals").await?;
+        let alert = raise(&decisions, "w5-alert-refusals", "call-1");
+        let alice = alice();
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut params = acknowledge(&alert);
+            change(&mut params);
+            params
+        };
+        for (what, params) in [
+            (
+                "reject",
+                with(&|params: &mut Value| params["decision"] = json!("reject")),
+            ),
+            (
+                "deny",
+                with(&|params: &mut Value| params["decision"] = json!("deny")),
+            ),
+            (
+                "escalate",
+                with(&|params: &mut Value| params["decision"] = json!("escalate")),
+            ),
+            (
+                "answers",
+                with(&|params: &mut Value| params["answers"] = json!([])),
+            ),
+            (
+                "no digest",
+                with(&|params: &mut Value| {
+                    params
+                        .as_object_mut()
+                        .expect("an object")
+                        .remove("presented_digest");
+                }),
+            ),
+            (
+                "an approver",
+                with(&|params: &mut Value| params["approver_id"] = json!("alert_user")),
+            ),
+        ] {
+            let refused = rpc(&fixture.app, &alice, DECIDE, params).await;
+            assert_eq!(
+                refused["error"]["code"],
+                json!(-32602),
+                "{what}: {refused:#}"
+            );
+            assert_eq!(
+                stored(&decisions, &alert).state.phase,
+                DecisionPhase::Open,
+                "{what} decided nothing"
+            );
+        }
+        // The digest of something else is the decision's own refusal, typed.
+        let other = raise(&decisions, "w5-alert-refusals", "call-2");
+        let mut changed = acknowledge(&alert);
+        changed["presented_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        let refused = rpc(&fixture.app, &alice, DECIDE, changed).await;
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused:#}");
+        assert_eq!(
+            refused["error"]["data"]["decision_refusal"]["kind"],
+            json!("subject_changed"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            open_alerts(&decisions).map(|alerts| alerts.len()).ok(),
+            Some(2),
+            "both alerts are still open ({})",
+            other.decision_id
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// The acknowledgement of a person who may see the raising member is
+    /// answered with the alert's id, the kind's own token, the outcome and
+    /// its time, and nothing of who gave it. The alert is then no longer
+    /// listed, a second acknowledgement is the decision's own refusal, and
+    /// the decision records the person's own act: an approval without an
+    /// answer, on the Console, with what was presented.
+    #[tokio::test]
+    async fn an_acknowledgement_is_the_persons_own_act_and_is_answered_with_its_time() -> TestResult
+    {
+        let (fixture, decisions) = console("w5-alert-acknowledged").await?;
+        let alert = raise(&decisions, "w5-alert-acknowledged", "call-1");
+        let alice = alice();
+        let acknowledged = rpc(&fixture.app, &alice, DECIDE, acknowledge(&alert)).await;
+        let decided_at_ms = acknowledged["result"]["decided_at_ms"].clone();
+        assert!(decided_at_ms.is_u64(), "{acknowledged:#}");
+        assert_eq!(
+            acknowledged["result"],
+            json!({
+                "pending_id": alert.decision_id.as_str(),
+                "kind": "alert",
+                "outcome": "acknowledged",
+                "decided_at_ms": decided_at_ms,
+            }),
+            "{acknowledged:#}"
+        );
+        let after = rpc(&fixture.app, &alice, ALERTS, json!({})).await;
+        assert_eq!(after["result"], json!({ "alerts": [] }), "{after:#}");
+        let again = rpc(&fixture.app, &alice, DECIDE, acknowledge(&alert)).await;
+        assert_eq!(
+            again["error"]["data"]["decision_refusal"]["kind"],
+            json!("not_open"),
+            "{again:#}"
+        );
+        let row = stored(&decisions, &alert);
+        assert_ne!(row.state.phase, DecisionPhase::Open, "the alert is decided");
+        assert_eq!(
+            row.state.decided_at_ms,
+            decided_at_ms.as_u64(),
+            "the door answers the decision's own time"
+        );
+        let evidence = serde_json::to_value(
+            &row.outcome
+                .as_ref()
+                .expect("a decided alert has an outcome")
+                .evidence,
+        )?;
+        assert_eq!(evidence["kind"], json!("human"), "{evidence:#}");
+        assert_eq!(evidence["approve"], json!(true), "{evidence:#}");
+        assert_eq!(evidence["ingress"], json!("console"), "{evidence:#}");
+        assert_eq!(
+            evidence["assurance"],
+            json!("person_authenticated"),
+            "{evidence:#}"
+        );
+        assert!(
+            evidence.get("answer").is_none(),
+            "an acknowledgement carries no answer: {evidence:#}"
+        );
+        assert_eq!(
+            evidence["presented_digest"],
+            json!(alert.descriptor.subject_digest.to_string()),
+            "{evidence:#}"
+        );
+        assert!(
+            evidence["presentation"].is_object(),
+            "the route states what was presented: {evidence:#}"
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// A caller who is no person reads the alerts it may see and
+    /// acknowledges none.
+    #[tokio::test]
+    async fn a_caller_who_is_no_person_acknowledges_no_alert() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-service").await?;
+        let alert = raise(&decisions, "w5-alert-service", "call-1");
+        let by_root = rpc(&fixture.app, &root(), DECIDE, acknowledge(&alert)).await;
+        assert!(
+            by_root["result"].is_object(),
+            "the admin, a person, acknowledges: {by_root:#}"
+        );
+        let other = raise(&decisions, "w5-alert-service", "call-2");
+        let by_robot = rpc(&fixture.app, &robot(), DECIDE, acknowledge(&other)).await;
+        assert!(by_robot["result"].is_null(), "{by_robot:#}");
+        assert_eq!(
+            stored(&decisions, &other).state.phase,
+            DecisionPhase::Open,
+            "a service decided nothing: {by_robot:#}"
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// A read of decisions judges an alert by the member that raised it, as
+    /// it judges a question set by its asker, and the names with gating
+    /// records hold that member.
+    #[tokio::test]
+    async fn an_alert_is_its_raising_members_for_every_read_of_decisions() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-asker").await?;
+        let alert = raise(&decisions, "w5-alert-asker", "call-1");
+        assert_eq!(
+            question_set_asker(&stored(&decisions, &alert)),
+            QuestionSetAsker::Asker("alpha".to_owned()),
+            "the decision reads hide an alert from who may not see its raiser"
+        );
+        assert_eq!(
+            question_set_askers(&decisions)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["alpha".to_owned()]
+        );
+        // The decisions' own list: Bob, who may not see alpha, is shown no
+        // decision; root, the admin, is shown the alert's.
+        let listed = |answer: &Value| answer.to_string().contains(alert.decision_id.as_str());
+        let page = json!({ "phase": "open", "limit": 50 });
+        let by_bob = rpc(&fixture.app, &bob(), "meta/decisions/list", page.clone()).await;
+        assert!(!listed(&by_bob), "{by_bob:#}");
+        assert!(!by_bob.to_string().contains("51c9"), "{by_bob:#}");
+        let by_root = rpc(&fixture.app, &root(), "meta/decisions/list", page).await;
+        assert!(listed(&by_root), "{by_root:#}");
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// The stdio host reads every open alert and acknowledges one as the
+    /// host: `approver_id` is required as for every decide, a reject is
+    /// refused, and the acknowledgement is recorded as the host's, device
+    /// trusted, on the ingress `host`. Whom the host vouched for stays in
+    /// the decision's evidence.
+    #[tokio::test]
+    async fn the_stdio_host_reads_every_alert_and_acknowledges_naming_its_approver() -> TestResult {
+        use crate::rpc::alert_methods::{
+            gating_alerts_response, gating_decide_alert, gating_decide_names_alert,
+        };
+        let (fixture, decisions) = console("w5-alert-stdio").await?;
+        let alert = raise(&decisions, "w5-alert-stdio", "call-1");
+        let slot = fixture.owner.ask_user_slot();
+        let answer = |response| serde_json::to_value(response).expect("a JSON-RPC answer");
+
+        let none = answer(gating_alerts_response(None, &json!({}), json!(1)));
+        assert_eq!(none["result"], json!({ "alerts": [] }), "{none:#}");
+        let listed = answer(gating_alerts_response(
+            Some(&decisions),
+            &json!({}),
+            json!(2),
+        ));
+        assert_eq!(
+            listed["result"]["alerts"],
+            json!([{
+                "pending_id": alert.decision_id.as_str(),
+                "origin": { "identity": "alpha" },
+                "text": ALERT_TEXT,
+                "created_at_ms": alert.descriptor.created_at_ms,
+                "deadline_at_ms": alert.descriptor.deadline_at_ms,
+                "subject_digest": alert.descriptor.subject_digest.to_string(),
+            }]),
+            "{listed:#}"
+        );
+
+        let mut named = acknowledge(&alert);
+        named["approver_id"] = json!("on-call");
+        assert!(gating_decide_names_alert(slot, &named));
+        let mut of_none = named.clone();
+        of_none["pending_id"] = json!(NO_SUCH_ALERT);
+        assert!(!gating_decide_names_alert(slot, &of_none));
+
+        // Without the approver, and as a reject: refused, nothing decided.
+        let mut reject = named.clone();
+        reject["decision"] = json!("reject");
+        for (what, params) in [("no approver", acknowledge(&alert)), ("reject", reject)] {
+            let refused = answer(gating_decide_alert(slot, &params, json!(3)));
+            assert!(refused["error"].is_object(), "{what}: {refused:#}");
+            assert_eq!(
+                stored(&decisions, &alert).state.phase,
+                DecisionPhase::Open,
+                "{what} decided nothing"
+            );
+        }
+
+        let acknowledged = answer(gating_decide_alert(slot, &named, json!(4)));
+        let decided_at_ms = acknowledged["result"]["decided_at_ms"].clone();
+        assert_eq!(
+            acknowledged["result"],
+            json!({
+                "pending_id": alert.decision_id.as_str(),
+                "kind": "alert",
+                "outcome": "acknowledged",
+                "decided_at_ms": decided_at_ms,
+            }),
+            "{acknowledged:#}"
+        );
+        assert!(
+            !acknowledged.to_string().contains("on-call"),
+            "the answer names no approver: {acknowledged:#}"
+        );
+        let row = stored(&decisions, &alert);
+        let evidence = serde_json::to_value(
+            &row.outcome
+                .as_ref()
+                .expect("a decided alert has an outcome")
+                .evidence,
+        )?;
+        assert_eq!(evidence["ingress"], json!("host"), "{evidence:#}");
+        assert_eq!(
+            evidence["assurance"],
+            json!("device_trusted"),
+            "{evidence:#}"
+        );
+        assert_eq!(evidence["approve"], json!(true), "{evidence:#}");
+        assert!(evidence.get("answer").is_none(), "{evidence:#}");
+        assert!(
+            evidence["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("on-call")),
+            "whom the host vouched for is kept with the evidence: {evidence:#}"
+        );
+        let after = answer(gating_alerts_response(
+            Some(&decisions),
+            &json!({}),
+            json!(5),
+        ));
+        assert_eq!(after["result"], json!({ "alerts": [] }), "{after:#}");
+        fixture.stop().await;
+        Ok(())
+    }
+
+    /// When the member that raised an alert, private to a person, ends, its
+    /// open alerts are withdrawn through the decision's own lifecycle, with
+    /// its open question sets; another member's alert stays.
+    #[tokio::test]
+    async fn an_ended_private_members_open_alerts_are_withdrawn() -> TestResult {
+        let (fixture, decisions) = console("w5-alert-withdrawn").await?;
+        let alert = raise(&decisions, "w5-alert-withdrawn", "call-1");
+        let of_another = hold_alert_for_tests(
+            &decisions,
+            "w5-alert-withdrawn",
+            "beta",
+            ALERT_TEXT,
+            "call-1",
+        )
+        .map_err(|error| error.to_string())?;
+        let follower = EndedPrivateMemberQuestionSets::over(fixture.owner.ask_user_slot());
+        follower
+            .member_ended(&EndedPrivateMember {
+                mob_id: "w5-alert-withdrawn".to_owned(),
+                member: "alpha".to_owned(),
+                session: None,
+                ended_at: chrono::Utc::now() + chrono::Duration::seconds(1),
+            })
+            .await;
+        assert_eq!(
+            stored(&decisions, &alert).state.phase,
+            DecisionPhase::Withdrawn,
+            "the ended member's alert is withdrawn"
+        );
+        assert_eq!(
+            stored(&decisions, &of_another).state.phase,
+            DecisionPhase::Open,
+            "another member's alert stays open"
+        );
+        let open: Vec<DecisionId> = open_alerts(&decisions)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|alert| alert.decision_id().clone())
+            .collect();
+        assert_eq!(open, [of_another.decision_id.clone()]);
+        // The notice of the withdrawn alert is its own, keyed by its id.
+        assert_eq!(
+            alert_user_notice_key(alert.decision_id.as_str()),
+            format!("alert-user:{}", alert.decision_id)
+        );
+        fixture.stop().await;
+        Ok(())
+    }
+}

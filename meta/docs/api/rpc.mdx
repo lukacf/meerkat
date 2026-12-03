@@ -3907,6 +3907,67 @@ typed result as an input of its own. A refused request decides nothing:
   a set of an agent the caller may not view) is answered exactly as any id
   that is not pending.
 
+#### Acknowledging an alert
+
+A `pending_id` that [`meta/gating/alerts`](#meta%2Fgating%2Falerts) lists
+names an alert, and the same method acknowledges it, with the same approver
+rules as above (stdio names `approver_id`; the HTTP console decides as the
+signed-in person and refuses a request that names one). An alert takes one
+decision: `approve`, with the digest of the alert as it was presented and
+nothing else. That request is the acknowledgement. It is the person's own
+act: the gateway records who gave it, the digest they were shown and the
+time it took the request, and that a page listed or drew an alert is
+recorded nowhere.
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `pending_id` | `string` | yes | The alert's `pending_id` |
+| `decision` | `string` | yes | `"approve"`. `"reject"` (and `"deny"` on HTTP) and `"escalate"` are refused |
+| `presented_digest` | `string` | yes | The `subject_digest` of the alert as it was presented |
+| `approver_id` | `string` | stdio: yes; HTTP: refused | As for every decision |
+</Accordion>
+
+```json
+{
+  "pending_id": "decision:5f1c...",
+  "decision": "approve",
+  "presented_digest": "sha256:9a40..."
+}
+```
+
+<Accordion title="Response">
+```json
+{
+  "pending_id": "decision:5f1c...",
+  "kind": "alert",
+  "outcome": "acknowledged",
+  "decided_at_ms": 1762700000000
+}
+```
+</Accordion>
+
+The agent that raised the alert then receives the typed result as an input
+of its own: `acknowledged` with the time of the acknowledgement. It is told
+that the alert was acknowledged and when, and never by whom: no name, id or
+key of the person, and on stdio nothing of the `approver_id` the host named,
+reaches the agent. A refused request decides nothing:
+
+- `reject`, `deny`, `escalate`, a request that carries `answers` and one
+  without `presented_digest` are `-32602` invalid params with a sentence
+  and no data.
+- A decide the alert itself refuses is `-32602` with
+  `data.kind` `"decision_refused"` and `data.decision_refusal.kind`:
+  `not_open` (the alert was acknowledged, withdrawn or timed out already),
+  `subject_changed`, `expired` or `not_eligible`, as for a question set.
+- A Console caller who is not a signed-in person is refused `-32057`
+  `approver_unauthenticated`, and a person without `gating.decide` `-32030`
+  `access_denied`. The Console checks both again right before the decision
+  is applied.
+- A `pending_id` that names no alert listed to the caller (an unknown id,
+  or an alert of an agent the caller may not view) is answered exactly as
+  any id that is not pending, byte for byte.
+
 ### `meta/gating/withdraw`
 
 Withdraw a pending gated action without a decision: the requester no longer
@@ -4050,6 +4111,47 @@ the host of with a
 [`meta/decisions/notice`](#notices-on-the-stdio-gateway) and that
 `meta/decisions/list` returns. That notice is genuine: the decision is open
 in the store. It is not a readable question on that launch.
+
+### `meta/gating/alerts`
+
+List the open alerts: what agents raised to a person with the `alert_user`
+tool. No parameters. An alert asks nothing; a person who has read it
+acknowledges it, and the agent is then told that it was acknowledged and
+when. An alert is not part of `meta/gating/pending` and not part of
+`meta/gating/questions`: a reader of either never meets one.
+
+<Accordion title="Response">
+```json
+{
+  "alerts": [
+    {
+      "pending_id": "decision:5f1c...",
+      "origin": { "identity": "release-planner" },
+      "text": "The nightly export failed twice. Please look before nine.",
+      "created_at_ms": 1762700000000,
+      "deadline_at_ms": 1762703600000,
+      "subject_digest": "sha256:9a40..."
+    }
+  ]
+}
+```
+</Accordion>
+
+Only open alerts are listed, soonest deadline first. `origin.identity` is
+the agent that raised the alert and `text` is what it says (at most 1,024
+bytes). `pending_id` is the id the agent's tool answered and the id
+[`meta/gating/decide`](#acknowledging-an-alert) takes; `subject_digest` is
+the `presented_digest` it sends back. The stdio gateway lists every open
+alert. The HTTP console needs `gating.view` while access control is enforced
+and lists only the alerts whose raising agent the caller may view: an alert
+of a member private to someone else is not listed, and a caller who may view
+none of the raising agents reads `{"alerts": []}`, with no count of what is
+not shown. An alert nobody acknowledges leaves the list at its deadline and
+ends `timed_out`; the open alerts of a member private to a person end
+`withdrawn` when that member ends.
+
+Like the question sets, alerts are served only on a launch with a roster. A
+gateway older than alerts answers `-32601`.
 
 ### `meta/gating/audit`
 

@@ -194,6 +194,8 @@ from .types import (
     MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
+    GatingAlert,
+    GatingAlertResult,
     GatingAuditEntry,
     GatingDecisionResult,
     GatingEvaluateResult,
@@ -5672,6 +5674,46 @@ class MobHandle:
             },
         )
         return GatingQuestionSetResult.from_dict(raw)
+
+    async def gating_alerts(self) -> list[GatingAlert]:
+        """List the open alerts agents raised with ``alert_user``
+        (``meta/gating/alerts``).
+
+        An alert is not part of :meth:`gating_pending` and not part of
+        :meth:`gating_questions`. Acknowledge one with
+        :meth:`gating_acknowledge`; an alert nobody acknowledges ends
+        ``timed_out`` at its deadline. A gateway older than alerts answers
+        method not found.
+        """
+        raw = await self._runtime._rpc("meta/gating/alerts")
+        entries = raw.get("alerts", []) if isinstance(raw, dict) else []
+        return [GatingAlert.from_dict(e) for e in entries]
+
+    async def gating_acknowledge(
+        self,
+        pending_id: str,
+        *,
+        approver_id: str,
+        presented_digest: str,
+    ) -> GatingAlertResult:
+        """Acknowledge an open alert (``meta/gating/decide`` with
+        ``approve`` and nothing to answer): the agent that raised it is then
+        told once that the alert was acknowledged and when, never by whom.
+
+        ``presented_digest`` is the alert's ``subject_digest``. An alert
+        takes no other decision: there is no call that rejects one. The
+        gateway refuses an alert that is no longer open as invalid params.
+        """
+        raw = await self._runtime._rpc(
+            "meta/gating/decide",
+            {
+                "pending_id": pending_id,
+                "decision": "approve",
+                "approver_id": approver_id,
+                "presented_digest": presented_digest,
+            },
+        )
+        return GatingAlertResult.from_dict(raw)
 
     async def gating_audit(self, limit: int = 100) -> list[GatingAuditEntry]:
         """Query the gating audit log."""

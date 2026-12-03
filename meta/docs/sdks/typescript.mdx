@@ -937,6 +937,32 @@ minted, with no decision: it returns `pendingId`, `actionId`, `actorId`,
 `outcome` (`safe_draft`), `withdrawnAtMs`, `withdrawnBy` and `reason`. A request
 that was already decided, timed out or withdrawn is refused as an unknown id.
 
+`handle.gatingAlerts()` lists the open [alerts](/concepts/gating#alerts)
+agents raised with `alert_user` (they are part of neither `gatingPending()`
+nor `gatingQuestions()`). Each `GatingAlert` carries the `pendingId` the
+acknowledgement takes, the raising agent as `origin`, its `text`,
+`createdAtMs`, `deadlineAtMs` and the `subjectDigest` the acknowledgement
+sends back. An alert takes one decision, and no call rejects or dismisses
+one:
+
+```ts
+for (const alert of await handle.gatingAlerts()) {
+  const result = await handle.gatingAcknowledge(alert.pendingId, {
+    approverId: "on-call",
+    presentedDigest: alert.subjectDigest,
+  });
+  // result.acknowledged === true
+}
+```
+
+`GatingAlertResult` carries `pendingId`, `kind` (`alert`), `outcome`
+(`acknowledged`), `decidedAtMs` and `acknowledged`, which is true only for
+that kind and outcome. The agent that raised the alert is told that it was
+acknowledged and when; the approver the host names stays in the decision's
+evidence and is not told to the agent. A refused acknowledgement rejects
+with `RpcError` (`-32602`); see
+[Acknowledging an alert](/api/rpc#acknowledging-an-alert).
+
 From 0.9.15. `handle.gatingQuestions()` lists the open
 [question sets](/concepts/gating#question-sets) agents asked with `ask_user`
 (they are not part of `gatingPending()`). Each `GatingQuestionSet` carries the

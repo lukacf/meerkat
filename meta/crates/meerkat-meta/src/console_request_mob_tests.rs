@@ -1121,7 +1121,8 @@ fn console_methods_of_the_host() -> Vec<&'static str> {
 /// the blob upload, the caller's own attention entries and their
 /// dismissal, the console audit read, who the caller is, the decision list
 /// and its rendering, and the host's one gating state (its pending
-/// entries, its audit and its decision). The console's own list
+/// entries, its audit, its decision, its open question sets and its open
+/// alerts). The console's own list
 /// (`CONSOLE_METHODS_OF_THE_HOST`) must name exactly these: a name joins
 /// both in one change, with what its row here asks of it. Sorted, one name
 /// per line.
@@ -1142,6 +1143,7 @@ const METHODS_OF_THE_HOST: &[&str] = &[
     "meta/console/whoami",
     "meta/decisions/list",
     "meta/decisions/rendering",
+    "meta/gating/alerts",
     "meta/gating/audit",
     "meta/gating/decide",
     "meta/gating/pending",

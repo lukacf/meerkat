@@ -63,7 +63,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/delivery/history meta/delivery/send
   meta/ensure_member meta/events/subscribe meta/find_members meta/flow_status
   meta/force_cancel_member meta/fork_helper
-  meta/gating/audit meta/gating/decide meta/gating/evaluate
+  meta/gating/alerts meta/gating/audit meta/gating/decide meta/gating/evaluate
   meta/gating/pending meta/gating/questions meta/gating/withdraw
   meta/get_member
   meta/identity/resolved_tools meta/identity/routing_status meta/identity/warm
@@ -652,7 +652,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 161);
+    assert.equal(WIRE_METHODS.size, 162);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });

@@ -66,6 +66,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use meerkat_core::alert_user::{ALERT_USER_TOOL, AlertUserDispatcher};
 use meerkat_core::approval::ApprovalConsentDeliveryState;
 use meerkat_core::approval::consent::{AuthenticatedApprover, ConsentEligibility};
 use meerkat_core::approval::decision::{
@@ -93,6 +94,8 @@ use crate::console_schedules::ConsoleServed;
 use crate::durable_decisions::{DecisionExecutorDriver, RuntimeDecisions};
 use crate::mob_handle_runtime::{MobRuntime, PreBuildHook};
 
+pub mod alerts;
+
 /// The `kind` of a decided question set in a `meta/gating/decide` result.
 pub const QUESTION_SET_RESULT_KIND: &str = "question_set";
 
@@ -109,11 +112,13 @@ const ASKED_WHERE_THE_CONSOLE_ADMITS_NOBODY: &str = "The host holds these questi
      call does not wait: answers arrive later as an `ask_user_result` input with this \
      `request_id`, and if none came by `answer_by` that input says `timed_out`.";
 
-/// The stock tools Meta puts on member builds as host tools, by name. Every
-/// member build is told these names (`declare_stock_tools`), whether or
-/// not `AskUserSlot::mount` puts the tool on it, so a deny list may name a
-/// stock tool in a profile used for any member.
-pub(crate) const STOCK_MEMBER_TOOLS: [&str; 1] = [ASK_USER_TOOL];
+/// The stock tools Meta puts on member builds as host tools, by name: the
+/// questions a member asks a person and the alerts it raises to one
+/// ([`alerts`]). Every member build is told these names
+/// (`declare_stock_tools`), whether or not `AskUserSlot::mount` puts the
+/// tools on it, so a deny list may name a stock tool in a profile used for
+/// any member.
+pub(crate) const STOCK_MEMBER_TOOLS: [&str; 2] = [ASK_USER_TOOL, ALERT_USER_TOOL];
 
 /// Declare `STOCK_MEMBER_TOOLS` to a member build's declared tool
 /// restriction as names of its host tools
@@ -412,39 +417,55 @@ impl AskUserSlot {
             );
             return;
         }
-        if [build.external_tools.as_ref(), build.host_tools.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|tools| names_ask_user(tools.as_ref()))
-        {
+        let named = |name: &str| {
+            [build.external_tools.as_ref(), build.host_tools.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|tools| names_tool(tools.as_ref(), name))
+        };
+        if named(ASK_USER_TOOL) {
             tracing::debug!(
                 member = %binding.member,
                 "the member's build already has a tool named ask_user: Meta mounts none"
             );
             return;
         }
+        let mut stock: Vec<Arc<dyn meerkat_core::AgentToolDispatcher>> = Vec::with_capacity(3);
         let host = self.member_host(binding);
-        let tool: Arc<dyn meerkat_core::AgentToolDispatcher> =
-            Arc::new(AskUserDispatcher::new(Arc::new(host)));
-        build.host_tools = Some(match build.host_tools.take() {
-            Some(already) => Arc::new(meerkat_core::DynamicToolComposite::new(vec![already, tool])),
-            None => tool,
+        stock.push(Arc::new(AskUserDispatcher::new(Arc::new(host))));
+        // The alert tool is mounted where and when `ask_user` is, and
+        // nowhere else; a build that has its own tool of that name keeps
+        // its own, by the rule above.
+        if named(ALERT_USER_TOOL) {
+            tracing::debug!(
+                member = %binding.member,
+                "the member's build already has a tool named alert_user: Meta mounts none"
+            );
+        } else {
+            let host = alerts::MemberAlertUserHost::of(self, binding);
+            stock.push(Arc::new(AlertUserDispatcher::new(Arc::new(host))));
+        }
+        build.host_tools = Some(match (build.host_tools.take(), stock.len()) {
+            (None, 1) => stock.remove(0),
+            (already, _) => {
+                let mut parts: Vec<Arc<dyn meerkat_core::AgentToolDispatcher>> =
+                    already.into_iter().collect();
+                parts.append(&mut stock);
+                Arc::new(meerkat_core::DynamicToolComposite::new(parts))
+            }
         });
     }
 }
 
-/// Whether `tools` names `ask_user`: as a tool it lists now, or as an entry
-/// of its catalog (one that is deferred or not callable now is still its
-/// name).
-fn names_ask_user(tools: &dyn meerkat_core::AgentToolDispatcher) -> bool {
-    tools
-        .tools()
-        .iter()
-        .any(|tool| tool.name.as_ref() == ASK_USER_TOOL)
+/// Whether `tools` names the tool `name`: as a tool it lists now, or as an
+/// entry of its catalog (one that is deferred or not callable now is still
+/// its name).
+fn names_tool(tools: &dyn meerkat_core::AgentToolDispatcher, name: &str) -> bool {
+    tools.tools().iter().any(|tool| tool.name.as_ref() == name)
         || tools
             .tool_catalog()
             .iter()
-            .any(|entry| entry.tool.name.as_ref() == ASK_USER_TOOL)
+            .any(|entry| entry.tool.name.as_ref() == name)
 }
 
 /// The principal a question set names as its requester: the asking agent,
@@ -581,10 +602,11 @@ impl MemberKeyedNotices {
         Self { mob }
     }
 
-    /// Whether the member that asked the set of `notice` holds its name
+    /// Whether the member that asked the set (or raised the alert) the
+    /// decision `decision_id` holds, under the name `asker`, holds its name
     /// still: `None` while that cannot be told (the record of who held the
-    /// name is still being read, or the set cannot be read now).
-    fn asker_holds_its_name(&self, notice: &AskUserNotice) -> Option<bool> {
+    /// name is still being read, or the decision cannot be read now).
+    fn asker_holds_its_name(&self, decision_id: &DecisionId, asker: &str) -> Option<bool> {
         let owners = self.mob.private_owners();
         if owners.first_read_pending() {
             return None;
@@ -595,7 +617,7 @@ impl MemberKeyedNotices {
         let asked_at_ms = decisions
             .owner()
             .for_candidate_launch()
-            .get(&notice.decision_id)
+            .get(decision_id)
             .ok()?
             .descriptor
             .created_at_ms;
@@ -603,37 +625,40 @@ impl MemberKeyedNotices {
         // journal it does not see: the send decides, as before.
         Some(
             owners
-                .still_held_by(
-                    self.mob.handle().mob_id().as_str(),
-                    &notice.asker,
-                    asked_at_ms,
-                )
+                .still_held_by(self.mob.handle().mob_id().as_str(), asker, asked_at_ms)
                 .unwrap_or(true),
         )
     }
-}
 
-#[async_trait]
-impl AskUserNotices for MemberKeyedNotices {
-    async fn deliver(&self, notice: &AskUserNotice) -> Option<ApprovalConsentDeliveryState> {
+    /// Send `text`, the typed result of the ended decision `decision_id`,
+    /// to the member that asked it under the name `asker`, as a keyed send
+    /// under `key`: the receipt, or `None` when it cannot be sent now and is
+    /// asked again at a later pass. One rule for every kind's notice (a
+    /// question set's, an alert's).
+    async fn deliver_keyed(
+        &self,
+        decision_id: &DecisionId,
+        asker: &str,
+        key: &str,
+        text: Result<String, serde_json::Error>,
+    ) -> Option<ApprovalConsentDeliveryState> {
         let failed = |reason: &str| {
             Some(ApprovalConsentDeliveryState::Failed {
                 reason: reason.to_owned(),
             })
         };
-        let Ok(identity) = crate::identity_first::AgentIdentity::parse(&notice.asker) else {
+        let Ok(identity) = crate::identity_first::AgentIdentity::parse(asker) else {
             return failed("the asker is not an agent name");
         };
-        if !self.asker_holds_its_name(notice)? {
+        if !self.asker_holds_its_name(decision_id, asker)? {
             return failed("the asker ended, or another member holds its name");
         }
-        let Ok(text) = ask_user_result_input(&notice.result) else {
+        let Ok(text) = text else {
             return failed("the result could not be encoded");
         };
         // No identity runtime now: asked again at a later pass.
         let runtime = self.mob.installed_identity_runtime()?;
         let content = meerkat_core::ContentInput::Text(text);
-        let key = ask_user_notice_key(notice.decision_id.as_str());
         match runtime
             .send_keyed_tracked(
                 &self.mob,
@@ -641,7 +666,7 @@ impl AskUserNotices for MemberKeyedNotices {
                 None,
                 &content,
                 meerkat_core::types::HandlingMode::Queue,
-                &key,
+                key,
             )
             .await
         {
@@ -666,10 +691,23 @@ impl AskUserNotices for MemberKeyedNotices {
                 failed("the asker is no longer an agent of the mob")
             }
             Err(error) => {
-                tracing::debug!(%error, "the notice of a question set could not be sent now");
+                tracing::debug!(%error, "the notice of an ended decision could not be sent now");
                 None
             }
         }
+    }
+}
+
+#[async_trait]
+impl AskUserNotices for MemberKeyedNotices {
+    async fn deliver(&self, notice: &AskUserNotice) -> Option<ApprovalConsentDeliveryState> {
+        self.deliver_keyed(
+            &notice.decision_id,
+            &notice.asker,
+            &ask_user_notice_key(notice.decision_id.as_str()),
+            ask_user_result_input(&notice.result),
+        )
+        .await
     }
 }
 
@@ -725,6 +763,13 @@ impl EndedPrivateMemberQuestionSets {
         }
     }
 
+    /// Test builds only: [`Self::of`], for a row that tells the follower
+    /// of an end itself.
+    #[cfg(test)]
+    pub(crate) fn over(slot: &AskUserSlot) -> Self {
+        Self::of(slot)
+    }
+
     /// The surface the slot holds now, when it holds one whose decisions
     /// this launch may change.
     fn surface(&self) -> Option<Arc<AskUserSurface>> {
@@ -737,37 +782,59 @@ impl EndedPrivateMemberQuestionSets {
         (surface.decisions.is_available() && !surface.decisions.is_candidate()).then_some(surface)
     }
 
-    /// Withdraw every open set of the runtime's own mob that `theirs` names,
-    /// each through the decision's own lifecycle, and tell the executors
-    /// that decisions changed. A set that ended meanwhile is left as it
-    /// ended. A withdrawal that fails does not end the pass: the sets after
-    /// it are visited all the same, and the pass answers its first failure.
+    /// Withdraw every open set and every open alert ([`alerts`]) of the
+    /// runtime's own mob that `theirs` names (by the asking member and the
+    /// time it was asked), each through the decision's own lifecycle, and
+    /// tell the executors that decisions changed. One that ended meanwhile
+    /// is left as it ended. A withdrawal that fails does not end the pass:
+    /// the ones after it are visited all the same, and the pass answers its
+    /// first failure.
     fn withdraw_open_sets(
         surface: &AskUserSurface,
         why: &'static str,
-        theirs: impl Fn(&HeldQuestionSet) -> bool,
+        theirs: impl Fn(&str, u64) -> bool,
     ) -> Result<(), DecisionError> {
         let decisions = &surface.decisions;
+        // What the member left open: (the decision, its asker, an alert?).
+        let mut open: Vec<(DecisionId, String, bool)> = Vec::new();
+        for set in open_question_sets(decisions)? {
+            if theirs(set.asker(), set.created_at_ms()) {
+                open.push((set.decision_id().clone(), set.asker().to_owned(), false));
+            }
+        }
+        for alert in alerts::open_alerts(decisions)? {
+            if theirs(alert.asker(), alert.created_at_ms()) {
+                open.push((alert.decision_id().clone(), alert.asker().to_owned(), true));
+            }
+        }
         let mut withdrawn = false;
         let mut first_failure = None;
-        for set in open_question_sets(decisions)? {
-            if !theirs(&set) {
-                continue;
-            }
+        for (decision_id, asker, alert) in open {
             match decisions.owner().withdraw(
-                set.decision_id(),
+                &decision_id,
                 &meerkat_runtime::decision::DecisionWithdrawer::Host,
             ) {
                 Ok(_) => {
                     withdrawn = true;
-                    tracing::info!(
-                        mob_id = %surface.mob_id,
-                        decision_id = %set.decision_id(),
-                        asker = %set.asker(),
-                        why,
-                        "a question set was withdrawn: the member that asked it, private to a \
-                         person, ended"
-                    );
+                    if alert {
+                        tracing::info!(
+                            mob_id = %surface.mob_id,
+                            decision_id = %decision_id,
+                            asker = %asker,
+                            why,
+                            "an alert was withdrawn: the member that raised it, private to a \
+                             person, ended"
+                        );
+                    } else {
+                        tracing::info!(
+                            mob_id = %surface.mob_id,
+                            decision_id = %decision_id,
+                            asker = %asker,
+                            why,
+                            "a question set was withdrawn: the member that asked it, private to \
+                             a person, ended"
+                        );
+                    }
                 }
                 Err(DecisionError::Refused {
                     refusal: DecisionRefusal::NotOpen | DecisionRefusal::Expired,
@@ -777,9 +844,9 @@ impl EndedPrivateMemberQuestionSets {
                     tracing::debug!(
                         %error,
                         mob_id = %surface.mob_id,
-                        decision_id = %set.decision_id(),
-                        "a question set of an ended member private to a person could not be \
-                         withdrawn"
+                        decision_id = %decision_id,
+                        "a question set or an alert of an ended member private to a person \
+                         could not be withdrawn"
                     );
                     if first_failure.is_none() {
                         first_failure = Some(error);
@@ -842,11 +909,15 @@ impl EndedPrivateMemberQuestionSets {
             return;
         }
         self.withdrawing(|surface| {
-            Self::withdraw_open_sets(surface, "its end was found in the journal", |set| {
-                owners
-                    .private_holder_ended(&surface.mob_id, set.asker(), set.created_at_ms())
-                    .is_some()
-            })
+            Self::withdraw_open_sets(
+                surface,
+                "its end was found in the journal",
+                |asker, asked_at_ms| {
+                    owners
+                        .private_holder_ended(&surface.mob_id, asker, asked_at_ms)
+                        .is_some()
+                },
+            )
         })
         .await;
     }
@@ -864,15 +935,15 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberQuest
             }
             let owners = self.owners.upgrade();
             let owners = owners.as_ref().and_then(|owners| owners.get());
-            Self::withdraw_open_sets(surface, "its end was followed", |set| {
-                set.asker() == asker
-                    && (set.created_at_ms() <= ended_at_ms
+            Self::withdraw_open_sets(surface, "its end was followed", |asked_by, asked_at_ms| {
+                asked_by == asker
+                    && (asked_at_ms <= ended_at_ms
                         || owners
                             .and_then(|owners| {
                                 owners.ends_with_a_private_member(
                                     &surface.mob_id,
                                     &asker,
-                                    set.created_at_ms(),
+                                    asked_at_ms,
                                     ended_at_ms,
                                 )
                             })
@@ -959,9 +1030,37 @@ fn holds_a_set(decisions: &RuntimeDecisions) -> bool {
 /// `tick` while a set waits for its deadline. `None`, starting nothing,
 /// for a runtime that keeps no durable decisions, for a candidate launch,
 /// and outside an async runtime.
+// The runtime arms `spawn_member_decisions_driver`; rows that drive the
+// questions' executor alone arm this one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_ask_user_driver(
     decisions: &RuntimeDecisions,
     notices: Arc<dyn AskUserNotices>,
+    tick: Duration,
+    held: Arc<tokio::sync::Notify>,
+) -> Option<AskUserDriver> {
+    spawn_stock_driver(decisions, notices, None, tick, held)
+}
+
+/// [`spawn_ask_user_driver`] with the executor of the alerts the runtime's
+/// members raise beside the questions' ([`alerts`]): one driver passes over
+/// both kinds, started by the first set or alert the runtime holds (`held`
+/// is signalled by each), or at once when the decision store already holds
+/// one of either kind.
+pub(crate) fn spawn_member_decisions_driver(
+    decisions: &RuntimeDecisions,
+    notices: Arc<dyn AskUserNotices>,
+    alert_notices: Arc<dyn meerkat_runtime::alert_user::AlertUserNotices>,
+    tick: Duration,
+    held: Arc<tokio::sync::Notify>,
+) -> Option<AskUserDriver> {
+    spawn_stock_driver(decisions, notices, Some(alert_notices), tick, held)
+}
+
+fn spawn_stock_driver(
+    decisions: &RuntimeDecisions,
+    notices: Arc<dyn AskUserNotices>,
+    alert_notices: Option<Arc<dyn meerkat_runtime::alert_user::AlertUserNotices>>,
     tick: Duration,
     held: Arc<tokio::sync::Notify>,
 ) -> Option<AskUserDriver> {
@@ -985,19 +1084,32 @@ pub(crate) fn spawn_ask_user_driver(
             return None;
         }
     };
+    let mut executors = vec![executor];
+    let with_alerts = alert_notices.is_some();
+    if let Some(alert_notices) = alert_notices {
+        match meerkat_runtime::alert_user::AlertUserExecutor::new(alert_notices) {
+            Ok(executor) => executors.push(Arc::new(executor)),
+            Err(error) => {
+                tracing::warn!(%error, "ended alerts are not delivered: no executor");
+            }
+        }
+    }
     let started = Arc::new(std::sync::Mutex::new(None));
     let starter = tokio::spawn({
         let started = Arc::clone(&started);
         let decisions = decisions.clone();
         async move {
             // The executor's claim creates the store's lock files: it waits
-            // for the first set, unless an earlier process left one.
-            if !holds_a_set(&decisions) {
+            // for the first set (or alert), unless an earlier process left
+            // one.
+            let has_work =
+                holds_a_set(&decisions) || (with_alerts && alerts::holds_an_alert(&decisions));
+            if !has_work {
                 held.notified().await;
             }
             match DecisionExecutorDriver::spawn(
                 &decisions,
-                vec![executor],
+                executors,
                 Arc::new(AskUserApproverCurrent),
                 tick,
             ) {
@@ -1186,7 +1298,8 @@ pub(crate) fn open_question_sets(
 }
 
 /// The asking member of every question set `decisions` hold, open or ended,
-/// each as its set names it. A row this version cannot read names none. A
+/// each as its set names it, and the raising member of every alert they
+/// hold ([`alerts`]). A row this version cannot read names none. A
 /// runtime that keeps no durable decisions has none. A read, with no rule
 /// in it.
 ///
@@ -1217,6 +1330,7 @@ pub(crate) fn question_set_askers(
             _ => break,
         }
     }
+    askers.extend(alerts::alert_askers(decisions)?);
     Ok(askers)
 }
 
@@ -1413,13 +1527,22 @@ pub(crate) enum QuestionSetAsker {
 
 /// Whose question set `row` is: what a read of decisions asks before it
 /// shows one, since a question set is seen only by who may see its asking
-/// member.
+/// member. An alert a member raised ([`alerts`]) is its raising member's by
+/// the same rule: its raiser is answered as its asker, so no read of
+/// decisions shows an alert to a caller who may not see the member that
+/// raised it.
 pub(crate) fn question_set_asker(row: &StoredDecision) -> QuestionSetAsker {
     match row.descriptor.kind.as_str() {
         ASK_USER_QUESTIONS_KIND => match AskUserBody::of(row) {
             Ok(body) => QuestionSetAsker::Asker(body.asker),
             Err(_) => QuestionSetAsker::Unreadable,
         },
+        meerkat_runtime::alert_user::ALERT_USER_ALERT_KIND => {
+            match meerkat_runtime::alert_user::AlertUserBody::of(row) {
+                Ok(body) => QuestionSetAsker::Asker(body.asker),
+                Err(_) => QuestionSetAsker::Unreadable,
+            }
+        }
         _ => QuestionSetAsker::NotAQuestionSet,
     }
 }

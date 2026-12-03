@@ -33,14 +33,14 @@ export interface DecisionCardView {
   presentations?: readonly DecisionPresentationView[];
   /** The caller may read the decision's status, not what it holds. */
   statusOnly: boolean;
-  /** For the card of a question set that stands in for the card a person
-   *  answers: why that card is not here. `not_listed`: the list of question
-   *  sets was read and does not hold the set. `not_read`: the question sets
-   *  are not read here at all. */
+  /** For the card of a question set or of an alert that stands in for the
+   *  card a person answers or acknowledges: why that card is not here.
+   *  `not_listed`: the list of question sets (of alerts) was read and does
+   *  not hold it. `not_read`: that list is not read here at all. */
   unanswerable?: QuestionSetUnanswerable;
 }
 
-/** Why a question set has no card a person answers. */
+/** Why a question set or an alert has no card a person acts on. */
 export type QuestionSetUnanswerable = "not_listed" | "not_read";
 
 type RawRecord = Record<string, unknown>;
@@ -209,6 +209,55 @@ export function decisionCardsBesideQuestions(
   return cards
     .filter((card) => card.kind !== QUESTION_SET_DECISION_KIND || !held.has(card.decisionId))
     .map(standingIn("not_listed"));
+}
+
+/** The decision kind of an alert an agent raised (`alert_user`). */
+export const ALERT_DECISION_KIND = "alert_user.alert";
+
+/** What the decision cards read of the agents' alert list: its status, the
+ *  open alerts it holds and the alerts this console acknowledged. */
+export interface AlertListView {
+  status?: string;
+  alerts: readonly { pendingId: string }[];
+  closed: readonly { alert: { pendingId: string } }[];
+}
+
+/** The decision cards the Pending tab lists beside the agents' alerts, by
+ *  the rule of the question sets (`decisionCardsBesideQuestions`): an alert
+ *  is a durable decision too, so the decisions' read lists it; an alert the
+ *  alert list holds is the alert list's to show, as the card a person
+ *  acknowledges (or as the card of an alert this console acknowledged), and
+ *  its decision card is left out: nobody gets one alert twice. An alert the
+ *  alert list was read without keeps its decision card, the one place that
+ *  then shows it. Before the first read of the alert list (`loading`) every
+ *  decision card of an alert waits for that read. Where the alerts are not
+ *  read (no list, or one that failed, was refused or is not offered), the
+ *  decision card is the one place that shows an alert. */
+export function decisionCardsBesideAlerts(
+  cards: readonly DecisionCardView[],
+  alerts: AlertListView | undefined,
+): readonly DecisionCardView[] {
+  const status = alerts?.status;
+  // An alert's card that stays says why nobody can acknowledge it there.
+  const standingIn = (why: QuestionSetUnanswerable) => (card: DecisionCardView): DecisionCardView =>
+    (card.kind === ALERT_DECISION_KIND && card.unanswerable !== why ? { ...card, unanswerable: why } : card);
+  if (!alerts || (status !== "loading" && status !== "ready" && status !== "stale")) return cards.map(standingIn("not_read"));
+  if (status === "loading") return cards.filter((card) => card.kind !== ALERT_DECISION_KIND);
+  const held = new Set([
+    ...alerts.alerts.map((alert) => alert.pendingId),
+    ...alerts.closed.map((closed) => closed.alert.pendingId),
+  ]);
+  return cards
+    .filter((card) => card.kind !== ALERT_DECISION_KIND || !held.has(card.decisionId))
+    .map(standingIn("not_listed"));
+}
+
+/** What the card of an alert says in place of the Acknowledge button: why
+ *  the button is not here, and where the alert is acknowledged. */
+export function alertStandInHint(why: QuestionSetUnanswerable): string {
+  return why === "not_listed"
+    ? "This card has no Acknowledge button: the list of alerts agents raised does not hold this alert. It is acknowledged here, once the list holds it."
+    : "This card has no Acknowledge button: the alerts agents raised could not be read here. This alert is acknowledged here, once they can be read.";
 }
 
 /** What the card of a question set says in place of an answer form: why the

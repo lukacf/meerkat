@@ -20263,6 +20263,18 @@ svg[data-svg=fit],
   outline-offset: 2px;
   border-radius: var(--_cc-radius-xs);
 }
+.cc-alert__text {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  background: var(--_cc-surface-canvas);
+  font-size: var(--_cc-text-sm);
+  line-height: 1.45;
+  color: var(--_cc-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* src/styles/access.css */
 .access-panel__state {

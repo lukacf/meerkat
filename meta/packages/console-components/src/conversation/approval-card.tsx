@@ -511,13 +511,17 @@ export function PrivateReplyCard({ item, onDismiss }: {
   );
 }
 
-export function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0, questionSets = 0, questionStatus }: {
+export function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0, questionSets = 0, questionStatus, alerts = 0 }: {
   snapshot?: PendingApprovalSnapshot;
   onOpen(pendingId?: string): void;
   /** Host-provided attention items, counted with the approvals. */
   hostItems?: number;
   /** Replies meant for the signed-in person alone, counted with them too. */
   replies?: number;
+  /** The open alerts agents raised to a person, of a list that was read
+   *  (`countedAlerts`), counted with them too: an alert waits for someone's
+   *  acknowledgement. */
+  alerts?: number;
   /** The open sets of questions agents asked a person, counted with them
    *  too: a question waits for someone as an approval does. */
   questionSets?: number;
@@ -542,7 +546,7 @@ export function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0
   // A read of the question sets that failed, or a list that may be out of
   // date, is said even where nothing else is shown.
   const questionsUnread = questionsShown && (questionStatus === "stale" || questionStatus === "unavailable");
-  if (!approvalsShown && hostItems === 0 && replies === 0 && sets === 0 && !questionsUnread) return null;
+  if (!approvalsShown && hostItems === 0 && replies === 0 && sets === 0 && alerts === 0 && !questionsUnread) return null;
   const requests = approvalsShown && snapshot ? snapshot.requests.filter((request) => request.status === "pending"
     && snapshot.decisions[request.pendingId]?.phase !== "settled"
     && (!viewer || approvalAudience(request, viewer).kind === "you")) : [];
@@ -550,14 +554,15 @@ export function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0
   const approvalStatus = !approvalsShown ? "" : ready ? `${requests.length} pending approval${requests.length === 1 ? "" : "s"}` : snapshot?.status === "loading" ? "Checking approvals" : snapshot?.status === "stale" ? "Approvals may be out of date" : "Approvals unavailable";
   const questionWords = questionsReady ? (sets ? `${sets} question set${sets === 1 ? "" : "s"}` : "")
     : questionStatus === "loading" ? "Checking questions" : questionStatus === "stale" ? "Questions may be out of date" : "Questions unavailable";
+  const alertWords = alerts ? `${alerts} alert${alerts === 1 ? "" : "s"}` : "";
   const hostStatus = hostItems ? `${hostItems} item${hostItems === 1 ? "" : "s"} from the host` : "";
   const replyStatus = replies ? `${replies} ${replies === 1 ? "reply" : "replies"} for you` : "";
-  const status = [approvalStatus, questionWords, hostStatus, replyStatus].filter(Boolean).join(", ");
+  const status = [approvalStatus, alertWords, questionWords, hostStatus, replyStatus].filter(Boolean).join(", ");
   // A known count is never hidden. The number is the count of what was
   // read: the approvals of a list that is ready, the sets of a list that is
   // ready, and what the host gives. The words say what is still being read
   // or could not be read.
-  const count = (ready ? requests.length : 0) + sets + hostItems + replies;
+  const count = (ready ? requests.length : 0) + sets + alerts + hostItems + replies;
   const allReady = ready && questionsReady;
   // A placeholder stands alone only when nothing was read: "..." while
   // what is not ready is only still being read, "!" when a list is out of
@@ -569,10 +574,10 @@ export function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0
   return (
     <section className="cc-approval-attention" aria-label="Needs you" data-testid="approval-attention" data-state={approvalsShown ? snapshot?.status : "ready"} data-pending={count > 0}>
       <button className="cc-approval-attention__open" type="button" aria-label={`Needs you, ${status}`} title={status}
-        // One approval and nothing else opens on that approval; question
-        // sets head the inbox's Pending list, so with them, and while they
-        // are not read, the list opens.
-        onClick={() => onOpen(allReady && requests.length === 1 && sets === 0 ? requests[0].pendingId : undefined)}>
+        // One approval and nothing else opens on that approval; alerts and
+        // question sets head the inbox's Pending list, so with them, and
+        // while the sets are not read, the list opens.
+        onClick={() => onOpen(allReady && requests.length === 1 && sets === 0 && alerts === 0 ? requests[0].pendingId : undefined)}>
         <svg className="cc-approval-attention__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="m4 5-2 9v5h20v-5l-2-9H4Z" /><path d="M2 14h6l2 3h4l2-3h6" />
         </svg>

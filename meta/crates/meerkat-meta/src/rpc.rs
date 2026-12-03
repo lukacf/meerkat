@@ -24,6 +24,7 @@ use crate::runtime::{
 };
 use crate::unified_runtime::{EventQuery, MobEntryRef, UnifiedRuntime};
 
+pub(crate) mod alert_methods;
 mod console_ingress;
 mod gating_methods;
 pub(crate) mod identity_methods;
@@ -820,6 +821,9 @@ pub fn handle_meta_rpc_json(
                 storage_methods::STORAGE_DOCTOR_METHOD,
             ];
             methods.extend_from_slice(MOBPACK_AUTHORING_METHODS);
+            // The alerts members raise to a person: named last, after
+            // every method an earlier release named.
+            methods.push("meta/gating/alerts");
             JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION.to_string(),
                 id: response_id,
@@ -1317,6 +1321,10 @@ pub fn handle_meta_rpc_json(
         // question set (`crate::ask_user`).
         "meta/gating/questions" => {
             question_set_methods::gating_questions_response(None, &request.params, response_id)
+        }
+        // Nor an alert (`crate::ask_user::alerts`).
+        "meta/gating/alerts" => {
+            alert_methods::gating_alerts_response(None, &request.params, response_id)
         }
         "meta/gating/withdraw" => {
             // The RPC caller is the embedding host: it withdraws requests it
@@ -3360,6 +3368,10 @@ async fn handle_unified_rpc_json_inner(
                     !mob_addressing::stdio_method_serves_the_launch_mob_only(method)
                 });
             }
+            // The alerts members raise to a person, read as their question
+            // sets are (the process's, whatever mob a request names): named
+            // last, after every method an earlier release named.
+            methods.push("meta/gating/alerts");
             // H1/H2 storage durability resolution — same object as
             // `meta/status`; `null` when the spec was composed externally
             // without a declaration.
@@ -4535,6 +4547,27 @@ async fn handle_unified_rpc_json_inner(
             ) =>
         {
             question_set_methods::gating_decide_question_set(
+                runtime.ask_user_slot(),
+                &request.params,
+                response_id,
+            )
+        }
+        // The open alerts the runtime's members raised
+        // (`crate::ask_user::alerts`): the host reads them all.
+        "meta/gating/alerts" => alert_methods::gating_alerts_response(
+            runtime.ask_user_slot().decisions().as_ref(),
+            &request.params,
+            response_id,
+        ),
+        // A pending id that names an alert is acknowledged through the
+        // decision owner, on a branch of its own.
+        "meta/gating/decide"
+            if alert_methods::gating_decide_names_alert(
+                runtime.ask_user_slot(),
+                &request.params,
+            ) =>
+        {
+            alert_methods::gating_decide_alert(
                 runtime.ask_user_slot(),
                 &request.params,
                 response_id,

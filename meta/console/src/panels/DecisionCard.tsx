@@ -9,7 +9,9 @@ import {
 } from "../../../packages/console-components/src/panel-kit";
 import type { Tone } from "../../../packages/console-components/src/panel-kit";
 import {
+  ALERT_DECISION_KIND,
   QUESTION_SET_DECISION_KIND,
+  alertStandInHint,
   decisionKindWords,
   isIdentityChangeDecision,
   phaseWords,
@@ -123,9 +125,11 @@ export function DecisionCard({ card, now, own }: {
             <p className="cc-approval__hint cc-decision__hint">
               {card.kind === QUESTION_SET_DECISION_KIND
                 ? questionSetStandInHint(card.unanswerable ?? "not_read", card.requesterName)
-                : identityChange
-                  ? "Decide where it was presented. A person cannot approve their own request."
-                  : "Decide where it was presented."}
+                : card.kind === ALERT_DECISION_KIND
+                  ? alertStandInHint(card.unanswerable ?? "not_read")
+                  : identityChange
+                    ? "Decide where it was presented. A person cannot approve their own request."
+                    : "Decide where it was presented."}
             </p>
           ) : null}
         </>

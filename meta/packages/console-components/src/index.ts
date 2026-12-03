@@ -113,6 +113,7 @@ export { ConsoleTransportStatus, consoleTransportLabel } from "./conversation/tr
 
 export * from "./conversation/approval-card";
 export * from "./conversation/question-set-card";
+export * from "./conversation/alert-card";
 
 export * from "./conversation/context-chips";
 

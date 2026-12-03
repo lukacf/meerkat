@@ -2641,13 +2641,16 @@ impl UnifiedRuntime {
             self.console_schedule_doors.served(),
             self.mob_id(),
         );
-        let driver = crate::ask_user::spawn_ask_user_driver(
+        // The composition's own handle of its mob: a back-edge, never its
+        // public owner. One sender carries the notices of both kinds: the
+        // questions the members ask and the alerts they raise.
+        let notices = Arc::new(crate::ask_user::MemberKeyedNotices::new(
+            self.default_mob().mob_runtime.clone(),
+        ));
+        let driver = crate::ask_user::spawn_member_decisions_driver(
             &self.durable_decisions,
-            // The composition's own handle of its mob: a back-edge, never
-            // its public owner.
-            Arc::new(crate::ask_user::MemberKeyedNotices::new(
-                self.default_mob().mob_runtime.clone(),
-            )),
+            notices.clone(),
+            notices,
             crate::durable_decisions::DecisionExecutorDriver::DEFAULT_TICK,
             surface.held_signal(),
         );

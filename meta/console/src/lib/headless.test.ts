@@ -413,8 +413,10 @@ test("headless command execution models lifecycle, routing, and gating commands 
     CONSOLE_RPC_METHODS.gatingAudit,
     CONSOLE_RPC_METHODS.gatingDecide,
     CONSOLE_RPC_METHODS.gatingQuestions,
+    CONSOLE_RPC_METHODS.gatingAlerts,
   ];
   assert.equal(CONSOLE_RPC_METHODS.gatingQuestions, "meta/gating/questions");
+  assert.equal(CONSOLE_RPC_METHODS.gatingAlerts, "meta/gating/alerts");
   const transport = createFakeTransport({ capabilities: { methods, version: "cap-all" } });
   const controller = createMetaConsoleController({ transport });
 
@@ -449,6 +451,7 @@ test("headless command execution models lifecycle, routing, and gating commands 
     CONSOLE_COMMAND_NAMES.listGatingAudit,
     CONSOLE_COMMAND_NAMES.decideGating,
     CONSOLE_COMMAND_NAMES.listQuestionSets,
+    CONSOLE_COMMAND_NAMES.listAlerts,
   ]) {
     assert.equal(typeof command, "string", "the gating commands are modeled");
     assert.equal((await controller.commands.execute({

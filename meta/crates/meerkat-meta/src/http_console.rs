@@ -1,5 +1,6 @@
 //! HTTP routes for the admin console REST API.
 
+mod alerts;
 pub(crate) mod audit;
 mod every_mob;
 mod mcp_apps;
@@ -10550,9 +10551,10 @@ fn console_rpc_access_requirements(
             one(ACTION_AGENT_SPAWN, None)
         }
         "meta/gating/decide" => one(ACTION_GATING_DECIDE, None),
-        "meta/gating/pending" | "meta/gating/audit" | "meta/gating/questions" => {
-            one(ACTION_GATING_VIEW, None)
-        }
+        "meta/gating/pending"
+        | "meta/gating/audit"
+        | "meta/gating/questions"
+        | "meta/gating/alerts" => one(ACTION_GATING_VIEW, None),
         crate::rpc::CONSOLE_AUDIT_METHOD => one(ACTION_AUDIT_VIEW, None),
         "meta/mob_events/query" | "meta/mob_events/subscribe" => one(ACTION_MOB_OBSERVE, None),
         "meta/reconcile_edges"
@@ -10951,6 +10953,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/routing/routes/list"
         | "meta/gating/pending"
         | "meta/gating/questions"
+        | "meta/gating/alerts"
         | "meta/gating/audit"
         | "meta/gating/decide"
         | "meta/storage/doctor"
@@ -19294,6 +19297,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                 methods.extend(topology_methods);
                 capabilities
             });
+            // The alerts members raise to a person, read beside their
+            // question sets: named last, after every method an earlier
+            // release named, and acknowledged through `meta/gating/decide`.
+            if module_runtime.is_some() {
+                methods.push("meta/gating/alerts");
+            }
             // Intersect the advertised methods with the caller's grants, the
             // same way `/console/experience` does, so a non-admin doesn't get
             // a method list its panels act on only to hit `-32030`. A probe
@@ -21882,6 +21891,24 @@ async fn handle_console_runtime_rpc_with_visibility(
             question_sets::list(runtime, access_view, response_id)
         })
         .await,
+        // A list of the host, by the rule of the question sets above: the
+        // door takes the selector on it, and this arm does not read it. An
+        // alert is a launch mob member's today, as a question set is.
+        "meta/gating/alerts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            if module_runtime.is_none() {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            }
+            alerts::list(runtime, access_view, response_id)
+        })
+        .await,
         "meta/gating/audit" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
@@ -22029,6 +22056,28 @@ async fn handle_console_runtime_rpc_with_visibility(
                 && let Some(answer) = question_sets::decide(
                     decisions,
                     set,
+                    &request.params,
+                    response_id.clone(),
+                    access,
+                    access_view,
+                    governance,
+                    authenticated_principal,
+                )
+                .await
+            {
+                return answer;
+            }
+            // A pending id that names an alert a member raised
+            // (`crate::ask_user::alerts`) is acknowledged on a branch of
+            // its own, by the same person under the same checks. An alert
+            // the read does not list to this caller is not this branch's:
+            // it answers nothing for it, here or when its decision commits,
+            // and the request takes every later step as an id that is not
+            // pending.
+            if let Some((decisions, alert)) = alerts::named(runtime, pending_id)
+                && let Some(answer) = alerts::decide(
+                    decisions,
+                    alert,
                     &request.params,
                     response_id.clone(),
                     access,

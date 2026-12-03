@@ -99,42 +99,75 @@ async fn wait_for_spawn_wiring_release_for_test(identity: &AgentIdentity) {
 /// the actor, until the test releases it, so a row can end the process
 /// between a spawn's membership append and its activation.
 #[cfg(test)]
-static SPAWN_ACTIVATION_START_HOLDS_FOR_TEST: std::sync::Mutex<
-    Vec<(
-        AgentIdentity,
-        Arc<crate::tokio::sync::watch::Sender<bool>>,
-        crate::tokio::sync::watch::Receiver<bool>,
-    )>,
-> = std::sync::Mutex::new(Vec::new());
+static SPAWN_ACTIVATION_START_HOLDS_FOR_TEST: std::sync::Mutex<Vec<StartHoldEntry>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// Hold every spawn activation of `identity` at its first stage (the
-/// publication of its trusted peer, which runs off the actor) until the
-/// returned hold's `release` sends `true`. The actor is free while the stage
-/// waits.
+#[cfg(test)]
+struct StartHoldEntry {
+    mob_id: MobId,
+    identity: AgentIdentity,
+    entered: Arc<crate::tokio::sync::watch::Sender<bool>>,
+    released: crate::tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+pub(in crate::runtime) struct SpawnStartHoldForTest {
+    pub(in crate::runtime) entered: crate::tokio::sync::watch::Receiver<bool>,
+    pub(in crate::runtime) release: crate::tokio::sync::watch::Sender<bool>,
+    registration: Arc<crate::tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl Drop for SpawnStartHoldForTest {
+    fn drop(&mut self) {
+        SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| !Arc::ptr_eq(&entry.entered, &self.registration));
+    }
+}
+
 #[cfg(test)]
 pub(in crate::runtime) fn hold_spawn_activation_start_for_test(
+    mob_id: &MobId,
     identity: &AgentIdentity,
-) -> SpawnWiringHoldForTest {
-    let (entered_tx, entered) = crate::tokio::sync::watch::channel(false);
+) -> SpawnStartHoldForTest {
+    let (tx, entered) = crate::tokio::sync::watch::channel(false);
+    let registration = Arc::new(tx);
     let (release, released) = crate::tokio::sync::watch::channel(false);
     SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((identity.clone(), Arc::new(entered_tx), released));
-    SpawnWiringHoldForTest { entered, release }
+        .push(StartHoldEntry {
+            mob_id: mob_id.clone(),
+            identity: identity.clone(),
+            entered: registration.clone(),
+            released,
+        });
+    SpawnStartHoldForTest {
+        entered,
+        release,
+        registration,
+    }
 }
 
 #[cfg(test)]
-async fn wait_for_spawn_activation_start_release_for_test(identity: &AgentIdentity) {
-    let held = SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(armed, _, _)| armed == identity)
-        .map(|(_, entered, released)| (Arc::clone(entered), released.clone()));
-    if let Some((entered, mut released)) = held {
-        entered.send_replace(true);
-        let _ = released.wait_for(|released| *released).await;
+async fn wait_for_spawn_activation_start_release_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) {
+    let held = {
+        let mut holds = SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds
+            .iter()
+            .position(|entry| &entry.mob_id == mob_id && &entry.identity == identity)
+            .map(|index| holds.swap_remove(index))
+    };
+    if let Some(mut hold) = held {
+        hold.entered.send_replace(true);
+        let _ = hold.released.wait_for(|released| *released).await;
     }
 }
 
@@ -287,6 +320,35 @@ fn spawn_facts_step_fault_for_test(
     )))
 }
 
+#[cfg(test)]
+static INITIAL_TURN_REFUSALS: std::sync::Mutex<Vec<(MobId, AgentIdentity)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(in crate::runtime) fn fail_initial_turn_for_test(mob: &MobId, identity: &AgentIdentity) {
+    INITIAL_TURN_REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob.clone(), identity.clone()));
+}
+
+#[cfg(test)]
+fn check_initial_turn_for_test(mob: &MobId, identity: &AgentIdentity) -> Result<(), MobError> {
+    let mut refusals = INITIAL_TURN_REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(i) = refusals
+        .iter()
+        .position(|(id, member)| id == mob && member == identity)
+    {
+        refusals.swap_remove(i);
+        return Err(MobError::Internal(
+            "initial turn admission refused by test".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Monotonic per-actor identifier for one spawn activation.
 ///
 /// Mirrors the `actor_ticket!` shape used by the admission and resume lanes;
@@ -399,11 +461,17 @@ impl SpawnActivationStage {
     }
 }
 
+#[derive(Default)]
+pub(in crate::runtime) struct SpawnStageSuccess {
+    #[cfg(feature = "runtime-adapter")]
+    kickoff: Option<super::KickoffCompletion>,
+}
+
 /// Typed completion of one staged activation step.
 pub(in crate::runtime) struct SpawnActivationStageOutcome {
     pub(in crate::runtime) stage: SpawnActivationStage,
     pub(in crate::runtime) custody: SpawnActivationCustody,
-    pub(in crate::runtime) result: Result<(), MobError>,
+    pub(in crate::runtime) result: Result<SpawnStageSuccess, MobError>,
 }
 
 /// Off-actor work for one stage. Owns every resource it needs; it never
@@ -436,6 +504,9 @@ enum SpawnActivationWork {
     /// Only the member-local readiness and the runtime admission remain.
     InitialTurn {
         completion: Box<SubmitWorkDispatchCompletion>,
+        /// The incarnation whose kickoff this turn is, when it is one: the
+        /// worker then attaches the kickoff's waiter to the admitted input.
+        kickoff: Option<AgentRuntimeId>,
     },
 }
 
@@ -447,8 +518,6 @@ pub(in crate::runtime) struct SpawnActivationWorkerContext {
     session_service: Arc<dyn MobSessionService>,
     #[cfg(feature = "runtime-adapter")]
     runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
-    #[cfg(feature = "runtime-adapter")]
-    autonomous_initial_turns: Arc<tokio::sync::Mutex<BTreeMap<AgentIdentity, InitialTurnHandle>>>,
     command_tx: mpsc::Sender<RoutedMobCommand>,
     mob_id: MobId,
 }
@@ -458,7 +527,7 @@ impl SpawnActivationWorkerContext {
         &self,
         custody: &SpawnActivationCustody,
         work: SpawnActivationWork,
-    ) -> Result<(), MobError> {
+    ) -> Result<SpawnStageSuccess, MobError> {
         let agent_identity = &custody.agent_identity;
         match work {
             SpawnActivationWork::PublishTrustedPeer {
@@ -467,7 +536,8 @@ impl SpawnActivationWorkerContext {
                 endpoint,
             } => {
                 #[cfg(test)]
-                wait_for_spawn_activation_start_release_for_test(agent_identity).await;
+                wait_for_spawn_activation_start_release_for_test(&self.mob_id, agent_identity)
+                    .await;
                 #[cfg(test)]
                 spawn_activation_start_fault_for_test(&self.mob_id, agent_identity)?;
                 self.provisioner
@@ -489,17 +559,69 @@ impl SpawnActivationWorkerContext {
                 bridge_session_id,
                 input,
             } => {
-                self.admit_autonomous_kickoff(agent_identity, bridge_session_id, *input)
-                    .await
+                return self
+                    .admit_autonomous_kickoff(agent_identity, bridge_session_id, *input)
+                    .await;
             }
             SpawnActivationWork::OptionalPeerIngress { member_ref } => {
                 self.optional_peer_ingress(agent_identity, &member_ref)
                     .await
             }
-            SpawnActivationWork::InitialTurn { completion } => {
-                self.realize_initial_turn(agent_identity, *completion).await
+            SpawnActivationWork::InitialTurn {
+                completion,
+                kickoff,
+            } => {
+                return self
+                    .realize_member_initial_turn(agent_identity, *completion, kickoff)
+                    .await;
             }
+        }?;
+        Ok(SpawnStageSuccess::default())
+    }
+
+    /// Realize a turn-driven member's first turn off the actor and, when
+    /// the turn is the member's kickoff (`kickoff` names its incarnation),
+    /// own the kickoff's completion wait: the input the admission took is
+    /// found under the incarnation's kickoff key and its outcome re-enters
+    /// the actor with `KickoffOutcomeResolved`, as an autonomous kickoff's
+    /// does. A spawn's activation and the start of a kickoff a member owes
+    /// both realize the turn here.
+    async fn realize_member_initial_turn(
+        &self,
+        agent_identity: &AgentIdentity,
+        completion: SubmitWorkDispatchCompletion,
+        kickoff: Option<AgentRuntimeId>,
+    ) -> Result<SpawnStageSuccess, MobError> {
+        #[cfg(feature = "runtime-adapter")]
+        if let Some(runtime_id) = kickoff {
+            let completion = self
+                .realize_kickoff_turn(agent_identity, completion, &runtime_id)
+                .await?;
+            return Ok(SpawnStageSuccess {
+                kickoff: Some(completion),
+            });
         }
+        #[cfg(not(feature = "runtime-adapter"))]
+        let _ = kickoff;
+        self.realize_initial_turn(agent_identity, completion, None)
+            .await
+    }
+
+    /// Admit the member turn and subscribe to that input's completion by
+    /// its incarnation key. The subscription cannot admit a second input.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) async fn realize_kickoff_turn(
+        &self,
+        agent_identity: &AgentIdentity,
+        completion: SubmitWorkDispatchCompletion,
+        agent_runtime_id: &AgentRuntimeId,
+    ) -> Result<super::KickoffCompletion, MobError> {
+        #[cfg(test)]
+        check_initial_turn_for_test(&self.mob_id, agent_identity)?;
+        self.realize_initial_turn(agent_identity, completion, Some(agent_runtime_id))
+            .await?
+            .kickoff
+            .ok_or_else(|| MobError::Internal("kickoff did not take local turn admission".into()))
     }
 
     /// Off-actor realization of the turn-driven spawn kickoff.
@@ -516,13 +638,19 @@ impl SpawnActivationWorkerContext {
     /// an autonomous placed kickoff across a controller crash does not cover
     /// it: a crash before the delivery loses it. A failed delivery unwinds
     /// the spawn and fires no placed revival.
+    ///
+    /// Answers the session the turn was admitted on (the one the member's
+    /// readiness left it on), and none for a completion that admits no turn.
     async fn realize_initial_turn(
         &self,
         agent_identity: &AgentIdentity,
         completion: SubmitWorkDispatchCompletion,
-    ) -> Result<(), MobError> {
+        kickoff: Option<&AgentRuntimeId>,
+    ) -> Result<SpawnStageSuccess, MobError> {
+        #[cfg(not(feature = "runtime-adapter"))]
+        let _ = kickoff;
         match completion {
-            SubmitWorkDispatchCompletion::Completed => Ok(()),
+            SubmitWorkDispatchCompletion::Completed => Ok(SpawnStageSuccess::default()),
             SubmitWorkDispatchCompletion::AwaitPolicySpawn { .. } => {
                 Err(MobError::Internal(format!(
                     "turn-driven spawn kickoff for '{agent_identity}' requested a second policy spawn"
@@ -549,7 +677,7 @@ impl SpawnActivationWorkerContext {
                 self.readiness
                     .dispatch_autonomous(&agent_identity, *material)
                     .await
-                    .map(drop)
+                    .map(|_| SpawnStageSuccess::default())
             }
             SubmitWorkDispatchCompletion::AwaitTurnAdmission {
                 operation_id,
@@ -580,7 +708,35 @@ impl SpawnActivationWorkerContext {
                 // A placed first turn rides the ordinary placed ingress lane
                 // (see the rustdoc above): no carrier intent covers it, and a
                 // failure unwinds the spawn without a revival trigger.
-                match (placed_incarnation, placed_input_id) {
+                #[cfg(feature = "runtime-adapter")]
+                if let Some(id) = kickoff {
+                    if placed_incarnation.is_some() || placed_input_id.is_some() {
+                        return Err(MobError::Internal(
+                            "a local kickoff cannot use placed ingress".into(),
+                        ));
+                    }
+                    let session_id = member_ref.bridge_session_id().cloned().ok_or_else(|| {
+                        MobError::Internal("kickoff turn has no local session".into())
+                    })?;
+                    let adapter = self
+                        .runtime_adapter
+                        .clone()
+                        .ok_or_else(|| MobError::Internal("kickoff turn has no runtime".into()))?;
+                    let (tx, observer) = tokio::sync::oneshot::channel();
+                    let input_id = self
+                        .provisioner
+                        .admit_kickoff_turn(&member_ref, operation_id.as_ref(), *req, id, tx)
+                        .await?;
+                    return Ok(SpawnStageSuccess {
+                        kickoff: Some(super::KickoffCompletion::Turn {
+                            observer,
+                            adapter,
+                            session_id,
+                            input_id,
+                        }),
+                    });
+                }
+                let admitted = match (placed_incarnation, placed_input_id) {
                     (Some(expected_member), Some(input_id)) => {
                         MobActor::admit_placed_ingress_turn(
                             &self.provisioner,
@@ -613,7 +769,8 @@ impl SpawnActivationWorkerContext {
                             self.provisioner.admit_turn(&member_ref, *req).await
                         }
                     }
-                }
+                };
+                admitted.map(|()| SpawnStageSuccess::default())
             }
             SubmitWorkDispatchCompletion::AwaitTurnCompletion { .. } => {
                 Err(MobError::Internal(format!(
@@ -686,7 +843,7 @@ impl SpawnActivationWorkerContext {
         agent_identity: &AgentIdentity,
         bridge_session_id: SessionId,
         input: meerkat_runtime::Input,
-    ) -> Result<(), MobError> {
+    ) -> Result<SpawnStageSuccess, MobError> {
         let adapter = self.runtime_adapter.clone().ok_or_else(|| {
             MobError::Internal(format!(
                 "autonomous member '{agent_identity}' requires admission-capable substrate (runtime adapter)"
@@ -709,17 +866,9 @@ impl SpawnActivationWorkerContext {
             &outcome,
             completion_handle,
         );
-        let waiter = super::spawn_kickoff_outcome_waiter(
-            self.command_tx.clone(),
-            agent_identity.clone(),
-            completion,
-        );
-        self.autonomous_initial_turns
-            .lock()
-            .await
-            .insert(agent_identity.clone(), waiter);
-        tracing::debug!(agent_identity = %agent_identity, "autonomous member started");
-        Ok(())
+        Ok(SpawnStageSuccess {
+            kickoff: completion,
+        })
     }
 }
 
@@ -1711,15 +1860,13 @@ impl MobActor {
             == SpawnActivationCustodyState::Current
     }
 
-    fn spawn_activation_worker_context(&self) -> SpawnActivationWorkerContext {
+    pub(super) fn spawn_activation_worker_context(&self) -> SpawnActivationWorkerContext {
         SpawnActivationWorkerContext {
             readiness: self.detached_member_readiness_context(),
             provisioner: Arc::clone(&self.provisioner),
             session_service: Arc::clone(&self.session_service),
             #[cfg(feature = "runtime-adapter")]
             runtime_adapter: self.runtime_adapter.clone(),
-            #[cfg(feature = "runtime-adapter")]
-            autonomous_initial_turns: Arc::clone(&self.autonomous_initial_turns),
             command_tx: self.command_tx.clone(),
             mob_id: self.definition.id.clone(),
         }
@@ -2090,6 +2237,28 @@ impl MobActor {
             Box::pin(self.settle_spawn_activation(pending, Err(MobError::Internal(reason)))).await;
             return;
         }
+        let result = match result {
+            Ok(success) => {
+                #[cfg(feature = "runtime-adapter")]
+                if let Some(completion) = success.kickoff {
+                    let runtime_id = pending.state.agent_runtime_id.clone();
+                    let identity = runtime_id.identity.clone();
+                    let waiter = super::spawn_kickoff_outcome_waiter(
+                        self.command_tx.clone(),
+                        runtime_id,
+                        Some(completion),
+                    );
+                    self.autonomous_initial_turns
+                        .lock()
+                        .await
+                        .insert(identity, waiter);
+                }
+                #[cfg(not(feature = "runtime-adapter"))]
+                let _ = success;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
         match Box::pin(self.commit_spawn_activation_stage(&mut pending, stage, result)).await {
             Ok(()) => {
                 self.pending_spawn_activations.insert(ticket, pending);
@@ -2171,6 +2340,11 @@ impl MobActor {
                     ))
                     .await);
                 }
+                // The kickoff turn is admitted and the worker attached its
+                // waiter: the kickoff is that waiter's from here, and a
+                // later failed end of this activation does not cancel a
+                // kickoff whose turn runs.
+                pending.state.turn_driven_kickoff = false;
                 pending.phase = SpawnActivationPhase::Commit;
             }
         }
@@ -2187,6 +2361,12 @@ impl MobActor {
         clear_kickoff: bool,
         context: &'static str,
     ) -> MobError {
+        // A recorded kickoff this activation still answers for (a
+        // turn-driven spawn's, until its turn is admitted) is cancelled with
+        // its journal row before the member is taken down: the rollback's
+        // rows end no kickoff, and a start would read it as owed by no
+        // member.
+        Box::pin(self.cancel_unpublished_spawn_kickoff(&mut pending.state)).await;
         let agent_identity = pending.state.agent_identity.clone();
         if clear_kickoff {
             self.clear_kickoff_state(&agent_identity).await;
@@ -2244,6 +2424,13 @@ impl MobActor {
     /// the identity none. An activation that failed after that step holds
     /// no record here and unwinds as before.
     ///
+    /// A turn-driven spawn's kickoff is its first message, and nothing runs
+    /// it before the activation admits its initial turn: until then every
+    /// failed end of the activation cancels it here (an unwind does so
+    /// before its rollback), whether the facts step published it or not and
+    /// whether it is pending or was marked starting for a turn that was then
+    /// refused. Once the turn is admitted the kickoff is its waiter's.
+    ///
     /// The cancellation names the identity, so it is made only for this
     /// activation's own incarnation: while MobMachine binds the identity to
     /// this activation's runtime id. An older activation whose member was
@@ -2251,7 +2438,9 @@ impl MobActor {
     /// owner already ended (a retirement of the member) is answered by
     /// MobMachine as a late arrival: nothing is recorded.
     async fn cancel_unpublished_spawn_kickoff(&mut self, state: &mut SpawnActivateState) {
-        if state.owed_kickoff.take().is_none() {
+        let unpublished = state.owed_kickoff.take().is_some();
+        let unadmitted = std::mem::take(&mut state.turn_driven_kickoff);
+        if !unpublished && !unadmitted {
             return;
         }
         let agent_identity = state.agent_identity.clone();
@@ -2569,13 +2758,18 @@ impl MobActor {
                     return SpawnActivationStep::Continue;
                 };
                 let objective_id = pending.state.objective_id;
+                // A first message the spawn's admission recorded as owed
+                // goes in as the member's kickoff turn: marked starting,
+                // then admitted under the incarnation's kickoff key.
+                let kickoff = pending.state.turn_driven_kickoff;
                 let admission = Box::pin(self.admit_turn_driven_spawn_initial_turn(
                     &pending.state.agent_identity.clone(),
                     &pending.state.agent_runtime_id.clone(),
                     pending.state.fence_token,
-                    &pending.state.operation_id.clone(),
+                    Some(&pending.state.operation_id.clone()),
                     initial_turn_prompt,
                     objective_id,
+                    kickoff,
                 ))
                 .await;
                 let completion = match admission {
@@ -2592,11 +2786,14 @@ impl MobActor {
                     }
                 };
                 match completion {
-                    SubmitWorkDispatchCompletion::Completed => SpawnActivationStep::Continue,
+                    SubmitWorkDispatchCompletion::Completed if !kickoff => {
+                        SpawnActivationStep::Continue
+                    }
                     completion => SpawnActivationStep::Dispatch(
                         SpawnActivationStage::InitialTurn,
                         Box::new(SpawnActivationWork::InitialTurn {
                             completion: Box::new(completion),
+                            kickoff: kickoff.then(|| pending.state.agent_runtime_id.clone()),
                         }),
                     ),
                 }
@@ -2757,10 +2954,15 @@ impl MobActor {
             "finalize_spawn_set_external_member_rebind_capability",
         )?;
 
-        if runtime_mode == crate::MobRuntimeMode::AutonomousHost
-            && !suppress_autonomous_initial_prompt
+        // A kickoff the spawn's admission recorded (a local autonomous
+        // spawn's, and a local turn-driven spawn's first message) is
+        // published here whatever the runtime mode.
+        let recorded_kickoff = state.owed_kickoff.take();
+        if recorded_kickoff.is_some()
+            || (runtime_mode == crate::MobRuntimeMode::AutonomousHost
+                && !suppress_autonomous_initial_prompt)
         {
-            if let Some(kickoff) = state.owed_kickoff.take() {
+            if let Some(kickoff) = recorded_kickoff {
                 // A local spawn's admission marked this kickoff pending in
                 // MobMachine with the membership commit and journaled it in
                 // the member row's own append. What is left are the effects
@@ -3353,19 +3555,32 @@ impl MobActor {
         Ok(())
     }
 
-    /// Machine admission for the turn-driven spawn's initial turn.
+    /// Machine admission for a turn-driven member's first turn: a spawn's
+    /// initial turn, and the kickoff turn a turn-driven member owes.
     ///
     /// The DSL `SubmitWork` transition and the dispatch preparation are actor
     /// authority; the returned completion carries only the member-local
     /// readiness and the runtime admission, which the worker realizes.
-    async fn admit_turn_driven_spawn_initial_turn(
+    ///
+    /// With `kickoff` the turn is the member's kickoff, and both its callers
+    /// (a spawn's activation, and the start of a kickoff a member owes) take
+    /// this one path: a kickoff still pending is marked starting first
+    /// (record before send), and the turn request carries the incarnation's
+    /// kickoff key as its input identity, so the runtime holds one input for
+    /// the incarnation's first message however often it is admitted. An
+    /// error after the mark leaves the kickoff starting with no turn: the
+    /// caller ends it (the activation cancels it, the start resolves it
+    /// failed).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn admit_turn_driven_spawn_initial_turn(
         &mut self,
         agent_identity: &AgentIdentity,
         agent_runtime_id: &AgentRuntimeId,
         fence_token: FenceToken,
-        operation_id: &meerkat_core::ops::OperationId,
+        operation_id: Option<&meerkat_core::ops::OperationId>,
         content: ContentInput,
         inherited_objective_id: Option<meerkat_core::interaction::ObjectiveId>,
+        kickoff: bool,
     ) -> Result<SubmitWorkDispatchCompletion, MobError> {
         let entry = {
             let roster = self.roster.read().await;
@@ -3385,6 +3600,26 @@ impl MobActor {
         let dsl_fence_token = mob_dsl::FenceToken::from_domain(fence_token);
         let dsl_work_id = mob_dsl::WorkId::from_work_ref(&work_ref);
         let dsl_origin = mob_dsl::WorkOrigin::from(origin);
+        if kickoff {
+            if self
+                .dsl_authority
+                .state()
+                .member_kickoff_pending
+                .contains(&dsl_identity)
+            {
+                // Record before send: the kickoff is starting before its
+                // turn is admitted, so a start never admits it a second
+                // time without finding the first under the key.
+                Box::pin(self.apply_kickoff_input(
+                    agent_identity,
+                    mob_dsl::MobMachineInput::KickoffMarkStarting {
+                        member_id: dsl_identity.clone(),
+                    },
+                    "turn_driven_kickoff_mark_starting",
+                ))
+                .await?;
+            }
+        }
         let transition = match mob_dsl::MobMachineMutator::apply(
             &mut self.dsl_authority,
             mob_dsl::MobMachineInput::SubmitWork {
@@ -3446,6 +3681,7 @@ impl MobActor {
                     )?),
                     handling_mode: meerkat_core::types::HandlingMode::Queue,
                     external_delivery_identity: None,
+                    kickoff_turn: kickoff,
                     turn_metadata: None,
                     event_tx: None,
                     completion_tx: None,
@@ -3459,7 +3695,7 @@ impl MobActor {
                     requester: None,
                     // A kickoff is never an operator's notice.
                     operator_notice: None,
-                    operation_id: Some(operation_id.clone()),
+                    operation_id: operation_id.cloned(),
                     placed_completion_obligation: None,
                     placed_completion_context: None,
                 },
@@ -3469,7 +3705,8 @@ impl MobActor {
             agent_identity = %entry.agent_identity,
             runtime_id = %entry.agent_runtime_id,
             completion = completion.kind(),
-            "turn-driven spawn initial turn admitted by the machine"
+            kickoff,
+            "turn-driven member's first turn admitted by the machine"
         );
         Ok(completion)
     }

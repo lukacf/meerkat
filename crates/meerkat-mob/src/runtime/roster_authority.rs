@@ -146,7 +146,7 @@ impl RosterAuthority {
     pub(crate) fn owed_kickoff_prompt(
         &self,
         identity: &AgentIdentity,
-    ) -> Option<&meerkat_core::types::ContentInput> {
+    ) -> Option<&crate::event::RecordedKickoffPrompt> {
         self.roster.owed_kickoff_prompt(identity)
     }
 

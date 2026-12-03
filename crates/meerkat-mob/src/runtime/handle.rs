@@ -19808,14 +19808,14 @@ impl MobHandle {
     #[cfg(all(test, feature = "runtime-adapter"))]
     pub(crate) async fn debug_inject_kickoff_outcome(
         &self,
-        agent_identity: AgentIdentity,
+        runtime_id: AgentRuntimeId,
         outcome: Result<
             meerkat_runtime::completion::CompletionOutcome,
             meerkat_runtime::completion::CompletionWaitError,
         >,
     ) -> Result<(), MobError> {
         self.send_actor_command(|ack_tx| MobCommand::KickoffOutcomeResolved {
-            agent_identity,
+            runtime_id,
             outcome,
             ack_tx,
         })

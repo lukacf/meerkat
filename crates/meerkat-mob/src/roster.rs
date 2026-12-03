@@ -231,7 +231,8 @@ pub struct Roster {
     /// (`MemberSpawnedEvent::kickoff_prompt`). MobMachine owns whether the
     /// kickoff is still owed; this is only its content.
     #[serde(skip)]
-    owed_kickoff_prompts: BTreeMap<AgentIdentity, (Generation, meerkat_core::types::ContentInput)>,
+    owed_kickoff_prompts:
+        BTreeMap<AgentIdentity, (Generation, crate::event::RecordedKickoffPrompt)>,
     /// The continuity intent each member's incarnation was spawned with, with
     /// that incarnation's generation, from its `MemberSpawned` row
     /// (`MemberSpawnedEvent::continuity_intent`): a same-session successor
@@ -932,7 +933,7 @@ impl Roster {
     pub(crate) fn owed_kickoff_prompt(
         &self,
         agent_identity: &AgentIdentity,
-    ) -> Option<&meerkat_core::types::ContentInput> {
+    ) -> Option<&crate::event::RecordedKickoffPrompt> {
         let (generation, prompt) = self.owed_kickoff_prompts.get(agent_identity)?;
         (self.entries.get(agent_identity)?.generation == *generation).then_some(prompt)
     }
@@ -1197,7 +1198,7 @@ impl Roster {
                 seat,
             },
         );
-        match member_spawned.kickoff_prompt() {
+        match member_spawned.kickoff_prompt.as_ref() {
             Some(prompt) => {
                 self.owed_kickoff_prompts.insert(
                     identity.clone(),

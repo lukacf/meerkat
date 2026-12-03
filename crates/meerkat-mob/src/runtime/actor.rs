@@ -2693,17 +2693,38 @@ impl InitialTurnHandle {
     }
 }
 
+/// Only an explicit miss from the existing-input lookup permits fresh admission.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeptKickoffLookup {
+    Attached,
+    Absent,
+    Deferred,
+}
+
 /// What answers an autonomous kickoff's waiter.
 #[cfg(feature = "runtime-adapter")]
 enum KickoffCompletion {
-    /// The kickoff input's live completion.
-    Live(meerkat_runtime::completion::CompletionHandle),
-    /// The kickoff input was terminal already when it was admitted again
-    /// under its key, so no completion will come: its receipt answers.
-    Terminal {
+    /// Observer on the ordinary member admission tail. If that admission
+    /// reused a terminal input there is no live handle; read its receipt.
+    Turn {
+        observer: oneshot::Receiver<
+            Result<
+                meerkat_runtime::completion::CompletionOutcome,
+                meerkat_runtime::completion::CompletionWaitError,
+            >,
+        >,
         adapter: Arc<meerkat_runtime::MeerkatMachine>,
         session_id: SessionId,
-        input_id: meerkat_core::lifecycle::InputId,
+        input_id: meerkat_core::InputId,
+    },
+    /// Keep the admitted input's identity even when it has a live waiter:
+    /// the waiter can end before a reload settles that input.
+    Admitted {
+        handle: Option<meerkat_runtime::completion::CompletionHandle>,
+        adapter: Arc<meerkat_runtime::MeerkatMachine>,
+        session_id: SessionId,
+        input_id: meerkat_core::InputId,
     },
     /// The admission refused the kickoff input: nothing will run it.
     Refused(String),
@@ -2722,20 +2743,22 @@ impl KickoffCompletion {
         outcome: &meerkat_runtime::AcceptOutcome,
         handle: Option<meerkat_runtime::completion::CompletionHandle>,
     ) -> Option<Self> {
-        match (handle, outcome) {
-            (Some(handle), _) => Some(Self::Live(handle)),
-            (None, meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. }) => {
-                Some(Self::Terminal {
-                    adapter: Arc::clone(adapter),
-                    session_id: session_id.clone(),
-                    input_id: existing_id.clone(),
-                })
+        use meerkat_runtime::AcceptOutcome;
+
+        let input_id = match outcome {
+            AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+            AcceptOutcome::Accepted { input_id, .. } if handle.is_some() => input_id,
+            AcceptOutcome::Rejected { reason, .. } => {
+                return Some(Self::Refused(format!("{reason:?}")));
             }
-            (None, meerkat_runtime::AcceptOutcome::Rejected { reason, .. }) => {
-                Some(Self::Refused(format!("{reason:?}")))
-            }
-            (None, _) => None,
-        }
+            _ => return None,
+        };
+        Some(Self::Admitted {
+            handle,
+            adapter: Arc::clone(adapter),
+            session_id: session_id.clone(),
+            input_id: input_id.clone(),
+        })
     }
 
     async fn wait(
@@ -2745,12 +2768,40 @@ impl KickoffCompletion {
         meerkat_runtime::completion::CompletionWaitError,
     > {
         match self {
-            Self::Live(handle) => handle.wait().await,
-            Self::Terminal {
+            Self::Turn {
+                observer,
                 adapter,
                 session_id,
                 input_id,
-            } => terminal_kickoff_outcome(&adapter, &session_id, &input_id).await,
+            } => match observer.await {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(error)) if error.is_requeued_across_stop() => Err(error),
+                _ => terminal_kickoff_outcome(&adapter, &session_id, &input_id).await,
+            },
+            Self::Admitted {
+                handle,
+                adapter,
+                session_id,
+                input_id,
+            } => {
+                use meerkat_runtime::completion::CompletionWaitError;
+
+                if let Some(handle) = handle {
+                    match handle.wait().await {
+                        // Losing the boundary or its observation is not a
+                        // terminal for the input. Read the same input after
+                        // reload; do not dispatch another turn.
+                        Err(
+                            CompletionWaitError::BoundaryRolledBack { .. }
+                            | CompletionWaitError::DurableOutcomeUnknown { .. }
+                            | CompletionWaitError::ChannelClosed
+                            | CompletionWaitError::AuthorityUnavailable(_),
+                        ) => {}
+                        observed => return observed,
+                    }
+                }
+                terminal_kickoff_outcome(&adapter, &session_id, &input_id).await
+            }
             Self::Refused(reason) => Err(
                 meerkat_runtime::completion::CompletionWaitError::AuthorityUnavailable(format!(
                     "the kickoff input was refused at admission: {reason}"
@@ -2760,10 +2811,83 @@ impl KickoffCompletion {
     }
 }
 
-/// The outcome of a kickoff whose input is terminal already, read from the
-/// input's terminal receipt: its finalized outcome, or a typed failure
-/// naming why there is none. A kickoff never waits on an input that can
-/// answer no completion.
+#[cfg(all(test, feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub(super) mod receipt_retry_fixture {
+    use meerkat_core::{InputId, SessionId};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    struct Gate {
+        session: SessionId,
+        input: InputId,
+        retried: Notify,
+        release: Notify,
+    }
+    static ARMED: Mutex<Vec<(Arc<Gate>, bool)>> = Mutex::new(Vec::new());
+
+    pub(in crate::runtime) struct Hold(Arc<Gate>);
+    impl Hold {
+        pub(in crate::runtime) async fn retried(&self) {
+            self.0.retried.notified().await;
+        }
+    }
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(gate, _)| !Arc::ptr_eq(gate, &self.0));
+            self.0.release.notify_one();
+        }
+    }
+    pub(in crate::runtime) fn arm(session: SessionId, input: InputId) -> Hold {
+        let gate = Arc::new(Gate {
+            session,
+            input,
+            retried: Notify::new(),
+            release: Notify::new(),
+        });
+        ARMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((gate.clone(), false));
+        Hold(gate)
+    }
+    pub(super) async fn read<T>(
+        session: &SessionId,
+        input: &InputId,
+        real: impl std::future::Future<Output = Result<T, meerkat_runtime::RuntimeDriverError>>,
+    ) -> Result<T, meerkat_runtime::RuntimeDriverError> {
+        let retry = {
+            let mut armed = ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = armed
+                .iter()
+                .position(|(g, _)| &g.session == session && &g.input == input)
+            {
+                if !armed[i].1 {
+                    armed[i].1 = true;
+                    return Err(meerkat_runtime::RuntimeDriverError::Internal(
+                        "temporary fixture read failure".into(),
+                    ));
+                }
+                Some(armed.swap_remove(i).0)
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = retry {
+            gate.retried.notify_one();
+            gate.release.notified().await;
+        }
+        real.await
+    }
+}
+
+/// Wait for the admitted input's own terminal evidence. A live waiter can
+/// end while that input still needs a reload. Only a finalized receipt or
+/// a receipt-less terminal settles it; missing or unreadable evidence does not.
 #[cfg(feature = "runtime-adapter")]
 async fn terminal_kickoff_outcome(
     adapter: &meerkat_runtime::MeerkatMachine,
@@ -2781,19 +2905,27 @@ async fn terminal_kickoff_outcome(
             "the kickoff input {input_id} {detail}"
         )))
     };
-    match adapter
-        .input_terminal_receipt(session_id, InteractionSelector::InputId(input_id.clone()))
-        .await
-    {
-        Ok(Some(read)) => match read.report {
-            InputTerminalReceiptRead::Finalized(receipt) => Ok((*receipt).into_outcome()),
-            InputTerminalReceiptRead::TerminalWithoutReceipt { terminal, .. } => {
-                refused(format!("ended without a run: {terminal:?}"))
+    let mut pause = std::time::Duration::from_millis(100);
+    loop {
+        let read = adapter
+            .input_terminal_receipt(session_id, InteractionSelector::InputId(input_id.clone()));
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let read = receipt_retry_fixture::read(session_id, input_id, read);
+        if let Ok(Some(read)) = read.await {
+            match read.report {
+                InputTerminalReceiptRead::Finalized(receipt) => {
+                    return Ok((*receipt).into_outcome());
+                }
+                InputTerminalReceiptRead::TerminalWithoutReceipt { terminal, .. } => {
+                    return refused(format!("ended without a run: {terminal:?}"));
+                }
+                _ => {}
             }
-            _ => refused("answered no completion and has no terminal".to_string()),
-        },
-        Ok(None) => refused("has no terminal read".to_string()),
-        Err(error) => refused(format!("could not be read: {error}")),
+        }
+        // Missing or unreadable evidence is not a terminal. The member's
+        // retirement or shutdown can abort this waiter while it backs off.
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(std::time::Duration::from_secs(5));
     }
 }
 
@@ -2803,34 +2935,43 @@ async fn terminal_kickoff_outcome(
 #[cfg(feature = "runtime-adapter")]
 fn spawn_kickoff_outcome_waiter(
     command_tx: mpsc::Sender<RoutedMobCommand>,
-    agent_identity: AgentIdentity,
+    runtime_id: AgentRuntimeId,
     completion: Option<KickoffCompletion>,
 ) -> InitialTurnHandle {
-    let handle = tokio::spawn(async move {
-        if let Some(completion) = completion {
-            let outcome = completion.wait().await;
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if command_tx
-                .send(RoutedMobCommand::internal(
-                    MobCommand::KickoffOutcomeResolved {
-                        agent_identity: agent_identity.clone(),
-                        outcome,
-                        ack_tx,
-                    },
-                ))
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    agent_identity = %agent_identity,
-                    "mob actor dropped before kickoff outcome could be recorded"
-                );
-            } else {
-                let _ = ack_rx.await;
-            }
-        }
-    });
+    let handle = tokio::spawn(record_kickoff_completion(
+        command_tx, runtime_id, completion,
+    ));
     InitialTurnHandle { handle }
+}
+
+#[cfg(feature = "runtime-adapter")]
+async fn record_kickoff_completion(
+    command_tx: mpsc::Sender<RoutedMobCommand>,
+    runtime_id: AgentRuntimeId,
+    completion: Option<KickoffCompletion>,
+) {
+    if let Some(completion) = completion {
+        let outcome = completion.wait().await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if command_tx
+            .send(RoutedMobCommand::internal(
+                MobCommand::KickoffOutcomeResolved {
+                    runtime_id: runtime_id.clone(),
+                    outcome,
+                    ack_tx,
+                },
+            ))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                runtime_id = %runtime_id,
+                "mob actor dropped before kickoff outcome could be recorded"
+            );
+        } else {
+            let _ = ack_rx.await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4597,6 +4738,8 @@ struct SubmitWorkDispatchRequest {
     objective_id: Option<meerkat_core::interaction::ObjectiveId>,
     handling_mode: meerkat_core::types::HandlingMode,
     external_delivery_identity: Option<crate::store::MobExternalDeliveryIdentity>,
+    /// Enforce local turn dispatch for an incarnation-keyed first message.
+    kickoff_turn: bool,
     turn_metadata: Option<meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,
     event_tx:
         Option<tokio::sync::mpsc::Sender<meerkat_core::EventEnvelope<meerkat_core::AgentEvent>>>,
@@ -5152,7 +5295,7 @@ fn machine_kickoff_turn_metadata(
 fn local_kickoff_idempotency_key(
     agent_runtime_id: &AgentRuntimeId,
 ) -> meerkat_runtime::IdempotencyKey {
-    meerkat_runtime::IdempotencyKey::new(format!("mob-kickoff:{agent_runtime_id}"))
+    meerkat_runtime::IdempotencyKey::new(super::provisioner::kickoff_key_text(agent_runtime_id))
 }
 
 /// The deduplicate-only input that finds a kept kickoff input by its
@@ -8744,6 +8887,12 @@ struct SpawnActivateState {
     /// The owed kickoff the spawn's admission recorded
     /// ([`SpawnAdmitted::owed_kickoff`]), taken by the membership facts step.
     owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
+    /// Whether this turn-driven spawn's first message is a kickoff its
+    /// admission recorded and its initial turn has not been admitted yet:
+    /// the InitialTurn phase then admits it under the incarnation's kickoff
+    /// key, and an end of the activation with an error before that cancels
+    /// it. Cleared once the turn is admitted: its waiter owns it from there.
+    turn_driven_kickoff: bool,
     identity: crate::ids::AgentIdentity,
     dsl_identity: mob_dsl::AgentIdentity,
     /// Filled by the wiring phase; read by the kickoff-phase rollbacks.
@@ -8833,7 +8982,10 @@ impl SpawnActivateState {
         } = admitted;
         let identity = crate::ids::AgentIdentity::from(agent_identity.as_str());
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&identity);
+        let turn_driven_kickoff =
+            runtime_mode == crate::MobRuntimeMode::TurnDriven && owed_kickoff.is_some();
         Self {
+            turn_driven_kickoff,
             profile_name,
             agent_identity,
             generation,
@@ -24849,14 +25001,14 @@ impl MobActor {
     /// nothing and settles the kept kickoff. The host's release re-attaches
     /// it ([`Self::rearm_kept_kickoff_after_release`]).
     #[cfg(feature = "runtime-adapter")]
-    async fn rearm_kept_kickoff(&mut self, entry: &RosterEntry) {
+    async fn rearm_kept_kickoff(&mut self, entry: &RosterEntry) -> KeptKickoffLookup {
         use meerkat_runtime::SessionServiceRuntimeExt as _;
 
         let (Some(adapter), Some(session_id)) = (
             self.runtime_adapter.clone(),
             entry.member_ref.bridge_session_id().cloned(),
         ) else {
-            return;
+            return KeptKickoffLookup::Deferred;
         };
         if super::member_runtime_is_host_owned(self.dsl_authority.state(), &entry.agent_identity)
             || self
@@ -24865,7 +25017,7 @@ impl MobActor {
                 .await
                 .contains_key(&entry.agent_identity)
         {
-            return;
+            return KeptKickoffLookup::Deferred;
         }
         if super::stop_report::HostRunStartHoldReason::ALL
             .into_iter()
@@ -24876,7 +25028,7 @@ impl MobActor {
                 "the member's host holds its run starts; its kept kickoff is re-attached at the \
                  host's release"
             );
-            return;
+            return KeptKickoffLookup::Deferred;
         }
         let agent_identity = entry.agent_identity.clone();
         let completion = match adapter
@@ -24886,16 +25038,20 @@ impl MobActor {
             )
             .await
         {
-            Ok((outcome, handle)) => {
+            Ok((outcome @ meerkat_runtime::AcceptOutcome::Deduplicated { .. }, handle)) => {
                 KickoffCompletion::of_admission(&adapter, &session_id, &outcome, handle)
+            }
+            Ok(_) => return KeptKickoffLookup::Deferred,
+            Err(meerkat_runtime::RuntimeDriverError::NoExistingAdmission { .. }) => {
+                return KeptKickoffLookup::Absent;
             }
             Err(error) => {
                 tracing::debug!(
                     agent_identity = %agent_identity,
                     error = %error,
-                    "no kept kickoff input to re-attach"
+                    "kept kickoff lookup unavailable; leaving it starting"
                 );
-                return;
+                return KeptKickoffLookup::Deferred;
             }
         };
         let Some(completion) = completion else {
@@ -24903,11 +25059,11 @@ impl MobActor {
                 agent_identity = %agent_identity,
                 "the kept kickoff's re-attach found no earlier input"
             );
-            return;
+            return KeptKickoffLookup::Deferred;
         };
         let waiter = spawn_kickoff_outcome_waiter(
             self.command_tx.clone(),
-            agent_identity.clone(),
+            entry.agent_runtime_id.clone(),
             Some(completion),
         );
         self.autonomous_initial_turns
@@ -24918,6 +25074,7 @@ impl MobActor {
             agent_identity = %agent_identity,
             "re-attached the kept kickoff's waiter"
         );
+        KeptKickoffLookup::Attached
     }
 
     /// After a host released a hold on `agent_identity`'s run starts,
@@ -32346,11 +32503,15 @@ impl MobActor {
                 }
                 #[cfg(feature = "runtime-adapter")]
                 MobCommand::KickoffOutcomeResolved {
-                    agent_identity,
+                    runtime_id,
                     outcome,
                     ack_tx,
                 } => {
-                    if let Err(error) = self.resolve_kickoff_outcome(&agent_identity, outcome).await
+                    // A join cannot retract a result already in the actor queue.
+                    let agent_identity = &runtime_id.identity;
+                    if self.machine_projection_for_identity(agent_identity).runtime_id
+                        == Some(mob_dsl::AgentRuntimeId::from_domain(&runtime_id))
+                        && let Err(error) = self.resolve_kickoff_outcome(agent_identity, outcome).await
                     {
                         tracing::warn!(
                             agent_identity = %agent_identity,
@@ -44296,8 +44457,26 @@ impl MobActor {
         // its spawn owes: a process that ends before the spawn's activation
         // leaves it pending, and the next start's boot verdict wakes the
         // member for it.
-        let owed_kickoff_mark = (runtime_mode == crate::MobRuntimeMode::AutonomousHost
+        //
+        // A turn-driven spawn with a first message owes that message the
+        // same way when a local runtime holds the member (this is the local
+        // arm; a placed spawn records none): its first turn is then admitted
+        // under the incarnation's kickoff key, which only a runtime-backed
+        // member's admission can carry. A member with no runtime behind it
+        // owes no kickoff and gets its first turn as before; a flow's member
+        // takes no initial turn and owes none.
+        #[cfg(feature = "runtime-adapter")]
+        let turn_driven_kickoff_owed = runtime_mode == crate::MobRuntimeMode::TurnDriven
+            && ctx.initial_turn_prompt.is_some()
+            && self.runtime_adapter.is_some()
+            && pending_member_ref.bridge_session_id().is_some()
+            && !crate::ids::AgentIdentity::from(ctx.agent_identity.as_str())
+                .is_flow_member_namespace();
+        #[cfg(not(feature = "runtime-adapter"))]
+        let turn_driven_kickoff_owed = false;
+        let owed_kickoff_mark = ((runtime_mode == crate::MobRuntimeMode::AutonomousHost
             && !ctx.suppress_autonomous_initial_prompt)
+            || turn_driven_kickoff_owed)
             .then(|| mob_dsl::MobMachineInput::KickoffMarkPending {
                 member_id: dsl_identity.clone(),
                 objective_id: ctx.objective_id.unwrap_or_default().to_string(),
@@ -44602,7 +44781,11 @@ impl MobActor {
         // row carries it, so a start that finds the kickoff owed runs it
         // with the prompt this spawn's own activation would admit.
         if owed_kickoff.is_some() {
-            spawned_event = spawned_event.with_kickoff_prompt(Some(ctx.prompt.clone()));
+            spawned_event = if turn_driven_kickoff_owed {
+                spawned_event.with_initial_turn_prompt(ctx.prompt.clone())
+            } else {
+                spawned_event.with_kickoff_prompt(Some(ctx.prompt.clone()))
+            };
         }
         if let Err(append_error) = boxed_arm_future(|| {
             self.append_member_spawned_with_identity_fence(
@@ -65631,6 +65814,7 @@ impl MobActor {
                     objective_id,
                     handling_mode,
                     external_delivery_identity,
+                    kickoff_turn: false,
                     turn_metadata,
                     event_tx,
                     completion_tx,
@@ -66233,6 +66417,7 @@ impl MobActor {
             objective_id,
             handling_mode,
             external_delivery_identity,
+            kickoff_turn,
             turn_metadata,
             event_tx,
             completion_tx,
@@ -66248,6 +66433,22 @@ impl MobActor {
             placed_completion_context,
             governed_input,
         } = request;
+        // The kickoff key rides only the local turn-driven dispatch: a
+        // governed input, a placed member and an autonomous member's inbox
+        // delivery have no admission that could carry it.
+        if kickoff_turn
+            && (governed_input.is_some()
+                || entry.runtime_mode != crate::MobRuntimeMode::TurnDriven
+                || super::member_runtime_is_host_owned(
+                    self.dsl_authority.state(),
+                    &entry.agent_identity,
+                ))
+        {
+            return Err(MobError::Internal(format!(
+                "a kickoff turn of '{}' was dispatched outside the local turn-driven lane",
+                entry.agent_identity
+            )));
+        }
         if ingress_authority.content_attribution() != content_attribution {
             return Err(MobError::Internal(
                 "generated ingress authorship does not match admitted work".to_string(),

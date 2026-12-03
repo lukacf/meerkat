@@ -1253,7 +1253,7 @@ pub(super) enum MobCommand {
     },
     #[cfg(feature = "runtime-adapter")]
     KickoffOutcomeResolved {
-        agent_identity: AgentIdentity,
+        runtime_id: crate::ids::AgentRuntimeId,
         outcome: Result<
             meerkat_runtime::completion::CompletionOutcome,
             meerkat_runtime::completion::CompletionWaitError,

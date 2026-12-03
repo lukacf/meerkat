@@ -237,6 +237,114 @@ async fn a_journal_of(
     (path, rows)
 }
 
+/// The membership type is known by both readers, but only the newer one
+/// knows that a marked message must take the initial member turn path.
+#[tokio::test]
+async fn first_turn_membership_is_fenced_in_a_disposable_journal() {
+    use meerkat_mob::event::MemberSpawnedEvent;
+    use meerkat_mob::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobRuntimeMode, ProfileName,
+    };
+
+    let directory = tempfile::tempdir().expect("temporary SQLite store");
+    let mob = MobId::from("first-turn-downgrade");
+    let member = AgentIdentity::from("member");
+    let generation = Generation::new(1);
+    let mut membership = MemberSpawnedEvent::new(
+        member.clone(),
+        generation,
+        FenceToken::new(1),
+        AgentRuntimeId::new(member, generation),
+        ProfileName::from("worker"),
+    );
+    membership.runtime_mode = MobRuntimeMode::TurnDriven;
+    let (path, rows) = a_journal_of(
+        directory.path(),
+        &mob,
+        vec![MobEventKind::MemberSpawned(membership)],
+    )
+    .await;
+    let legacy: Value = serde_json::from_slice(&rows[0]).expect("legacy membership");
+    assert_eq!(
+        released_reader(&rows[0]),
+        Ok(ReleasedMobEventKind::MemberSpawned {})
+    );
+    let store = SqliteMobStores::open(&path)
+        .expect("open store")
+        .event_store();
+    assert_eq!(
+        store
+            .replay_all()
+            .await
+            .expect("read ordinary membership")
+            .len(),
+        1
+    );
+    drop(store);
+
+    let mut marked = legacy.clone();
+    marked["schema_version"] = 11.into();
+    marked["event"]["kind"]["kickoff_as_initial_turn"] = true.into();
+    marked["event"]["kind"]["kickoff_prompt"] =
+        serde_json::to_value(meerkat_core::types::ContentInput::from("first message"))
+            .expect("stored prompt");
+    let mut no_prompt = marked.clone();
+    no_prompt["event"]["kind"]
+        .as_object_mut()
+        .expect("kind")
+        .remove("kickoff_prompt");
+    let mut wrong_mode = marked.clone();
+    wrong_mode["event"]["kind"]["runtime_mode"] =
+        serde_json::to_value(MobRuntimeMode::AutonomousHost).expect("mode");
+    let mut wrong_version = marked.clone();
+    wrong_version["schema_version"] = RELEASED_STORED_SCHEMA_VERSION.into();
+    for (image, expected_error) in [
+        (&marked, None),
+        (&no_prompt, Some("missing its first message")),
+        (&wrong_mode, Some("requires a turn-driven member")),
+        (
+            &wrong_version,
+            Some("unsupported stored mob event schema_version"),
+        ),
+    ] {
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open disposable fixture");
+            assert_eq!(
+                conn.execute(
+                    "UPDATE mob_events SET event_json = ?1 WHERE cursor = 1",
+                    [serde_json::to_vec(image).expect("fixture bytes")]
+                )
+                .expect("install fixture"),
+                1
+            );
+        }
+        let stored = journal_rows(&path);
+        if image["schema_version"] == 11 {
+            assert_eq!(
+                released_reader(&stored[0]),
+                Err(ReleasedRefusal::Envelope(
+                    "unsupported stored mob event schema_version=11; expected 9".to_owned()
+                ))
+            );
+        }
+        let events = SqliteMobStores::open(&path)
+            .expect("open fixture store")
+            .event_store();
+        let read = events.replay_all().await;
+        match expected_error {
+            None => assert_eq!(
+                read.expect("current reader accepts initial-turn membership")
+                    .len(),
+                1
+            ),
+            Some(why) => assert!(
+                matches!(read, Err(MobStoreError::Serialization(ref reason)) if reason.contains(why)),
+                "malformed membership must stop replay: {read:?}"
+            ),
+        }
+    }
+}
+
 /// The text serde answers for a tag the released enum does not have.
 fn unknown_variant(tag: &str) -> String {
     format!("unknown variant `{tag}`, expected one of ")

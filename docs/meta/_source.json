@@ -4,10 +4,10 @@
   "source_path": "meta/docs",
   "source_branch": "main",
   "source_ref": "main",
-  "source_commit": "dffcda2c91567d427b544f7d70e55ca1066f4e99",
-  "source_commit_date": "2026-12-02",
+  "source_commit": "dd451c10c5513ff1fa1c6a24708fff476bfa8479",
+  "source_commit_date": "2026-12-03",
   "source_version": "0.9.19",
   "source_docs_dirty": false,
   "public_pages": 39,
-  "content_sha256": "a77bd262d5063b7f2e3d5dc15253bf61f0157376e6550c08545cc242db3e1f35"
+  "content_sha256": "4534728241cd83b32a5f44ad7b82d15fceb4f3bf56833c6083b7026557c55897"
 }

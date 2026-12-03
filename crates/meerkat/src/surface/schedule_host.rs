@@ -9178,15 +9178,23 @@ mod tests {
     /// session, the key it was admitted under, the prompt and the turn's
     /// request-only context. With `not_delivered_here` it records the wake
     /// it was asked for and answers that this host does not deliver it.
+    /// It records each session whose standing it was asked for, and with
+    /// `ended` it states that every such session is durably gone.
     #[derive(Default)]
     struct RecordingFallbackHost {
         wakes: Mutex<Vec<(SessionId, String, String, Option<String>)>>,
         not_delivered_here: bool,
+        standing_asks: Mutex<Vec<SessionId>>,
+        ended: bool,
     }
 
     impl RecordingFallbackHost {
         fn wakes(&self) -> Vec<(SessionId, String, String, Option<String>)> {
             self.wakes.lock().expect("wakes lock").clone()
+        }
+
+        fn standing_asks(&self) -> Vec<SessionId> {
+            self.standing_asks.lock().expect("standing lock").clone()
         }
     }
 
@@ -9197,6 +9205,23 @@ mod tests {
             _binding: &SessionTargetBinding,
         ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
             Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            self.standing_asks
+                .lock()
+                .expect("standing lock")
+                .push(session_id.clone());
+            Ok(if self.ended {
+                WakeSessionStanding::Ended {
+                    detail: "the session's archive is committed".to_string(),
+                }
+            } else {
+                WakeSessionStanding::Unclassified
+            })
         }
 
         async fn materialize_session(
@@ -9493,6 +9518,310 @@ mod tests {
             woken,
             vec![fallback],
             "the expiry wakes the session the host configured and no other"
+        );
+    }
+
+    /// The arguments of a schedule tool call for a watch that targets one
+    /// stored session: [`watch_arguments`] with that session as its target.
+    fn watch_for_session_arguments(name: &str, session_id: &SessionId) -> serde_json::Value {
+        let mut arguments = watch_arguments(name);
+        arguments["target"] =
+            serde_json::to_value(TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: session_id.clone(),
+                action: ScheduledSessionAction::Prompt {
+                    prompt: ContentInput::Text("the watch's prompt".to_string()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            }))
+            .expect("the target encodes");
+        arguments
+    }
+
+    /// Create the watch through the schedule tool, wait past its expiry and
+    /// make the refill visits that record the expiry and tell it.
+    async fn expire_the_watch(
+        service: &ScheduleService,
+        arguments: &serde_json::Value,
+    ) -> meerkat_schedule::ScheduleId {
+        let created = meerkat_schedule::handle_schedule_tools_call(
+            service,
+            "meerkat_schedule_create",
+            arguments,
+        )
+        .await
+        .expect("the watch is created");
+        let schedule_id = created_schedule_id(&created);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        visit(service, &schedule_id).await;
+        schedule_id
+    }
+
+    /// Four refill visits of one schedule.
+    async fn visit(service: &ScheduleService, schedule_id: &meerkat_schedule::ScheduleId) {
+        for _visit in 0..4 {
+            service
+                .refill_horizon(schedule_id)
+                .await
+                .expect("a refill visit");
+        }
+    }
+
+    fn no_mobs() -> Arc<dyn SurfaceScheduleMobHost> {
+        Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ))
+    }
+
+    /// With no host configuration, a watch that expires naming no successor
+    /// is told to its own target: the session the schedule targets is woken
+    /// once, under a key of the schedule and its revision, with the expired
+    /// schedule's typed facts in the turn's request-only context. The wake
+    /// says that a schedule targeting this session expired and names nobody
+    /// as its maker. Later visits wake nobody again, and the telling is
+    /// recorded.
+    #[tokio::test]
+    async fn an_expired_watch_with_no_host_configuration_wakes_its_target_once() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of a session", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        let end = expired.ended().expect("the watch ended");
+        let wakes = sessions.wakes();
+        assert_eq!(wakes.len(), 1, "the target is woken once: {wakes:?}");
+        let (session, key, prompt, context) = &wakes[0];
+        assert_eq!(session, &target, "the wake goes to the schedule's target");
+        assert_eq!(
+            key,
+            &format!("schedule-expired:{schedule_id}:{}", expired.revision.0),
+            "the wake is admitted under a key of the schedule and its revision"
+        );
+        assert!(
+            prompt.contains("targets this session"),
+            "the wake says the schedule targets the session it wakes: {prompt}"
+        );
+        for word in ["you made", "you created", "your schedule", "made by"] {
+            assert!(
+                !prompt.to_lowercase().contains(word),
+                "the wake names nobody as the schedule's maker: {prompt}"
+            );
+        }
+        let context = context
+            .as_deref()
+            .expect("the wake carries the expiry's facts in the turn's context");
+        let facts_start = context
+            .find('{')
+            .expect("the context holds the facts as one JSON object");
+        let facts: serde_json::Value = serde_json::from_str(&context[facts_start..])
+            .expect("the facts are one JSON object to the end of the context");
+        assert_eq!(
+            facts,
+            serde_json::json!({
+                "schedule_id": schedule_id,
+                "schedule_revision": expired.revision,
+                "name": "watch of a session",
+                "expires_at_utc": expired.expires_at_utc(),
+                "expired_at_utc": end.at_utc,
+            }),
+            "the wake names the schedule, its revision, its expiry and its end: {context}"
+        );
+        assert!(expired.expiry_told(), "the telling is recorded");
+
+        visit(&service, &schedule_id).await;
+        assert_eq!(sessions.wakes().len(), 1, "later visits wake nobody again");
+    }
+
+    /// The telling to the target is owed across a restart and made once.
+    /// A first host does not deliver the wake to the target, so the telling
+    /// stays owed; a second host over the same store, with no configuration
+    /// of its own, wakes the target once and records the telling; a third
+    /// host over the same store wakes nobody.
+    #[tokio::test]
+    async fn the_default_telling_is_owed_across_a_restart_and_made_once() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let target = SessionId::new();
+
+        let schedule_id = {
+            let service = ScheduleService::new(Arc::clone(&store));
+            let sessions = Arc::new(RecordingFallbackHost {
+                not_delivered_here: true,
+                ..RecordingFallbackHost::default()
+            });
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+            let _adapter =
+                SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+            let schedule_id = expire_the_watch(
+                &service,
+                &watch_for_session_arguments("watch across a restart", &target),
+            )
+            .await;
+            assert!(
+                !sessions.wakes().is_empty(),
+                "the first host was asked for the wake of the target"
+            );
+            let expired = service.get(&schedule_id).await.expect("read the watch");
+            assert!(expired.ended().is_some(), "the watch ended");
+            assert!(
+                !expired.expiry_told(),
+                "nothing was admitted: it stays owed"
+            );
+            schedule_id
+        };
+
+        {
+            let service = ScheduleService::new(Arc::clone(&store));
+            let sessions = Arc::new(RecordingFallbackHost::default());
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+            let _adapter =
+                SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+            visit(&service, &schedule_id).await;
+            let woken: Vec<SessionId> = sessions
+                .wakes()
+                .into_iter()
+                .map(|(session, ..)| session)
+                .collect();
+            assert_eq!(
+                woken,
+                vec![target.clone()],
+                "the host after the restart wakes the target once"
+            );
+            let told = service.get(&schedule_id).await.expect("read the watch");
+            assert!(told.expiry_told(), "the telling is recorded");
+        }
+
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        visit(&service, &schedule_id).await;
+        assert!(
+            sessions.wakes().is_empty(),
+            "a recorded telling is not made again after another restart"
+        );
+    }
+
+    /// A target that has ended is not told. The session host states the
+    /// target's standing as a typed fact, asked before any wake: for a
+    /// session that is durably gone no wake is asked for, the expiry stays
+    /// recorded with nobody told, and the schedule asks for no further
+    /// visit.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_has_ended_tells_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost {
+            ended: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of an ended session", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the target's standing is asked before any wake"
+        );
+        assert!(
+            sessions.wakes().is_empty(),
+            "no wake is asked for a target that has ended"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "the expiry is recorded and nobody was told"
+        );
+        assert_eq!(
+            store
+                .next_action_time_utc()
+                .await
+                .expect("the store answers its next action time")
+                .next_action_at_utc,
+            None,
+            "the schedule asks for no further visit"
+        );
+    }
+
+    /// A host's own choice wins over the default. Where the host configured
+    /// a session for the telling, a watch that targets another session
+    /// wakes the configured session and not its target.
+    #[tokio::test]
+    async fn a_hosts_own_expiry_session_wins_over_the_schedules_target() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let configured = SessionId::new();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs())
+            .with_expiry_fallback(configured.clone());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch with a configured host", &target),
+        )
+        .await;
+
+        let woken: Vec<SessionId> = sessions
+            .wakes()
+            .into_iter()
+            .map(|(session, ..)| session)
+            .collect();
+        assert_eq!(
+            woken,
+            vec![configured],
+            "the host's configured session is woken, and the target is not"
+        );
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.expiry_told(), "the telling is recorded");
+    }
+
+    /// A watch whose target names no session to wake (a session that each
+    /// occurrence makes for itself) has nobody to tell without host
+    /// configuration: its expiry is recorded, nobody is told and nothing
+    /// asks again.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_names_no_session_tells_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let schedule_id = expire_the_watch(&service, &watch_arguments("watch of no session")).await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert!(sessions.wakes().is_empty(), "nobody is woken");
+        assert!(!expired.expiry_told(), "nobody was told");
+        assert_eq!(
+            store
+                .next_action_time_utc()
+                .await
+                .expect("the store answers its next action time")
+                .next_action_at_utc,
+            None,
+            "the schedule asks for no further visit"
         );
     }
 

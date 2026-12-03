@@ -107,9 +107,20 @@ impl Gateway {
 
     /// [`Self::launch`], with the SDK gateway's mob given by `mob_config`.
     fn launch_mob(binary: Binary, variables: &[(&str, &str)], mob_config: &str) -> Self {
+        Self::launch_with(binary, variables, mob_config, None)
+    }
+
+    /// [`Self::launch_mob`], with the launch's `runtime_options` where the
+    /// row gives any.
+    fn launch_with(
+        binary: Binary,
+        variables: &[(&str, &str)],
+        mob_config: &str,
+        runtime_options: Option<Value>,
+    ) -> Self {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let state = tempfile::tempdir().expect("state tempdir");
-        let (bin, args, params): (&str, &[&str], Value) = match binary {
+        let (bin, args, mut params): (&str, &[&str], Value) = match binary {
             Binary::Rpc => (
                 env!("CARGO_BIN_EXE_rpc_gateway"),
                 &["--persistent"],
@@ -127,6 +138,9 @@ impl Gateway {
                 }),
             ),
         };
+        if let Some(runtime_options) = runtime_options {
+            params["runtime_options"] = runtime_options;
+        }
         let mut command = Command::new(bin);
         command
             .args(args)
@@ -450,9 +464,15 @@ fn monitor(session: &str, submission_key: &str) -> Value {
 }
 
 /// An SDK gateway launched with `variable` set to 1, serving a mob that may
-/// use the shell, once it has answered `meta/init`.
+/// use the shell, once it has answered `meta/init`. Its members' model is
+/// the gateway's scripted one: the row makes members and gives none a turn.
 fn gateway_with_a_limit_of_one(variable: &str) -> Gateway {
-    let mut gateway = Gateway::launch_mob(Binary::Rpc, &[(variable, "1")], SHELL_MOB_CONFIG);
+    let mut gateway = Gateway::launch_with(
+        Binary::Rpc,
+        &[(variable, "1")],
+        SHELL_MOB_CONFIG,
+        Some(json!({ "demo_llm": true })),
+    );
     let init = gateway.init_answer().unwrap_or_else(|| {
         panic!(
             "[rpc_gateway] no meta/init answer\nstderr:\n{}",
@@ -464,6 +484,41 @@ fn gateway_with_a_limit_of_one(variable: &str) -> Gateway {
         "[rpc_gateway] meta/init failed: {init}"
     );
     gateway
+}
+
+/// A member of the gateway's mob, made through the gateway's own route, and
+/// the id of its session: a session the gateway's session service holds.
+/// The monitor route keeps a monitor's results in its session's own store,
+/// so it serves only such a session.
+fn member_session(gateway: &mut Gateway, member: &str) -> String {
+    let ensured = gateway.request(
+        &format!("ensure-{member}"),
+        "meta/ensure_member",
+        &json!({ "role": "default", "agent_identity": member }),
+    );
+    assert!(
+        ensured.get("result").is_some(),
+        "[rpc_gateway] meta/ensure_member for {member}: {ensured}\nstderr:\n{}",
+        gateway.stderr_snapshot()
+    );
+    let start = Instant::now();
+    loop {
+        let status = gateway.request(
+            &format!("status-{member}"),
+            "meta/member_status",
+            &json!({ "member_id": member }),
+        );
+        if let Some(session) = status["result"]["current_session_id"].as_str() {
+            return session.to_owned();
+        }
+        assert!(
+            start.elapsed() < BACKSTOP,
+            "[rpc_gateway] {member}'s status names no session within {BACKSTOP:?}: {status}\n\
+             stderr:\n{}",
+            gateway.stderr_snapshot()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// What the gateway answered a `monitors/start` it refused, or a panic that
@@ -485,10 +540,14 @@ fn refusal(answer: &Value, expected: &str) -> String {
 /// starts: the limit is each session's own. Without the hand-over the
 /// second monitor starts. A monitor is judged by the session's limit only,
 /// so the mob's and the realm's limit refuse none.
+///
+/// The sessions are two members' of the gateway's mob: the route serves a
+/// session the gateway's session service holds, and refuses any other as
+/// not found, which the row's last request pins.
 #[test]
 fn rpc_gateway_monitor_route_takes_the_limits_of_its_launch() {
     let mut gateway = gateway_with_a_limit_of_one("RKAT_SHELL_MAX_CONCURRENT_PROCESSES");
-    let session = meerkat_core::SessionId::new().to_string();
+    let session = member_session(&mut gateway, "first-member");
     let first = gateway.request(
         "monitor-1",
         "monitors/start",
@@ -513,16 +572,29 @@ fn rpc_gateway_monitor_route_takes_the_limits_of_its_launch() {
         refused.contains("shell process limit reached: 1 of 1 running in this session"),
         "the refusal is the session's limit of the launch: {refused}"
     );
+    let other_session = member_session(&mut gateway, "second-member");
     let other = gateway.request(
         "monitor-3",
         "monitors/start",
-        &monitor(
-            &meerkat_core::SessionId::new().to_string(),
-            "session-limit-3",
-        ),
+        &monitor(&other_session, "session-limit-3"),
     );
     assert!(
         other.get("result").is_some(),
         "the limit is each session's own: another session's first monitor starts: {other}"
+    );
+    let never_created = meerkat_core::SessionId::new().to_string();
+    let unknown = gateway.request(
+        "monitor-4",
+        "monitors/start",
+        &monitor(&never_created, "session-limit-4"),
+    );
+    let refused = refusal(
+        &unknown,
+        "the route serves only a session the gateway's session service holds",
+    );
+    assert_eq!(
+        refused,
+        format!("session not found: {never_created}"),
+        "a session the gateway does not hold is refused as not found"
     );
 }

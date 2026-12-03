@@ -49,6 +49,46 @@ machine! {
             // before this field recovers as false: every pause it holds is
             // somebody's own.
             paused_for_target: bool,
+            // Why the schedule has ended, and when. A schedule ends without
+            // leaving its phase: it stays Active or Paused, and the end is
+            // the fact beside the phase that nothing more is coming under
+            // the definition it has. `Spent`: its trigger can yield no
+            // further due time and every occurrence of its revision is
+            // terminal (RecordSpent). Both members are set together and
+            // cleared together: a redefinition (Revise*) gives the schedule
+            // a trigger again, and a delete leaves a tombstone, which is
+            // not an ended schedule. A state stored before these members
+            // recovers with neither: not ended.
+            ended_reason: Option<Enum<ScheduleEndReason>>,
+            ended_at_utc_ms: Option<u64>,
+            // The expiry the schedule's author set, if any: no due time after
+            // it is planned, and once it has passed the schedule ends as
+            // `Expired` (Expire), whatever its trigger could still yield. It
+            // is part of the definition and is set, moved and removed by
+            // SetExpiry alone: a create starts with none and a revise keeps
+            // what the schedule has. A state stored before this member
+            // recovers with none: the schedule does not expire.
+            expires_at_utc_ms: Option<u64>,
+            // Which overdue occurrences fire when several of the schedule
+            // are due at once inside its catch-up window, as after an
+            // outage: each one (false), or the newest only (true). It is
+            // part of the definition beside the misfire policy. A named
+            // choice arrives by ChooseOverdue alone (the newest only is
+            // refused beside a policy that does not catch up). A create
+            // fires each, and a revise keeps the choice the schedule has
+            // while the policy it is given catches up and gives it up
+            // otherwise. The decision is this machine's: no shell sets the
+            // member. A state stored before it recovers as false: each
+            // overdue occurrence fires.
+            overdue_latest_only: bool,
+            // Whether the schedule's host was told that the schedule
+            // expired. A schedule that expires naming no successor owes its
+            // host that one telling; the host reports it done
+            // (RecordExpiryTold) and until then the planner offers it again
+            // at each visit. Only an expired schedule holds it, and whatever
+            // clears the end clears it. A state stored before the member
+            // recovers as false.
+            expiry_told: bool,
         }
 
         init(Active) {
@@ -65,6 +105,11 @@ machine! {
             next_occurrence_ordinal = 0,
             superseded_ack_ids = EmptySet,
             paused_for_target = false,
+            ended_reason = None,
+            ended_at_utc_ms = None,
+            expires_at_utc_ms = None,
+            overdue_latest_only = false,
+            expiry_told = false,
         }
 
         terminal [Deleted]
@@ -120,6 +165,50 @@ machine! {
             // discriminant moves.
             PauseForTarget { at_utc_ms: u64 },
             ResumeForTarget { at_utc_ms: u64 },
+            // The schedule's trigger can yield no further due time and every
+            // occurrence of its revision is terminal: the planner observed
+            // both and reports the schedule spent. Accepted in every phase
+            // and changes nothing where the schedule has already ended or is
+            // Deleted, so the planner sends it again after a crash without
+            // reading the schedule first. Appended last: no existing
+            // input's discriminant moves.
+            RecordSpent { at_utc_ms: u64 },
+            // The schedule's expiry has passed: the planner observed the
+            // time and reports it. The machine itself compares the time with
+            // the expiry it holds, so a report that comes too early, or for
+            // a schedule with no expiry, changes nothing. Accepted in every
+            // phase and changes nothing where the schedule has already
+            // ended or is Deleted, so the planner sends it again after a
+            // crash without reading the schedule first. Appended last: no
+            // existing input's discriminant moves.
+            Expire { at_utc_ms: u64 },
+            // The schedule's expiry as its author sets, moves or removes
+            // it (none removes it). It is the companion of Create and of
+            // Revise, which keep their released members: the caller of a
+            // create or an update that states an expiry applies this input
+            // after the released one, under one hold of the machine and in
+            // one write, so no stored schedule and no effect shows the
+            // state between the two. The machine admits it only while the
+            // revision has planned nothing (no planning cursor yet): once
+            // a revision is in use its expiry changes only with a revise.
+            // An ended schedule refuses it: the revise that redefines the
+            // schedule clears the end first.
+            // Appended last: no existing input's discriminant moves.
+            SetExpiry { expires_at_utc_ms: Option<u64> },
+            // The overdue choice as a caller names it: the newest only
+            // (true) or each (false). The companion of Create and of
+            // Revise in the same way as SetExpiry, and admitted like it
+            // only while the revision has planned nothing. The machine
+            // refuses the newest only beside a misfire policy that does
+            // not catch up.
+            // Appended last: no existing input's discriminant moves.
+            ChooseOverdue { latest_only: bool },
+            // The schedule's host was told that the schedule expired: the
+            // planner reports the telling done. The machine admits it once,
+            // for a schedule that ended as expired, at a time at or after
+            // that end. Appended last: no existing input's discriminant
+            // moves.
+            RecordExpiryTold { at_utc_ms: u64 },
         }
 
         effect ScheduleLifecycleEffect {
@@ -159,6 +248,31 @@ machine! {
             self.planning_cursor_utc_ms == None || self.next_occurrence_ordinal > 0
         }
 
+        invariant ended_reason_and_time_are_set_together {
+            (self.ended_reason == None && self.ended_at_utc_ms == None)
+                || (self.ended_reason != None && self.ended_at_utc_ms != None)
+        }
+
+        invariant deleted_is_not_ended {
+            self.lifecycle_phase != Phase::Deleted || self.ended_reason == None
+        }
+
+        invariant expired_only_at_or_after_its_expiry {
+            self.ended_reason != Some(ScheduleEndReason::Expired)
+                || (self.expires_at_utc_ms != None
+                    && self.ended_at_utc_ms != None
+                    && self.expires_at_utc_ms.get("value") <= self.ended_at_utc_ms.get("value"))
+        }
+
+        invariant expiry_told_only_after_expiry {
+            self.expiry_told == false || self.ended_reason == Some(ScheduleEndReason::Expired)
+        }
+
+        invariant latest_only_only_under_catch_up_within {
+            self.overdue_latest_only == false
+                || self.misfire_policy == MisfirePolicy::CatchUpWithin
+        }
+
         // A post-commit return/log projection, not a replayable external
         // effect. The committed Schedule row is the authority.
         disposition EmitScheduleNotice => local seam SurfaceResultAlignment,
@@ -180,6 +294,17 @@ machine! {
             }
             guard { self.lifecycle_phase == Phase::Active }
             update {
+                // A create starts the definition: no expiry, and each
+                // overdue occurrence fires. An expiry and a named choice
+                // arrive by SetExpiry and ChooseOverdue.
+                self.expires_at_utc_ms = None;
+                self.overdue_latest_only = false;
+                // A create defines the schedule, as a revise redefines it:
+                // an end recorded under an earlier definition is not the
+                // end of this one.
+                self.ended_reason = None;
+                self.ended_at_utc_ms = None;
+                self.expiry_told = false;
                 self.schedule_id = schedule_id;
                 self.trigger_key = trigger_key;
                 self.target_binding_key = target_binding_key;
@@ -226,6 +351,19 @@ machine! {
                 self.revision += 1;
                 self.planning_cursor_utc_ms = None;
                 self.superseded_ack_ids = EmptySet;
+                // A redefinition gives the schedule a trigger again.
+                self.ended_reason = None;
+                self.ended_at_utc_ms = None;
+                self.expiry_told = false;
+                // The expiry stays what the schedule has: SetExpiry moves
+                // or removes it. The overdue choice stays too, unless the
+                // policy the schedule is given does not catch up: the
+                // newest only is a choice among the occurrences a catch-up
+                // window holds, so it is given up with the window. A named
+                // choice arrives by ChooseOverdue.
+                if misfire_policy != MisfirePolicy::CatchUpWithin {
+                    self.overdue_latest_only = false;
+                }
             }
             to Active
             emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
@@ -264,6 +402,19 @@ machine! {
                 self.revision += 1;
                 self.planning_cursor_utc_ms = None;
                 self.superseded_ack_ids = EmptySet;
+                // A redefinition gives the schedule a trigger again.
+                self.ended_reason = None;
+                self.ended_at_utc_ms = None;
+                self.expiry_told = false;
+                // The expiry stays what the schedule has: SetExpiry moves
+                // or removes it. The overdue choice stays too, unless the
+                // policy the schedule is given does not catch up: the
+                // newest only is a choice among the occurrences a catch-up
+                // window holds, so it is given up with the window. A named
+                // choice arrives by ChooseOverdue.
+                if misfire_policy != MisfirePolicy::CatchUpWithin {
+                    self.overdue_latest_only = false;
+                }
             }
             to Paused
             emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
@@ -406,6 +557,10 @@ machine! {
                 self.revision += 1;
                 self.planning_cursor_utc_ms = None;
                 self.superseded_ack_ids = EmptySet;
+                // A tombstone is not an ended schedule.
+                self.ended_reason = None;
+                self.ended_at_utc_ms = None;
+                self.expiry_told = false;
             }
             to Deleted
             emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
@@ -420,6 +575,10 @@ machine! {
                 self.planning_cursor_utc_ms = None;
                 self.superseded_ack_ids = EmptySet;
                 self.paused_for_target = false;
+                // A tombstone is not an ended schedule.
+                self.ended_reason = None;
+                self.ended_at_utc_ms = None;
+                self.expiry_told = false;
             }
             to Deleted
             emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
@@ -553,6 +712,281 @@ machine! {
             update {}
             to Deleted
         }
+
+        // --- The end of a schedule whose trigger is used up ---
+        //
+        // RecordSpent ends an Active or a Paused schedule that has not
+        // ended: it records the reason and the time and leaves the phase as
+        // it is, so a spent schedule that was paused is still paused, and a
+        // resume by name or for its target finds it ended. A schedule that
+        // has already ended keeps the end it has (its reason and its time),
+        // and a Deleted one is left as it is: both change nothing and say
+        // nothing, so the report can be made again. It emits no
+        // supersession: every occurrence of the revision is terminal
+        // already.
+
+        transition RecordSpentActive {
+            on input RecordSpent { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Active && self.ended_reason == None }
+            update {
+                self.ended_reason = Some(ScheduleEndReason::Spent);
+                self.ended_at_utc_ms = Some(at_utc_ms);
+            }
+            to Active
+            emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
+        }
+
+        transition RecordSpentPaused {
+            on input RecordSpent { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Paused && self.ended_reason == None }
+            update {
+                self.ended_reason = Some(ScheduleEndReason::Spent);
+                self.ended_at_utc_ms = Some(at_utc_ms);
+            }
+            to Paused
+            emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
+        }
+
+        transition RecordSpentActiveEnded {
+            on input RecordSpent { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Active && self.ended_reason != None }
+            update {}
+            to Active
+        }
+
+        transition RecordSpentPausedEnded {
+            on input RecordSpent { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Paused && self.ended_reason != None }
+            update {}
+            to Paused
+        }
+
+        transition RecordSpentDeleted {
+            on input RecordSpent { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Deleted }
+            update {}
+            to Deleted
+        }
+
+        // --- The end of a schedule whose expiry has passed ---
+        //
+        // Expire ends an Active or a Paused schedule that has not ended and
+        // whose expiry is at or before the reported time: it records the
+        // reason and the time and leaves the phase as it is, as RecordSpent
+        // does. The comparison is the machine's own. A report before the
+        // expiry, or for a schedule that has none, changes nothing; so does
+        // one for a schedule that has already ended (it keeps the end it
+        // has) or is Deleted. It emits no supersession: an occurrence due at
+        // or before the expiry still fires, and none is planned after it.
+
+        transition ExpireActive {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                && self.ended_reason == None
+                && self.expires_at_utc_ms != None
+                && self.expires_at_utc_ms.get("value") <= at_utc_ms
+            }
+            update {
+                self.ended_reason = Some(ScheduleEndReason::Expired);
+                self.ended_at_utc_ms = Some(at_utc_ms);
+            }
+            to Active
+            emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
+        }
+
+        transition ExpirePaused {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                && self.ended_reason == None
+                && self.expires_at_utc_ms != None
+                && self.expires_at_utc_ms.get("value") <= at_utc_ms
+            }
+            update {
+                self.ended_reason = Some(ScheduleEndReason::Expired);
+                self.ended_at_utc_ms = Some(at_utc_ms);
+            }
+            to Paused
+            emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
+        }
+
+        transition ExpireActiveNoExpiry {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                && self.ended_reason == None
+                && self.expires_at_utc_ms == None
+            }
+            update {}
+            to Active
+        }
+
+        transition ExpirePausedNoExpiry {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                && self.ended_reason == None
+                && self.expires_at_utc_ms == None
+            }
+            update {}
+            to Paused
+        }
+
+        transition ExpireActiveBeforeExpiry {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                && self.ended_reason == None
+                && self.expires_at_utc_ms != None
+                && at_utc_ms < self.expires_at_utc_ms.get("value")
+            }
+            update {}
+            to Active
+        }
+
+        transition ExpirePausedBeforeExpiry {
+            on input Expire { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                && self.ended_reason == None
+                && self.expires_at_utc_ms != None
+                && at_utc_ms < self.expires_at_utc_ms.get("value")
+            }
+            update {}
+            to Paused
+        }
+
+        transition ExpireActiveEnded {
+            on input Expire { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Active && self.ended_reason != None }
+            update {}
+            to Active
+        }
+
+        transition ExpirePausedEnded {
+            on input Expire { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Paused && self.ended_reason != None }
+            update {}
+            to Paused
+        }
+
+        transition ExpireDeleted {
+            on input Expire { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Deleted }
+            update {}
+            to Deleted
+        }
+
+        // --- The expiry and the overdue choice (appended inputs) ---
+        //
+        // Create and Revise keep their released members. What a create or
+        // an update states beyond them arrives here, applied by the same
+        // caller act after the released input. Neither says anything to
+        // the outside: the released input's notice is the act's notice.
+        // Both belong to a revision's definition, so the machine admits
+        // them only while the revision has planned nothing: a create
+        // starts with no planning cursor and a revise clears it, and the
+        // first recorded planning window closes the definition.
+        // This is NOT exact adjacency to the create or the revise: a
+        // revision that has not planned yet (a paused schedule, a trigger
+        // outside the horizon) still admits them later. The machine holds
+        // no fact that marks the step right after a create or a revise;
+        // the caller's one act keeps the inputs together until then.
+        // A schedule that has ended refuses a new expiry (the revise that
+        // redefines it clears the end first), so an end as expired always
+        // stands on the expiry it was judged by.
+
+        transition SetExpiryActive {
+            on input SetExpiry { expires_at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.ended_reason == None
+                    && self.planning_cursor_utc_ms == None
+            }
+            update {
+                self.expires_at_utc_ms = expires_at_utc_ms;
+            }
+            to Active
+        }
+
+        transition SetExpiryPaused {
+            on input SetExpiry { expires_at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                    && self.ended_reason == None
+                    && self.planning_cursor_utc_ms == None
+            }
+            update {
+                self.expires_at_utc_ms = expires_at_utc_ms;
+            }
+            to Paused
+        }
+
+        // The newest only is a choice among the occurrences a catch-up
+        // window holds: a policy without one cannot carry it.
+        transition ChooseOverdueActive {
+            on input ChooseOverdue { latest_only }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.planning_cursor_utc_ms == None
+                    && (latest_only == false
+                        || self.misfire_policy == MisfirePolicy::CatchUpWithin)
+            }
+            update {
+                self.overdue_latest_only = latest_only;
+            }
+            to Active
+        }
+
+        transition ChooseOverduePaused {
+            on input ChooseOverdue { latest_only }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                    && self.planning_cursor_utc_ms == None
+                    && (latest_only == false
+                        || self.misfire_policy == MisfirePolicy::CatchUpWithin)
+            }
+            update {
+                self.overdue_latest_only = latest_only;
+            }
+            to Paused
+        }
+
+        // The telling is recorded once, for a schedule that ended as
+        // expired and has not been told of, at a time at or after its end.
+        // A schedule that has not ended, one that ended as spent, one
+        // already told of and a Deleted one refuse it, so the planner
+        // reads the member first and a repeat changes nothing.
+        transition RecordExpiryToldActive {
+            on input RecordExpiryTold { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.ended_reason == Some(ScheduleEndReason::Expired)
+                    && self.expiry_told == false
+                    && self.ended_at_utc_ms != None
+                    && self.ended_at_utc_ms.get("value") <= at_utc_ms
+            }
+            update {
+                self.expiry_told = true;
+            }
+            to Active
+        }
+
+        transition RecordExpiryToldPaused {
+            on input RecordExpiryTold { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Paused
+                    && self.ended_reason == Some(ScheduleEndReason::Expired)
+                    && self.expiry_told == false
+                    && self.ended_at_utc_ms != None
+                    && self.ended_at_utc_ms.get("value") <= at_utc_ms
+            }
+            update {
+                self.expiry_told = true;
+            }
+            to Paused
+        }
     }
 }
 
@@ -571,6 +1005,12 @@ pub enum OverlapPolicy {
 pub enum MissingTargetPolicy {
     MarkMisfired,
     Skip,
+}
+// Why a schedule has ended. A later reason is appended last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleEndReason {
+    Spent,
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1090,6 +1530,351 @@ mod tests {
         }
     }
 
+    /// The telling of an expiry is recorded once, only for a schedule that
+    /// ended as expired, only at or after that end, and in the phase the
+    /// schedule is in. A schedule that has not ended, one that ended as
+    /// spent and one already told of refuse it; a revise clears it with the
+    /// end, so a redefined schedule that expires again is told of again.
+    #[test]
+    fn the_telling_of_an_expiry_is_recorded_once_and_cleared_with_the_end() {
+        let told = |at_utc_ms: u64| ScheduleLifecycleInput::RecordExpiryTold { at_utc_ms };
+        let refused = |auth: &mut ScheduleLifecycleMachineAuthority, at_utc_ms: u64| {
+            let before = auth.state().clone();
+            assert!(matches!(
+                ScheduleLifecycleMachineMutator::apply(auth, told(at_utc_ms)),
+                Err(ScheduleLifecycleMachineTransitionError::GuardRejected { .. })
+            ));
+            assert_eq!(auth.state(), &before, "a refused telling changes nothing");
+        };
+        for pause_first in [false, true] {
+            let mut auth = ScheduleLifecycleMachineAuthority::new();
+            if pause_first {
+                follow(&mut auth, ScheduleLifecycleInput::Pause { at_utc_ms: 1 });
+            }
+            let phase = auth.state().lifecycle_phase;
+            assert!(!auth.state().expiry_told);
+
+            // Not ended: refused.
+            refused(&mut auth, 5);
+
+            revise(&mut auth, 6);
+            follow(
+                &mut auth,
+                ScheduleLifecycleInput::SetExpiry {
+                    expires_at_utc_ms: Some(10),
+                },
+            );
+            follow(&mut auth, ScheduleLifecycleInput::Expire { at_utc_ms: 12 });
+            assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Expired));
+            assert!(!auth.state().expiry_told, "the end itself tells nobody");
+
+            // Before the end's own time: refused.
+            refused(&mut auth, 11);
+
+            let recorded = follow(&mut auth, told(12));
+            assert_eq!(recorded.to_phase, phase);
+            assert!(recorded.effects.is_empty(), "the record announces nothing");
+            assert!(auth.state().expiry_told);
+            assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Expired));
+
+            // Once only.
+            refused(&mut auth, 20);
+
+            // A revise clears the end and the telling with it; the schedule
+            // can expire and be told of again.
+            revise(&mut auth, 30);
+            assert_eq!(auth.state().ended_reason, None);
+            assert!(!auth.state().expiry_told);
+            follow(&mut auth, ScheduleLifecycleInput::Expire { at_utc_ms: 31 });
+            follow(&mut auth, told(31));
+            assert!(auth.state().expiry_told);
+        }
+
+        // A schedule that ended as spent owes no telling.
+        let mut auth = ScheduleLifecycleMachineAuthority::new();
+        follow(
+            &mut auth,
+            ScheduleLifecycleInput::RecordSpent { at_utc_ms: 3 },
+        );
+        assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Spent));
+        refused(&mut auth, 4);
+    }
+
+    /// Expire ends a schedule only at or after the expiry it holds. A report
+    /// for a schedule with no expiry or before its expiry changes nothing,
+    /// and an end already recorded is kept (by a later Expire and by a later
+    /// RecordSpent). The expiry arrives by SetExpiry alone: a revise keeps
+    /// it and clears the end, and an ended schedule refuses a new expiry
+    /// until that revise. The comparison is the machine's own.
+    #[test]
+    fn expire_ends_a_schedule_only_at_or_after_the_expiry_it_holds() {
+        let set_expiry = |expires_at_utc_ms: Option<u64>| ScheduleLifecycleInput::SetExpiry {
+            expires_at_utc_ms,
+        };
+        for pause_first in [false, true] {
+            let mut auth = ScheduleLifecycleMachineAuthority::new();
+            if pause_first {
+                follow(&mut auth, ScheduleLifecycleInput::Pause { at_utc_ms: 1 });
+            }
+            let phase = auth.state().lifecycle_phase;
+
+            // No expiry: a report changes nothing and says nothing.
+            let none = follow(&mut auth, ScheduleLifecycleInput::Expire { at_utc_ms: 5 });
+            assert!(none.effects.is_empty(), "paused: {pause_first}");
+            assert_eq!(auth.state().ended_reason, None);
+
+            // The expiry is set after the revise it belongs to. It says
+            // nothing and keeps the revision: the revise is the act's notice.
+            revise(&mut auth, 6);
+            let revision = auth.state().revision;
+            let set = follow(&mut auth, set_expiry(Some(10)));
+            assert!(set.effects.is_empty(), "paused: {pause_first}");
+            assert_eq!(set.to_phase, phase);
+            assert_eq!(auth.state().expires_at_utc_ms, Some(10));
+            assert_eq!(auth.state().revision, revision);
+
+            // Before the expiry: nothing.
+            let early = follow(&mut auth, ScheduleLifecycleInput::Expire { at_utc_ms: 9 });
+            assert!(early.effects.is_empty(), "paused: {pause_first}");
+            assert_eq!(auth.state().ended_reason, None);
+
+            // At the expiry: ended as expired, the phase kept.
+            let ended = follow(&mut auth, ScheduleLifecycleInput::Expire { at_utc_ms: 10 });
+            assert_eq!(ended.to_phase, phase);
+            says_phase(&ended, phase);
+            assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Expired));
+            assert_eq!(auth.state().ended_at_utc_ms, Some(10));
+
+            // An end already recorded is kept.
+            for again in [
+                ScheduleLifecycleInput::Expire { at_utc_ms: 20 },
+                ScheduleLifecycleInput::RecordSpent { at_utc_ms: 30 },
+            ] {
+                let kept = follow(&mut auth, again.clone());
+                assert!(kept.effects.is_empty(), "{again:?}");
+                assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Expired));
+                assert_eq!(auth.state().ended_at_utc_ms, Some(10));
+            }
+
+            // An ended schedule refuses a new expiry and keeps what it has:
+            // the revise that redefines it comes first.
+            let ended_state = auth.state().clone();
+            for expiry in [None, Some(50)] {
+                assert!(
+                    matches!(
+                        ScheduleLifecycleMachineMutator::apply(&mut auth, set_expiry(expiry)),
+                        Err(ScheduleLifecycleMachineTransitionError::GuardRejected { .. })
+                    ),
+                    "paused: {pause_first}"
+                );
+                assert_eq!(auth.state(), &ended_state);
+            }
+
+            // A revise clears the end and keeps the expiry; SetExpiry then
+            // moves it or removes it.
+            revise(&mut auth, 40);
+            assert_eq!(auth.state().expires_at_utc_ms, Some(10));
+            assert_eq!(auth.state().ended_reason, None);
+            assert_eq!(auth.state().ended_at_utc_ms, None);
+            follow(&mut auth, set_expiry(Some(50)));
+            assert_eq!(auth.state().expires_at_utc_ms, Some(50));
+            follow(&mut auth, set_expiry(None));
+            assert_eq!(auth.state().expires_at_utc_ms, None);
+        }
+
+        // A create starts with no expiry, whatever the schedule held.
+        let mut auth = ScheduleLifecycleMachineAuthority::new();
+        follow(&mut auth, set_expiry(Some(10)));
+        follow(
+            &mut auth,
+            ScheduleLifecycleInput::Create {
+                schedule_id: "schedule-1".into(),
+                trigger_key: "trigger-0".into(),
+                target_binding_key: "target-0".into(),
+                misfire_policy: MisfirePolicy::Skip,
+                overlap_policy: OverlapPolicy::SkipIfRunning,
+                missing_target_policy: MissingTargetPolicy::MarkMisfired,
+                planning_horizon_days: None,
+                planning_horizon_occurrences: None,
+            },
+        );
+        assert_eq!(auth.state().expires_at_utc_ms, None);
+
+        // A deleted schedule takes neither appended input.
+        follow(&mut auth, ScheduleLifecycleInput::Delete { at_utc_ms: 60 });
+        for refused in [
+            set_expiry(Some(70)),
+            ScheduleLifecycleInput::ChooseOverdue { latest_only: false },
+        ] {
+            assert!(
+                ScheduleLifecycleMachineMutator::apply(&mut auth, refused.clone()).is_err(),
+                "{refused:?}"
+            );
+        }
+
+        // A stored end as expired before the expiry it holds does not recover.
+        let mut early = ScheduleLifecycleMachineAuthority::new().state().clone();
+        early.expires_at_utc_ms = Some(10);
+        early.ended_reason = Some(ScheduleEndReason::Expired);
+        early.ended_at_utc_ms = Some(9);
+        assert!(ScheduleLifecycleMachineAuthority::recover_from_state(early).is_err());
+    }
+
+    /// The newest only is a choice among the occurrences a catch-up window
+    /// holds. A named choice arrives by ChooseOverdue: admitted beside a
+    /// policy that catches up, refused beside one that does not, and a
+    /// refused input changes nothing. Create and Revise keep their released
+    /// members and decide the rest themselves: a create fires each, and a
+    /// revise keeps the choice while the policy it is given catches up and
+    /// gives it up otherwise. A stored state that holds the choice beside
+    /// the skip policy does not recover.
+    #[test]
+    fn the_newest_only_is_admitted_beside_a_catch_up_policy_and_refused_beside_skip() {
+        let revise = |misfire_policy: MisfirePolicy| ScheduleLifecycleInput::Revise {
+            trigger_key: "trigger-0".into(),
+            target_binding_key: "target-0".into(),
+            misfire_policy,
+            overlap_policy: OverlapPolicy::SkipIfRunning,
+            missing_target_policy: MissingTargetPolicy::MarkMisfired,
+            planning_horizon_days: 30,
+            planning_horizon_occurrences: 64,
+            at_utc_ms: 5,
+        };
+        let create = |misfire_policy: MisfirePolicy| ScheduleLifecycleInput::Create {
+            schedule_id: "schedule-1".into(),
+            trigger_key: "trigger-0".into(),
+            target_binding_key: "target-0".into(),
+            misfire_policy,
+            overlap_policy: OverlapPolicy::SkipIfRunning,
+            missing_target_policy: MissingTargetPolicy::MarkMisfired,
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        };
+        let choose = |latest_only: bool| ScheduleLifecycleInput::ChooseOverdue { latest_only };
+        let refused = |auth: &mut ScheduleLifecycleMachineAuthority, context: &str| {
+            let before = auth.state().clone();
+            assert!(
+                matches!(
+                    ScheduleLifecycleMachineMutator::apply(auth, choose(true)),
+                    Err(ScheduleLifecycleMachineTransitionError::GuardRejected { .. })
+                ),
+                "{context}"
+            );
+            assert_eq!(
+                auth.state(),
+                &before,
+                "{context}: a refused choice changes nothing"
+            );
+        };
+
+        // After a create beside skip the newest only is refused; beside a
+        // policy that catches up it is admitted.
+        let mut auth = ScheduleLifecycleMachineAuthority::new();
+        follow(&mut auth, create(MisfirePolicy::Skip));
+        refused(&mut auth, "created beside skip");
+        follow(&mut auth, choose(false));
+        assert!(!auth.state().overdue_latest_only);
+        follow(&mut auth, create(MisfirePolicy::CatchUpWithin));
+        let chosen = follow(&mut auth, choose(true));
+        assert!(
+            chosen.effects.is_empty(),
+            "the choice says nothing by itself"
+        );
+        assert!(auth.state().overdue_latest_only);
+        // A create fires each, whatever the schedule held.
+        follow(&mut auth, create(MisfirePolicy::CatchUpWithin));
+        assert!(!auth.state().overdue_latest_only);
+
+        for pause_first in [false, true] {
+            let mut auth = ScheduleLifecycleMachineAuthority::new();
+            if pause_first {
+                follow(&mut auth, ScheduleLifecycleInput::Pause { at_utc_ms: 1 });
+            }
+            follow(&mut auth, revise(MisfirePolicy::CatchUpWithin));
+            let revision = auth.state().revision;
+            follow(&mut auth, choose(true));
+            assert!(auth.state().overdue_latest_only, "paused: {pause_first}");
+            assert_eq!(auth.state().revision, revision, "the choice is no revise");
+            // A revise that keeps a policy that catches up keeps the
+            // choice: the machine's own decision.
+            follow(&mut auth, revise(MisfirePolicy::CatchUpWithin));
+            assert!(auth.state().overdue_latest_only, "paused: {pause_first}");
+            let held = auth.state().clone();
+
+            // A revise to skip: the machine gives the choice up with the
+            // window, and it is a revise.
+            follow(&mut auth, revise(MisfirePolicy::Skip));
+            assert!(!auth.state().overdue_latest_only);
+            assert_eq!(auth.state().revision, held.revision + 1);
+            // Beside skip the newest only is refused; each is admitted.
+            refused(&mut auth, "revised to skip");
+            follow(&mut auth, choose(false));
+            assert!(!auth.state().overdue_latest_only);
+            // Each is set beside a policy that catches up too.
+            follow(&mut auth, revise(MisfirePolicy::CatchUpWithin));
+            follow(&mut auth, choose(true));
+            follow(&mut auth, choose(false));
+            assert!(!auth.state().overdue_latest_only);
+        }
+
+        let mut stored = ScheduleLifecycleMachineAuthority::new().state().clone();
+        stored.overdue_latest_only = true;
+        assert!(ScheduleLifecycleMachineAuthority::recover_from_state(stored).is_err());
+    }
+
+    /// The expiry and a named overdue choice belong to a revision's
+    /// definition: the machine admits them only while the revision has
+    /// planned nothing. Once a planning window is recorded both are refused
+    /// and change nothing; a revise starts a new revision and admits them
+    /// again. So neither can be stated apart from the create or the revise
+    /// it belongs to once the schedule is in use.
+    #[test]
+    fn the_expiry_and_the_choice_are_refused_once_the_revision_has_planned() {
+        let companions = || {
+            [
+                ScheduleLifecycleInput::SetExpiry {
+                    expires_at_utc_ms: Some(100),
+                },
+                ScheduleLifecycleInput::ChooseOverdue { latest_only: false },
+            ]
+        };
+        for pause_after_planning in [false, true] {
+            let mut auth = ScheduleLifecycleMachineAuthority::new();
+            // Before the revision plans: admitted.
+            for companion in companions() {
+                follow(&mut auth, companion);
+            }
+            follow(
+                &mut auth,
+                ScheduleLifecycleInput::RecordPlanningWindow {
+                    planning_cursor_utc_ms: 5,
+                    next_occurrence_ordinal: 1,
+                },
+            );
+            if pause_after_planning {
+                follow(&mut auth, ScheduleLifecycleInput::Pause { at_utc_ms: 6 });
+            }
+            // The revision has planned: refused, nothing changed.
+            let planned = auth.state().clone();
+            for companion in companions() {
+                assert!(
+                    matches!(
+                        ScheduleLifecycleMachineMutator::apply(&mut auth, companion.clone()),
+                        Err(ScheduleLifecycleMachineTransitionError::GuardRejected { .. })
+                    ),
+                    "paused: {pause_after_planning}: {companion:?} after a planning window"
+                );
+                assert_eq!(auth.state(), &planned);
+            }
+            // A revise starts a new revision, which has planned nothing.
+            revise(&mut auth, 7);
+            for companion in companions() {
+                follow(&mut auth, companion);
+            }
+            assert_eq!(auth.state().expires_at_utc_ms, Some(100));
+        }
+    }
+
     /// A stored state from before the bound (any number of acknowledgements of
     /// earlier revisions) recovers unchanged, and its next revise drops them.
     #[test]
@@ -1124,5 +1909,155 @@ mod tests {
             "the next delete must drop the stored acknowledgements, found {}",
             auth.state().superseded_ack_ids.len()
         );
+    }
+
+    /// RecordSpent ends an Active schedule beside its phase: the reason and
+    /// the time are recorded, the phase stays Active, and one notice says
+    /// so. Sent again it changes nothing and says nothing: the first end's
+    /// time stays.
+    #[test]
+    fn record_spent_ends_an_active_schedule_and_keeps_its_phase() {
+        let mut auth = ScheduleLifecycleMachineAuthority::new();
+        assert_eq!(auth.state().ended_reason, None);
+        assert_eq!(auth.state().ended_at_utc_ms, None);
+
+        let spent = follow(
+            &mut auth,
+            ScheduleLifecycleInput::RecordSpent { at_utc_ms: 7 },
+        );
+        assert_eq!(spent.from_phase, ScheduleLifecycleState::Active);
+        assert_eq!(spent.to_phase, ScheduleLifecycleState::Active);
+        says_phase(&spent, ScheduleLifecycleState::Active);
+        assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Spent));
+        assert_eq!(auth.state().ended_at_utc_ms, Some(7));
+        assert_eq!(auth.state().revision, 1, "an end is no revision");
+
+        let ended = auth.state().clone();
+        let again = follow(
+            &mut auth,
+            ScheduleLifecycleInput::RecordSpent { at_utc_ms: 9 },
+        );
+        assert_eq!(again.to_phase, ScheduleLifecycleState::Active);
+        assert!(again.effects.is_empty(), "{:?}", again.effects);
+        assert_eq!(auth.state(), &ended, "the first end stays as it was");
+    }
+
+    /// A Paused schedule ends Paused, whoever's pause it is, and a pause or
+    /// a resume afterwards leaves the end as it is.
+    #[test]
+    fn record_spent_ends_a_paused_schedule_and_a_pause_or_resume_keeps_the_end() {
+        let mut auth = ScheduleLifecycleMachineAuthority::new();
+        follow(
+            &mut auth,
+            ScheduleLifecycleInput::PauseForTarget { at_utc_ms: 1 },
+        );
+        let spent = follow(
+            &mut auth,
+            ScheduleLifecycleInput::RecordSpent { at_utc_ms: 2 },
+        );
+        assert_eq!(spent.to_phase, ScheduleLifecycleState::Paused);
+        says_phase(&spent, ScheduleLifecycleState::Paused);
+        assert!(
+            auth.state().paused_for_target,
+            "the pause stays the target's"
+        );
+        assert_eq!(auth.state().ended_reason, Some(ScheduleEndReason::Spent));
+        assert_eq!(auth.state().ended_at_utc_ms, Some(2));
+
+        let again = follow(
+            &mut auth,
+            ScheduleLifecycleInput::RecordSpent { at_utc_ms: 3 },
+        );
+        assert!(again.effects.is_empty(), "{:?}", again.effects);
+        assert_eq!(auth.state().ended_at_utc_ms, Some(2));
+
+        for input in [
+            ScheduleLifecycleInput::ResumeForTarget { at_utc_ms: 4 },
+            ScheduleLifecycleInput::Pause { at_utc_ms: 5 },
+            ScheduleLifecycleInput::Resume { at_utc_ms: 6 },
+            ScheduleLifecycleInput::UpdatePlanningConfig {
+                planning_horizon_days: 7,
+                planning_horizon_occurrences: 8,
+            },
+        ] {
+            follow(&mut auth, input.clone());
+            assert_eq!(
+                auth.state().ended_reason,
+                Some(ScheduleEndReason::Spent),
+                "{input:?}"
+            );
+            assert_eq!(auth.state().ended_at_utc_ms, Some(2), "{input:?}");
+        }
+        assert_eq!(auth.state().lifecycle_phase, ScheduleLifecycleState::Active);
+    }
+
+    /// A revise gives the schedule a trigger again and a delete leaves a
+    /// tombstone: both clear the end, from Active and from Paused. A
+    /// Deleted schedule is not ended by a late report.
+    #[test]
+    fn a_revise_or_a_delete_clears_the_end_and_a_deleted_schedule_is_not_ended() {
+        for pause_first in [false, true] {
+            let mut auth = ScheduleLifecycleMachineAuthority::new();
+            if pause_first {
+                follow(&mut auth, ScheduleLifecycleInput::Pause { at_utc_ms: 1 });
+            }
+            follow(
+                &mut auth,
+                ScheduleLifecycleInput::RecordSpent { at_utc_ms: 2 },
+            );
+            revise(&mut auth, 3);
+            assert_eq!(auth.state().ended_reason, None, "paused: {pause_first}");
+            assert_eq!(auth.state().ended_at_utc_ms, None, "paused: {pause_first}");
+
+            // The redefined schedule can end again, at its own time.
+            follow(
+                &mut auth,
+                ScheduleLifecycleInput::RecordSpent { at_utc_ms: 4 },
+            );
+            assert_eq!(auth.state().ended_at_utc_ms, Some(4));
+
+            follow(&mut auth, ScheduleLifecycleInput::Delete { at_utc_ms: 5 });
+            assert_eq!(
+                auth.state().lifecycle_phase,
+                ScheduleLifecycleState::Deleted
+            );
+            assert_eq!(auth.state().ended_reason, None, "paused: {pause_first}");
+            assert_eq!(auth.state().ended_at_utc_ms, None, "paused: {pause_first}");
+
+            let deleted = auth.state().clone();
+            let late = follow(
+                &mut auth,
+                ScheduleLifecycleInput::RecordSpent { at_utc_ms: 6 },
+            );
+            assert_eq!(late.to_phase, ScheduleLifecycleState::Deleted);
+            assert!(late.effects.is_empty(), "{:?}", late.effects);
+            assert_eq!(auth.state(), &deleted);
+        }
+    }
+
+    /// The reason and the time of an end are one fact: a stored state with
+    /// one of them and not the other does not recover, and neither does a
+    /// Deleted state that says it ended.
+    #[test]
+    fn a_stored_end_without_its_other_half_does_not_recover() {
+        let initial = ScheduleLifecycleMachineAuthority::new().state().clone();
+
+        let mut reason_only = initial.clone();
+        reason_only.ended_reason = Some(ScheduleEndReason::Spent);
+        assert!(ScheduleLifecycleMachineAuthority::recover_from_state(reason_only).is_err());
+
+        let mut time_only = initial.clone();
+        time_only.ended_at_utc_ms = Some(1);
+        assert!(ScheduleLifecycleMachineAuthority::recover_from_state(time_only).is_err());
+
+        let mut ended = initial;
+        ended.ended_reason = Some(ScheduleEndReason::Spent);
+        ended.ended_at_utc_ms = Some(1);
+        ScheduleLifecycleMachineAuthority::recover_from_state(ended.clone())
+            .expect("an ended Active state recovers");
+
+        let mut deleted_ended = ended;
+        deleted_ended.lifecycle_phase = ScheduleLifecycleState::Deleted;
+        assert!(ScheduleLifecycleMachineAuthority::recover_from_state(deleted_ended).is_err());
     }
 }

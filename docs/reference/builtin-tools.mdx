@@ -192,7 +192,7 @@ Beyond static factory flags and per-build overrides, tool visibility can be chan
 
 **Staging:** External callers stage filter updates via `ToolScopeHandle::stage_external_filter(filter)`. The staged filter is NOT applied immediately — the current turn is unaffected.
 
-**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. A `ToolConfigChanged` event is emitted and a typed `tool_config` system notice is recorded in the conversation.
+**Boundary apply:** At the start of each `CallingLlm` loop iteration, `tool_scope.apply_staged(dispatcher_tools)` atomically promotes the staged filter to active, prunes stale tool names, and returns the visible tool set. When the base list or the visible set changed, a `ToolConfigChanged` event is emitted; a typed `tool_config` system notice is recorded in the conversation when the visible set changed.
 
 **Filter types:**
 - `ToolFilter::All` — no restriction (default)
@@ -1205,6 +1205,8 @@ These tools are provided by `ScheduleToolDispatcher` in `meerkat-schedule` and a
 An update, a pause, a resume or a delete that another writer of the same store overtakes is applied again by the schedule service, up to four times in all, so one lost race is not an error (an update that names an `expected_revision` the other writer moved answers the revision mismatch instead). A call overtaken at every one of the four attempts answers the tools' internal error (code `-32000`) with the store's text (`concurrency error: ...`): the tools have no conflict code. Nothing was written, and the call can be made again. A write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling).
 
 A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`; a create, and an update that sets the target, also answer `target`, the kind and ids of the stored target as the schedule's row in `meerkat_schedule_list` carries them, without its action), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
+
+`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one on main. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
 </Accordion>
 
 ## WorkGraph tools
@@ -2010,7 +2012,11 @@ names the slots its session held, by name only. Three rules follow:
   with (their grant lacks a recorded slot, or the slot has no value): it ends
   as needing attention with the code `shell_secret_slot_refused`. A host's own
   monitor route holds no slot and leaves such a record exactly as stored, for
-  the session's own tools. A custody that cannot answer decides nothing.
+  the session's own tools. Once the session is over (archived, or the session
+  service that serves the route answers that it holds no such session), its
+  monitors end with its other jobs, cancelled as jobs of a session that is
+  over; that end reads no slot and runs nothing. A custody that cannot answer
+  decides nothing.
 - A background job that waited under a limit on running processes reads its
   slot values when it starts, not when it was submitted. If the session's
   tools were built again meanwhile and no longer hold a slot the job was

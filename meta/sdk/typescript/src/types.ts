@@ -5259,7 +5259,11 @@ export interface FirstBootPendingRow {
 
 /**
  * A roster identity a candidate launch left to the authoritative launch:
- * waking it would change the stored roster. `reason` is `"create_member"`
+ * waking it would change the stored roster, or the stored mob reads stopped
+ * and the roster was not weighed against it. `reason` is `"mob_stopped"` for
+ * every identity of a candidate launch whose stored mob reads stopped (a
+ * candidate lifts no stopped mob; the authoritative launch lifts it and
+ * applies the roster). Otherwise it is `"create_member"`
  * (the store holds no member for it), `"move_role"` (its stored member moves
  * to another role), `"fresh_session"` (its stored session is gone),
  * `"first_boot_fresh"` (a pending fresh first-boot row) or `"resume_member"`
@@ -5270,6 +5274,7 @@ export interface FirstBootPendingRow {
 export interface DeferredIdentity {
   readonly identity: string;
   readonly reason:
+    | "mob_stopped"
     | "create_member"
     | "move_role"
     | "fresh_session"

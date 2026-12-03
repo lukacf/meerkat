@@ -3049,11 +3049,33 @@ fn provider_auth_tool_error(error: &SessionError) -> Option<ToolCallError> {
     ))
 }
 
+/// A session build refused because the account behind its route does not
+/// serve the model the caller named (`SessionError::account_model_refused`),
+/// as a tool error in the form `rkat run` prints it: the session
+/// transport's code (invalid params, -32602), the refusal's message, and the
+/// typed data `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`. A host reads the refusal from the data and
+/// never from the text. `None` for any other error.
+fn account_model_refused_tool_error(error: &SessionError) -> Option<ToolCallError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ToolCallError::new(
+        meerkat_contracts::error::session_transport_error_code(error).jsonrpc_code(),
+        error.to_string(),
+        meerkat_contracts::error::session_error_details(error),
+    ))
+}
+
 /// The tool error of a failure this server answers with typed data: a
-/// refused `reasoning_effort` level, or a build that provider authentication
-/// prevented. `None` for any other error.
+/// refused `reasoning_effort` level, a model the account behind the route
+/// does not serve, or a build that provider authentication prevented.
+/// `None` for any other error.
 fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
-    reasoning_effort_refused_tool_error(error).or_else(|| provider_auth_tool_error(error))
+    reasoning_effort_refused_tool_error(error)
+        .or_else(|| account_model_refused_tool_error(error))
+        .or_else(|| provider_auth_tool_error(error))
 }
 
 /// The typed answer of a live turn whose run ended in a machine-owned
@@ -8831,6 +8853,68 @@ mod tests {
         assert!(
             refused.message.contains("run_id is not a run id"),
             "the refusal names the member: {refused:?}"
+        );
+    }
+
+    /// A session id that does not parse is refused as invalid parameters,
+    /// before any session is read.
+    #[tokio::test]
+    async fn test_no_action_record_refuses_a_session_id_that_does_not_parse() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+
+        let refused = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_no_action_record",
+            &json!({ "session_id": "not-a-session" }),
+        ))
+        .await
+        .expect_err("a malformed session id is refused");
+        assert_eq!(refused.code, -32602, "invalid parameters: {refused:?}");
+        assert!(
+            refused.message.contains("Invalid session ID"),
+            "the refusal says what is wrong: {refused:?}"
+        );
+    }
+
+    /// A session the server does not hold is not answered `record: null`:
+    /// the read fails and the failure names the session, as the history
+    /// tool's does.
+    #[tokio::test]
+    async fn test_no_action_record_of_a_session_that_does_not_exist_fails() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        // A run on record, so that a read which fell back to some other
+        // session would have a record to answer.
+        let held = session_run_once(&state, &llm, Some("nothing_to_do")).await;
+        let missing = meerkat::SessionId::new();
+        assert_ne!(missing, held);
+
+        let failed = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_no_action_record",
+            &json!({ "session_id": missing.to_string() }),
+        ))
+        .await
+        .expect_err("a session the server does not hold has no answer");
+        assert_eq!(failed.code, -32603, "a failed read: {failed:?}");
+        assert!(
+            failed
+                .message
+                .contains("Failed to read the session's no-action record"),
+            "the failure says what was read: {failed:?}"
+        );
+        assert!(
+            failed
+                .message
+                .contains(&format!("session not found: {missing}")),
+            "the failure names the session: {failed:?}"
         );
     }
 

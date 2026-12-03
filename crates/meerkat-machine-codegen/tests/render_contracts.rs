@@ -1442,6 +1442,109 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
     );
 }
 
+/// `published_last` stands at `published_index` in `variants`, and the
+/// `appended` members stand behind it in this order. Other members may stand
+/// between them and after them.
+fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
+    list: &str,
+    variants: &[V],
+    published_last: &str,
+    published_index: usize,
+    appended: &[&str],
+) {
+    assert_eq!(
+        variants.get(published_index).map(AsRef::as_ref),
+        Some(published_last),
+        "the last member 0.9.19 published in `{list}` does not stand at its published index"
+    );
+    let mut behind = published_index;
+    for member in appended {
+        let at = variants
+            .iter()
+            .position(|variant| variant.as_ref() == *member);
+        assert!(
+            at.is_some_and(|at| at > behind),
+            "`{member}` stands at {at:?} in `{list}` (None: it is no member): not behind index {behind}, where the published list or the member declared before it stands"
+        );
+        behind = at.unwrap_or(behind);
+    }
+}
+
+/// MeerkatMachine's carry of job ends (the told-through classification, the
+/// carry, the commit that takes, the outstanding classification and the
+/// empty resume's keep input for a carried end) is appended behind the lists
+/// 0.9.19 published. In `Input`, `InputKind`, `Effect`, `EffectKind` and
+/// `TransitionId` the last member that release published keeps its index,
+/// and this line's members stand behind it in the order they were
+/// declared: five inputs, three effects, and nine arms in five phases
+/// each. By itself the row holds the place of that one published member:
+/// that no published discriminant moved is true together with the check
+/// that compares the whole published lists as an exact prefix. The row
+/// does not hold which other appended member stands between or after
+/// this line's.
+#[test]
+fn meerkat_completion_carry_members_stand_behind_the_published_lists_in_their_order() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let inputs = [
+        "ClassifyAgentCompletionToldThrough",
+        "CarryAgentCompletionCursor",
+        "CommitAgentCarriedCompletions",
+        "ClassifyAgentCompletionCarryOutstanding",
+        "KeepEmptyResumeForCarriedJobEnd",
+    ];
+    let effects = [
+        "AgentCompletionToldThrough",
+        "AgentCompletionCursorCarried",
+        "AgentCompletionCarryOutstandingClassified",
+    ];
+    for (list, appended, published_last, published_index) in [
+        ("Input", &inputs[..], "AbandonQueuedInput", 427),
+        ("InputKind", &inputs[..], "AbandonQueuedInput", 427),
+        ("Effect", &effects[..], "QueuedInputAbandonResolved", 266),
+        (
+            "EffectKind",
+            &effects[..],
+            "QueuedInputAbandonResolved",
+            266,
+        ),
+    ] {
+        let variants = enum_variant_names(&rendered, list);
+        assert_behind_the_published_list_in_order(
+            list,
+            &variants,
+            published_last,
+            published_index,
+            appended,
+        );
+    }
+
+    let variants = transition_id_variants(&rendered);
+    let arms: Vec<String> = [
+        "ClassifyAgentCompletionToldThroughCarriedByThisRun",
+        "ClassifyAgentCompletionToldThroughNotCarriedByThisRun",
+        "CarryAgentCompletionCursorSameRun",
+        "CarryAgentCompletionCursorNewRun",
+        "CommitAgentCarriedCompletionsCarried",
+        "CommitAgentCarriedCompletionsNothingCarried",
+        "ClassifyAgentCompletionCarryOutstandingOwed",
+        "ClassifyAgentCompletionCarryOutstandingSettled",
+        "KeepEmptyResumeForCarriedJobEnd",
+    ]
+    .iter()
+    .flat_map(|arm| {
+        ["Idle", "Attached", "Running", "Retired", "Stopped"].map(|phase| format!("{arm}{phase}"))
+    })
+    .collect();
+    let arms: Vec<&str> = arms.iter().map(String::as_str).collect();
+    assert_behind_the_published_list_in_order(
+        "TransitionId",
+        &variants,
+        "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning",
+        2890,
+        &arms,
+    );
+}
+
 /// The evidence a switch request carries about its target and the reasoning
 /// effort level the session holds has exactly these five values, in this
 /// order: `Refused` denies, the other four admit. The switch arms name the

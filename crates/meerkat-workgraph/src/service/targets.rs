@@ -495,7 +495,9 @@ impl WorkGraphService {
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
         let (item, targets) = match written_by {
             Some(written_by) => {
-                self.store
+                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                let written = self
+                    .store
                     .update_item_with_targets_cas_written_by(
                         item,
                         expected_previous_revision,
@@ -503,6 +505,8 @@ impl WorkGraphService {
                         targets,
                         written_by,
                     )
+                    .await;
+                self.answer_of_a_marked_write(&realm_id, &namespace, written)
                     .await?
             }
             None => {

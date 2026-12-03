@@ -42,6 +42,17 @@ pub enum DetachedJobCancelCause {
     OriginSessionArchived,
 }
 
+/// Whether the host event of a job's end (`background_job_completed`) was
+/// emitted. `Untracked` is what a record written before this fact existed
+/// reads as: nothing is known of its event, so none is emitted on a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum DetachedJobEndHostEvent {
+    #[default]
+    Untracked,
+    NotEmitted,
+    Emitted,
+}
+
 machine! {
     machine DetachedJobMachine {
         version: 1,
@@ -75,6 +86,18 @@ machine! {
             terminal_delivery_applied: bool,
             capacity_wait: Enum<DetachedJobCapacityWait>,
             cancel_cause: Option<Enum<DetachedJobCancelCause>>,
+            // The delivery of the job's end to the session that owns it, as
+            // far as it outlives that session's registration: whether the
+            // end's host event was emitted, and whether a run of the agent
+            // that completed took the end. A registration built later reads
+            // both, so an end is emitted once and a taken end is told to no
+            // later run. Every transition that commits a terminal phase
+            // writes the event as not emitted: an end committed by this
+            // machine cannot have been emitted before, also when the
+            // record was claimed by a release that held no such fact and
+            // so read as untracked until its end.
+            end_host_event: Enum<DetachedJobEndHostEvent>,
+            end_taken_by_completed_run: bool,
         }
 
         init(Unsubmitted) {
@@ -104,6 +127,8 @@ machine! {
             terminal_delivery_applied = false,
             capacity_wait = DetachedJobCapacityWait::NotWaiting,
             cancel_cause = None,
+            end_host_event = DetachedJobEndHostEvent::NotEmitted,
+            end_taken_by_completed_run = false,
         }
 
         terminal [Succeeded, Failed, Cancelled, WorkerLost, NeedsAttention]
@@ -209,6 +234,8 @@ machine! {
                 scope: Enum<DetachedJobCapacityWait>,
             },
             RequestCancelForArchivedOrigin,
+            RecordEndHostEventEmitted,
+            RecordEndTakenByCompletedRun,
         }
 
         effect DetachedJobEffect {
@@ -260,6 +287,10 @@ machine! {
             CapacityHoldRecorded {
                 scope: Enum<DetachedJobCapacityWait>,
             },
+            EndHostEventRecorded,
+            EndHostEventRecordedBefore,
+            EndHostEventUntracked,
+            EndTakenByCompletedRunRecorded,
         }
 
         invariant fence_tracks_claim_count {
@@ -360,6 +391,22 @@ machine! {
             self.cancel_cause == None || self.cancel_requested
         }
 
+        // A job's end is emitted to the host and taken by a completed run
+        // only once the job has ended.
+        invariant end_delivery_facts_require_a_terminal_phase {
+            (
+                self.lifecycle_phase == Phase::Succeeded
+                || self.lifecycle_phase == Phase::Failed
+                || self.lifecycle_phase == Phase::Cancelled
+                || self.lifecycle_phase == Phase::WorkerLost
+                || self.lifecycle_phase == Phase::NeedsAttention
+            )
+            || (
+                self.end_host_event != DetachedJobEndHostEvent::Emitted
+                && self.end_taken_by_completed_run == false
+            )
+        }
+
         disposition JobSubmitted => local seam SurfaceResultAlignment,
         disposition AttemptClaimed => local seam SurfaceResultAlignment,
         disposition LeaseRenewed => local seam SurfaceResultAlignment,
@@ -375,6 +422,10 @@ machine! {
         disposition TerminalCommitted => routed [RuntimeDeliveryMachine] seam NoOwnerRealization,
         disposition DeliveryApplied => local seam SurfaceResultAlignment,
         disposition CapacityHoldRecorded => local seam SurfaceResultAlignment,
+        disposition EndHostEventRecorded => local seam SurfaceResultAlignment,
+        disposition EndHostEventRecordedBefore => local seam SurfaceResultAlignment,
+        disposition EndHostEventUntracked => local seam SurfaceResultAlignment,
+        disposition EndTakenByCompletedRunRecorded => local seam SurfaceResultAlignment,
 
         transition SubmitQueued {
             on input Submit { job_id, restart_class }
@@ -418,6 +469,7 @@ machine! {
                 self.cancel_requested = false;
                 self.cancel_cause = None;
                 self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Running
             emit AttemptClaimed {
@@ -459,6 +511,7 @@ machine! {
                 self.retry_due_at_ms = None;
                 self.cancel_requested = false;
                 self.cancel_cause = None;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Running
             emit AttemptClaimed {
@@ -861,6 +914,7 @@ machine! {
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
                 self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -880,6 +934,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -899,6 +954,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -982,6 +1038,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::WorkerLost);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to WorkerLost
             emit TerminalCommitted {
@@ -1006,6 +1063,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Succeeded);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Succeeded
             emit TerminalCommitted {
@@ -1030,6 +1088,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Succeeded);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Succeeded
             emit TerminalCommitted {
@@ -1054,6 +1113,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Failed);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Failed
             emit TerminalCommitted {
@@ -1078,6 +1138,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Failed);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Failed
             emit TerminalCommitted {
@@ -1102,6 +1163,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1126,6 +1188,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1146,6 +1209,7 @@ machine! {
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
                 self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1165,6 +1229,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::NeedsAttention);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1184,6 +1249,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::NeedsAttention);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1207,6 +1273,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::NeedsAttention);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1226,6 +1293,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::NeedsAttention);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to NeedsAttention
             emit TerminalCommitted {
@@ -1720,6 +1788,7 @@ machine! {
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
                 self.capacity_wait = DetachedJobCapacityWait::NotWaiting;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1741,6 +1810,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1762,6 +1832,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1783,6 +1854,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1802,6 +1874,7 @@ machine! {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;
+                self.end_host_event = DetachedJobEndHostEvent::NotEmitted;
             }
             to Cancelled
             emit TerminalCommitted {
@@ -1809,6 +1882,301 @@ machine! {
                 terminal_kind: DetachedJobTerminalKind::Cancelled,
                 delivery_sequence: self.terminal_delivery_sequence
             }
+        }
+
+        transition RecordSucceededEndHostEventEmitted {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Succeeded
+                && self.end_host_event == DetachedJobEndHostEvent::NotEmitted
+            }
+            update {
+                self.end_host_event = DetachedJobEndHostEvent::Emitted;
+            }
+            to Succeeded
+            emit EndHostEventRecorded
+        }
+
+        transition ObserveSucceededEndHostEventRecordedBefore {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Succeeded
+                && self.end_host_event == DetachedJobEndHostEvent::Emitted
+            }
+            update {}
+            to Succeeded
+            emit EndHostEventRecordedBefore
+        }
+
+        transition ObserveSucceededEndHostEventUntracked {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Succeeded
+                && self.end_host_event == DetachedJobEndHostEvent::Untracked
+            }
+            update {}
+            to Succeeded
+            emit EndHostEventUntracked
+        }
+
+        transition RecordFailedEndHostEventEmitted {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Failed
+                && self.end_host_event == DetachedJobEndHostEvent::NotEmitted
+            }
+            update {
+                self.end_host_event = DetachedJobEndHostEvent::Emitted;
+            }
+            to Failed
+            emit EndHostEventRecorded
+        }
+
+        transition ObserveFailedEndHostEventRecordedBefore {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Failed
+                && self.end_host_event == DetachedJobEndHostEvent::Emitted
+            }
+            update {}
+            to Failed
+            emit EndHostEventRecordedBefore
+        }
+
+        transition ObserveFailedEndHostEventUntracked {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Failed
+                && self.end_host_event == DetachedJobEndHostEvent::Untracked
+            }
+            update {}
+            to Failed
+            emit EndHostEventUntracked
+        }
+
+        transition RecordCancelledEndHostEventEmitted {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+                && self.end_host_event == DetachedJobEndHostEvent::NotEmitted
+            }
+            update {
+                self.end_host_event = DetachedJobEndHostEvent::Emitted;
+            }
+            to Cancelled
+            emit EndHostEventRecorded
+        }
+
+        transition ObserveCancelledEndHostEventRecordedBefore {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+                && self.end_host_event == DetachedJobEndHostEvent::Emitted
+            }
+            update {}
+            to Cancelled
+            emit EndHostEventRecordedBefore
+        }
+
+        transition ObserveCancelledEndHostEventUntracked {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+                && self.end_host_event == DetachedJobEndHostEvent::Untracked
+            }
+            update {}
+            to Cancelled
+            emit EndHostEventUntracked
+        }
+
+        transition RecordWorkerLostEndHostEventEmitted {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::WorkerLost
+                && self.end_host_event == DetachedJobEndHostEvent::NotEmitted
+            }
+            update {
+                self.end_host_event = DetachedJobEndHostEvent::Emitted;
+            }
+            to WorkerLost
+            emit EndHostEventRecorded
+        }
+
+        transition ObserveWorkerLostEndHostEventRecordedBefore {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::WorkerLost
+                && self.end_host_event == DetachedJobEndHostEvent::Emitted
+            }
+            update {}
+            to WorkerLost
+            emit EndHostEventRecordedBefore
+        }
+
+        transition ObserveWorkerLostEndHostEventUntracked {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::WorkerLost
+                && self.end_host_event == DetachedJobEndHostEvent::Untracked
+            }
+            update {}
+            to WorkerLost
+            emit EndHostEventUntracked
+        }
+
+        transition RecordNeedsAttentionEndHostEventEmitted {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::NeedsAttention
+                && self.end_host_event == DetachedJobEndHostEvent::NotEmitted
+            }
+            update {
+                self.end_host_event = DetachedJobEndHostEvent::Emitted;
+            }
+            to NeedsAttention
+            emit EndHostEventRecorded
+        }
+
+        transition ObserveNeedsAttentionEndHostEventRecordedBefore {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::NeedsAttention
+                && self.end_host_event == DetachedJobEndHostEvent::Emitted
+            }
+            update {}
+            to NeedsAttention
+            emit EndHostEventRecordedBefore
+        }
+
+        transition ObserveNeedsAttentionEndHostEventUntracked {
+            on input RecordEndHostEventEmitted
+            guard {
+                self.lifecycle_phase == Phase::NeedsAttention
+                && self.end_host_event == DetachedJobEndHostEvent::Untracked
+            }
+            update {}
+            to NeedsAttention
+            emit EndHostEventUntracked
+        }
+
+        transition RecordSucceededEndTakenByCompletedRun {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Succeeded
+                && self.end_taken_by_completed_run == false
+            }
+            update {
+                self.end_taken_by_completed_run = true;
+            }
+            to Succeeded
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition ObserveSucceededEndTakenByCompletedRunBefore {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Succeeded
+                && self.end_taken_by_completed_run == true
+            }
+            update {}
+            to Succeeded
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition RecordFailedEndTakenByCompletedRun {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Failed
+                && self.end_taken_by_completed_run == false
+            }
+            update {
+                self.end_taken_by_completed_run = true;
+            }
+            to Failed
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition ObserveFailedEndTakenByCompletedRunBefore {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Failed
+                && self.end_taken_by_completed_run == true
+            }
+            update {}
+            to Failed
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition RecordCancelledEndTakenByCompletedRun {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+                && self.end_taken_by_completed_run == false
+            }
+            update {
+                self.end_taken_by_completed_run = true;
+            }
+            to Cancelled
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition ObserveCancelledEndTakenByCompletedRunBefore {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::Cancelled
+                && self.end_taken_by_completed_run == true
+            }
+            update {}
+            to Cancelled
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition RecordWorkerLostEndTakenByCompletedRun {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::WorkerLost
+                && self.end_taken_by_completed_run == false
+            }
+            update {
+                self.end_taken_by_completed_run = true;
+            }
+            to WorkerLost
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition ObserveWorkerLostEndTakenByCompletedRunBefore {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::WorkerLost
+                && self.end_taken_by_completed_run == true
+            }
+            update {}
+            to WorkerLost
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition RecordNeedsAttentionEndTakenByCompletedRun {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::NeedsAttention
+                && self.end_taken_by_completed_run == false
+            }
+            update {
+                self.end_taken_by_completed_run = true;
+            }
+            to NeedsAttention
+            emit EndTakenByCompletedRunRecorded
+        }
+
+        transition ObserveNeedsAttentionEndTakenByCompletedRunBefore {
+            on input RecordEndTakenByCompletedRun
+            guard {
+                self.lifecycle_phase == Phase::NeedsAttention
+                && self.end_taken_by_completed_run == true
+            }
+            update {}
+            to NeedsAttention
+            emit EndTakenByCompletedRunRecorded
         }
     }
 }

@@ -39033,12 +39033,16 @@ macro_rules! mob_catalog_machine_dsl {
         // incarnation in the step that starts the close. Only the current,
         // Live incarnation is marked, and only one close of a member's
         // registration runs at a time: a member already marked has no arm,
-        // so a second close is refused and does not run.
+        // so a second close is refused and does not run. A placed member
+        // has no arm either: its member host owns its materialization
+        // (the release verdict answers HostOwned), it holds no registration
+        // here to close, and it is never Dormant (dormant_is_local).
         transition BeginMemberReleaseClose {
             per_phase [Running, Stopped, Completed]
             on input BeginMemberReleaseClose { agent_identity, agent_runtime_id, fence_token }
             guard "identity_binding_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
+            guard "member_is_local" { self.member_placement.contains_key(agent_identity) == false }
             guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
             guard "member_release_not_closing" { self.member_release_closing.contains_key(agent_identity) == false }
             update {
@@ -39058,7 +39062,17 @@ macro_rules! mob_catalog_machine_dsl {
         // has no durable endpoint once the boot plan is sealed; this report
         // cannot refuse a fact, so such a member is left Dormant owed
         // EndpointPending, the seal's typed exception: its next wake
-        // registers the endpoint.
+        // registers the endpoint. The release route also keeps a member
+        // Live while a wiring edge joins it to a placed member, which
+        // cannot wake it through an inproc route. The report does not look
+        // at what the release's verdict saw: an edge to a placed member
+        // recorded since (a wiring admitted while the close ran or waited,
+        // a placed spawn of an identity whose kept edges join this member)
+        // stands when the report arrives. Such a member is left Dormant
+        // owed a wake (PlacedPeerWired) that the owner's retry timer
+        // realizes, as every arm that leaves a Dormant local member joined
+        // to a placed one records it; with no durable endpoint it owes
+        // EndpointPending.
         transition ResolveMemberReleaseClosed {
             per_phase [Running, Stopped, Completed]
             on input ResolveMemberReleaseClosed { agent_identity, agent_runtime_id }
@@ -39072,6 +39086,15 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_ready.remove(agent_runtime_id);
                 if self.boot_plan_sealed == true && self.member_peer_endpoints.contains_key(agent_identity) == false {
                     self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                }
+                for placed_id in self.member_placement.keys() {
+                    if mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id) {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
                 }
             }
             to Running

@@ -664,10 +664,32 @@ impl GatewayHostComposition for Driver {
         self.current()?;
         self.installed()?.host_app_routes(viewer)
     }
-    // Meta asks the three identity hooks below of the gateway host while the
-    // gateway runs, so also after the installed host is adopted. From then on
-    // that host answers them. Before adoption there is no host to ask, and
-    // the answer is the trait's default.
+    // The method the gateway calls for the host's routes. Left at the trait's
+    // default it would answer from `host_app_routes` above and drop the
+    // precheck here; the installed host is handed both.
+    fn host_app_routes_with_send_precheck(
+        &self,
+        viewer: meerkat_mobkit::http_console::ConsoleViewerResolver,
+        send_precheck: meerkat_mobkit::http_console::ConsoleSendPrecheck,
+    ) -> Result<Option<axum::Router>, GatewayHostError> {
+        self.current()?;
+        let host = self.installed()?;
+        host.host_app_routes_with_send_precheck(viewer, send_precheck)
+    }
+    // Meta asks the hooks below of the gateway host after the identity
+    // bootstrap, in which the installed host is adopted: the host's runnables
+    // once (where the schedule host is composed or, in a gateway that runs
+    // none, where it warns of them), and the three identity hooks while the
+    // gateway runs. From adoption on that host answers them. Before adoption
+    // there is no host to ask, and the answer is the trait's default.
+    fn host_runnables(
+        &self,
+    ) -> Result<meerkat_mobkit::schedule_wiring::HostRunnables, GatewayHostError> {
+        match self.installed() {
+            Ok(host) => host.host_runnables(),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
     async fn identity_member_retired(
         &self,
         retired: &meerkat_mobkit::identity_first::RetiredIdentityMember,

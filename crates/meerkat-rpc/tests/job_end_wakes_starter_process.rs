@@ -30,7 +30,12 @@
 //! The kill rows: the server is killed with SIGKILL while the job-end turn
 //! is in flight (one row before the turn committed anything, one after a
 //! committed tool round), started again on the same directories, and must
-//! serve the session's next turn with no run starting by itself. The
+//! serve the session's next turn with no run starting by itself. Each row
+//! then holds the end to its telling: a later turn that uses the session's
+//! shell tells an end no completed turn took once, by one notice, or by the
+//! record alone where the killed turn's committed round kept it, and over
+//! both servers the session's channel carries one
+//! `background_job_completed` event for the end. The
 //! stand-in leaves the turn's last model request unanswered so that the
 //! turn is in flight at the kill. With `RKAT_TEST_KEEP_KILLED_STATE_DIR`
 //! set, each kill row also leaves a copy of the killed server's
@@ -83,6 +88,9 @@ const QUIET_WINDOW: Duration = Duration::from_secs(4);
 const HELD_WINDOW: Duration = Duration::from_secs(1);
 /// The period of a row's reads of its own counters and marker files.
 const SAMPLE: Duration = Duration::from_millis(20);
+/// How long a server that was ended may take to end its output (every
+/// holder of its pipe gone, the reader at the end of the stream).
+const STREAM_END_BOUND: Duration = Duration::from_secs(20);
 /// The most characters of one text a row prints.
 const PRINTED_CHARS: usize = 700;
 /// The most characters of the server's own log a row prints: its end,
@@ -101,6 +109,17 @@ const CHAT_PATH: &str = "/v1/chat/completions";
 const SERVER_PATH: &str = "/usr/bin:/bin";
 /// The prompt of the client's turn after a killed server was started again.
 const AFTER_KILL_PROMPT: &str = "say ok after the restart";
+/// The prompt of the client's second turn after the restart, which the
+/// stand-in answers with one `shell_job_status` call: the turn in which the
+/// server that was started again first uses the session's shell.
+const AFTER_KILL_SHELL_PROMPT: &str = "check the job after the restart";
+/// The prompt of the client's last turn after the restart.
+const AFTER_KILL_LAST_PROMPT: &str = "say ok once more";
+/// How the ordinary notice of a background job's end begins in a model
+/// request.
+const JOB_END_NOTICE_START: &str = "Background job `";
+/// The event the session's channel carries for a job's end.
+const JOB_END_EVENT: &str = "background_job_completed";
 /// When this variable names a directory, a kill row leaves there a copy of
 /// its directories as the killed server left them (one directory per
 /// scene, with a `FACTS.json` beside the copy), for a run of another
@@ -640,6 +659,21 @@ impl RpcHost {
         }
     }
 
+    /// Keeps every line the server wrote until its output ends: the reader
+    /// task met the end of the stream and dropped its sender, which closes
+    /// this channel. For a server that was ended. Answers whether that end
+    /// was met within `bound`; a count made after `false` may be short.
+    async fn drain_to_the_end(&mut self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            match tokio::time::timeout_at(deadline, self.lines.recv()).await {
+                Ok(Some(entry)) => self.notifications.push(entry),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// The `session/event` notifications of `session` from index `since`:
     /// the time each was read and its event type.
     fn session_events(&self, session: &str, since: usize) -> Vec<(u128, String)> {
@@ -753,6 +787,12 @@ struct Row {
     stand_in: StandIn,
     roots: Roots,
     host: RpcHost,
+    /// How many job-end events the killed server sent on the session's
+    /// channel, read after it was reaped.
+    job_end_events_of_the_killed_server: usize,
+    /// The index of the first model request of the server that was
+    /// started again.
+    first_request_after_the_restart: usize,
 }
 
 impl Row {
@@ -767,6 +807,8 @@ impl Row {
             stand_in,
             roots,
             host,
+            job_end_events_of_the_killed_server: 0,
+            first_request_after_the_restart: 0,
         }
     }
 
@@ -1165,6 +1207,20 @@ impl Row {
         }
 
         self.host.kill().await;
+        // What the killed server sent on the session's channel is read to
+        // the end of its output (the reader's channel closes there), not
+        // for a while: a count of a part of it could miss its one event.
+        let read_to_the_end = self.host.drain_to_the_end(STREAM_END_BOUND).await;
+        self.job_end_events_of_the_killed_server =
+            named(&self.host.session_events(&session, 0), JOB_END_EVENT);
+        println!(
+            "OBS {name} the killed server sent {} {JOB_END_EVENT} events for the session; its output was read to its end: {read_to_the_end}",
+            self.job_end_events_of_the_killed_server
+        );
+        assert!(
+            read_to_the_end,
+            "the killed server's output did not end within the bound: its events cannot be counted"
+        );
         self.print_stderr_tail();
         if let Some(keep) = std::env::var_os(KEEP_KILLED_STATE_ENV) {
             let kept = PathBuf::from(keep).join(scene);
@@ -1194,8 +1250,129 @@ impl Row {
             self.roots.temp.path().join("rkat-rpc.killed.stderr"),
         );
         self.stand_in.answer_again();
+        self.first_request_after_the_restart = self.stand_in.chat_requests();
         self.host = RpcHost::spawn(name, self.started, &rkat_rpc_binary(), &self.roots);
         (session, job_id)
+    }
+
+    /// The ordinary job-end notices the model was sent since the server was
+    /// started again: the user-role texts of each model request's new part
+    /// that begin as such a notice does.
+    fn notices_since_the_restart(&self) -> Vec<String> {
+        (self.first_request_after_the_restart..self.stand_in.chat_requests())
+            .filter_map(|index| self.stand_in.request(index))
+            .flat_map(|(_, body)| user_role_texts(new_part(messages_of(&body))))
+            .filter(|text| text.contains(JOB_END_NOTICE_START))
+            .collect()
+    }
+
+    /// The end's telling and its event, on top of the row's own turn after
+    /// the kill. The client runs two more turns on the server that was
+    /// started again: one the stand-in answers with a `shell_job_status`
+    /// call for the job (the first use of the session's shell there, which
+    /// is where that server reads the session's jobs), and a plain one.
+    /// With `kept_record` the killed turn had committed a round, so the
+    /// transcript holds the end's durable record: the end is told by that
+    /// record alone and the model is sent no notice beside it. Without it
+    /// nothing of the killed turn was committed and no completed turn took
+    /// the end: the model is sent exactly one notice, in all three turns.
+    /// In both, the two servers together sent the session's channel one
+    /// job-end event. Each server's events are counted from its output
+    /// read to its end, so this ends the server that was started again;
+    /// every expectation is judged before the row fails, so one run names
+    /// each that does not hold.
+    async fn expect_the_end_told_once_with_one_event(
+        &mut self,
+        session: &str,
+        job_id: &str,
+        kept_record: bool,
+    ) {
+        let name = self.row;
+        self.stand_in.push(
+            "after_kill_status",
+            "shell_job_status",
+            json!({ "job_id": job_id }),
+        );
+        let shell_turn = self
+            .host
+            .ok(
+                "turn/start",
+                json!({ "session_id": session, "prompt": AFTER_KILL_SHELL_PROMPT }),
+            )
+            .await;
+        let status_answer = self.stand_in.answer("after_kill_status");
+        let last_turn = self
+            .host
+            .ok(
+                "turn/start",
+                json!({ "session_id": session, "prompt": AFTER_KILL_LAST_PROMPT }),
+            )
+            .await;
+        sleep(QUIET_WINDOW).await;
+        let notices = self.notices_since_the_restart();
+        let history = self.host.history(session).await;
+        let records = job_record_blocks(&history, job_id);
+        self.host.kill().await;
+        let read_to_the_end = self.host.drain_to_the_end(STREAM_END_BOUND).await;
+        let events_after = named(&self.host.session_events(session, 0), JOB_END_EVENT);
+        println!(
+            "OBS {name} after the restart: the turn that uses the shell returned {:?}, its status answer {:?}; the last turn returned {:?}; notices the model was sent since the restart: {:?}; blocks of the committed history that name {job_id}: {}; {JOB_END_EVENT} events: the killed server {}, the server started again {events_after} (its output read to its end: {read_to_the_end})",
+            shell_turn["text"],
+            status_answer.as_deref().map(clip),
+            last_turn["text"],
+            notices.iter().map(|text| clip(text)).collect::<Vec<_>>(),
+            clip(&Value::Array(records.clone()).to_string()),
+            self.job_end_events_of_the_killed_server
+        );
+        let mut not_held: Vec<String> = Vec::new();
+        if shell_turn["text"] != "ok" {
+            not_held.push("the turn that uses the shell did not complete".to_string());
+        }
+        if status_answer.is_none() {
+            not_held.push(
+                "the status call of the turn that uses the shell was not answered".to_string(),
+            );
+        }
+        if last_turn["text"] != "ok" {
+            not_held.push("the last turn did not complete".to_string());
+        }
+        if kept_record {
+            if records.len() != 1 {
+                not_held.push(format!(
+                    "the committed history does not hold the end's record exactly once: {}",
+                    records.len()
+                ));
+            }
+            if !notices.is_empty() {
+                not_held.push(format!(
+                    "the end was told by a notice beside the record the transcript kept: {} notices",
+                    notices.len()
+                ));
+            }
+        } else if notices.len() != 1 {
+            not_held.push(format!(
+                "an end no completed turn took was not told by exactly one notice after the restart: {} notices",
+                notices.len()
+            ));
+        }
+        if !read_to_the_end {
+            not_held.push(
+                "the output of the server that was started again did not end within the bound: its events cannot be counted"
+                    .to_string(),
+            );
+        }
+        let events = self.job_end_events_of_the_killed_server + events_after;
+        if events != 1 {
+            not_held.push(format!(
+                "the two servers together did not send exactly one {JOB_END_EVENT} event for the end: the killed server {}, the server started again {events_after}",
+                self.job_end_events_of_the_killed_server
+            ));
+        }
+        assert!(
+            not_held.is_empty(),
+            "{name}: {} of the row's expectations do not hold: {not_held:#?}",
+            not_held.len()
+        );
     }
 
     /// The server that was started again serves the session: a client's
@@ -1346,13 +1523,24 @@ fn history_user_texts(history: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// How many user-role messages of `messages` report a job whose worker was
-/// lost. On this wire a runtime notice is a user-role message.
-fn lost_worker_notices(messages: &[Value]) -> usize {
+/// The words of the host's notice that recovery terminated a process which
+/// was still running; for a background job the notice names the job.
+const RECOVERY_KILLED_WORDS: &str = "was still running and was terminated by recovery";
+
+/// How many times the user-role messages of `messages` hold `words`. On this
+/// wire a runtime notice is a user-role message.
+fn times_told(messages: &[Value], words: &str) -> usize {
     user_role_texts(messages)
         .iter()
-        .filter(|text| text.contains(LOST_WORKER_WORDS))
-        .count()
+        .map(|text| text.matches(words).count())
+        .sum()
+}
+
+/// How many times `messages` tell a job that was lost when its host was
+/// killed, in either wording: the job's own report of a lost worker, and
+/// the host's notice that recovery terminated the job's process.
+fn lost_job_tellings(messages: &[Value]) -> usize {
+    times_told(messages, LOST_WORKER_WORDS) + times_told(messages, RECOVERY_KILLED_WORDS)
 }
 
 /// The agent's own background job ends while the agent is idle: the stock
@@ -1805,6 +1993,8 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_before_a_committ
         !row.restarted_server_logs_a_repaired_tail(),
         "the new server repaired a tail though the killed turn had committed no round"
     );
+    row.expect_the_end_told_once_with_one_event(&session, &job_id, false)
+        .await;
     row.host.shutdown().await;
 }
 
@@ -1832,6 +2022,8 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
         row.restarted_server_logs_a_repaired_tail(),
         "the new server's log names no repaired tail: the killed turn's round was not a committed one"
     );
+    row.expect_the_end_told_once_with_one_event(&session, &job_id, true)
+        .await;
     row.host.shutdown().await;
 }
 
@@ -1843,26 +2035,30 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
 /// The row sends the new server nothing until the lease has ended, and in
 /// that time no model request is made and the stand-in makes no shell job
 /// call. The client's next turn is then the first model call of the
-/// session: its first model request carries the report of the lost job,
-/// once, beside the client's prompt. A second client turn does not carry
-/// it again, and no run starts besides the two turns. So the end is told
-/// at the session's own next model call and by no run before it, and it
-/// owes no turn of its own.
+/// session: its first model request tells the lost job once, beside the
+/// client's prompt. The one telling is the host's notice that recovery
+/// terminated the job's process, which was still running; the job's own
+/// report of a lost worker is not made beside it. A second client turn
+/// does not tell the job again, and no run starts besides the two turns.
+/// So the end is told at the session's own next model call and by no run
+/// before it, and it owes no turn of its own.
 ///
 /// What the row does not show: it does not read the job's stored state, so
 /// a step of the new server that ended the job in the store before the
-/// client's turn, without a model request, would pass it. The report is
-/// matched by its words; the session has this one job. Whether the report
-/// names the job's id is printed, not asserted. The same request also
-/// carries the host's notice that recovery settled the job's process; the
-/// row does not count that notice.
+/// client's turn, without a model request, would pass it. Both wordings
+/// are matched by their words and counted together: the recovery notice's
+/// and the job's own report's; the session has this one job. Whether a
+/// telling names the job's id is printed, not asserted.
 ///
-/// This row is an observation of one green run. The build of its disabled
-/// control (the read at a model call switched off) was stopped before the
-/// row ran, so the row has never been seen red: it pins nothing until a
-/// mutation turns it red. The assert on the count of
-/// `background_job_completed` events was added after that run printed one
-/// such event, and has not run.
+/// In the client's first turn the stand-in reads the job by the id the
+/// recovery notice names, and `shell_job_status` answers the job's record
+/// as a lost worker.
+///
+/// The count of tellings was seen red before the recovery notice told the
+/// job alone: the first request's new part then held two, the recovery
+/// notice and the job's own report beside it. The build of the row's
+/// disabled control (the read at a model call switched off) was stopped
+/// before the row ran, so its other asserts have been seen green only.
 ///
 /// Real: the server binary, the SIGKILL, the second start, the shell job's
 /// process and its lease. A stand-in: the model. The counts are taken after
@@ -1973,31 +2169,55 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
         .filter(|index| {
             row.stand_in
                 .request(*index)
-                .is_some_and(|(_, body)| lost_worker_notices(new_part(messages_of(&body))) > 0)
+                .is_some_and(|(_, body)| lost_job_tellings(new_part(messages_of(&body))) > 0)
         })
         .map(|index| index - requests_before)
         .collect();
-    let report_names_the_job = user_role_texts(new_part(&first_messages))
-        .iter()
-        .any(|text| text.contains(LOST_WORKER_WORDS) && text.contains(job_id.as_str()));
+    let first_new = new_part(&first_messages);
+    let names_the_job = |words: &str| {
+        user_role_texts(first_new)
+            .iter()
+            .any(|text| text.contains(words) && text.contains(job_id.as_str()))
+    };
     println!(
-        "OBS {name} the lost job is reported in the new part of the turn's model requests {told:?} (0 is its first); reports in the first request's new part {}, in the whole first request {}; the report names the job's id {job_id}: {report_names_the_job}; the stand-in's acts {:?}",
-        lost_worker_notices(new_part(&first_messages)),
-        lost_worker_notices(&first_messages),
+        "OBS {name} the lost job is told in the new part of the turn's model requests {told:?} (0 is its first); in the first request's new part: the recovery notice's wording {} time(s), the job's own report's wording {} time(s); in the whole first request {} and {}; the job's id {job_id} is named by the recovery notice: {}, by the job's report: {}; the stand-in's acts {:?}",
+        times_told(first_new, RECOVERY_KILLED_WORDS),
+        times_told(first_new, LOST_WORKER_WORDS),
+        times_told(&first_messages, RECOVERY_KILLED_WORDS),
+        times_told(&first_messages, LOST_WORKER_WORDS),
+        names_the_job(RECOVERY_KILLED_WORDS),
+        names_the_job(LOST_WORKER_WORDS),
         row.stand_in.acted()
     );
     assert_eq!(
-        lost_worker_notices(new_part(&first_messages)),
+        lost_job_tellings(first_new),
         1,
-        "the client's turn's first model request does not carry the lost job's report exactly once"
+        "the client's turn's first model request does not tell the lost job exactly once (the recovery notice's wording and the job's own report's wording counted together)"
+    );
+    assert_eq!(
+        times_told(first_new, RECOVERY_KILLED_WORDS),
+        1,
+        "the one telling of the lost job is not the host's recovery notice"
     );
     assert_eq!(
         told,
         [0],
-        "the lost job is reported in a later model request of the turn as well"
+        "the lost job is told in a later model request of the turn as well"
+    );
+    // The stand-in read the job by the id the recovery notice names.
+    let status = row.stand_in.answer("stand_in_act_0");
+    println!(
+        "OBS {name} shell_job_status for the id the recovery notice names answered: {:?}",
+        status.as_deref().map(clip)
+    );
+    assert!(
+        status.as_deref().is_some_and(
+            |answer| answer.contains(job_id.as_str()) && answer.contains(LOST_WORKER_WORDS)
+        ),
+        "the job's record is not readable as a lost worker under the id the recovery notice names"
     );
 
-    // A second client turn: the report is not made again.
+    // A second client turn: the job is not told again.
     let second = row
         .host
         .ok(
@@ -2014,21 +2234,21 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
     for index in requests_before + 1..requests_after_second {
         let (_, body) = row.stand_in.request(index).expect("a kept model request");
         assert_eq!(
-            lost_worker_notices(new_part(messages_of(&body))),
+            lost_job_tellings(new_part(messages_of(&body))),
             0,
-            "model request {} after the restart reports the lost job again",
+            "model request {} after the restart tells the lost job again",
             index - requests_before
         );
-        held.push(lost_worker_notices(messages_of(&body)));
+        held.push(lost_job_tellings(messages_of(&body)));
     }
     println!(
-        "OBS {name} the client's second turn returned at +{} ms: model requests of it {}; reports of the lost job in the whole of each later request (transcript included): {held:?}",
+        "OBS {name} the client's second turn returned at +{} ms: model requests of it {}; tellings of the lost job, both wordings, in the whole of each later request (transcript included): {held:?}",
         row.now(),
         requests_after_second - requests_after_first
     );
     assert!(
-        held.iter().all(|count| *count <= 1),
-        "a later model request holds the lost job's report more than once"
+        held.iter().all(|count| *count == 1),
+        "a later model request does not hold the one telling of the lost job, the recovery notice its transcript keeps, exactly once: {held:?}"
     );
 
     sleep(QUIET_WINDOW).await;

@@ -9885,6 +9885,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use tempfile::TempDir;
 
+    /// A WorkGraph write whose attention mark could not be made is answered
+    /// with the service's own text and nothing of this door's: an internal
+    /// error whose message is the error's sentence.
+    #[test]
+    fn a_workgraph_mark_that_could_not_be_made_is_answered_with_the_services_text_alone() {
+        let service_answer = meerkat::WorkGraphError::AttentionMarkNotMade {
+            binding_id: None,
+            detail: "one fixed sentence".to_string(),
+        };
+        let service_text = service_answer.to_string();
+        assert!(
+            matches!(
+                workgraph_error_to_api(service_answer),
+                ApiError::Internal(message) if message == service_text
+            ),
+            "the door's answer is the service's text"
+        );
+    }
+
     /// Every durable resume hold of session `id`, with its own session error
     /// code and its `durable_resume_hold` token.
     fn durable_resume_hold_errors(

@@ -1107,6 +1107,7 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+    "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

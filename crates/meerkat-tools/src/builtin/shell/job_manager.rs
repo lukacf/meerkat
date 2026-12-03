@@ -262,6 +262,83 @@ impl WaitingHolds {
     }
 }
 
+/// The manager a session's `shell` calls go through at this moment, for each
+/// session of this host process that has one.
+///
+/// A job's worker outlives the registration that started it: it belongs to
+/// the manager of that registration and applies the job's end to that
+/// registration's operations. Once the session was taken down and built
+/// again, that apply is refused, and the manager of the session's present
+/// registration is the one whose next model-call boundary can tell the end.
+/// This table says which manager that is, so the refused worker can ask it
+/// to read the session's jobs at its next boundary.
+///
+/// It holds no fact of any job: the job's record stays the authority, and
+/// the asked manager reads it. The handles are weak, an entry is replaced
+/// when the session's tool binds a newer manager and taken out when its
+/// manager is dropped, and a restart forgets the table.
+#[derive(Default)]
+struct SessionShellManagers(
+    std::sync::Mutex<HashMap<(String, SessionId), std::sync::Weak<JobManager>>>,
+);
+
+impl SessionShellManagers {
+    /// The one table of this host process.
+    fn of_this_process() -> &'static Self {
+        static THIS_PROCESS: std::sync::OnceLock<SessionShellManagers> = std::sync::OnceLock::new();
+        THIS_PROCESS.get_or_init(Self::default)
+    }
+
+    fn entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, SessionId), std::sync::Weak<JobManager>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `manager` is the one the session's `shell` calls go through from now.
+    fn bind(&self, realm_id: &str, session_id: &SessionId, manager: &Arc<JobManager>) {
+        self.entries().insert(
+            (realm_id.to_owned(), session_id.clone()),
+            Arc::downgrade(manager),
+        );
+    }
+
+    /// The entry of the session leaves if it still names `manager`.
+    fn unbind(&self, realm_id: &str, session_id: &SessionId, manager: &JobManager) {
+        let key = (realm_id.to_owned(), session_id.clone());
+        let mut entries = self.entries();
+        if entries
+            .get(&key)
+            .is_some_and(|bound| std::ptr::eq(bound.as_ptr(), manager))
+        {
+            entries.remove(&key);
+        }
+    }
+
+    /// The manager the session's `shell` calls go through, if one lives.
+    fn current(&self, realm_id: &str, session_id: &SessionId) -> Option<Arc<JobManager>> {
+        self.entries()
+            .get(&(realm_id.to_owned(), session_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+    }
+}
+
+/// Ask the manager of the session's present registration to read the
+/// session's jobs at its next model-call boundary. Called by a job's worker
+/// whose own registration refused the job's end: the asked manager finds the
+/// end in the job's record. Nothing is passed along; where the session has
+/// no manager at this moment, nothing is asked, and the first boundary of
+/// its next build reads the record.
+fn ask_the_sessions_present_manager_to_read(durable: &DurableShellJobRuntime) {
+    if let Some(manager) = SessionShellManagers::of_this_process()
+        .current(&durable.realm_id, &durable.origin_session_id)
+    {
+        manager.owe_boundary_recovery();
+    }
+}
+
 /// What the session's own tool call states of the start of the job it asks
 /// for: the retained work of the run that made the call, if that run holds
 /// any. A call the session's own tool did not make states nothing.
@@ -767,6 +844,22 @@ fn next_boundary_recovery(jobs: &[meerkat_jobs::StoredJob]) -> BoundaryRecovery 
         .map_or(BoundaryRecovery::Nothing, BoundaryRecovery::AfterLeaseEnd)
 }
 
+impl Drop for JobManager {
+    /// A manager that is dropped is no longer the one its session's `shell`
+    /// calls go through: its entry in the process's table leaves with it.
+    fn drop(&mut self) {
+        if let Some(durable) = &self.durable
+            && self.shared_handle.get().is_some()
+        {
+            SessionShellManagers::of_this_process().unbind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
+    }
+}
+
 /// Mechanical shell runner. It never derives lifecycle transitions.
 pub struct JobManager {
     config: ShellConfig,
@@ -997,6 +1090,16 @@ impl JobManager {
     pub(crate) fn bind_shared_handle(self: &Arc<Self>) {
         // A second binding names the same manager; the first stands.
         let _ = self.shared_handle.set(Arc::downgrade(self));
+        // The session's `shell` calls go through this manager from now: a
+        // job's worker that an earlier registration of the session left
+        // behind asks it to read the session's jobs.
+        if let Some(durable) = &self.durable {
+            SessionShellManagers::of_this_process().bind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
     }
 
     /// Whether this manager is the one the session's `shell` calls go
@@ -1197,7 +1300,10 @@ impl JobManager {
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
             .await
             .map_err(shell_job_error)?;
-        if !jobs.iter().any(|job| owes_recovery(job, now)) {
+        if !jobs
+            .iter()
+            .any(|job| owes_recovery(job, now) || self.end_not_applied_here(job))
+        {
             return Ok(next_boundary_recovery(&jobs));
         }
         {
@@ -1210,6 +1316,25 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         Ok(next_boundary_recovery(&jobs))
+    }
+
+    /// Whether the pass has `job`'s end to apply here: the job has ended, no
+    /// completed run took its end, and this manager's registry holds no
+    /// operation for it. That is a job whose end the session's present
+    /// registration has not been given: one that ended while the session
+    /// was not loaded, or whose worker belongs to an earlier registration
+    /// that refused the end. The pass registers its operation and applies
+    /// the record's end, which the boundary then tells. A registry that
+    /// cannot be read owes nothing here: the next read asks again.
+    fn end_not_applied_here(&self, job: &meerkat_jobs::StoredJob) -> bool {
+        job.terminal_result.is_some()
+            && !job.machine_state.end_taken_by_completed_run
+            && self
+                .ops_registry
+                .snapshot(&operation_id_for_job(&JobId::from_string(
+                    job.job_id.as_str(),
+                )))
+                .is_ok_and(|operation| operation.is_none())
     }
 
     async fn ensure_recovered(&self) -> Result<(), ShellError> {
@@ -1439,11 +1564,12 @@ impl JobManager {
                 let _admission = self.admission_lock.lock().await;
                 self.register_operation_within(&public_job_id, None)?
             };
-            if self
-                .ops_registry
-                .snapshot(&operation_id)
+            // The operation holds a job's end already: a party applied this
+            // end, and only the acknowledgement is left. An operation that
+            // is over for another reason (its registration's teardown ended
+            // it) holds no job's end and is not taken for one.
+            if operation_holds_a_job_end(&*self.ops_registry, &operation_id)
                 .map_err(shell_ops_error)?
-                .is_some_and(|snapshot| snapshot.terminal)
             {
                 durable
                     .delivery_projector
@@ -1467,7 +1593,7 @@ impl JobManager {
             // therefore read again here, after the last thing this pass
             // awaits for the job, and the end is applied only to an
             // operation that is not over.
-            {
+            let end_is_held = {
                 let _admission = self.admission_lock.lock().await;
                 apply_end_unless_over(
                     &*self.ops_registry,
@@ -1475,7 +1601,20 @@ impl JobManager {
                     &status,
                     stored_end_applier(&job),
                 )
-                .map_err(shell_ops_error)?;
+                .map_err(shell_ops_error)?
+                    || operation_holds_a_job_end(&*self.ops_registry, &operation_id)
+                        .map_err(shell_ops_error)?
+            };
+            // Nothing was applied for the job and its operation holds no
+            // job's end: the operation is over for another reason. The end
+            // is not acknowledged as applied, so its delivery stays pending
+            // for a registration that can take it.
+            if !end_is_held {
+                warn!(
+                    job_id = %public_job_id,
+                    "the job's operation is over without the job's end; its delivery stays pending"
+                );
+                continue;
             }
             durable
                 .delivery_projector
@@ -5081,6 +5220,13 @@ async fn finalize_attempt_projection(
                             %error,
                             "runtime delivery committed but completion projection remains pending"
                         );
+                        // The registration this worker belongs to refused
+                        // the end (it was taken down while the job ran).
+                        // The session's present manager, if it has one, is
+                        // asked to read the session's jobs at its next
+                        // model-call boundary: it finds this end in the
+                        // job's record.
+                        ask_the_sessions_present_manager_to_read(durable);
                     } else if let Err(error) = durable
                         .delivery_projector
                         .acknowledge_applied(public_job_id.as_ref())

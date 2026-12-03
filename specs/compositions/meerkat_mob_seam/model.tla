@@ -46542,7 +46542,7 @@ meerkat_ClassifyOperationDurabilityRetainIdle(arg_operation_id, arg_kind) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present) ==
+meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "ClassifyRecoveredOperationRecord"
@@ -46552,6 +46552,7 @@ meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id
        /\ packet.payload.terminal_outcome_present = arg_terminal_outcome_present
        /\ packet.payload.terminal_payload_present = arg_terminal_payload_present
        /\ packet.payload.completion_sequence_present = arg_completion_sequence_present
+       /\ packet.payload.source = arg_source
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
        /\ (packet.payload.kind = "BackgroundToolCapacitySlot")
@@ -46567,7 +46568,7 @@ meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present) ==
+meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "ClassifyRecoveredOperationRecord"
@@ -46577,9 +46578,11 @@ meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status,
        /\ packet.payload.terminal_outcome_present = arg_terminal_outcome_present
        /\ packet.payload.terminal_payload_present = arg_terminal_payload_present
        /\ packet.payload.completion_sequence_present = arg_completion_sequence_present
+       /\ packet.payload.source = arg_source
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
        /\ (IF ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait"))) /\ (IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE)) THEN TRUE ELSE ((packet.payload.kind = "DetachedJobWait") /\ (packet.payload.status = "Running") /\ (packet.payload.terminal_outcome_present = FALSE) /\ (packet.payload.terminal_payload_present = FALSE) /\ (packet.payload.completion_sequence_present = FALSE)))
+       /\ (IF (packet.payload.kind # "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.source = None) THEN TRUE ELSE ((IF "value" \in DOMAIN packet.payload.source THEN packet.payload.source["value"] ELSE None).kind # "DetachedJob")))
        /\ meerkat_phase' = "Idle"
        /\ UnchangedFrame_691915612e43dd7d
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -46592,7 +46595,7 @@ meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status,
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present) ==
+meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "ClassifyRecoveredOperationRecord"
@@ -46602,6 +46605,7 @@ meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status
        /\ packet.payload.terminal_outcome_present = arg_terminal_outcome_present
        /\ packet.payload.terminal_payload_present = arg_terminal_payload_present
        /\ packet.payload.completion_sequence_present = arg_completion_sequence_present
+       /\ packet.payload.source = arg_source
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
        /\ (IF (packet.payload.status = "Absent") THEN TRUE ELSE (IF (packet.payload.status = "Provisioning") THEN TRUE ELSE (IF (packet.payload.status = "Running") THEN TRUE ELSE (packet.payload.status = "Retiring"))))
@@ -46615,6 +46619,33 @@ meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status
        /\ delivered_routes' = delivered_routes
        /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "DiscardRecoveredOperationRecord", payload |-> [operation_id |-> packet.payload.operation_id], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyRecoveredOperationRecordDiscardIdle"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ClassifyRecoveredOperationRecordDiscardIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ClassifyRecoveredOperationRecord"
+       /\ packet.payload.operation_id = arg_operation_id
+       /\ packet.payload.status = arg_status
+       /\ packet.payload.kind = arg_kind
+       /\ packet.payload.terminal_outcome_present = arg_terminal_outcome_present
+       /\ packet.payload.terminal_payload_present = arg_terminal_payload_present
+       /\ packet.payload.completion_sequence_present = arg_completion_sequence_present
+       /\ packet.payload.source = arg_source
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle"
+       /\ ((IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE))
+       /\ ((packet.payload.kind = "BackgroundToolOp") /\ (packet.payload.source # None) /\ ((IF "value" \in DOMAIN packet.payload.source THEN packet.payload.source["value"] ELSE None).kind = "DetachedJob"))
+       /\ meerkat_phase' = "Idle"
+       /\ UnchangedFrame_691915612e43dd7d
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "DiscardRecoveredOperationRecord", payload |-> [operation_id |-> packet.payload.operation_id], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
 
@@ -154227,8 +154258,9 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ClassifyOperationDurability") /\ (meerkat_phase = "Idle") /\ ((packet.payload.kind = "BackgroundToolCapacitySlot"))
     \/ /\ (packet.variant = "ClassifyOperationDurability") /\ (meerkat_phase = "Idle") /\ ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait"))))
     \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ ((packet.payload.kind = "BackgroundToolCapacitySlot"))
-    \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ ((IF ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait"))) /\ (IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE)) THEN TRUE ELSE ((packet.payload.kind = "DetachedJobWait") /\ (packet.payload.status = "Running") /\ (packet.payload.terminal_outcome_present = FALSE) /\ (packet.payload.terminal_payload_present = FALSE) /\ (packet.payload.completion_sequence_present = FALSE))))
+    \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ ((IF ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait"))) /\ (IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE)) THEN TRUE ELSE ((packet.payload.kind = "DetachedJobWait") /\ (packet.payload.status = "Running") /\ (packet.payload.terminal_outcome_present = FALSE) /\ (packet.payload.terminal_payload_present = FALSE) /\ (packet.payload.completion_sequence_present = FALSE)))) /\ ((IF (packet.payload.kind # "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.source = None) THEN TRUE ELSE ((IF "value" \in DOMAIN packet.payload.source THEN packet.payload.source["value"] ELSE None).kind # "DetachedJob"))))
     \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ ((IF (packet.payload.status = "Absent") THEN TRUE ELSE (IF (packet.payload.status = "Provisioning") THEN TRUE ELSE (IF (packet.payload.status = "Running") THEN TRUE ELSE (packet.payload.status = "Retiring"))))) /\ ((IF (packet.payload.kind # "DetachedJobWait") THEN TRUE ELSE (packet.payload.status # "Running"))) /\ (((packet.payload.terminal_outcome_present = FALSE) /\ (packet.payload.terminal_payload_present = FALSE) /\ (packet.payload.completion_sequence_present = FALSE)))
+    \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ (((IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE))) /\ (((packet.payload.kind = "BackgroundToolOp") /\ (packet.payload.source # None) /\ ((IF "value" \in DOMAIN packet.payload.source THEN packet.payload.source["value"] ELSE None).kind = "DetachedJob")))
     \/ /\ (packet.variant = "RecoverCompletionFeedEntry") /\ (meerkat_phase = "Idle") /\ ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait")))) /\ ((packet.payload.completion_sequence > 0)) /\ ((packet.payload.completion_sequence <= meerkat_next_completion_seq)) /\ (~((packet.payload.completion_sequence \in meerkat_completion_sequence_claims))) /\ (~((packet.payload.operation_id \in DOMAIN meerkat_completion_feed_sequences))) /\ ((IF ((packet.payload.terminal_outcome = "Completed") /\ (packet.payload.terminal_payload.tag = "Completed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Failed") /\ (packet.payload.terminal_payload.tag = "Failed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Aborted") /\ (packet.payload.terminal_payload.tag = "Aborted")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Cancelled") /\ (packet.payload.terminal_payload.tag = "Cancelled")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Retired") /\ (packet.payload.terminal_payload.tag = "Retired")) THEN TRUE ELSE ((packet.payload.terminal_outcome = "Terminated") /\ (packet.payload.terminal_payload.tag = "Terminated"))))))))
     \/ /\ (packet.variant = "RecoverCompletionFeedEntry") /\ (meerkat_phase = "Attached") /\ ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait")))) /\ ((packet.payload.completion_sequence > 0)) /\ ((packet.payload.completion_sequence <= meerkat_next_completion_seq)) /\ (~((packet.payload.completion_sequence \in meerkat_completion_sequence_claims))) /\ (~((packet.payload.operation_id \in DOMAIN meerkat_completion_feed_sequences))) /\ ((IF ((packet.payload.terminal_outcome = "Completed") /\ (packet.payload.terminal_payload.tag = "Completed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Failed") /\ (packet.payload.terminal_payload.tag = "Failed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Aborted") /\ (packet.payload.terminal_payload.tag = "Aborted")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Cancelled") /\ (packet.payload.terminal_payload.tag = "Cancelled")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Retired") /\ (packet.payload.terminal_payload.tag = "Retired")) THEN TRUE ELSE ((packet.payload.terminal_outcome = "Terminated") /\ (packet.payload.terminal_payload.tag = "Terminated"))))))))
     \/ /\ (packet.variant = "RecoverCompletionFeedEntry") /\ (meerkat_phase = "Running") /\ ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait")))) /\ ((packet.payload.completion_sequence > 0)) /\ ((packet.payload.completion_sequence <= meerkat_next_completion_seq)) /\ (~((packet.payload.completion_sequence \in meerkat_completion_sequence_claims))) /\ (~((packet.payload.operation_id \in DOMAIN meerkat_completion_feed_sequences))) /\ ((IF ((packet.payload.terminal_outcome = "Completed") /\ (packet.payload.terminal_payload.tag = "Completed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Failed") /\ (packet.payload.terminal_payload.tag = "Failed")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Aborted") /\ (packet.payload.terminal_payload.tag = "Aborted")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Cancelled") /\ (packet.payload.terminal_payload.tag = "Cancelled")) THEN TRUE ELSE (IF ((packet.payload.terminal_outcome = "Retired") /\ (packet.payload.terminal_payload.tag = "Retired")) THEN TRUE ELSE ((packet.payload.terminal_outcome = "Terminated") /\ (packet.payload.terminal_payload.tag = "Terminated"))))))))
@@ -160872,9 +160904,10 @@ CoreNext ==
     \/ \E arg_operation_id \in StringValues : meerkat_ReleaseOperationStarterDeliveryStopped(arg_operation_id)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : meerkat_ClassifyOperationDurabilityDiscardIdle(arg_operation_id, arg_kind)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : meerkat_ClassifyOperationDurabilityRetainIdle(arg_operation_id, arg_kind)
-    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome_present \in BOOLEAN : \E arg_terminal_payload_present \in BOOLEAN : \E arg_completion_sequence_present \in BOOLEAN : meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present)
-    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome_present \in BOOLEAN : \E arg_terminal_payload_present \in BOOLEAN : \E arg_completion_sequence_present \in BOOLEAN : meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present)
-    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, FALSE, FALSE, FALSE)
+    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome_present \in BOOLEAN : \E arg_terminal_payload_present \in BOOLEAN : \E arg_completion_sequence_present \in BOOLEAN : \E arg_source \in OptionOperationSourceValues : meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source)
+    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome_present \in BOOLEAN : \E arg_terminal_payload_present \in BOOLEAN : \E arg_completion_sequence_present \in BOOLEAN : \E arg_source \in OptionOperationSourceValues : meerkat_ClassifyRecoveredOperationRecordRetainIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present, arg_source)
+    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_source \in OptionOperationSourceValues : meerkat_ClassifyRecoveredOperationRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, FALSE, FALSE, FALSE, arg_source)
+    \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_source \in OptionOperationSourceValues : meerkat_ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(arg_operation_id, arg_status, arg_kind, TRUE, TRUE, TRUE, arg_source)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E arg_terminal_payload \in OpTerminalPayloadValues : \E arg_completion_sequence \in 0..2 : meerkat_RecoverCompletionFeedEntryIdle(arg_operation_id, arg_kind, arg_terminal_outcome, arg_terminal_payload, arg_completion_sequence)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E arg_terminal_payload \in OpTerminalPayloadValues : \E arg_completion_sequence \in 0..2 : meerkat_RecoverCompletionFeedEntryAttached(arg_operation_id, arg_kind, arg_terminal_outcome, arg_terminal_payload, arg_completion_sequence)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome \in OperationTerminalOutcomeKindValues : \E arg_terminal_payload \in OpTerminalPayloadValues : \E arg_completion_sequence \in 0..2 : meerkat_RecoverCompletionFeedEntryRunning(arg_operation_id, arg_kind, arg_terminal_outcome, arg_terminal_payload, arg_completion_sequence)

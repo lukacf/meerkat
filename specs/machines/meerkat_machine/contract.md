@@ -741,7 +741,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationCompletionFeed`(operation_id: String, kind: OperationKind)
 - `ClassifyOperationCompletionWake`(operation_id: String, kind: OperationKind)
 - `ClassifyOperationDurability`(operation_id: String, kind: OperationKind)
-- `ClassifyRecoveredOperationRecord`(operation_id: String, status: OperationStatus, kind: OperationKind, terminal_outcome_present: Bool, terminal_payload_present: Bool, completion_sequence_present: Bool)
+- `ClassifyRecoveredOperationRecord`(operation_id: String, status: OperationStatus, kind: OperationKind, terminal_outcome_present: Bool, terminal_payload_present: Bool, completion_sequence_present: Bool, source: Option<OperationSource>)
 - `RecoverCompletionFeedEntry`(operation_id: String, kind: OperationKind, terminal_outcome: OperationTerminalOutcomeKind, terminal_payload: OpTerminalPayload, completion_sequence: u64)
 - `RecoverOpsCompletionCursor`(next_completion_seq: u64)
 - `RecoverCompletionConsumerCursors`(agent_applied_cursor: u64, runtime_observed_cursor: u64, runtime_injected_cursor: u64)
@@ -16754,7 +16754,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
   - `capacity_slot`
 - Emits: `DiscardRecoveredOperationRecord`
@@ -16762,19 +16762,29 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyRecoveredOperationRecordRetainIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
   - `recoverable_record`
+  - `end_not_told_from_a_job_record`
 - Emits: `RetainTerminalRecord`
 - To: `Idle`
 
 ### `ClassifyRecoveredOperationRecordDiscardIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
   - `status_non_terminal`
   - `not_running_detached_job_wait`
   - `no_terminal_witnesses`
+- Emits: `DiscardRecoveredOperationRecord`
+- To: `Idle`
+
+### `ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle`
+- From: `Idle`
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
+- Guards:
+  - `ended_record_with_its_witnesses`
+  - `end_told_from_a_job_record`
 - Emits: `DiscardRecoveredOperationRecord`
 - To: `Idle`
 
@@ -33927,6 +33937,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
+- `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome

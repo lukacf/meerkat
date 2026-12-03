@@ -140,8 +140,9 @@ the transcript kept and adds no notice beside it: the kept block is matched
 by the job's id, read from the job's durable record. If the job store cannot
 be read at that moment, the end is told by a notice, also beside a kept
 record; it is never left untold. An end whose event was not yet emitted when the
-session was unloaded gets it once, in the turn of the rebuilt session that
-first uses its shell. An event is never emitted twice and can be lost in
+session was unloaded gets it once, at the first prompt of the rebuilt
+session, whose first model request tells the end. An event is never emitted
+twice and can be lost in
 three cases: the host stops between writing the record and emitting the
 event; an earlier release ended the job (its record holds nothing of the
 event, and none is emitted on a guess; a job that an earlier release started

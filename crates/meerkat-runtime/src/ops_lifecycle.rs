@@ -172,6 +172,9 @@ impl PersistedOpsSnapshot {
             .agent_applied_cursor
             .max(self.cursors.runtime_observed_seq)
             .max(self.cursors.runtime_last_injected_seq);
+        // A feed row of an operation whose stored record the recovery
+        // discards (an ended operation a durable job record tells) is not
+        // restored, so it is no work a recovery would do.
         let completion_owed =
             self.authority_state
                 .completion_feed_entries
@@ -182,6 +185,24 @@ impl PersistedOpsSnapshot {
                             ShellState::operation_completion_wake_class(operation_id, entry.kind),
                             Ok(OperationCompletionWakeClass::Ignore)
                         )
+                        && !self
+                            .authority_state
+                            .operations
+                            .get(operation_id)
+                            .is_some_and(|operation| {
+                                matches!(
+                                    ShellState::recovered_operation_record_disposition(
+                                        operation_id,
+                                        operation.status,
+                                        operation.kind,
+                                        operation.terminal_outcome.is_some(),
+                                        operation.terminal_outcome.is_some(),
+                                        operation.completion_sequence.is_some(),
+                                        operation.operation_source.as_ref(),
+                                    ),
+                                    Ok(RecoveredOperationRecordDisposition::Discard)
+                                )
+                            })
                 });
         completion_owed
             || self
@@ -198,6 +219,7 @@ impl PersistedOpsSnapshot {
                                 false,
                                 false,
                                 operation.completion_sequence.is_some(),
+                                operation.operation_source.as_ref(),
                             ),
                             Ok(RecoveredOperationRecordDisposition::Discard)
                         )
@@ -2076,6 +2098,7 @@ impl ShellState {
         terminal_outcome_present: bool,
         terminal_payload_present: bool,
         completion_sequence_present: bool,
+        source: Option<&OperationSource>,
     ) -> Result<RecoveredOperationRecordDisposition, OpsLifecycleError> {
         let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
         let effects = Self::apply_stateless_classifier(
@@ -2086,6 +2109,7 @@ impl ShellState {
                 terminal_outcome_present,
                 terminal_payload_present,
                 completion_sequence_present,
+                source: source.map(mm_dsl::OperationSource::from_domain),
             },
             "ClassifyRecoveredOperationRecord",
         )?;
@@ -3078,6 +3102,16 @@ impl RuntimeOpsLifecycleRegistry {
         // witnesses plus running DetachedJobWait records with their typed
         // source. Other non-terminal rows remain volatile.
         let mut retained_ids: HashSet<OperationId> = HashSet::new();
+        // The stored records the generated classification discards although
+        // they hold a completion sequence, so a feed row. Nothing of a
+        // discarded record is restored: its feed row and its projection row
+        // are left out below as well. Only an ended operation a durable job
+        // record tells is discarded with a sequence (a record discarded for
+        // not having ended has none, and a capacity slot has no feed row);
+        // its row is the end the teardown gave the operation, never the
+        // job's. A feed row of any other operation without its generated
+        // record still fails the recovery.
+        let mut discarded_ids: HashSet<OperationId> = HashSet::new();
         for (op_id, op_state) in authority_operations {
             let terminal_outcome = op_state
                 .terminal_outcome
@@ -3091,6 +3125,7 @@ impl RuntimeOpsLifecycleRegistry {
                 terminal_outcome.is_some(),
                 terminal_payload.is_some(),
                 op_state.completion_sequence.is_some(),
+                op_state.operation_source.as_ref(),
             )?;
             if disposition == RecoveredOperationRecordDisposition::Discard {
                 let preserve_exact_operation = preservation.is_some_and(|expected| {
@@ -3103,6 +3138,9 @@ impl RuntimeOpsLifecycleRegistry {
                 ) && op_state.terminal_outcome.is_none()
                     && op_state.completion_sequence.is_none();
                 if !preserve_exact_operation {
+                    if op_state.completion_sequence.is_some() {
+                        discarded_ids.insert(op_id);
+                    }
                     continue;
                 }
                 let spec = operation_specs.get(&op_id).ok_or_else(|| {
@@ -3203,15 +3241,19 @@ impl RuntimeOpsLifecycleRegistry {
 
         // Recover generated-owned feed authority for entries whose operation
         // record is no longer retained. Retained records already wrote their
-        // feed authority through RecoverOpRecord above.
+        // feed authority through RecoverOpRecord above. The feed row of a
+        // record the classification discarded is not recovered.
         for (operation_id, entry) in &authority_completion_entries {
-            if !retained_ids.contains(operation_id) {
+            if !retained_ids.contains(operation_id) && !discarded_ids.contains(operation_id) {
                 Self::recover_completion_feed_entry(&mut shell, operation_id, entry)?;
             }
         }
 
         let canonical_feed_entries = shell.completion_feed_authority_entries()?;
         for (operation_id, entry) in &authority_completion_entries {
+            if discarded_ids.contains(operation_id) {
+                continue;
+            }
             let Some(recovered_entry) = canonical_feed_entries.get(operation_id) else {
                 return Err(OpsLifecycleError::Internal(format!(
                     "persisted completion feed authority for {operation_id} was not recovered"
@@ -3229,6 +3271,9 @@ impl RuntimeOpsLifecycleRegistry {
         // terminal outcome. Any semantic drift fails closed.
         let mut projection_entries_by_id: HashMap<OperationId, CompletionEntry> = HashMap::new();
         for entry in completion_entries {
+            if discarded_ids.contains(&entry.operation_id) {
+                continue;
+            }
             let Some(authority_entry) = canonical_feed_entries.get(&entry.operation_id) else {
                 return Err(OpsLifecycleError::Internal(format!(
                     "persisted completion feed projection for {} has no generated feed authority",
@@ -3251,7 +3296,12 @@ impl RuntimeOpsLifecycleRegistry {
             canonical_feed_entries.into_iter().collect();
         recovered_entries.sort_by_key(|(_, entry)| entry.seq);
         if let Some(retention) = completion_feed_retention {
-            if retention.dropped_count > 0 && recovered_entries.is_empty() {
+            // A suffix that held only rows of discarded records recovers as
+            // empty: that is not a store without its retained suffix.
+            if retention.dropped_count > 0
+                && recovered_entries.is_empty()
+                && discarded_ids.is_empty()
+            {
                 return Err(OpsLifecycleError::Internal(
                     "persisted completion-feed retention has no retained public suffix".to_string(),
                 ));

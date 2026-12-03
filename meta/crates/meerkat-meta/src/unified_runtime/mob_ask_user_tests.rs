@@ -735,6 +735,14 @@ mod a_destroy_that_is_abandoned {
             std::fs::write(state, b"{}").expect("a topology state file beside the store");
         }
 
+        // What a gateway that keeps memory for the mobs it hosts gives its
+        // runtime: the release of a hosted mob's memory, over the launch's
+        // own store.
+        kept.host
+            .mob_runtime()
+            .mob_memory_release()
+            .bind(Arc::new(kept.of_the_launch.clone()));
+
         // From here a pass runs only when a request asks for one.
         table.hold_the_follower_in_tests().await;
         table.destroys_ask_for_no_pass_in_tests();
@@ -820,16 +828,16 @@ mod a_destroy_that_is_abandoned {
     async fn an_abandoned_destroy_has_released_what_the_host_kept() {
         let temp = tempfile::tempdir().expect("tempdir");
         let abandoned = a_destroy_dropped_in_its_release(&temp).await;
-        assert!(
-            !abandoned.memory_of_the_destroyed.exists(),
-            "the destroyed mob's memory directory is gone"
-        );
         if let Some(state) = &abandoned.state_of_the_destroyed {
             assert!(
                 !state.exists(),
                 "the destroyed mob's topology state file is gone"
             );
         }
+        assert!(
+            !abandoned.memory_of_the_destroyed.exists(),
+            "the destroyed mob's memory directory is gone"
+        );
 
         // What stands under the id from here on is not the destroyed mob's.
         std::fs::create_dir_all(&abandoned.memory_of_the_destroyed)

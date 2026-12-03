@@ -355,6 +355,53 @@ pub enum OverdueAnswer {
     Other(String),
 }
 
+/// Why a schedule has ended, as an answer tells it: a reason this release
+/// knows, or the value a later release wrote, kept as it came. Open on a
+/// read, as [`OverdueAnswer`] is: a reason a reader does not know never
+/// fails the decode of the schedule that carries it. An answer this
+/// release writes names a known reason only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum ScheduleEndReasonAnswer {
+    Known(meerkat_schedule::ScheduleEndReason),
+    Other(String),
+}
+
+/// The end of a schedule as an answer tells it: why it ended and when that
+/// was recorded. A schedule ends without leaving its phase, so an ended
+/// schedule is still `active` or `paused`; this is the fact beside the
+/// phase that nothing more is coming under the definition it has. The
+/// members are those of [`meerkat_schedule::ScheduleEnded`], with the
+/// reason open on a read ([`ScheduleEndReasonAnswer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[non_exhaustive]
+// Published under the name the end's schema had: the reason of that name
+// is the one member whose schema widens.
+#[cfg_attr(feature = "schema", schemars(rename = "ScheduleEnded"))]
+pub struct ScheduleEndedAnswer {
+    pub reason: ScheduleEndReasonAnswer,
+    pub at_utc: DateTime<Utc>,
+    /// The schedule that takes this one's place, where the ended
+    /// schedule's definition names one. Absent when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<meerkat_schedule::ScheduleId>,
+}
+
+impl From<meerkat_schedule::ScheduleEnded> for ScheduleEndedAnswer {
+    /// The end a schedule holds, as an answer of this release tells it:
+    /// its reason is a known one.
+    fn from(ended: meerkat_schedule::ScheduleEnded) -> Self {
+        Self {
+            reason: ScheduleEndReasonAnswer::Known(ended.reason),
+            at_utc: ended.at_utc,
+            successor: ended.successor,
+        }
+    }
+}
+
 /// One schedule as the `schedule/*` methods answer it: the released
 /// projection ([`Schedule`], unchanged) and, beside its keys, the facts
 /// that projection does not hold. Each is left out when it does not apply,
@@ -382,9 +429,10 @@ pub struct ScheduleAnswer {
     /// Why the schedule has ended and when, for an ended schedule. A read
     /// answers it (`schedule/get`, `schedule/list`); the answer of a write
     /// does not. It is a member of its own: an ended schedule keeps its
-    /// phase, and an end never becomes a `phase` value.
+    /// phase, and an end never becomes a `phase` value. Its reason is open
+    /// on a read: one a later release wrote is kept as it came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended: Option<meerkat_schedule::ScheduleEnded>,
+    pub ended: Option<ScheduleEndedAnswer>,
     /// The expiry the schedule carries, for a schedule that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_utc: Option<DateTime<Utc>>,
@@ -414,7 +462,7 @@ impl ScheduleAnswer {
     #[must_use]
     pub fn read(schedule: &meerkat_schedule::Schedule) -> Self {
         Self {
-            ended: schedule.ended(),
+            ended: schedule.ended().map(ScheduleEndedAnswer::from),
             ..Self::written(schedule)
         }
     }
@@ -925,20 +973,19 @@ mod tests {
         let released: Schedule = serde_json::from_value(answer.clone()).unwrap();
         assert_eq!(released, Schedule::from(&spent));
         let mut without_the_end = answer.clone();
+        // The read answered the end: the member is there to take out.
         without_the_end
             .as_object_mut()
             .unwrap()
             .remove("ended")
-            .expect("the read answered the end");
+            .unwrap();
         assert_eq!(serde_json::to_value(&released).unwrap(), without_the_end);
 
         // A list answers the end on each ended row, and the released list
         // result reads it.
-        let listed = serde_json::to_value(ScheduleListAnswer::from_domain(&[
-            created.clone(),
-            spent.clone(),
-        ]))
-        .unwrap();
+        let listed =
+            serde_json::to_value(ScheduleListAnswer::from_domain(&[created, spent.clone()]))
+                .unwrap();
         assert!(listed["schedules"][0].get("ended").is_none());
         assert_eq!(listed["schedules"][1], answer);
         let released_list: ScheduleListResult = serde_json::from_value(listed).unwrap();
@@ -957,13 +1004,17 @@ mod tests {
         assert_eq!(before.ended, None);
         assert_eq!(before.schedule, Schedule::from(&spent));
         let with: ScheduleAnswer = serde_json::from_value(answer).unwrap();
-        assert_eq!(with.ended, spent.ended());
+        assert_eq!(with.ended, spent.ended().map(ScheduleEndedAnswer::from));
     }
 
     /// The reason of a schedule's end is open on a read, as `overdue` is: an
     /// answer whose end names a reason a later release added decodes whole,
-    /// alone and as a row of a list, and the rest of the schedule reads as
-    /// it is.
+    /// alone and as a row of a list, the reason is kept as it came (read
+    /// and written back unchanged), and the rest of the schedule reads as
+    /// it is. A reason this release knows reads as that reason. What this
+    /// release answers names a known reason only: the end it builds from a
+    /// schedule's own end is known for each reason a schedule records, and
+    /// the answer of a write carries no end at all.
     #[tokio::test]
     async fn an_end_reason_a_later_release_added_does_not_fail_the_schedule_answer() {
         let service = meerkat_schedule::ScheduleService::new(std::sync::Arc::new(
@@ -974,17 +1025,54 @@ mod tests {
             .unwrap()
             .schedule()
             .clone();
-        let mut from_later = serde_json::to_value(ScheduleAnswer::read(&spent)).unwrap();
+        let answered = serde_json::to_value(ScheduleAnswer::read(&spent)).unwrap();
+        let mut from_later = answered.clone();
         from_later["ended"]["reason"] = serde_json::json!("retired");
 
-        let read: ScheduleAnswer = serde_json::from_value(from_later.clone())
-            .expect("an end with a reason this release does not know decodes");
+        // An end with a reason this release does not know decodes.
+        let read: ScheduleAnswer = serde_json::from_value(from_later.clone()).unwrap();
         assert_eq!(read.schedule, Schedule::from(&spent));
+        let ended = read.ended.clone().unwrap();
+        assert_eq!(
+            ended.reason,
+            ScheduleEndReasonAnswer::Other("retired".to_string())
+        );
+        assert_eq!(ended.at_utc, spent.ended().unwrap().at_utc);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            from_later,
+            "the reason is kept as it came"
+        );
 
+        // A list with such a row decodes.
         let listed: ScheduleListAnswer =
-            serde_json::from_value(serde_json::json!({ "schedules": [from_later] }))
-                .expect("a list with such a row decodes");
+            serde_json::from_value(serde_json::json!({ "schedules": [from_later] })).unwrap();
         assert_eq!(listed.schedules.len(), 1);
+        assert_eq!(listed.schedules[0], read);
+
+        // A reason this release knows reads as that reason.
+        let known: ScheduleAnswer = serde_json::from_value(answered).unwrap();
+        assert_eq!(
+            known.ended.map(|ended| ended.reason),
+            Some(ScheduleEndReasonAnswer::Known(
+                meerkat_schedule::ScheduleEndReason::Spent
+            ))
+        );
+
+        // What this release answers: a known reason for each end a schedule
+        // records, and no end in the answer of a write.
+        for (word, reason) in [
+            ("spent", meerkat_schedule::ScheduleEndReason::Spent),
+            ("expired", meerkat_schedule::ScheduleEndReason::Expired),
+        ] {
+            let recorded: meerkat_schedule::ScheduleEnded =
+                serde_json::from_value(serde_json::json!({ "reason": word, "at_utc": Utc::now() }))
+                    .unwrap();
+            let answer = ScheduleEndedAnswer::from(recorded);
+            assert_eq!(answer.reason, ScheduleEndReasonAnswer::Known(reason));
+            assert_eq!(serde_json::to_value(&answer).unwrap()["reason"], word);
+        }
+        assert_eq!(ScheduleAnswer::written(&spent).ended, None);
     }
 
     /// A condition host for the wire row: it registered one name and answers

@@ -4952,6 +4952,8 @@ async def test_schedule_record_reads_the_facts_beside_the_released_keys():
         "updated_at_utc": "2026-07-10T09:00:00Z",
     }
     ended = {"reason": "expired", "at_utc": "2026-07-12T09:00:01Z"}
+    # An end whose reason a later release added.
+    ended_later = {"reason": "retired", "at_utc": "2026-07-12T09:00:01Z"}
     answers = {
         "schedule/get": dict(
             released,
@@ -4959,8 +4961,10 @@ async def test_schedule_record_reads_the_facts_beside_the_released_keys():
             ended=ended,
             overdue="latest_only",
         ),
-        "schedule/resume": dict(released, overdue="newest_two"),
-        "schedule/list": {"schedules": [dict(released, overdue="newest_two")]},
+        "schedule/resume": dict(released, overdue="newest_two", ended=ended_later),
+        "schedule/list": {
+            "schedules": [dict(released, overdue="newest_two", ended=ended_later)]
+        },
     }
     sent = []
 
@@ -5007,6 +5011,10 @@ async def test_schedule_record_reads_the_facts_beside_the_released_keys():
     listed = await client.list_schedules()
     assert listed["schedules"][0]["overdue"] == "newest_two"
     assert listed["schedules"][0]["schedule_id"] == "sch_1"
+    # So does the reason of an end: one this SDK does not know is kept as
+    # it was sent, and the schedule that carries it reads whole.
+    assert later["ended"] == ended_later
+    assert listed["schedules"][0]["ended"] == ended_later
 
     # It is never sent: a write refuses it before anything leaves.
     sent_before = len(sent)

@@ -440,6 +440,8 @@ pub use wire::{
     Schedule,
     ScheduleAnswer,
     ScheduleCreateParams,
+    ScheduleEndReasonAnswer,
+    ScheduleEndedAnswer,
     ScheduleIdParams,
     ScheduleListAnswer,
     ScheduleListResult,

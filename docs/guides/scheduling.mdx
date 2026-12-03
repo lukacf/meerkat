@@ -582,7 +582,9 @@ update take `expires_at_utc` and `overdue` as optional members of the requests
 they already took, and the schedule answers show them, and `ended`, as optional
 keys. In an answer `overdue` is an open value: a client reads a choice a later
 release added as it came, and the SDK clients refuse only to send one they do
-not know.
+not know. The `reason` of `ended` is open in the same way: a client reads a
+reason a later release added as it came, and the schedule that carries it
+reads whole.
 
 ### Overlap policy
 

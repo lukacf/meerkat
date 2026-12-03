@@ -45580,7 +45580,8 @@ mod tests {
         TheListLoadsLater,
         /// The first sign-in mints a token, and its listing holds one
         /// other model ([`COPILOT_DOOR_OTHER_MODEL`]) and not the door's.
-        /// Nothing else is scripted.
+        /// Whatever the account is asked after that, a mint or a listing,
+        /// it answers the same token and the same list again.
         TheListHoldsAnotherModel,
     }
 
@@ -45697,20 +45698,21 @@ mod tests {
                     ];
                 }
                 CopilotDoorScript::TheListHoldsAnotherModel => {
+                    let other_list = serde_json::json!([{
+                        "id": COPILOT_DOOR_OTHER_MODEL,
+                        "policy": {"state": "enabled"},
+                        "supported_endpoints": ["/responses"],
+                        "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                    }]);
+                    // One document that reads as a mint and as a listing:
+                    // the account's answer to whatever it is asked later.
+                    let (_, mut the_same_again) = token("derived-one");
+                    the_same_again["data"] = other_list.clone();
                     answers = vec![
                         token("derived-one"),
-                        (
-                            200_u16,
-                            serde_json::json!({
-                                "data": [{
-                                    "id": COPILOT_DOOR_OTHER_MODEL,
-                                    "policy": {"state": "enabled"},
-                                    "supported_endpoints": ["/responses"],
-                                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
-                                }]
-                            }),
-                        ),
+                        (200_u16, serde_json::json!({ "data": other_list })),
                     ];
+                    answers.extend(std::iter::repeat_n((200_u16, the_same_again), 8));
                 }
             }
             answers.extend(std::iter::repeat_n(needs_an_account_action, 9));
@@ -46567,6 +46569,11 @@ mod tests {
             .turn(&session_id, None)
             .await
             .expect_err("a session whose model the account does not serve is not built");
+        assert_eq!(
+            (door.requests)(),
+            2,
+            "one mint and its listing serve the first refusal"
+        );
         assert!(
             !holds_a_record(),
             "the first turn's record went with its answer"
@@ -46604,11 +46611,6 @@ mod tests {
         assert!(
             !holds_a_record(),
             "the second turn's record went with its answer"
-        );
-        assert_eq!(
-            (door.requests)(),
-            2,
-            "one mint and its listing serve both refusals: nothing else was asked"
         );
     }
 

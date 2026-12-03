@@ -7004,6 +7004,140 @@ async fn no_pending_runtime_loop_exit_persists_unregister_and_ensure_joins_settl
     assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
 }
 
+/// A registration its own runtime loop retired reads as leaving before any
+/// unregister runs for it. After an empty resume the loop commits the
+/// unregister's opening and exits; its watcher takes the teardown up only
+/// afterwards. With the watcher parked at its wake the drain window is open
+/// (an accept is refused as not ready), no unregister is running, and the
+/// registration is leaving: the read by which a door answers the refusal as
+/// a teardown a caller may retry.
+#[tokio::test]
+async fn a_registration_its_own_loop_retired_is_leaving_before_any_unregister_runs() {
+    struct NoPendingExecutor;
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for NoPendingExecutor {
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Ok(CoreApplyOutput::with_untyped_snapshot(
+                RunBoundaryReceiptDraft {
+                    run_id,
+                    boundary: RunApplyBoundary::RunStart,
+                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                    conversation_digest: None,
+                    message_count: 0,
+                },
+                None,
+                Some(CoreApplyTerminal::NoPendingBoundary),
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session_with_executor(session_id.clone(), Box::new(NoPendingExecutor))
+        .await
+        .expect("runtime executor registration should succeed");
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let (watcher_woke, release_watcher) = slot.test_hold_watcher_wake();
+
+    // An empty resume: the loop retires its own registration and exits.
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, make_prompt("resume with no pending boundary"))
+        .await
+        .expect("no-pending input should be admitted before apply");
+    assert!(outcome.is_accepted());
+    tokio::time::timeout(Duration::from_secs(5), watcher_woke)
+        .await
+        .expect("the loop exits after its empty resume")
+        .expect("its watcher parks before its kickoff");
+
+    // The drain window is open and nothing has taken the teardown up.
+    assert_eq!(
+        machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("the retired registration keeps its DSL authority")
+            .registration_phase,
+        mm_dsl::RegistrationPhase::Draining,
+        "the loop committed the unregister's opening before it exited"
+    );
+    assert!(
+        machine.registration_leaving(&session_id).await,
+        "a registration its own loop retired is leaving before any unregister runs for it"
+    );
+    assert!(
+        machine
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .expect("the retired registration stands until its teardown ends")
+            .unregister_coordinator
+            .is_none(),
+        "no unregister runs while the loop's watcher has not taken the teardown up"
+    );
+    let refused = match machine
+        .accept_input_with_completion(&session_id, make_prompt("meets the drain window"))
+        .await
+    {
+        Ok(_) => panic!("the drain window admitted an input"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(refused, RuntimeDriverError::NotReady { .. }),
+        "the drain window refuses ingress as not ready: {refused}"
+    );
+
+    // The watcher takes the teardown up and the registration is removed.
+    let _ = release_watcher.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while machine.contains_session(&session_id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the watcher's unregister removes the registration");
+    assert!(
+        !machine.registration_leaving(&session_id).await,
+        "a session that is not registered here is not leaving"
+    );
+}
+
 #[tokio::test]
 async fn machine_terminal_cancellation_drives_completion_result_through_runtime_loop() {
     struct CancelledExecutor;

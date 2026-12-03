@@ -262,6 +262,83 @@ impl WaitingHolds {
     }
 }
 
+/// The manager a session's `shell` calls go through at this moment, for each
+/// session of this host process that has one.
+///
+/// A job's worker outlives the registration that started it: it belongs to
+/// the manager of that registration and applies the job's end to that
+/// registration's operations. Once the session was taken down and built
+/// again, that apply is refused, and the manager of the session's present
+/// registration is the one whose next model-call boundary can tell the end.
+/// This table says which manager that is, so the refused worker can ask it
+/// to read the session's jobs at its next boundary.
+///
+/// It holds no fact of any job: the job's record stays the authority, and
+/// the asked manager reads it. The handles are weak, an entry is replaced
+/// when the session's tool binds a newer manager and taken out when its
+/// manager is dropped, and a restart forgets the table.
+#[derive(Default)]
+struct SessionShellManagers(
+    std::sync::Mutex<HashMap<(String, SessionId), std::sync::Weak<JobManager>>>,
+);
+
+impl SessionShellManagers {
+    /// The one table of this host process.
+    fn of_this_process() -> &'static Self {
+        static THIS_PROCESS: std::sync::OnceLock<SessionShellManagers> = std::sync::OnceLock::new();
+        THIS_PROCESS.get_or_init(Self::default)
+    }
+
+    fn entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, SessionId), std::sync::Weak<JobManager>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `manager` is the one the session's `shell` calls go through from now.
+    fn bind(&self, realm_id: &str, session_id: &SessionId, manager: &Arc<JobManager>) {
+        self.entries().insert(
+            (realm_id.to_owned(), session_id.clone()),
+            Arc::downgrade(manager),
+        );
+    }
+
+    /// The entry of the session leaves if it still names `manager`.
+    fn unbind(&self, realm_id: &str, session_id: &SessionId, manager: &JobManager) {
+        let key = (realm_id.to_owned(), session_id.clone());
+        let mut entries = self.entries();
+        if entries
+            .get(&key)
+            .is_some_and(|bound| std::ptr::eq(bound.as_ptr(), manager))
+        {
+            entries.remove(&key);
+        }
+    }
+
+    /// The manager the session's `shell` calls go through, if one lives.
+    fn current(&self, realm_id: &str, session_id: &SessionId) -> Option<Arc<JobManager>> {
+        self.entries()
+            .get(&(realm_id.to_owned(), session_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+    }
+}
+
+/// Ask the manager of the session's present registration to read the
+/// session's jobs at its next model-call boundary. Called by a job's worker
+/// whose own registration refused the job's end: the asked manager finds the
+/// end in the job's record. Nothing is passed along; where the session has
+/// no manager at this moment, nothing is asked, and the first boundary of
+/// its next build reads the record.
+fn ask_the_sessions_present_manager_to_read(durable: &DurableShellJobRuntime) {
+    if let Some(manager) = SessionShellManagers::of_this_process()
+        .current(&durable.realm_id, &durable.origin_session_id)
+    {
+        manager.owe_boundary_recovery();
+    }
+}
+
 /// What the session's own tool call states of the start of the job it asks
 /// for: the retained work of the run that made the call, if that run holds
 /// any. A call the session's own tool did not make states nothing.
@@ -728,6 +805,17 @@ enum BoundaryRecovery {
     Nothing,
 }
 
+/// A manager's [`BoundaryRecovery`] and how often a read was marked owed
+/// from outside a boundary's own read. A boundary computes its answer from
+/// lists it read before any mark that arrives while it works, so it writes
+/// that answer only where no mark arrived since it began: a mark stands for
+/// the next boundary.
+#[derive(Debug)]
+struct BoundaryRecoveryState {
+    next: BoundaryRecovery,
+    owed_marks: u64,
+}
+
 /// Marks a model-call boundary's recovery pass for as long as it lives, so
 /// the mark is taken down when the pass ends, fails or is dropped.
 struct BoundaryPassMark<'a>(&'a std::sync::atomic::AtomicBool);
@@ -767,6 +855,22 @@ fn next_boundary_recovery(jobs: &[meerkat_jobs::StoredJob]) -> BoundaryRecovery 
         .map_or(BoundaryRecovery::Nothing, BoundaryRecovery::AfterLeaseEnd)
 }
 
+impl Drop for JobManager {
+    /// A manager that is dropped is no longer the one its session's `shell`
+    /// calls go through: its entry in the process's table leaves with it.
+    fn drop(&mut self) {
+        if let Some(durable) = &self.durable
+            && self.shared_handle.get().is_some()
+        {
+            SessionShellManagers::of_this_process().unbind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
+    }
+}
+
 /// Mechanical shell runner. It never derives lifecycle transitions.
 pub struct JobManager {
     config: ShellConfig,
@@ -798,7 +902,7 @@ pub struct JobManager {
     /// cache of what the store said at this manager's last boundary read: it
     /// decides when a boundary READS, never what is true of a job. A restart
     /// forgets it: a new manager owes the first read again.
-    boundary_recovery: std::sync::Mutex<BoundaryRecovery>,
+    boundary_recovery: std::sync::Mutex<BoundaryRecoveryState>,
     /// Set while a model-call boundary runs the recovery pass, under
     /// `recovery_lock`. A boundary asks no monitor admission; see
     /// `monitor_rerun_answer`.
@@ -860,7 +964,10 @@ impl JobManager {
             admission_lock: Mutex::new(()),
             shared_handle: std::sync::OnceLock::new(),
             queue_waiter: std::sync::Mutex::new(None),
-            boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
+            boundary_recovery: std::sync::Mutex::new(BoundaryRecoveryState {
+                next: BoundaryRecovery::Owed,
+                owed_marks: 0,
+            }),
             boundary_pass: std::sync::atomic::AtomicBool::new(false),
             serves_an_agent: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
@@ -997,6 +1104,16 @@ impl JobManager {
     pub(crate) fn bind_shared_handle(self: &Arc<Self>) {
         // A second binding names the same manager; the first stands.
         let _ = self.shared_handle.set(Arc::downgrade(self));
+        // The session's `shell` calls go through this manager from now: a
+        // job's worker that an earlier registration of the session left
+        // behind asks it to read the session's jobs.
+        if let Some(durable) = &self.durable {
+            SessionShellManagers::of_this_process().bind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
     }
 
     /// Whether this manager is the one the session's `shell` calls go
@@ -1098,7 +1215,10 @@ impl JobManager {
     /// that the next read is owed only at the first poll after the earliest
     /// lease end among the jobs still running, and with none running no
     /// poll reads again until this manager starts a job, a waiting one the
-    /// queue starts included.
+    /// queue starts included. Two things owe the next poll's read all the
+    /// same: a read marked owed while this poll worked (the mark stands; the
+    /// poll's own answer is not written over it), and a job that ended while
+    /// the poll's pass ran and whose end this registry does not hold.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -1114,14 +1234,17 @@ impl JobManager {
             return;
         }
         let now = unix_time_ms();
-        let due = match *self
-            .boundary_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            BoundaryRecovery::Owed => true,
-            BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
-            BoundaryRecovery::Nothing => false,
+        let (due, marks_seen) = {
+            let state = self
+                .boundary_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = match state.next {
+                BoundaryRecovery::Owed => true,
+                BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
+                BoundaryRecovery::Nothing => false,
+            };
+            (due, state.owed_marks)
         };
         if !due {
             return;
@@ -1131,10 +1254,16 @@ impl JobManager {
         };
         match self.recover_what_a_boundary_owes(durable, now).await {
             Ok(next) => {
-                *self
+                let mut state = self
                     .boundary_recovery
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A read marked owed since this boundary began stands: the
+                // answer here comes from lists read before that mark (a job
+                // may have ended since, and its worker asked for the read).
+                if state.owed_marks == marks_seen {
+                    state.next = next;
+                }
             }
             Err(error) => warn!(
                 session_id = %durable.origin_session_id,
@@ -1147,22 +1276,27 @@ impl JobManager {
 
     /// Starting a job through this manager leaves whatever the last boundary
     /// read remembered: the next poll reads again, so a job started after a
-    /// read that found none running is looked at like any other.
+    /// read that found none running is looked at like any other. The same
+    /// mark is what a job's worker asks for when its own registration
+    /// refused the job's end. A boundary that is reading while the mark
+    /// arrives does not write its own answer over it.
     fn owe_boundary_recovery(&self) {
-        *self
+        let mut state = self
             .boundary_recovery
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundaryRecovery::Owed;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next = BoundaryRecovery::Owed;
+        state.owed_marks = state.owed_marks.wrapping_add(1);
     }
 
     /// Whether the next model-call boundary reads this session's jobs. For
     /// the rows on what owes that read.
     #[cfg(test)]
     pub(crate) fn boundary_read_owed(&self) -> bool {
-        *self
-            .boundary_recovery
+        self.boundary_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
             == BoundaryRecovery::Owed
     }
 
@@ -1197,9 +1331,19 @@ impl JobManager {
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
             .await
             .map_err(shell_job_error)?;
-        if !jobs.iter().any(|job| owes_recovery(job, now)) {
+        if !jobs
+            .iter()
+            .any(|job| owes_recovery(job, now) || self.end_not_applied_here(job))
+        {
             return Ok(next_boundary_recovery(&jobs));
         }
+        // The jobs that had ended when this boundary began: the pass below
+        // is given every one of them.
+        let ended_before: Vec<meerkat_jobs::JobId> = jobs
+            .iter()
+            .filter(|job| job.terminal_result.is_some())
+            .map(|job| job.job_id.clone())
+            .collect();
         {
             let _no_admission_asked = BoundaryPassMark::set(&self.boundary_pass);
             self.reconcile_recovered_jobs().await?;
@@ -1209,7 +1353,39 @@ impl JobManager {
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
             .await
             .map_err(shell_job_error)?;
+        // A job that ended while the pass ran, after the pass read the list
+        // its last loop works through, has its end in this list and not in
+        // this registry: the next boundary reads again for it. Only such a
+        // job owes that read. One that had ended when this boundary began
+        // was given to the pass, whatever the registry keeps of it now (it
+        // keeps a bounded number of ended operations), so one end owes no
+        // read without end.
+        if jobs
+            .iter()
+            .any(|job| !ended_before.contains(&job.job_id) && self.end_not_applied_here(job))
+        {
+            return Ok(BoundaryRecovery::Owed);
+        }
         Ok(next_boundary_recovery(&jobs))
+    }
+
+    /// Whether the pass has `job`'s end to apply here: the job has ended, no
+    /// completed run took its end, and this manager's registry holds no
+    /// operation for it. That is a job whose end the session's present
+    /// registration has not been given: one that ended while the session
+    /// was not loaded, or whose worker belongs to an earlier registration
+    /// that refused the end. The pass registers its operation and applies
+    /// the record's end, which the boundary then tells. A registry that
+    /// cannot be read owes nothing here: the next read asks again.
+    fn end_not_applied_here(&self, job: &meerkat_jobs::StoredJob) -> bool {
+        job.terminal_result.is_some()
+            && !job.machine_state.end_taken_by_completed_run
+            && self
+                .ops_registry
+                .snapshot(&operation_id_for_job(&JobId::from_string(
+                    job.job_id.as_str(),
+                )))
+                .is_ok_and(|operation| operation.is_none())
     }
 
     async fn ensure_recovered(&self) -> Result<(), ShellError> {
@@ -1439,11 +1615,12 @@ impl JobManager {
                 let _admission = self.admission_lock.lock().await;
                 self.register_operation_within(&public_job_id, None)?
             };
-            if self
-                .ops_registry
-                .snapshot(&operation_id)
+            // The operation holds a job's end already: a party applied this
+            // end, and only the acknowledgement is left. An operation that
+            // is over for another reason (its registration's teardown ended
+            // it) holds no job's end and is not taken for one.
+            if operation_holds_a_job_end(&*self.ops_registry, &operation_id)
                 .map_err(shell_ops_error)?
-                .is_some_and(|snapshot| snapshot.terminal)
             {
                 durable
                     .delivery_projector
@@ -1467,7 +1644,7 @@ impl JobManager {
             // therefore read again here, after the last thing this pass
             // awaits for the job, and the end is applied only to an
             // operation that is not over.
-            {
+            let end_is_held = {
                 let _admission = self.admission_lock.lock().await;
                 apply_end_unless_over(
                     &*self.ops_registry,
@@ -1475,7 +1652,20 @@ impl JobManager {
                     &status,
                     stored_end_applier(&job),
                 )
-                .map_err(shell_ops_error)?;
+                .map_err(shell_ops_error)?
+                    || operation_holds_a_job_end(&*self.ops_registry, &operation_id)
+                        .map_err(shell_ops_error)?
+            };
+            // Nothing was applied for the job and its operation holds no
+            // job's end: the operation is over for another reason. The end
+            // is not acknowledged as applied, so its delivery stays pending
+            // for a registration that can take it.
+            if !end_is_held {
+                warn!(
+                    job_id = %public_job_id,
+                    "the job's operation is over without the job's end; its delivery stays pending"
+                );
+                continue;
             }
             durable
                 .delivery_projector
@@ -5081,6 +5271,13 @@ async fn finalize_attempt_projection(
                             %error,
                             "runtime delivery committed but completion projection remains pending"
                         );
+                        // The registration this worker belongs to refused
+                        // the end (it was taken down while the job ran).
+                        // The session's present manager, if it has one, is
+                        // asked to read the session's jobs at its next
+                        // model-call boundary: it finds this end in the
+                        // job's record.
+                        ask_the_sessions_present_manager_to_read(durable);
                     } else if let Err(error) = durable
                         .delivery_projector
                         .acknowledge_applied(public_job_id.as_ref())
@@ -6553,6 +6750,12 @@ mod durable_tests {
         origin_list_reads: AtomicUsize,
         /// The next listing of a session's own jobs fails.
         fail_next_origin_list: AtomicBool,
+        /// The listing of a session's own jobs with this number waits, after
+        /// it has read, until it is released: its caller then goes on with
+        /// what the store held before the wait. Zero waits at none.
+        origin_list_pause_at: AtomicUsize,
+        origin_list_paused: Notify,
+        origin_list_release: Notify,
         heartbeat_entered: Notify,
         heartbeat_release: Notify,
         non_cancel_terminal_entered: Notify,
@@ -6580,6 +6783,9 @@ mod durable_tests {
                 cancel_request_paused_once: AtomicBool::new(false),
                 origin_list_reads: AtomicUsize::new(0),
                 fail_next_origin_list: AtomicBool::new(false),
+                origin_list_pause_at: AtomicUsize::new(0),
+                origin_list_paused: Notify::new(),
+                origin_list_release: Notify::new(),
                 heartbeat_entered: Notify::new(),
                 heartbeat_release: Notify::new(),
                 non_cancel_terminal_entered: Notify::new(),
@@ -6615,6 +6821,15 @@ mod durable_tests {
         fn arm_cancel_request_pause(&self) {
             self.cancel_request_pause_armed
                 .store(true, Ordering::SeqCst);
+        }
+
+        /// The `nth` listing of a session's own jobs from now waits, after
+        /// it has read, until `origin_list_release` is notified.
+        fn pause_after_origin_list(&self, nth: usize) {
+            self.origin_list_pause_at.store(
+                self.origin_list_reads.load(Ordering::SeqCst) + nth,
+                Ordering::SeqCst,
+            );
         }
     }
 
@@ -6752,15 +6967,21 @@ mod durable_tests {
             origin_session_id: &SessionId,
             limit: usize,
         ) -> Result<Vec<StoredJob>, DetachedJobError> {
-            self.origin_list_reads.fetch_add(1, Ordering::SeqCst);
+            let read = self.origin_list_reads.fetch_add(1, Ordering::SeqCst) + 1;
             if self.fail_next_origin_list.swap(false, Ordering::SeqCst) {
                 return Err(DetachedJobError::Store(
                     "the listing was made to fail".to_string(),
                 ));
             }
-            self.inner
+            let listed = self
+                .inner
                 .list_for_origin(realm_id, origin_session_id, limit)
-                .await
+                .await;
+            if read == self.origin_list_pause_at.load(Ordering::SeqCst) {
+                self.origin_list_paused.notify_one();
+                self.origin_list_release.notified().await;
+            }
+            listed
         }
 
         async fn list_all(&self, limit: usize) -> Result<Vec<StoredJob>, DetachedJobError> {
@@ -8363,11 +8584,80 @@ mod durable_tests {
         }
     }
 
-    /// What the boundary costs a session that has no running job: one read
-    /// of its own jobs at the first model call a dispatcher serves, and no
-    /// read at any later one. The session here has one job, long ended.
+    /// What the boundary costs a session that has no running job and no end
+    /// to tell: one read of its own jobs at the first model call a
+    /// dispatcher serves, and no read at any later one. The session here
+    /// has one job, long ended, whose end a completed run took.
     #[tokio::test]
     async fn a_session_without_a_running_job_costs_one_list_read_and_then_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let ended =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let claimed = service.get(&ended).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                &ended,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                20_000,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(&ended, 20_001)
+            .await
+            .expect("classify loss");
+        service
+            .record_end_taken_by_completed_run(&ended)
+            .await
+            .expect("a completed run took the end");
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "the first model call reads the session's jobs once"
+        );
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "later model calls read nothing"
+        );
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty(),
+            "an end a completed run took is not told by the boundary"
+        );
+    }
+
+    /// An ended job whose end no completed run took, in a registry that
+    /// holds no operation for it: the session's present registration was
+    /// not given that end (the job ended while the session was not loaded,
+    /// or its worker belongs to an earlier registration). The first model
+    /// call a dispatcher serves runs the pass, which puts the record's end
+    /// on the feed once; no later model call reads again or tells it again.
+    #[tokio::test]
+    async fn the_first_model_call_tells_an_ended_job_no_completed_run_took() {
         let temp = TempDir::new().expect("tempdir");
         let session_id = SessionId::new();
         let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
@@ -8401,26 +8691,262 @@ mod durable_tests {
         let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
 
         dispatcher.poll_external_updates().await;
+        let told = registry.completion_feed_handle().list_since(0).entries;
         assert_eq!(
-            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            told.len(),
             1,
-            "the first model call reads the session's jobs once"
+            "the first model call puts the ended job's end on the feed: {told:?}"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+        // What that one call costs: the read that finds the end owed, the
+        // reads of the pass it then runs, and the read that says when the
+        // next boundary reads. It is paid once.
+        assert_eq!(
+            reads_after_first - reads_before,
+            6,
+            "the first model call that tells an end reads the session's jobs six times"
         );
         for _ in 0..3 {
             dispatcher.poll_external_updates().await;
         }
         assert_eq!(
-            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
-            1,
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
             "later model calls read nothing"
         );
-        assert!(
+        assert_eq!(
             registry
                 .completion_feed_handle()
                 .list_since(0)
                 .entries
-                .is_empty(),
-            "a job that ended before is not told by the boundary"
+                .len(),
+            1,
+            "the end is told once"
+        );
+    }
+
+    /// A second job of the session, left running by an earlier registration
+    /// under its own submission key.
+    async fn second_job_left_running(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        claimed_at_ms: u64,
+        lease_expires_at_ms: u64,
+    ) -> meerkat_jobs::JobId {
+        let mut spec = test_job_spec(session_id);
+        spec.submission_key =
+            JobSubmissionKey::new("job-running-under-a-standing-lease").expect("submission");
+        let job_id = service.submit(spec).await.expect("submit").job_id;
+        service
+            .claim_attempt(
+                &job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-of-an-earlier-registration").expect("worker"),
+                    claimed_at_ms,
+                    lease_expires_at_ms,
+                    RunnerHandleRef::new("pid-of-an-earlier-registration").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        job_id
+    }
+
+    /// Ends `job` in its record: the loss of its worker, observed at `now`.
+    async fn end_by_worker_loss(service: &DetachedJobService, job: &meerkat_jobs::JobId, now: u64) {
+        let claimed = service.get(job).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                job,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                now,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(job, now + 1)
+            .await
+            .expect("classify loss");
+    }
+
+    /// A read marked owed while a model call's boundary is reading stands.
+    /// The boundary lists the session's jobs and finds one running under a
+    /// lease that stands. Before it writes down when the next boundary
+    /// reads, the job ends and the read is marked owed, as the job's worker
+    /// asks of the session's present manager when its own registration
+    /// refused the end. The boundary's answer comes from the list it read
+    /// before that mark and is not written over it: the next model call
+    /// reads again and tells the end.
+    #[tokio::test]
+    async fn a_read_marked_owed_while_a_boundary_reads_stands_for_the_next_boundary() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let now = unix_time_ms();
+        let running =
+            job_an_earlier_host_left_running(&service, session_id.clone(), now, now + 600_000)
+                .await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+
+        store.pause_after_origin_list(1);
+        tokio::join!(dispatcher.poll_external_updates(), async {
+            store.origin_list_paused.notified().await;
+            end_by_worker_loss(&service, &running, now + 600_001).await;
+            manager.owe_boundary_recovery();
+            store.origin_list_release.notify_one();
+        });
+        assert!(
+            feed.list_since(0).entries.is_empty(),
+            "the boundary that listed the job as running tells nothing"
+        );
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            feed.list_since(0).entries.len(),
+            1,
+            "the next model call reads again and tells the end"
+        );
+    }
+
+    /// An end that arrives while a boundary's recovery pass runs is read at
+    /// the next boundary. The session has one ended job no completed run
+    /// took and one job running under a lease that stands. The first model
+    /// call runs the pass for the ended one; after the pass has read the
+    /// list its last loop works through, the running job ends. The pass
+    /// tells the first job only. The boundary's own last list holds the
+    /// second job as ended with its end not applied here, so the next
+    /// model call reads again and tells it, whether or not anything marked
+    /// the read owed meanwhile.
+    #[tokio::test]
+    async fn an_end_that_arrives_while_a_boundary_pass_runs_is_read_at_the_next_boundary() {
+        for marked in [true, false] {
+            let case = format!("the read marked owed meanwhile: {marked}");
+            let temp = TempDir::new().expect("tempdir");
+            let session_id = SessionId::new();
+            let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+            let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+                &temp,
+                session_id.clone(),
+                store.clone(),
+                Arc::new(NoopDeliveryProjector),
+            );
+            let service = DetachedJobService::new(job_store);
+            let ended =
+                job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+            end_by_worker_loss(&service, &ended, 20_000).await;
+            let now = unix_time_ms();
+            let running =
+                second_job_left_running(&service, session_id.clone(), now, now + 600_000).await;
+            let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let feed = registry.completion_feed_handle();
+            let dispatcher =
+                session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+            let manager = dispatcher
+                .shell_job_manager()
+                .expect("the dispatcher's job manager");
+
+            // The boundary's fifth listing is the one the pass's last loop
+            // works through: the boundary's own read, then the pass's four.
+            store.pause_after_origin_list(5);
+            tokio::join!(dispatcher.poll_external_updates(), async {
+                store.origin_list_paused.notified().await;
+                end_by_worker_loss(&service, &running, now + 600_001).await;
+                if marked {
+                    manager.owe_boundary_recovery();
+                }
+                store.origin_list_release.notify_one();
+            });
+            assert_eq!(
+                feed.list_since(0).entries.len(),
+                1,
+                "{case}: the pass tells the job that had ended and not the one that ended \
+                 after its last list"
+            );
+
+            dispatcher.poll_external_updates().await;
+            assert_eq!(
+                feed.list_since(0).entries.len(),
+                2,
+                "{case}: the next model call reads again and tells the second end"
+            );
+        }
+    }
+
+    /// A job the pass was given owes no further read, whatever its registry
+    /// keeps of it afterwards. The session has two ended jobs no completed
+    /// run took, and its registry keeps one ended operation. The first
+    /// model call's pass registers both operations and applies both ends;
+    /// the registry drops the first operation as the second ends. Both jobs
+    /// had ended before the boundary began and the pass had both: later
+    /// model calls read nothing, so nothing is registered and told a second
+    /// time. (The read a boundary owes for its last list is for a job that
+    /// ended while the pass ran, the row above.)
+    #[tokio::test]
+    async fn a_job_the_pass_was_given_owes_no_further_read_when_its_operation_is_dropped() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let first =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &first, 20_000).await;
+        let second = second_job_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &second, 20_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::with_config(
+            meerkat_runtime::OpsLifecycleConfig {
+                max_completed: 1,
+                max_concurrent: None,
+            },
+        ));
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        dispatcher.poll_external_updates().await;
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let kept = [&first, &second]
+            .into_iter()
+            .filter(|job| {
+                manager
+                    .ops_registry
+                    .snapshot(&operation_id_for_job(&JobId::from_string(job.as_str())))
+                    .is_ok_and(|operation| operation.is_some())
+            })
+            .count();
+        assert_eq!(
+            kept, 1,
+            "the registry kept one of the two ended operations and dropped the other"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
+            "later model calls read nothing: the pass was given both jobs"
         );
     }
 

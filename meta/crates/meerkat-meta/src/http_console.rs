@@ -9468,6 +9468,7 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/blob/upload"
             | "meta/ensure_member"
             | "meta/retire_member"
+            | "meta/release_member"
             | "meta/respawn_member"
             | "meta/reload_member"
             | "meta/identity/warm"
@@ -10547,8 +10548,11 @@ fn console_rpc_access_requirements(
         // `mob.memory.commit` is reserved for a future direct-commit RPC —
         // steward promotions ride the existing gating flow (gating.decide),
         // so neither maps to a method yet.
+        // A member release is under the retire right, as Core's release
+        // is under its retire scope, on the member the request names.
         "meta/retire"
         | "meta/retire_member"
+        | "meta/release_member"
         | "meta/force_cancel_member"
         | "meta/stop_member_run"
         | "meta/delete_identity" => one(ACTION_AGENT_RETIRE, target),
@@ -10907,6 +10911,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/wait_for_completion"
         | "meta/retire"
         | "meta/retire_member"
+        | "meta/release_member"
         | "meta/respawn"
         | "meta/respawn_member"
         | "meta/reload_member"
@@ -11336,6 +11341,71 @@ pub(crate) fn scrub_hidden_peer_lists(view: &AccessView, value: &mut Value) {
     }
 }
 
+/// A member release's answer for its caller: `reporting_members` holds only
+/// the members the caller is answered for, by the door's own rule for a
+/// member a request names ([`caller_is_answered_for`]): the view holds a
+/// record of the member, does not hide it, and the caller may view it. A
+/// member the view holds no record of is not listed: a name alone grants
+/// nothing.
+/// `view` is the view of the request's own mob `served`. Each entry names a
+/// member by its mob and its name there. A member of `served` is judged by
+/// its name in `view`; a member of another mob by the one string of its mob
+/// and its name (`<mob id>/<name>`), in the view of that mob, as a request
+/// that names it is judged. An entry the door cannot spell is left out.
+/// Without a view (access control is not enforced) the list is the
+/// release's own.
+///
+/// `session_id`, the session of the released member, stays in the answer
+/// under the same rule, judged for the released member itself (the answer's
+/// `mob_id` and `agent_identity`): the release is under the retire right,
+/// which a caller can hold for a member it may not view, and the member's
+/// session is told only to a caller who may view the member.
+fn without_hidden_reporting_members(
+    view: Option<&AccessView>,
+    served: &meerkat_mob::MobId,
+    mut result: Value,
+) -> Value {
+    let Some(view) = view else {
+        return result;
+    };
+    let answered_for = |mob_id: &str, name: &str| {
+        if mob_id == served.as_str() {
+            return view.knows_own_agent(name)
+                && !view.hides_agent(name)
+                && view.can_view_agent(name);
+        }
+        let Some(spelled) = crate::console_member_ref::nested_member_identity(mob_id, name) else {
+            return false;
+        };
+        let of_its_mob = view.in_nested_mob(&meerkat_mob::MobId::from(mob_id));
+        of_its_mob.knows_own_agent(&spelled)
+            && !of_its_mob.hides_agent(&spelled)
+            && of_its_mob.can_view_agent(&spelled)
+    };
+    if let Some(Value::Array(entries)) = result.get_mut("reporting_members") {
+        entries.retain(|entry| {
+            let (Some(mob_id), Some(name)) = (
+                entry.get("mob_id").and_then(Value::as_str),
+                entry.get("agent_identity").and_then(Value::as_str),
+            ) else {
+                return false;
+            };
+            answered_for(mob_id, name)
+        });
+    }
+    let released_is_viewed = match (
+        result.get("mob_id").and_then(Value::as_str),
+        result.get("agent_identity").and_then(Value::as_str),
+    ) {
+        (Some(mob_id), Some(name)) => answered_for(mob_id, name),
+        _ => false,
+    };
+    if !released_is_viewed && let Some(answer) = result.as_object_mut() {
+        answer.remove("session_id");
+    }
+    result
+}
+
 fn restore_absent_names(value: Value, suffix: &str) -> Value {
     match value {
         Value::String(text) if text.contains(suffix) => Value::String(text.replace(suffix, "")),
@@ -11583,8 +11653,8 @@ fn member_mob_id_required(one_string: &str) -> JsonRpcError {
 /// ([`CONSOLE_METHODS_TAKING_MEMBER_MOB_ID`] without the roster reads),
 /// which name it in `identity`; `meta/console/recover_send`, which
 /// recovers a send to the member `identity` names; and
-/// `meta/retire_member`, which names it in `member_id`. The last two do
-/// not take the field. A string of the form
+/// `meta/retire_member` and `meta/release_member`, which name it in
+/// `member_id`. The last three do not take the field. A string of the form
 /// `<mob>/<name>` has two readings under one door: the member of the
 /// request's mob whose name is the whole string, and the member `<name>`
 /// of the mob `<mob>` nested under it. Each is read in its own mob
@@ -11609,7 +11679,7 @@ async fn member_named_by_one_string(
     let method = request.method.as_str();
     let takes_the_field = CONSOLE_METHODS_TAKING_MEMBER_MOB_ID.contains(&method);
     let field = match method {
-        "meta/retire_member" => "member_id",
+        "meta/retire_member" | "meta/release_member" => "member_id",
         "meta/console/recover_send" => "identity",
         _ if takes_the_field && !CONSOLE_ROSTER_READS.contains(&method) => "identity",
         _ => return Ok(MemberMobReading::AsNamed),
@@ -19027,6 +19097,9 @@ async fn handle_console_runtime_rpc_with_visibility(
     // The view the request's member is read in, where that is the view
     // of a mob nested under the request's mob.
     let mut nested_view = None;
+    // The mob the request's member sits in, where the door read it in a
+    // mob nested under the request's mob and the caller is answered for it.
+    let mut nested_member_mob = None;
     let reading = match governance.served_mob.member_mob.as_ref() {
         Some(member_mob) => {
             Box::pin(member_named_by_two_values(
@@ -19070,11 +19143,16 @@ async fn handle_console_runtime_rpc_with_visibility(
             // And it is read in its mob's own entries: the hidden check,
             // the rules and the arms ask the view of that mob.
             nested_view = access_view.map(|view| view.in_nested_mob(&nested_mob));
+            nested_member_mob = Some(nested_mob);
         }
         Ok(MemberMobReading::NoMember(nonce)) => unreached = Some(nonce),
         Ok(MemberMobReading::AsNamed) => {}
         Err(refusal) => return response_value(response_id, None, Some(refusal)),
     }
+    // The view of the request's own mob, which names a member of a mob
+    // nested under it by its mob and its name: the members a release
+    // answers are read in it ([`without_hidden_reporting_members`]).
+    let door_view = access_view;
     let access_view = nested_view.as_ref().or(access_view);
     // Every member the request names is resolved through the caller's
     // audience before any rule or handler reads it: a member hidden from the
@@ -19390,6 +19468,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/blob/upload",
                     "meta/ensure_member",
                     "meta/retire_member",
+                    "meta/release_member",
                     "meta/respawn_member",
                     "meta/reload_member",
                     "meta/force_cancel_member",
@@ -22870,6 +22949,128 @@ async fn handle_console_runtime_rpc_with_visibility(
                     None,
                 ),
                 Err(err) => internal_error(response_id, format!("retire_member failed: {err}")),
+            }
+        })
+        .await,
+        // The host releases a plain mob member's live session: Core's
+        // release, answered in Core's result shape, a refusal with Core's
+        // code and typed data. A long-term agent is released by
+        // `meta/retire`, so it is refused here typed.
+        "meta/release_member" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(member_id) = request
+                .params
+                .get("member_id")
+                .and_then(Value::as_str)
+                .filter(|member_id| !member_id.is_empty())
+            else {
+                return invalid_params(response_id, "member_id required");
+            };
+            let member_id = crate::member_comms_id::runtime_alias_str(member_id).into_owned();
+            let expected_session_id =
+                match crate::rpc::mob_methods::expected_session_param(&request.params) {
+                    Ok(expected) => expected,
+                    Err(error) => return response_value(response_id, None, Some(error)),
+                };
+            // A member of a mob a member of the request's mob made is
+            // named by the one string of its mob and its name
+            // (`<mob id>/<name>`), as for `meta/retire_member`: the door
+            // read that string for the nested member where the caller is
+            // answered for it and not for a member of the request's mob of
+            // that whole name. It is released on Core's shared state of
+            // the launch's mobs, under the scope the stdio door applies
+            // (a mob a member of the request's mob made, by its creation
+            // records), and the answer names only reporting members the
+            // caller is not hidden from. Every other string is a name of
+            // the request's mob, released below. The parse here cannot
+            // disagree with the door's reading of a nested member: both
+            // read the same normalized `member_id` and split it the same
+            // way.
+            let nested = nested_member_mob.as_ref().and_then(|member_mob| {
+                let one_string = normalized_console_rpc_string_param(&request.params, "member_id")?;
+                let (mob, name) =
+                    crate::console_member_ref::parse_nested_member_identity(&one_string)?;
+                (mob == member_mob.as_str()).then(|| (member_mob, name.to_string()))
+            });
+            if let Some((member_mob, name)) = nested {
+                return match crate::rpc::mob_methods::release_member_of_a_member_made_mob(
+                    runtime,
+                    runtime.mob_id(),
+                    member_mob,
+                    &name,
+                    expected_session_id.as_deref(),
+                    crate::rpc::mob_addressing::mob_not_served(member_mob.as_str()),
+                )
+                .await
+                {
+                    Ok(result) => response_value(
+                        response_id,
+                        Some(without_hidden_reporting_members(
+                            door_view,
+                            runtime.mob_id(),
+                            result,
+                        )),
+                        None,
+                    ),
+                    Err(error) => response_value(response_id, None, Some(error)),
+                };
+            }
+            if let Some(error) = stale_runtime_alias_json_rpc_error(
+                "release_member",
+                identity_runtime.as_ref(),
+                &member_id,
+            )
+            .await
+            {
+                return response_value(response_id, None, Some(error));
+            }
+            let mutation_identity = match console_member_operation_identity(
+                identity_runtime.as_ref(),
+                &response_id,
+                &member_id,
+            )
+            .await
+            {
+                Ok(identity) => identity,
+                Err(response) => return response,
+            };
+            if let Some(identity) = mutation_identity {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(
+                        crate::rpc::mob_methods::release_member_long_term_agent_refusal(
+                            &member_id, &identity,
+                        ),
+                    ),
+                );
+            }
+            if crate::member_comms_id::is_reserved_generated_alias(&member_id) {
+                return internal_error(
+                    response_id,
+                    format!(
+                        "generated member alias requires current identity authority: {member_id}"
+                    ),
+                );
+            }
+            let member = crate::member_comms_id::roster_member_id_for_supplied_id(&member_id);
+            match crate::rpc::mob_methods::release_plain_member(
+                runtime,
+                &runtime.handle(),
+                &member,
+                expected_session_id.as_deref(),
+            )
+            .await
+            {
+                Ok(result) => response_value(
+                    response_id,
+                    Some(without_hidden_reporting_members(
+                        door_view,
+                        runtime.mob_id(),
+                        result,
+                    )),
+                    None,
+                ),
+                Err(error) => response_value(response_id, None, Some(error)),
             }
         })
         .await,

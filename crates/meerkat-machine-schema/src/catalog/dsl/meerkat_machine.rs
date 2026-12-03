@@ -6763,6 +6763,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 terminal_outcome_present: bool,
                 terminal_payload_present: bool,
                 completion_sequence_present: bool,
+                // The stored record's typed source, as the snapshot holds
+                // it. It says whose record tells the operation's end: a
+                // background tool operation whose source is a detached job
+                // is told from that job's own record
+                // (`op_end_told_from_record`), so its stored record is not
+                // restored.
+                source: Option<OperationSource>,
             },
             RecoverCompletionFeedEntry {
                 operation_id: String,
@@ -31144,7 +31151,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
             }
             guard "capacity_slot" {
                 kind == OperationKind::BackgroundToolCapacitySlot
@@ -31162,7 +31170,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
             }
             guard "recoverable_record" {
                 ((kind == OperationKind::BackgroundToolOp
@@ -31183,6 +31192,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload_present == false
                     && completion_sequence_present == false)
             }
+            // A background tool operation whose source is a detached job is
+            // told from that job's record: its stored record is discarded
+            // (`ClassifyRecoveredOperationRecordToldFromRecordDiscard`).
+            guard "end_not_told_from_a_job_record" {
+                kind != OperationKind::BackgroundToolOp
+                || source == None
+                || source.get("value").kind != OperationSourceKind::DetachedJob
+            }
             update {}
             to Idle
             emit RetainTerminalRecord { operation_id: operation_id }
@@ -31196,7 +31213,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
             }
             guard "status_non_terminal" {
                 status == OperationStatus::Absent
@@ -31212,6 +31230,46 @@ macro_rules! meerkat_catalog_machine_dsl {
                 terminal_outcome_present == false
                 && terminal_payload_present == false
                 && completion_sequence_present == false
+            }
+            update {}
+            to Idle
+            emit DiscardRecoveredOperationRecord { operation_id: operation_id }
+        }
+
+        // An ended record whose end a durable job record tells is not
+        // restored, whatever verdict kept the snapshot that holds it. A
+        // shell job's operation states the job as its typed source; the
+        // job's own record tells its end to a session built again, and the
+        // stored record may hold the end the teardown gave the operation
+        // while the job ran on. So nothing of it comes back: the registry
+        // drops the record and its feed row, and the job manager registers
+        // the operation anew when the job's record holds an end.
+        transition ClassifyRecoveredOperationRecordToldFromRecordDiscard {
+            per_phase [Idle]
+            on input ClassifyRecoveredOperationRecord {
+                operation_id,
+                status,
+                kind,
+                terminal_outcome_present,
+                terminal_payload_present,
+                completion_sequence_present,
+                source
+            }
+            guard "ended_record_with_its_witnesses" {
+                (status == OperationStatus::Completed
+                    || status == OperationStatus::Failed
+                    || status == OperationStatus::Aborted
+                    || status == OperationStatus::Cancelled
+                    || status == OperationStatus::Retired
+                    || status == OperationStatus::Terminated)
+                && terminal_outcome_present == true
+                && terminal_payload_present == true
+                && completion_sequence_present == true
+            }
+            guard "end_told_from_a_job_record" {
+                kind == OperationKind::BackgroundToolOp
+                && source != None
+                && source.get("value").kind == OperationSourceKind::DetachedJob
             }
             update {}
             to Idle

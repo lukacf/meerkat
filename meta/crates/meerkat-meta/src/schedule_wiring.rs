@@ -1989,26 +1989,20 @@ fn names_mob(
     }
 }
 
-/// Whether `schedule` is the timer of a work item wait: a schedule on the
-/// host's wait runnable. Only the host writes a schedule on that runnable
-/// (an agent's schedule tools refuse a create and an update that name it).
-fn is_work_wait_timer(schedule: &Schedule) -> bool {
+/// Whether `schedule` is one the host keeps for a work item wait: the
+/// wait's timer or the carrier of its wakes, a schedule on one of the wait
+/// host's two runnables. Only the host writes a schedule on either (an
+/// agent's schedule tools refuse a create and an update that name one).
+fn is_work_wait_host_schedule(schedule: &Schedule) -> bool {
     matches!(
         &schedule.target,
         TargetBinding::HostRunnable(binding)
-            if binding.runnable.as_str() == meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+            if matches!(
+                binding.runnable.as_str(),
+                meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+                    | meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE
+            )
     )
-}
-
-/// The WorkGraph realm of the wait whose deadline the timer `schedule`
-/// fires: a timer carries its wait's realm in its params, which are the
-/// host's own word. `None` when the params do not read or carry no realm.
-fn work_wait_timer_realm(schedule: &Schedule) -> Option<String> {
-    let (_, params) = host_runnable_target(&schedule.target)?;
-    params
-        .get("realm_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 /// The mob `schedule` names by its id, when its target is not a Console
@@ -3254,15 +3248,12 @@ impl crate::console_schedules::AgentScheduleAudience for ScheduleMobTargetRegist
             AudienceSession::NotPlaced { handle_withheld } => return handle_withheld,
             AudienceSession::Unreadable => return true,
         };
-        // The timer of a work item wait is its realm's mob's. A member's
-        // wait is in its own mob's WorkGraph realm, so the timer is on the
-        // schedule tools of that mob's members and of no other mob's; a
-        // timer whose realm is no mob's, or does not read, is on no
-        // member's.
-        if is_work_wait_timer(schedule) {
-            return !work_wait_timer_realm(schedule).is_some_and(|realm| {
-                meerkat_core::mob_realm_id(&callers_mob).is_ok_and(|own| own.as_str() == realm)
-            });
+        // The timer of a work item wait and the carrier of its wakes are
+        // the host's own schedules: both are hidden from every member, a
+        // member of the wait's own mob included, so no member's schedule
+        // tools list them and no gate lets a member read or change one.
+        if is_work_wait_host_schedule(schedule) {
+            return true;
         }
         let named = match target_mob(schedule) {
             Some(named) => Some(named),

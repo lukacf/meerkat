@@ -657,7 +657,8 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`: have the agent destroy them first (see
+refused `owns_mobs` (a mob a member release recorded as kept does not
+count): have the agent destroy them first (see
 [`meta/identity/archive`](/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)).
 
 Options and answers are camelCase; the SDK spells the wire's names. A change
@@ -726,10 +727,11 @@ Every refusal of every call rejects with `IdentityRefusedError` (`-32058`);
 its kinds are the closed vocabulary `IDENTITY_REFUSAL_KINDS`
 (`IdentityRefusalKind`). A kind newer than the SDK is the same error with
 `knownKind` false. Only `operation` resolves a refusal as a value. An
-`archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`, and nothing is changed: `details` holds `count` (how
-many mobs) and `mobs` (their ids, given to this host; a caller that is not
-given them reads `may_be_incomplete` in their place), and the remedy is to
+`archive` or a `remove` of an agent that still owns mobs it created (a kept
+mob aside) is refused `owns_mobs`, and nothing is changed: `details` holds
+`count` (how many mobs) and `mobs` (their ids, given to this host; a caller
+that is not given them reads `may_be_incomplete` in their place), and the
+remedy is to
 have the agent destroy its mobs first, or to keep the agent. A
 candidate launch refuses a change with the gateway-wide
 `AnnouncementRefusedError` (`kind` `candidate_launch`). `field` and the keys

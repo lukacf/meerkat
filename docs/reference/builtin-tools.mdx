@@ -1361,8 +1361,11 @@ The result is a receipt:
 fields. The wait of a call with `on: "checklist"` carries `on`, and the wait
 of a call with `until: "evidence"` carries `evidence_count_at_open`, the
 evidence count the wait starts from; a wait for the close of the item itself
-carries neither. `timer_schedule_id` is the schedule that fires the deadline, visible
-in the caller's schedule list as `workgraph wait <wait id>`.
+carries neither. `timer_schedule_id` is the id of the schedule that fires the
+deadline. That schedule is the host's own: the schedule tools and the typed
+schedule doors neither list it nor read it, and its id answers there as an
+id that names nothing. The host deletes it when the wait's last wake has
+ended.
 `waiter_wake` is `delivered` when the arming host delivers a wake to this
 kind of waiter and `owed_only` when it does not (the wake is then recorded
 and stays owed until a host that can reach the waiter serves the store).
@@ -1377,9 +1380,8 @@ wakes: `session`, `mob_agent_owner`, `other_owner`.
 | `capability_unavailable` | No host arms wait deadlines for this store (the raw handler's answer; an agent's tool surface answers that the tool is not currently callable), or the host did not arm this one; no wait was opened |
 | `store_error` | The store could not record the wait |
 
-Pausing or deleting the timer schedule does not cancel the wait, and there
-is no cancel: a wait ends when its condition is met, when its item closes
-or when its deadline is observed.
+There is no cancel: a wait ends when its condition is met, when its item
+closes or when its deadline is observed.
 What the woken turn receives, how a wake ends and the stated limits are in
 the [WorkGraph reference](/reference/workgraph-reference#waits).
 

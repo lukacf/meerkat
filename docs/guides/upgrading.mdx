@@ -73,8 +73,9 @@ changes until the first wait is opened, and nothing needs migrating:
   one table, to the WorkGraph store's file. The `workgraph` domain and its
   tables are not touched.
 - Each wait arms one schedule, named `workgraph wait <wait id>`, on the host
-  runnable `meerkat.workgraph.wait.v1`. It is an ordinary schedule in the
-  schedule store.
+  runnable `meerkat.workgraph.wait.v1`. It is a row of the schedule store
+  and the host's own schedule: the schedule tools of a host built from main
+  do not list it.
 
 If you roll back to 0.9.19 while waits are open:
 
@@ -103,10 +104,11 @@ If you roll back to 0.9.19 while waits are open:
   otherwise as ended by the close of the item, `item_closed` for a wait for
   evidence.
 
-Callers that scan a schedule list should expect the timer schedules: one
-per open wait, each a one-off that the host armed. Do not delete them as
-unknown; deleting one does not cancel its wait, and the host then times the
-wait out only when it next starts or another wait schedule runs.
+A host built from main does not list the timer schedules, one per open
+wait; a host of 0.9.19 over the same store lists them as ordinary schedules
+(read from its source, not from a run of a released binary). Do not delete
+them as unknown; deleting one does not cancel its wait, and the host then
+times the wait out only when it next starts or another wait schedule runs.
 
 ### Scheduled turns carry a wake line
 

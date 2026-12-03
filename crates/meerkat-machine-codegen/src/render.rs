@@ -1135,6 +1135,9 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "RecordRecoveryDiscardedCursorInputInitializing",
     "RecordRecoveryDiscardedCursorInputIdle",
     "RecordRecoveryDiscardedCursorInputAttached",
+    // The recovery of a stored operations snapshot discards an ended
+    // operation its job's record tells: after every variant listed above.
+    "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

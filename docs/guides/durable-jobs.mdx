@@ -98,10 +98,11 @@ agent's next model request, with the one exception the list names:
 - A job whose worker was lost, and a job that a rebuilt session or a
   restarted host finds again. Only an end that the job's own running attempt
   observed wakes the agent, and only in the session that started the job.
-  After a restart the job's end is reported by the ordinary notice, at the
-  latest once the restarted session's shell is used again: a restarted
-  session finds its jobs at the first use of its shell at the latest, so an
-  agent that does not use the shell again may not be told, and
+  After a restart the job's end is reported by the ordinary notice, in the
+  first model request of the restarted session's next prompt: a restarted
+  session reads its jobs at its first model request, whether or not the
+  agent uses its shell, and a job that still runs under a lease then is
+  read again at the first model request after that lease's end.
   `shell_job_status` still answers the job by its id. That notice names the
   job by its operation id, not by the job id of the start receipt. Where
   recovery terminated the job's process, which was still running, the
@@ -143,8 +144,9 @@ the transcript kept and adds no notice beside it: the kept block is matched
 by the job's id, read from the job's durable record. If the job store cannot
 be read at that moment, the end is told by a notice, also beside a kept
 record; it is never left untold. An end whose event was not yet emitted when the
-session was unloaded gets it once, in the turn of the rebuilt session that
-first uses its shell. An event is never emitted twice and can be lost in
+session was unloaded gets it once, at the first prompt of the rebuilt
+session, whose first model request tells the end. An event is never emitted
+twice and can be lost in
 three cases: the host stops between writing the record and emitting the
 event; an earlier release ended the job (its record holds nothing of the
 event, and none is emitted on a guess; a job that an earlier release started
@@ -166,11 +168,7 @@ way and no later start wakes the session for it again. An operation that was
 still running when its session was unloaded is not kept this way. Nor is a
 shell job: its own durable record tells its end (above), the kept operations
 hold nothing of it, and a job that still runs when its session is unloaded
-is not told as terminated by the session built again. A limit: a host that
-dies while the session is being unloaded, between the write that ends its
-running operations and the write that leaves the shell jobs out, leaves the
-shell jobs' operations stored, and a job that still runs can then be told as
-terminated at the session's next prompt.
+is not told as terminated by the session built again.
 
 This is a bounded behaviour, not automatic continuation without end: at most
 eight such turns in a row, then the ordinary notice. The count starts again
@@ -216,8 +214,8 @@ An end that a turn reports only by the ordinary notice has these limits. A
 turn that ends in failure or is cancelled on a living host does not lose the
 end: the session stays loaded and its next turn reports the end again, as
 above. If the host is killed in that turn, the end is reported again after
-the restart, at the latest once the session's shell is used, and that notice
-names the job by its operation id. The session is also unloaded, and the
+the restart, in the first model request of the session's next prompt, and
+that notice names the job by its operation id. The session is also unloaded, and the
 record that the end was told and not taken goes with it, where it cannot go
 on: a failure after which the runtime tears the session down (for example a
 session whose live state is gone), a store whose fence another writer took,
@@ -226,8 +224,9 @@ a teardown or after the host's own
 unload is told the end by the failed turn's own notice, where its failure
 committed it to the transcript. Where nothing kept that notice (the turn was
 cancelled, or a resumed run was kept for the next start), the end is reported
-at the latest once the session's shell is used, by the ordinary notice that names the job by its operation id; an agent
-that does not use its shell again may not be told, and `shell_job_status`
+in the first model request of the first prompt of the session built again, by
+the ordinary notice that names the job by its operation id, whether or not
+the agent uses its shell; `shell_job_status`
 still answers the job. The takeover of a store by another writer is a stated
 limit that no test exercises: the host that lost the store tears the session
 down, and the new owner starts it from the store, whose cursor holds

@@ -1519,43 +1519,19 @@ async fn schedule_tool_call(
     }
 }
 
-/// A carrier of a wait's wake is the host's own schedule, and it is on no
-/// member's schedule tools. The launch's schedule firing host, handed the
-/// launch's WorkGraph, keeps the carrier's runnable as the host's own on the
-/// launch's schedule service. A schedule on that runnable with a carrier's
-/// labels is then written with host authority, as the host arms one (no wait
-/// stands behind it and it is due a day on, so nothing fires in the row),
-/// beside an ordinary schedule aimed at the launch mob's desk. Through the
-/// agents' schedule tools the composition installs over that service (without
-/// the firing host's gate), in a turn of the desk: the list shows the
-/// ordinary schedule and not the carrier, and every verb that reads, changes
-/// or ends a schedule by its id answers the carrier's id exactly as it
-/// answers an id no schedule holds. Read with host authority afterwards, the
-/// carrier is as it was.
-///
-/// The desk is a member of the launch mob, to which a schedule that names no
-/// mob is shown: nothing of Meta's own keeps the carrier from it, so what the
-/// row holds is the host's class reaching a member's tools through this
-/// composition.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
-    let launch_definition = definition("carrier-hidden");
-    let launch_id = launch_definition.id.clone();
-    let stored = StoredHost::of(launch_definition);
-    let model = Arc::new(Scripted::default());
-    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
-    let desk = seat(&launch.host, &launch_id, "desk").await;
-    let service = &launch.schedules.service;
-
-    let a_day_on = chrono::Utc::now() + chrono::Duration::days(1);
+/// A schedule on the carrier's runnable with a carrier's labels, written
+/// with host authority as the host arms one: no wait stands behind it and it
+/// is due at `due`.
+async fn a_carrier_the_host_writes(
+    service: &meerkat::ScheduleService,
+    due: chrono::DateTime<chrono::Utc>,
+) -> meerkat::Schedule {
     let wait_id = uuid::Uuid::new_v4();
-    let carrier = service
+    service
         .create(meerkat::CreateScheduleRequest {
             name: Some(format!("workgraph wait wake {wait_id}")),
             description: None,
-            trigger: meerkat::TriggerSpec::Once {
-                due_at_utc: a_day_on,
-            },
+            trigger: meerkat::TriggerSpec::Once { due_at_utc: due },
             target: meerkat::TargetBinding::host_runnable(meerkat::HostRunnableTargetBinding {
                 runnable: meerkat::HostRunnableName::parse(
                     meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
@@ -1574,16 +1550,23 @@ async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
             planning_horizon_occurrences: None,
         })
         .await
-        .expect("the host writes a schedule on the carrier's runnable");
-    let beside = service
+        .expect("the host writes a schedule on the carrier's runnable")
+}
+
+/// An ordinary schedule aimed at the desk of the mob `mob_id`, written with
+/// host authority and due at `due`.
+async fn a_word_for_the_desk_the_host_writes(
+    service: &meerkat::ScheduleService,
+    mob_id: &MobId,
+    due: chrono::DateTime<chrono::Utc>,
+) -> meerkat::Schedule {
+    service
         .create(meerkat::CreateScheduleRequest {
             name: Some("a word for the desk".to_string()),
             description: None,
-            trigger: meerkat::TriggerSpec::Once {
-                due_at_utc: a_day_on,
-            },
+            trigger: meerkat::TriggerSpec::Once { due_at_utc: due },
             target: meerkat::TargetBinding::Mob(Box::new(meerkat::MobTargetBinding::Member {
-                mob_id: launch_id.to_string(),
+                mob_id: mob_id.to_string(),
                 member_id: "desk".to_string(),
                 action: meerkat::ScheduledMobAction::Send {
                     content: meerkat_core::ContentInput::Text("Check in.".into()),
@@ -1598,7 +1581,41 @@ async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
             planning_horizon_occurrences: None,
         })
         .await
-        .expect("the host writes a schedule aimed at the desk");
+        .expect("the host writes a schedule aimed at the desk")
+}
+
+/// A carrier of a wait's wake is the host's own schedule, and it is on no
+/// member's schedule tools. The launch's schedule firing host, handed the
+/// launch's WorkGraph, keeps the carrier's runnable as the host's own on the
+/// launch's schedule service. A schedule on that runnable with a carrier's
+/// labels is then written with host authority, as the host arms one (no wait
+/// stands behind it and it is due a day on, so nothing fires in the row),
+/// beside an ordinary schedule aimed at the launch mob's desk. Through the
+/// agents' schedule tools the composition installs over that service (without
+/// the firing host's gate), in a turn of the desk: the list shows the
+/// ordinary schedule and not the carrier, and every verb that reads, changes
+/// or ends a schedule by its id answers the carrier's id exactly as it
+/// answers an id no schedule holds. Read with host authority afterwards, the
+/// carrier is as it was.
+///
+/// The desk is a member of the launch mob, the host's default mob. Two
+/// things keep the carrier from its tools: the host's class in Core's
+/// schedule tools, and Meta's own audience at the gate above them. This row
+/// drives the whole composition and so holds the two together; the row after
+/// it holds Meta's audience by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
+    let launch_definition = definition("carrier-hidden");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let desk = seat(&launch.host, &launch_id, "desk").await;
+    let service = &launch.schedules.service;
+
+    let a_day_on = chrono::Utc::now() + chrono::Duration::days(1);
+    let carrier = a_carrier_the_host_writes(service, a_day_on).await;
+    let beside = a_word_for_the_desk_the_host_writes(service, &launch_id, a_day_on).await;
     let carrier_id = carrier.schedule_id.to_string();
     let beside_id = beside.schedule_id.to_string();
     let no_schedule = meerkat::ScheduleId::new().to_string();
@@ -1659,6 +1676,163 @@ async fn a_carrier_of_a_waits_wake_is_on_no_members_schedule_tools() {
         (after.phase, after.revision),
         (carrier.phase, carrier.revision),
         "no call of the desk's tools changed or ended the carrier"
+    );
+}
+
+/// Tools under a gate that take every call as it comes: they keep the
+/// schedule id each call names and answer one canned text.
+struct ToolsUnderTheGate {
+    answer: Value,
+    named: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl meerkat_core::AgentToolDispatcher for ToolsUnderTheGate {
+    fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+        Vec::new().into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        let named = serde_json::from_str::<Value>(call.args.get())
+            .ok()
+            .and_then(|args| {
+                args.get("schedule_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        if let Some(named) = named {
+            held(&self.named).push(named);
+        }
+        Ok(meerkat_core::types::ToolResult::new(
+            call.id.to_string(),
+            self.answer.to_string(),
+            false,
+        )
+        .into())
+    }
+}
+
+/// Meta's own audience hides a carrier of a wait's wake from every member,
+/// a member of the default mob included, to which a schedule that names no
+/// mob is otherwise shown. The host writes a carrier (due a day on, no wait
+/// behind it) beside an ordinary schedule aimed at the launch mob's desk.
+/// The launch's registry adopts the host's mobs with the launch mob as its
+/// default mob, as a gateway composition does (the fixture's
+/// `adopt_schedule_mob_targets`), so without the audience's arm for the wait
+/// host's runnables a carrier, which names no mob, would be shown to this
+/// desk. Asked for a turn of that desk, the launch's audience hides the
+/// carrier and does not hide the other.
+///
+/// The gate of the agents' schedule tools asks the audience in three places,
+/// and the row drives each with that audience over tools that would answer
+/// whatever they are asked, so nothing below the gate keeps the carrier
+/// back. By its id: no call that names the carrier's id reaches the tools
+/// (the gate answers the carrier as absent and asks them about another id),
+/// and a read of the other reaches them under its own id. In the list: the
+/// gate's list holds the other and not the carrier (the list is Core's own
+/// under the gate's visible set, and Core's class leaves a carrier out as
+/// well). At a write's receipt: a receipt that names the carrier as it is
+/// stored is answered without its target, and one that names the other
+/// keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn metas_audience_hides_a_carrier_of_a_waits_wake_from_the_default_mobs_members() {
+    use crate::console_schedules::AgentScheduleAudience as _;
+
+    let launch_definition = definition("carrier-audience");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let desk = seat(&launch.host, &launch_id, "desk").await;
+    let service = &launch.schedules.service;
+
+    let a_day_on = chrono::Utc::now() + chrono::Duration::days(1);
+    let carrier = a_carrier_the_host_writes(service, a_day_on).await;
+    let beside = a_word_for_the_desk_the_host_writes(service, &launch_id, a_day_on).await;
+    let carrier_id = carrier.schedule_id.to_string();
+    let beside_id = beside.schedule_id.to_string();
+
+    let audience = launch.schedules.mob_target_registry.clone();
+    let a_turn_of_the_desk =
+        meerkat_core::ToolDispatchContext::default().with_runtime_identity(desk.clone(), None);
+    let hidden = (
+        audience.hides(&carrier, &a_turn_of_the_desk).await,
+        audience.hides(&beside, &a_turn_of_the_desk).await,
+    );
+
+    let gate_over = |answer: Value| {
+        let tools = Arc::new(ToolsUnderTheGate {
+            answer,
+            named: Mutex::new(Vec::new()),
+        });
+        let gate: Arc<dyn meerkat_core::AgentToolDispatcher> = Arc::new(
+            crate::console_schedules::ConsoleScheduleToolGate::new(tools.clone(), service.clone())
+                .with_audience(Arc::new(audience.clone())),
+        );
+        (tools, gate)
+    };
+
+    let (tools, gate) = gate_over(json!({}));
+    for id in [&carrier_id, &beside_id] {
+        schedule_tool_call(
+            &gate,
+            &desk,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": id }),
+        )
+        .await;
+    }
+    let read_by_id = held(&tools.named).clone();
+    let listed = schedule_tool_call(&gate, &desk, "meerkat_schedule_list", json!({})).await;
+
+    let mut receipts_keep_their_target = Vec::new();
+    for schedule in [&carrier, &beside] {
+        let receipt = json!({
+            "schedule_id": schedule.schedule_id.to_string(),
+            "revision": serde_json::to_value(&schedule.revision).expect("a revision"),
+            "changed": { "kind": "created" },
+            "target": serde_json::to_value(&schedule.target).expect("a target"),
+        });
+        let (_, gate) = gate_over(receipt);
+        let answered = schedule_tool_call(
+            &gate,
+            &desk,
+            "meerkat_schedule_create",
+            json!({ "name": "a write the tools under the gate take" }),
+        )
+        .await;
+        receipts_keep_their_target.push(answered.contains("\"target\""));
+    }
+    launch.ended(&[]).await;
+
+    assert_eq!(
+        hidden,
+        (true, false),
+        "the audience hides the carrier from the default mob's desk, and not the schedule aimed \
+         at that desk"
+    );
+    assert!(
+        !read_by_id.contains(&carrier_id),
+        "a read of the carrier by its id reaches the tools under no call that names it: \
+         {read_by_id:?}"
+    );
+    assert!(
+        read_by_id.contains(&beside_id),
+        "a read of the schedule aimed at the desk reaches the tools under its own id: \
+         {read_by_id:?}"
+    );
+    assert!(
+        listed.contains(&beside_id) && !listed.contains(&carrier_id),
+        "the gate's list holds the schedule aimed at the desk and not the carrier: {listed}"
+    );
+    assert_eq!(
+        receipts_keep_their_target,
+        [false, true],
+        "a receipt that names the carrier is answered without its target, one that names the \
+         schedule aimed at the desk keeps it"
     );
 }
 
@@ -2225,136 +2399,68 @@ async fn a_wait_of_a_member_whose_mob_no_host_holds_is_left_to_age_before_the_ho
     );
 }
 
-/// The timer of the wait on the item `id`, read with host authority: the
-/// one schedule on the wait runnable whose description names the item. Its
-/// id, or what was found in its place.
-async fn timer_of_the_wait_on(launch: &Launched, id: &str) -> Result<String, String> {
-    let timers: Vec<String> = launch
+/// The schedules on the wait runnable, read with host authority: the timers
+/// of the waits the launch's schedule service holds.
+async fn wait_timers(launch: &Launched) -> Vec<meerkat::Schedule> {
+    launch
         .schedules
         .service
         .list()
         .await
         .expect("the schedules are listed")
-        .iter()
+        .into_iter()
         .filter(|schedule| {
             matches!(
                 &schedule.target,
                 meerkat::TargetBinding::HostRunnable(binding)
                     if binding.runnable.as_str() == meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
-            ) && schedule
-                .config
-                .description
-                .as_deref()
-                .is_some_and(|description| description.contains(id))
+            )
         })
-        .map(|schedule| schedule.schedule_id.to_string())
+        .collect()
+}
+
+/// The one timer the host armed since `before` was read, or how many it
+/// armed in its place.
+async fn timer_armed_since(
+    launch: &Launched,
+    before: &[meerkat::Schedule],
+) -> Result<meerkat::Schedule, String> {
+    let mut armed: Vec<meerkat::Schedule> = wait_timers(launch)
+        .await
+        .into_iter()
+        .filter(|timer| {
+            before
+                .iter()
+                .all(|earlier| earlier.schedule_id != timer.schedule_id)
+        })
         .collect();
-    match timers.as_slice() {
-        [timer] => Ok(timer.clone()),
-        other => Err(format!("{} timers name the item {id}", other.len())),
+    match (armed.pop(), armed.len()) {
+        (Some(timer), 0) => Ok(timer),
+        (found, others) => Err(format!(
+            "{} timers were armed for the wait",
+            others + usize::from(found.is_some())
+        )),
     }
 }
 
-/// What one desk's schedule tools show of two waits' timers: its own mob's
-/// and another mob's.
-#[derive(Debug, PartialEq, Eq)]
-struct TimersOnADesksTools {
-    mob: &'static str,
-    /// The desk's list holds the timer of its own wait.
-    lists_its_own: bool,
-    /// The desk reads the timer of its own wait by its id.
-    reads_its_own: bool,
-    /// The desk's list holds the timer of the other mob's wait.
-    lists_the_others: bool,
-    /// The verbs that answered the other mob's timer's id apart from an id
-    /// no schedule holds.
-    answers_the_others_apart: Vec<String>,
-}
-
-impl TimersOnADesksTools {
-    /// A desk that is shown its own mob's timer and nothing of the other's.
-    fn its_own_alone(mob: &'static str) -> Self {
-        Self {
-            mob,
-            lists_its_own: true,
-            reads_its_own: true,
-            lists_the_others: false,
-            answers_the_others_apart: Vec::new(),
-        }
-    }
-}
-
-/// What the schedule tools show the desk in `session` of the timer `own` of
-/// its own mob's wait and of the timer `others` of another mob's wait.
-async fn timers_on_the_tools_of(
-    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
-    mob: &'static str,
-    session: &meerkat_core::types::SessionId,
-    own: &str,
-    others: &str,
-) -> TimersOnADesksTools {
-    let no_schedule = meerkat::ScheduleId::new().to_string();
-    let listed = schedule_tool_call(tools, session, "meerkat_schedule_list", json!({})).await;
-    let read = schedule_tool_call(
-        tools,
-        session,
-        "meerkat_schedule_get",
-        json!({ "schedule_id": own }),
-    )
-    .await;
-    let mut answers_the_others_apart = Vec::new();
-    for verb in [
-        "meerkat_schedule_get",
-        "meerkat_schedule_occurrences",
-        "meerkat_schedule_pause",
-        "meerkat_schedule_resume",
-    ] {
-        let of_the_others =
-            schedule_tool_call(tools, session, verb, json!({ "schedule_id": others }))
-                .await
-                .replace(others, "<schedule>");
-        let of_no_schedule =
-            schedule_tool_call(tools, session, verb, json!({ "schedule_id": no_schedule }))
-                .await
-                .replace(&no_schedule, "<schedule>");
-        if of_the_others != of_no_schedule {
-            answers_the_others_apart.push(format!(
-                "{verb}: the other mob's timer [{of_the_others}], an id no schedule holds \
-                 [{of_no_schedule}]"
-            ));
-        }
-    }
-    TimersOnADesksTools {
-        mob,
-        lists_its_own: listed.contains(own),
-        reads_its_own: read.starts_with("ok: ") && read.contains(own),
-        lists_the_others: listed.contains(others),
-        answers_the_others_apart,
-    }
-}
-
-/// The timer of a work item wait is on the schedule tools of the members of
-/// the wait's own mob, and of no other mob's. The desk of the launch mob and
-/// the desk of a second mob the host serves each wait with their own tool on
-/// an item of their own mob's realm, with a deadline an hour away, so each
-/// wait has its timer and nothing fires in the row. Through the agents'
-/// schedule tools the composition installs over the launch's schedule
-/// service, in a turn of each desk: the desk's list holds the timer of its
-/// own wait and the desk reads it by its id; the list does not hold the
-/// timer of the other mob's wait, and each verb that names a schedule by its
-/// id answers that timer's id exactly as an id no schedule holds. A timer
-/// names its wait and the item waited for, which a member of another mob is
-/// told nothing of.
+/// The timer of a work item wait is the host's own schedule, as the carrier
+/// of its wake is, and it is on no member's schedule tools: not on those of
+/// a member of the wait's own mob, and not on another mob's. The desk of the
+/// launch mob and the desk of a second mob the host serves each wait with
+/// their own tool on an item of their own mob's realm, with a deadline an
+/// hour away, so each wait has its timer (the one schedule on the wait
+/// runnable the host armed during the desk's call) and nothing fires in the
+/// row. Through the agents' schedule tools the composition installs over the
+/// launch's schedule service, in a turn of each desk: the desk's list holds
+/// neither the timer of its own wait nor the timer of the other mob's, and
+/// every verb that reads, changes or ends a schedule by its id answers each
+/// timer's id exactly as it answers an id no schedule holds. Read with host
+/// authority afterwards, both timers are as they were.
 ///
-/// The host writes a timer's mob nowhere by name: the timer carries its
-/// wait's WorkGraph realm in its params (the member `realm_id`), and the
-/// schedule tools compare that realm with the caller's mob's. The params'
-/// shape is the wait host's own and no public type, so this row is what
-/// holds the two together: a timer that stops carrying its realm under that
-/// name is on no member's tools, and the row's two desks then do not list
-/// their own.
+/// A timer is the host's to keep: no member's pause or delete stops the
+/// deadline of a wait, its own wait's included.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() {
+async fn a_waits_timer_is_on_no_members_schedule_tools() {
     let launch_definition = definition("timer-audience");
     let launch_id = launch_definition.id.clone();
     let stored = StoredHost::of(launch_definition);
@@ -2371,7 +2477,8 @@ async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() 
         ("second", &second, &of_the_second),
     ] {
         let session = seat(&launch.host, mob_id, "desk").await;
-        let (id, waiter_is_the_member) = desk_waits_with_its_own_tool(
+        let before = wait_timers(&launch).await;
+        let (_, waiter_is_the_member) = desk_waits_with_its_own_tool(
             &launch,
             &model,
             service,
@@ -2380,7 +2487,7 @@ async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() 
             chrono::Duration::hours(1),
         )
         .await;
-        let timer = timer_of_the_wait_on(&launch, &id).await;
+        let timer = timer_armed_since(&launch, &before).await;
         desks.push((mob, session, waiter_is_the_member, timer));
     }
     let tools = crate::schedule_wiring::agent_schedule_tools_over_registry_for_test(
@@ -2391,18 +2498,61 @@ async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() 
         .iter()
         .map(|(mob, _, waiter_is_the_member, timer)| (*mob, *waiter_is_the_member, timer.is_ok()))
         .collect();
+    let no_schedule = meerkat::ScheduleId::new().to_string();
     let mut shown = Vec::new();
-    if let [
-        (first, first_desk, _, Ok(first_timer)),
-        (other, other_desk, _, Ok(other_timer)),
-    ] = desks.as_slice()
-    {
-        shown.push(
-            timers_on_the_tools_of(&tools, first, first_desk, first_timer, other_timer).await,
-        );
-        shown.push(
-            timers_on_the_tools_of(&tools, other, other_desk, other_timer, first_timer).await,
-        );
+    for (mob, desk, _, _) in &desks {
+        let listed = schedule_tool_call(&tools, desk, "meerkat_schedule_list", json!({})).await;
+        for (of, _, _, timer) in &desks {
+            let Ok(timer) = timer else { continue };
+            let id = timer.schedule_id.to_string();
+            if listed.contains(&id) {
+                shown.push(format!(
+                    "the {mob} mob's desk lists the timer of the {of} mob's wait"
+                ));
+            }
+            for verb in [
+                "meerkat_schedule_get",
+                "meerkat_schedule_occurrences",
+                "meerkat_schedule_update",
+                "meerkat_schedule_pause",
+                "meerkat_schedule_resume",
+                "meerkat_schedule_delete",
+            ] {
+                let asked = |id: &str| {
+                    if verb == "meerkat_schedule_update" {
+                        json!({ "schedule_id": id, "name": "renamed by its id" })
+                    } else {
+                        json!({ "schedule_id": id })
+                    }
+                };
+                let of_the_timer = schedule_tool_call(&tools, desk, verb, asked(&id))
+                    .await
+                    .replace(&id, "<schedule>");
+                let of_no_schedule = schedule_tool_call(&tools, desk, verb, asked(&no_schedule))
+                    .await
+                    .replace(&no_schedule, "<schedule>");
+                if of_the_timer != of_no_schedule {
+                    shown.push(format!(
+                        "{verb} of the {mob} mob's desk answers the timer of the {of} mob's wait \
+                         [{of_the_timer}] apart from an id no schedule holds [{of_no_schedule}]"
+                    ));
+                }
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (of, _, _, timer) in &desks {
+        let Ok(timer) = timer else { continue };
+        match launch.schedules.service.get(&timer.schedule_id).await {
+            Ok(after) if (&after.phase, &after.revision) == (&timer.phase, &timer.revision) => {}
+            Ok(after) => changed.push(format!(
+                "the timer of the {of} mob's wait: {:?}",
+                after.phase
+            )),
+            Err(error) => changed.push(format!(
+                "the timer of the {of} mob's wait is not read: {error}"
+            )),
+        }
     }
     launch.ended(&[&second]).await;
 
@@ -2413,12 +2563,13 @@ async fn a_waits_timer_is_on_the_schedule_tools_of_its_own_mobs_members_alone() 
     );
     assert_eq!(
         shown,
-        [
-            TimersOnADesksTools::its_own_alone("launch"),
-            TimersOnADesksTools::its_own_alone("second"),
-        ],
-        "a desk's schedule tools show the timer of its own mob's wait and nothing of another \
-         mob's"
+        Vec::<String>::new(),
+        "a member's schedule tools show a wait's timer"
+    );
+    assert_eq!(
+        changed,
+        Vec::<String>::new(),
+        "a call of a desk's tools changed or ended a timer the host still reads"
     );
 }
 

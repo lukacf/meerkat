@@ -385,6 +385,7 @@ from .types import (
     LoopIterationRecord,
     LoopRecord,
     MemberHealth,
+    MemberReleaseResult,
     MemberReloadResult,
     MemberSnapshot,
     MemoryIndexResult,

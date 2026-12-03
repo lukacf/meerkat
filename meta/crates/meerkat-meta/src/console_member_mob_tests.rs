@@ -1917,6 +1917,7 @@ const METHODS_OF_ONE_MEMBER: &[(&str, Takes)] = &[
     ("meta/completion_cursor", Takes::Nothing),
     ("meta/wait_for_completion", Takes::Nothing),
     ("meta/retire_member", Takes::Nothing),
+    ("meta/release_member", Takes::Nothing),
     ("meta/respawn", Takes::Nothing),
     ("meta/respawn_member", Takes::Nothing),
     ("meta/reload_member", Takes::Nothing),
@@ -2681,6 +2682,7 @@ fn console_methods() -> std::collections::BTreeSet<String> {
 const METHODS_THAT_CHANGE_A_MEMBER: &[&str] = &[
     "meta/identity/warm",
     "meta/reload_member",
+    "meta/release_member",
     "meta/respawn_member",
     "meta/delete_identity",
     "meta/force_cancel_member",
@@ -3190,6 +3192,125 @@ fn rules_that_refuse_what_is_not_whole() -> AccessController {
         ..crate::access::AccessControlConfig::default()
     })
     .expect("the rules are valid")
+}
+
+/// A member release's answer names a reporting member only to a caller
+/// who is answered for it, by the door's own rule for a member a request
+/// names. A member of a nested mob that is its owner's own is named to its
+/// owner and to no other person; a member the view holds no record of is
+/// named to nobody, in the nested mob and in the request's mob alike (a
+/// name alone grants nothing). A console that tells no callers apart
+/// answers the release's own list.
+///
+/// This is a row of the filter and not of a gateway process: on a gateway
+/// a member's reporting members are the ones its own tools seated, which
+/// follow its lineage, so a caller who is answered for the released member
+/// is answered for them too. No request path makes a reporting member
+/// another person's own there; the filter still judges each entry by
+/// itself, which is what this row holds it to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_answer_names_a_reporting_member_only_to_a_caller_answered_for_it() -> TestResult
+{
+    let nested = Nested::start("member-mob-reporting").await?;
+    let team = nested.team_id();
+    let access = AccessController::audience_only();
+    let (owner, other) = nested.primed(&access).await?;
+    let served = nested.runtime.mob_id().clone();
+    let answer = json!({
+        "mob_id": served.as_str(),
+        "agent_identity": LAUNCH_MEMBER,
+        "mob_kept": false,
+        "reporting_members": [
+            { "mob_id": team.as_str(), "agent_identity": NESTED_MEMBER },
+            { "mob_id": team.as_str(), "agent_identity": "nobody" },
+            { "mob_id": served.as_str(), "agent_identity": "nobody" },
+        ],
+    });
+    let listed = |view: &AccessView| {
+        without_hidden_reporting_members(Some(view), &served, answer.clone())["reporting_members"]
+            .clone()
+    };
+    assert_eq!(
+        listed(&owner),
+        json!([{ "mob_id": team.as_str(), "agent_identity": NESTED_MEMBER }]),
+        "the owner is told its own member, and no member its view holds no record of"
+    );
+    assert_eq!(
+        listed(&other),
+        json!([]),
+        "another person is told no member that is its owner's own"
+    );
+    assert_eq!(
+        without_hidden_reporting_members(None, &served, answer.clone()),
+        answer,
+        "a console that tells no callers apart answers the release's own list"
+    );
+    Ok(())
+}
+
+/// The released member's session in a release answer, as the Console
+/// answers it under enforced access: it stays for a caller who is answered
+/// for the released member, by the rule the reporting members are judged
+/// by, and is left out for every other caller. The release is under the
+/// retire right, which a caller can hold for a member it may not view, so
+/// the answer does not tell such a caller the member's session. The rest
+/// of the answer is the release's own. A console that tells no callers
+/// apart answers the session as the release gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_answer_names_the_released_members_session_only_to_a_caller_answered_for_it()
+-> TestResult {
+    let nested = Nested::start("member-mob-released-session").await?;
+    let team = nested.team_id();
+    let access = AccessController::audience_only();
+    let (owner, other) = nested.primed(&access).await?;
+    let served = nested.runtime.mob_id().clone();
+    let session = "018f6f3a-0000-7000-8000-000000000001";
+    let answer_for = |mob: &str, member: &str| {
+        json!({
+            "mob_id": mob,
+            "agent_identity": member,
+            "release": "released",
+            "session_id": session,
+            "mob_kept": false,
+            "reporting_members": [],
+        })
+    };
+    let told = |view: &AccessView, answer: &Value| {
+        without_hidden_reporting_members(Some(view), &served, answer.clone())
+    };
+    let without_the_session = |answer: &Value| {
+        let mut answer = answer.clone();
+        if let Some(members) = answer.as_object_mut() {
+            members.remove("session_id");
+        }
+        answer
+    };
+
+    let of_the_nested = answer_for(team.as_str(), NESTED_MEMBER);
+    assert_eq!(
+        told(&owner, &of_the_nested),
+        of_the_nested,
+        "the owner of the released member is told its session"
+    );
+    assert_eq!(
+        told(&other, &of_the_nested),
+        without_the_session(&of_the_nested),
+        "another person is told the release and not the member's session"
+    );
+    for (mob, name) in [(team.as_str(), "nobody"), (served.as_str(), "nobody")] {
+        let unrecorded = answer_for(mob, name);
+        assert_eq!(
+            told(&owner, &unrecorded),
+            without_the_session(&unrecorded),
+            "a member the view holds no record of: a name alone grants nothing ({mob}/{name})"
+        );
+    }
+    assert_eq!(
+        without_hidden_reporting_members(None, &served, of_the_nested.clone()),
+        of_the_nested,
+        "a console that tells no callers apart answers the session as the release gave it"
+    );
+    Ok(())
 }
 
 /// A priming records a member of a nested mob in that mob's own entries,
@@ -3769,6 +3890,7 @@ impl Nested {
 const RETIRES_BY_ONE_STRING: &[(&str, &str)] = &[
     ("meta/retire", "identity"),
     ("meta/retire_member", "member_id"),
+    ("meta/release_member", "member_id"),
 ];
 
 /// An ended member of the launch mob that every caller was answered for
@@ -4116,6 +4238,7 @@ async fn an_ended_launch_member_opens_no_way_by_its_roster_id() -> TestResult {
         ("meta/status_identity", json!({ "identity": roster_id })),
         ("meta/retire", json!({ "identity": roster_id })),
         ("meta/retire_member", json!({ "member_id": roster_id })),
+        ("meta/release_member", json!({ "member_id": roster_id })),
     ];
     let route_send = |key: &str| {
         json!({
@@ -4355,6 +4478,102 @@ fn the_listing_decides_a_record_in_a_nested_mobs_view_only_without_a_namespace()
         "the nested mob in whose view the listing decides a record:\n{}",
         wrong.join("\n")
     );
+}
+
+impl Nested {
+    /// The member that created the nested mob (the side chat) is retired,
+    /// which archives its session: a release in the nested mob then owes
+    /// the record that the host keeps it.
+    async fn retire_the_nested_mobs_creator(&self) -> TestResult {
+        let side_chat = AgentIdentity::from("alpha-side");
+        let handle = self.runtime.handle();
+        handle.retire(side_chat.clone()).await?;
+        for _ in 0..100 {
+            if handle.get_member(&side_chat).await?.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Err("the fixture: the side chat did not leave its roster".into())
+    }
+
+    /// The door's release of the nested member, as both doors make it.
+    async fn release_the_nested_member(&self) -> TestResult<Value> {
+        let team = self.team_id();
+        crate::rpc::mob_methods::release_member_of_a_member_made_mob(
+            &self.runtime,
+            self.runtime.mob_id(),
+            &team,
+            NESTED_MEMBER,
+            None,
+            crate::rpc::mob_addressing::mob_not_served(team.as_str()),
+        )
+        .await
+        .map_err(|error| format!("{} {}: {:?}", error.code, error.message, error.data).into())
+    }
+}
+
+/// A release whose keep was owed and whose record failed answers the
+/// release and what it did not record: `mob_kept` false, and
+/// `keep_not_recorded` with Meerkat's reason as Meerkat sent it. The write
+/// of the record is made to fail through Meerkat's test-only door on the
+/// mob's event store, which no gateway process has. The journal, read back,
+/// does not hold the record, so the reason is `record_failed`. The mob
+/// serves on, and the ordinary release made again records the keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_whose_keep_was_not_recorded_answers_the_release_and_why() -> TestResult {
+    let nested = Nested::start("member-mob-keep-failed").await?;
+    nested.retire_the_nested_mobs_creator().await?;
+    meerkat_mob::fail_next_owner_archive_cleanup_cleared_append_for_test(
+        &nested.team_id(),
+        meerkat_mob::KeepAppendFaultForTest::BeforeWrite,
+    );
+    let answer = nested.release_the_nested_member().await?;
+    let again = nested.release_the_nested_member().await?;
+    eprintln!(
+        "ROW keep failed | the release whose record failed: {answer} | the release made again: {again}"
+    );
+
+    assert_eq!(answer["release"], json!("released"), "{answer}");
+    assert!(answer["session_id"].is_string(), "{answer}");
+    assert_eq!(answer["mob_kept"], json!(false), "{answer}");
+    assert_eq!(
+        answer["keep_not_recorded"],
+        json!({ "reason": "record_failed" }),
+        "{answer}"
+    );
+    assert_eq!(
+        (&again["release"], &again["mob_kept"]),
+        (&json!("nothing_to_release"), &json!(true)),
+        "the release made again records the keep: {again}"
+    );
+    assert!(again.get("keep_not_recorded").is_none(), "{again}");
+    Ok(())
+}
+
+/// The same release when the journal cannot be read back after the failed
+/// write: the door answers the release and that it does not know whether
+/// the keep is recorded, `keep_not_recorded` with `record_outcome_unknown`.
+/// It never answers that the mob is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_that_does_not_know_whether_the_keep_is_recorded_says_so() -> TestResult {
+    let nested = Nested::start("member-mob-keep-unknown").await?;
+    nested.retire_the_nested_mobs_creator().await?;
+    meerkat_mob::fail_next_owner_archive_cleanup_cleared_append_for_test(
+        &nested.team_id(),
+        meerkat_mob::KeepAppendFaultForTest::BeforeWriteReadBackFails,
+    );
+    let answer = nested.release_the_nested_member().await?;
+    eprintln!("ROW keep unknown | the release whose record is not known: {answer}");
+
+    assert_eq!(answer["release"], json!("released"), "{answer}");
+    assert_eq!(answer["mob_kept"], json!(false), "{answer}");
+    assert_eq!(
+        answer["keep_not_recorded"],
+        json!({ "reason": "record_outcome_unknown" }),
+        "{answer}"
+    );
+    Ok(())
 }
 
 mod member_inbox_rows {

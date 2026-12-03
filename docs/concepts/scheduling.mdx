@@ -62,12 +62,15 @@ object) that the model reads and the session's history does not keep. See
   They are host-local and the stock `rkat` binaries register none.
 
 A host can keep a host-runnable name for itself. A host that serves
-[WorkGraph waits](/reference/workgraph-reference#waits) keeps two. On
-`meerkat.workgraph.wait.v1` it arms the timer of each wait, an ordinary
-schedule named `workgraph wait <wait id>` that a caller sees and may pause or
-delete. On `meerkat.workgraph.wait.carrier.v1` it arms schedules of its own
-(`workgraph wait wake <wait id>`) that carry a wait's wake to a mob member;
-those are not a caller's to see or change. A caller cannot create a schedule
+[WorkGraph waits](/reference/workgraph-reference#waits) keeps two, and the
+schedules on both are its own. On `meerkat.workgraph.wait.v1` it arms the
+timer of each wait (`workgraph wait <wait id>`), which it deletes when the
+wait's last wake has ended. On
+`meerkat.workgraph.wait.carrier.v1` it arms the schedules
+(`workgraph wait wake <wait id>`) that carry a wait's wake to a mob member.
+Neither is a caller's to see or change: the schedule tools do not list
+them, and a read or write of one by id answers as for an id that names
+nothing. A caller cannot create a schedule
 on either name. Scheduling stays the one timer: WorkGraph owns the wait and
 decides how it ends, and the schedule host fires its deadline and delivers
 its wakes.

@@ -24,18 +24,19 @@ use crate::tokio::sync::{Mutex, watch};
 use tokio::sync::{Mutex, watch};
 
 /// The host runnable the deadline of a WorkGraph wait is armed on. Every
-/// [`ScheduleService`] reserves it from its construction
-/// ([`ScheduleService::reserve_host_runnable`]): a caller's door refuses a
-/// schedule on it over every service of every process that opens the store,
-/// whether or not that process serves waits. A wait's timer on it stays a
-/// schedule a caller lists, reads, pauses and deletes.
+/// [`ScheduleService`] keeps it as the host's own from its construction
+/// ([`ScheduleService::reserve_host_owned_runnable`]): a wait's timer is not
+/// a caller's to list, read or write at the door of any service over the
+/// store, in every process that opens the store, whether or not that
+/// process serves waits, and a caller's door refuses a schedule on the
+/// name.
 pub const WORKGRAPH_WAIT_RUNNABLE: &str = "meerkat.workgraph.wait.v1";
 
 /// The host runnable the carrier of a WorkGraph wait is armed on. Every
 /// [`ScheduleService`] keeps it as the host's own from its construction
-/// ([`ScheduleService::reserve_host_owned_runnable`]): a carrier is not a
-/// caller's to list, read or write at the door of any service over the
-/// store.
+/// ([`ScheduleService::reserve_host_owned_runnable`]), as it keeps
+/// [`WORKGRAPH_WAIT_RUNNABLE`]: a carrier is not a caller's to list, read or
+/// write at the door of any service over the store.
 pub const WORKGRAPH_WAIT_CARRIER_RUNNABLE: &str = "meerkat.workgraph.wait.carrier.v1";
 
 #[derive(Clone)]
@@ -632,10 +633,13 @@ impl ScheduleService {
             expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
             default_expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
             agent_session_creation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reserved_host_runnables: Arc::new(std::sync::Mutex::new(kept(WORKGRAPH_WAIT_RUNNABLE))),
-            host_owned_runnables: Arc::new(std::sync::Mutex::new(kept(
-                WORKGRAPH_WAIT_CARRIER_RUNNABLE,
-            ))),
+            reserved_host_runnables: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            host_owned_runnables: Arc::new(std::sync::Mutex::new(
+                kept(WORKGRAPH_WAIT_RUNNABLE)
+                    .into_iter()
+                    .chain(kept(WORKGRAPH_WAIT_CARRIER_RUNNABLE))
+                    .collect(),
+            )),
         }
     }
 
@@ -643,9 +647,10 @@ impl ScheduleService {
     /// caller's door (the schedule tools, a surface's typed create and
     /// update) refuses a schedule on it and an update that retargets one to
     /// it ([`Self::refuse_reserved_host_runnable`]). Every clone of this
-    /// service shares the list. It holds [`WORKGRAPH_WAIT_RUNNABLE`] from the
-    /// service's construction and, beyond that, exactly the names handed
-    /// in: no other name is reserved by its spelling. The service's own
+    /// service shares the list. It holds exactly the names handed in: no
+    /// name is reserved by its spelling, and none from the service's
+    /// construction (the two names of the WorkGraph wait host are the
+    /// host's own, [`Self::reserve_host_owned_runnable`]). The service's own
     /// `create` and `update`, a host's writes, are never refused, so the
     /// host itself still schedules on its reserved names.
     pub fn reserve_host_runnable(&self, runnable: crate::HostRunnableName) {
@@ -707,8 +712,9 @@ impl ScheduleService {
     /// ([`Self::refuse_reserved_host_runnable`]).
     ///
     /// Every clone of this service shares the list. It holds
-    /// [`WORKGRAPH_WAIT_CARRIER_RUNNABLE`] from the service's construction
-    /// and, beyond that, exactly the names handed in. The service's own
+    /// [`WORKGRAPH_WAIT_RUNNABLE`] and [`WORKGRAPH_WAIT_CARRIER_RUNNABLE`]
+    /// from the service's construction and, beyond that, exactly the names
+    /// handed in. The service's own
     /// `create`, `get`, `list`, `update`, `update_and_resume`, `pause`,
     /// `resume` and `delete`, a host's calls, are never refused and hide
     /// nothing: the host arms, revises and deletes its own schedules through
@@ -751,10 +757,10 @@ impl ScheduleService {
     }
 
     /// Whether the host keeps any runnable as its own. Every service keeps
-    /// the WorkGraph wait host's carrier from its construction
+    /// the two names of the WorkGraph wait host from its construction
     /// ([`Self::new`]) and no kept name is ever given up, so this answers
     /// `true` on every service: a door that hides the host's schedules
-    /// always has one name to look for.
+    /// always has a name to look for.
     pub(crate) fn keeps_host_owned_runnables(&self) -> bool {
         !self
             .host_owned_runnables

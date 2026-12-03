@@ -450,7 +450,9 @@ pub enum WakeSessionStanding {
     ///
     /// The default telling of a schedule's expiry reads this standing as
     /// the host's statement that it cannot tell: no wake is asked for, and
-    /// the telling is not asked for again.
+    /// the telling is not asked for again. It is the one answer of this
+    /// name that ends that telling: the delivery's answer
+    /// ([`WakePromptDelivery::NeverDeliveredHere`]) leaves it owed.
     NeverDeliveredHere { detail: String },
     /// This host states no such fact about the session.
     Unclassified,
@@ -496,9 +498,14 @@ pub enum WakePromptDelivery {
     /// (the session's other owner let go of it) delivers the wake before it
     /// ends.
     ///
-    /// The telling of a schedule's expiry has no such end to wait for: it
-    /// reads this answer as the host's statement that it cannot tell, and
-    /// the telling is not asked for again.
+    /// The telling of a schedule's expiry has no such end to wait for. It
+    /// reads this answer as a delivery that admitted nothing: the telling
+    /// stays owed and is asked for again, with no end while the delivery
+    /// keeps answering so, and is made once the delivery admits the wake.
+    /// Only the standing's statement
+    /// ([`WakeSessionStanding::NeverDeliveredHere`]), where one is read
+    /// before a delivery is asked (the default telling), ends that telling
+    /// with nobody told.
     NeverDeliveredHere { detail: String },
 }
 
@@ -1251,21 +1258,26 @@ async fn deliver_expiry_wake(
         materialized_session_id: None,
     };
     // Told only where the wake's input was admitted. A delivery that
-    // failed admitted nothing: the telling stays owed and is asked for
-    // again. A host that states it does not deliver the wake is not asked
-    // again: by its typed answer that it does not deliver the wake to this
-    // session, or by refusing the wake as one it does not deliver (the
-    // answer the trait itself gives for a wake outside a fired occurrence,
-    // and the one the stock hosts give for a session they do not find or
-    // one that is archived; read by its variant, as the wait host reads
-    // it). Either states that the host cannot tell.
+    // admitted nothing leaves the telling owed, and it is asked for again:
+    // a delivery that failed (a target held from resume defers it), and a
+    // delivery that answers that this host does not deliver the wake to
+    // this session, which is about this host now (another runtime owner
+    // serves the session) and may change. Only a host that refuses the
+    // wake as one it does not deliver is not asked again (the answer the
+    // trait itself gives for a wake outside a fired occurrence, and the one
+    // the stock hosts give for a session they do not find or one that is
+    // archived; read by its variant, as the wait host reads it): that
+    // states that the host cannot tell. The standing's statement that this
+    // host never delivers a wake to the session ends the telling too,
+    // where one is read before this delivery is asked (the default
+    // telling; the configured fallback reads none).
     match session_host
         .deliver_wake_prompt(session_id, &identity, dispatch)
         .await
     {
         Ok(WakePromptDelivery::Admitted(_)) => Ok(()),
-        Ok(WakePromptDelivery::NeverDeliveredHere { detail })
-        | Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
+        Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => Err(not_told(detail)),
+        Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
             meerkat_schedule::ScheduleExpiryNotTold::host_cannot_tell(detail),
         ),
         Err(error) => Err(not_told(error.to_string())),
@@ -1606,11 +1618,11 @@ impl SharedScheduleTargetAdapter {
         clock: WorkGraphWaitClock,
         recipients: Option<&meerkat_workgraph::WorkGraphService>,
     ) -> Self {
-        // The wait runnable is the host's own: a caller's schedule on it
-        // would be read as a wait's deadline. A carrier is the host's own
-        // object altogether: a caller neither makes one nor sees one. The
-        // names are kept before the wait host exists, and a host that
-        // cannot keep them serves no waits.
+        // Both runnables are the host's own: a caller's schedule on the
+        // wait runnable would be read as a wait's deadline, and a timer or
+        // a carrier the host armed is a host object a caller neither makes
+        // nor sees. The names are kept before the wait host exists, and a
+        // host that cannot keep them serves no waits.
         let names = meerkat_schedule::HostRunnableName::parse(wait_host::WORKGRAPH_WAIT_RUNNABLE)
             .and_then(|timer| {
                 meerkat_schedule::HostRunnableName::parse(
@@ -1638,9 +1650,10 @@ impl SharedScheduleTargetAdapter {
             clock,
         );
         if let Some(waits) = &self.workgraph_waits {
-            // A timer stays an ordinary schedule a caller reads, pauses and
-            // deletes; a carrier is not a caller's to see or write.
-            self.schedule_service.reserve_host_runnable(timer);
+            // Neither a timer nor a carrier is a caller's to see or write.
+            // Every schedule service keeps both names from its
+            // construction; the host keeps them again here.
+            self.schedule_service.reserve_host_owned_runnable(timer);
             self.schedule_service.reserve_host_owned_runnable(carrier);
             // The wait host asks this adapter's mandate gate.
             waits.session_host_binds(self.session_agent_binding.clone());
@@ -10269,32 +10282,182 @@ mod tests {
         );
     }
 
-    /// The same where the host learns it only when asked for the wake: a
-    /// delivery that answers that this host does not deliver the wake to
-    /// the session is a statement and not a failure, so the schedule asks
-    /// for no further visit.
-    #[tokio::test]
-    async fn an_expiry_wake_this_host_does_not_deliver_is_not_asked_for_again() {
+    /// What a [`SwitchingWakeHost`] answers a wake it is asked to deliver.
+    #[derive(Clone, Copy)]
+    enum WakeAnswer {
+        /// Another runtime owner serves the session: this host does not
+        /// deliver the wake to it, and nothing is admitted.
+        ServedByAnotherOwner,
+        /// The session's durable run is withheld from resume: the delivery
+        /// is deferred, and nothing is admitted.
+        HeldFromResume,
+        /// The wake's input is admitted.
+        Admits,
+    }
+
+    /// A session host whose answer to a wake the row changes while a
+    /// telling is owed. It states no standing of a session, and records the
+    /// session and the key of every wake it is asked for.
+    struct SwitchingWakeHost {
+        answer: Mutex<WakeAnswer>,
+        asked: Mutex<Vec<(SessionId, String)>>,
+    }
+
+    impl SwitchingWakeHost {
+        fn answering(answer: WakeAnswer) -> Self {
+            Self {
+                answer: Mutex::new(answer),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// From now on the host answers a wake with `answer`.
+        fn answer(&self, answer: WakeAnswer) {
+            *self.answer.lock().expect("answer lock") = answer;
+        }
+
+        fn asked(&self) -> Vec<(SessionId, String)> {
+            self.asked.lock().expect("asked lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for SwitchingWakeHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            Ok(WakeSessionStanding::Unclassified)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+            self.asked
+                .lock()
+                .expect("asked lock")
+                .push((session_id.clone(), identity.idempotency_key.clone()));
+            let answer = *self.answer.lock().expect("answer lock");
+            match answer {
+                WakeAnswer::ServedByAnotherOwner => Ok(WakePromptDelivery::never_delivered_here(
+                    "another runtime owner serves the session",
+                )),
+                WakeAnswer::HeldFromResume => Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "the session's durable run is withheld from resume".to_string(),
+                }),
+                WakeAnswer::Admits => Ok(WakePromptDelivery::admitted(
+                    ScheduleAdmissionOutcome::Accepted,
+                )),
+            }
+        }
+    }
+
+    /// Whether the store still asks for a visit after a driver over
+    /// `adapter` made the visits that are due. The adapter stays the
+    /// row's: the telling's host it attached is asked by later visits too.
+    async fn a_visit_is_still_asked_after_ticks_over(
+        service: &ScheduleService,
+        store: &Arc<dyn ScheduleStore>,
+        adapter: &Arc<SharedScheduleTargetAdapter>,
+    ) -> bool {
+        let driver = ScheduleDriver::new(
+            service.clone(),
+            Arc::clone(store),
+            Arc::clone(adapter) as Arc<dyn ScheduleTargetProbe>,
+            Arc::clone(adapter) as Arc<dyn ScheduleTargetDelivery>,
+            "expiry-telling-driver",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: ChronoDuration::seconds(30),
+            },
+        );
+        for _tick in 0..3 {
+            driver.tick_once().await.expect("the tick runs");
+        }
+        store
+            .next_action_time_utc()
+            .await
+            .expect("the store answers its next action time")
+            .next_action_at_utc
+            .is_some()
+    }
+
+    /// A watch whose telling is owed on a host that was asked for the wake
+    /// and admitted nothing: the watch has ended, the host was asked for
+    /// the wake of `target`, nobody is told, and the schedule asks for a
+    /// further visit, also after a driver's ticks.
+    async fn a_watch_whose_telling_stays_owed(
+        answer: WakeAnswer,
+        name: &str,
+    ) -> (
+        ScheduleService,
+        Arc<SwitchingWakeHost>,
+        Arc<SharedScheduleTargetAdapter>,
+        SessionId,
+        meerkat_schedule::ScheduleId,
+    ) {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let service = ScheduleService::new(Arc::clone(&store));
-        let sessions = Arc::new(RecordingFallbackHost {
-            not_delivered_here: true,
-            ..RecordingFallbackHost::default()
-        });
+        let sessions = Arc::new(SwitchingWakeHost::answering(answer));
         let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
-        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+            service.clone(),
+            session_host,
+            no_mobs(),
+        ));
         let target = SessionId::new();
-        let schedule_id = expire_the_watch(
-            &service,
-            &watch_for_session_arguments("watch whose wake is not delivered here", &target),
-        )
-        .await;
+        let schedule_id =
+            expire_the_watch(&service, &watch_for_session_arguments(name, &target)).await;
 
         let expired = service.get(&schedule_id).await.expect("read the watch");
         assert!(expired.ended().is_some(), "the watch ended");
         assert!(
-            !sessions.wakes().is_empty(),
+            !sessions.asked().is_empty(),
             "the host was asked for the wake of the target"
         );
         assert!(
@@ -10302,10 +10465,88 @@ mod tests {
             "nothing was admitted: nobody was told"
         );
         assert!(
-            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
-            "a host that states it does not deliver the wake is not asked again: \
-             the schedule asks for no further visit"
+            a_visit_is_still_asked_after_ticks_over(&service, &store, &adapter).await,
+            "a delivery that admitted nothing leaves the telling owed: \
+             the schedule asks for a further visit"
         );
+        let after = service.get(&schedule_id).await.expect("read the watch");
+        assert!(!after.expiry_told(), "nobody was told by a tick either");
+        (service, sessions, adapter, target, schedule_id)
+    }
+
+    /// The telling `schedule_id` owes is made once the host's delivery
+    /// admits the wake: the target is told, every ask was for the target
+    /// under the key of the schedule and its revision, and a later visit
+    /// asks for nothing more.
+    async fn the_owed_telling_is_made_once_the_delivery_admits(
+        service: &ScheduleService,
+        sessions: &SwitchingWakeHost,
+        target: &SessionId,
+        schedule_id: &meerkat_schedule::ScheduleId,
+    ) {
+        sessions.answer(WakeAnswer::Admits);
+        visit(service, schedule_id).await;
+        let told = service.get(schedule_id).await.expect("read the watch");
+        assert!(
+            told.expiry_told(),
+            "the telling is made once the delivery admits the wake"
+        );
+        let asked = sessions.asked();
+        let key = format!("schedule-expired:{schedule_id}:{}", told.revision.0);
+        assert!(
+            asked
+                .iter()
+                .all(|(session, asked_key)| session == target && asked_key == &key),
+            "every ask is for the target, under the key of the schedule and its revision: {asked:?}"
+        );
+        visit(service, schedule_id).await;
+        assert_eq!(
+            sessions.asked().len(),
+            asked.len(),
+            "a recorded telling is not asked for again"
+        );
+    }
+
+    /// Where the host learns only when asked for the wake that it does not
+    /// deliver it to the session (another runtime owner serves the
+    /// session), the telling stays owed: the delivery's answer is about
+    /// this host now, not a statement that ends the telling, so the
+    /// schedule asks for a further visit. Once the other owner lets go of
+    /// the session the delivery admits the wake and the target is told.
+    #[tokio::test]
+    async fn an_expiry_wake_this_host_does_not_deliver_stays_owed_and_is_told_once_it_is_admitted()
+    {
+        let (service, sessions, _adapter, target, schedule_id) = a_watch_whose_telling_stays_owed(
+            WakeAnswer::ServedByAnotherOwner,
+            "watch whose wake is not delivered here",
+        )
+        .await;
+        the_owed_telling_is_made_once_the_delivery_admits(
+            &service,
+            &sessions,
+            &target,
+            &schedule_id,
+        )
+        .await;
+    }
+
+    /// A target whose durable run is withheld from resume defers the
+    /// delivery: the telling stays owed, the schedule asks for a further
+    /// visit, and the visit after the hold is lifted tells the target.
+    #[tokio::test]
+    async fn an_expiry_telling_stays_owed_while_its_target_is_held_from_resume() {
+        let (service, sessions, _adapter, target, schedule_id) = a_watch_whose_telling_stays_owed(
+            WakeAnswer::HeldFromResume,
+            "watch of a session held from resume",
+        )
+        .await;
+        the_owed_telling_is_made_once_the_delivery_admits(
+            &service,
+            &sessions,
+            &target,
+            &schedule_id,
+        )
+        .await;
     }
 
     /// The default telling is never a way around the schedule mandate gate.

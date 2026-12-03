@@ -831,6 +831,99 @@ export function parseMemberReloadResult(raw: unknown): MemberReloadResult {
 }
 
 /**
+ * Result of `meta/release_member`: the plain mob member the release was
+ * asked for, by its mob and its member name. The call answers what it did
+ * to the member (`release`): the member's live session in the host process
+ * was released, nothing was closed, or, for a call that named an expected
+ * session the member is not on, nobody was released. A released member
+ * stays seated on its session at its generation and its next delivery wakes
+ * it. A refusal is an `RpcError` whose `data` holds the host's typed reason
+ * (see `MobHandle.releaseMember`).
+ */
+export interface MemberReleaseResult {
+  readonly mobId: string;
+  readonly agentIdentity: string;
+  /**
+   * What the call did to the member, in the host's own word, kept as it was
+   * sent: `"released"` (its live session in the host process was closed),
+   * `"nothing_to_release"` (nothing was closed: it held no live session, or
+   * the host keeps no durable sessions) or `"stale"` (a call that named
+   * `expectedSessionId` and the member is not on that session: nobody was
+   * released and nothing else was done). A word this SDK does not list is
+   * kept too. Empty when the host's answer does not carry the field.
+   */
+  readonly release: string;
+  /**
+   * The session of the member the call addressed. `null` for a stale call
+   * and when the host's answer does not carry the field.
+   */
+  readonly sessionId: string | null;
+  /**
+   * Why this release did not record that the host keeps the member's mob,
+   * when that record was owed (the member that created the mob is retired)
+   * and this call did not make it: the host's word, kept as it was sent
+   * (`"record_failed"`, `"record_outcome_unknown"`,
+   * `"lifecycle_quiesce_open"`, `"mob_not_running"`, or a later one).
+   * `mobKept` is then false. `null` in every other answer: it says what
+   * this call did not record, and nothing of what a later start of the host
+   * does with the mob.
+   */
+  readonly keepNotRecorded: string | null;
+  /**
+   * The members whose dispatched work reported to the released member's
+   * session when the call was made: members it seated with its own tools,
+   * in its own mob or in a mob it made (each entry names its mob). Work
+   * sent to each is refused from now on
+   * (`member_operation_owner_ended`) until the host releases that member
+   * too; this release released none of them. Empty when nobody reports to
+   * the member.
+   */
+  readonly reportingMembers: readonly ReportingMember[];
+  /**
+   * True when this release recorded that the member's mob stands although
+   * the member that created it was retired: without it such a mob ends at
+   * its next load, at the latest the host's next start. False otherwise (a
+   * member of the served mob, a
+   * mob whose creator still stands, a keep an earlier release already
+   * recorded), and when the host's answer does not carry this field.
+   */
+  readonly mobKept: boolean;
+}
+
+/** A member named by a release answer: its mob and its member name. */
+export interface ReportingMember {
+  readonly mobId: string;
+  readonly agentIdentity: string;
+}
+
+export function parseMemberReleaseResult(raw: unknown): MemberReleaseResult {
+  const d = asRecord(raw);
+  const reporting = Array.isArray(d.reporting_members) ? d.reporting_members : [];
+  const notRecorded =
+    typeof d.keep_not_recorded === "object" && d.keep_not_recorded !== null
+      ? asRecord(d.keep_not_recorded)
+      : null;
+  return {
+    mobId: String(d.mob_id ?? ""),
+    agentIdentity: String(d.agent_identity ?? ""),
+    release: typeof d.release === "string" ? d.release : "",
+    sessionId: typeof d.session_id === "string" ? d.session_id : null,
+    keepNotRecorded:
+      notRecorded !== null && typeof notRecorded.reason === "string"
+        ? notRecorded.reason
+        : null,
+    reportingMembers: reporting.map((entry: unknown) => {
+      const member = asRecord(entry);
+      return {
+        mobId: String(member.mob_id ?? ""),
+        agentIdentity: String(member.agent_identity ?? ""),
+      };
+    }),
+    mobKept: d.mob_kept === true,
+  };
+}
+
+/**
  * Result of `meta/member_health`: lifecycle and delivery health read
  * in-process, so it answers while the mob actor loop is stalled.
  *

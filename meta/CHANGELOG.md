@@ -141,6 +141,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `parseMobStanding`, and the same vocabularies). See
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
+- `meta/mobs/standing` on the Console, for a caller who is no administrator:
+  beside the `members_not_visible` word of a loaded mob, the answer carries
+  the standing of the members the Console shows that caller, as
+  `members_standing` (`standing`, `causes`, `members_read`). A person who
+  views some members of a mob can so read whether those members are idle,
+  where the mob's verdict is not theirs to read. The members are the ones
+  `meta/list_members` answers the same caller for the same mob, and each is
+  read from its own session, one after another and once: `busy` when one of
+  them has work of its own, `idle` when each of them was read quiet in turn
+  (not: all quiet at one instant), `unknown` with `causes` when one could
+  not be read. It is read from those members and from nothing else: no
+  other member, no mob below, none of the mob's own work, and the mob's
+  actor is not asked, so the answer is the same whatever the members the
+  caller is not shown are doing. Two things it does tell: a member's
+  waiting inbox entry counts as its work whoever sent it, so a viewer of a
+  member learns that it has work slightly before `meta/member_status` would
+  show the run; and the answer has `members_standing` only while the mob is
+  loaded (nothing is loaded to read it), so a caller who is shown a member
+  of a mob that the host unloaded can tell from its absence that the mob is
+  not loaded now. The host, an administrator and a caller shown no member
+  are not given it. Python: `MobStanding.members_standing`
+  (`MobMembersStanding`). TypeScript: `MobStanding.membersStanding`
+  (`MobMembersStanding`). See
+  [The members a caller is shown](docs/api/rpc.mdx#the-members-a-caller-is-shown).
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.

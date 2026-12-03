@@ -51,6 +51,15 @@ All notable changes to the Python SDK are documented here.
   `workgraph_get`, and do not repeat the write. A gateway that does not
   answer the member leaves it `None`, and an item that is read never carries
   it.
+- `MobStanding.members_standing` (`MobMembersStanding`: `standing`,
+  `causes`, `members_read`, and the property `is_idle`): the standing of the
+  members a Console shows its caller, which a caller who is no administrator
+  reads beside the `members_not_visible` word of a loaded mob. `busy` when
+  one of them has work of its own, `idle` when each of them was read quiet
+  in turn, `unknown` with `causes` when one could not be read. It is `None`
+  for the host, for an administrator, for a caller shown no member, and
+  while the mob is not loaded. A word this SDK does not list is kept as it
+  was sent and is never idle. New name: `MobMembersStanding`.
 
 ### Changed
 

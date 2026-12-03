@@ -743,7 +743,7 @@ methods.
 |--------|--------|--------|
 | `meta/mobs/list` | none | `{mobs: [<entry>, ...]}`: the launch mob first, then the others by id |
 | `meta/mobs/get` | `{mob_id}` | `{mob: <entry>}` |
-| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either |
+| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either. On the Console, for a caller who is no administrator, also `members_standing` where it applies |
 | `meta/mobs/create` | `{mob_config}` | `{mob: <entry>}` |
 | `meta/mobs/lifecycle` | `{mob_id, action}`; `action` is `"stop"` or `"resume"` | `{mob: <entry>}`, and `stop_report` for a stop |
 | `meta/mobs/redefine` | `{mob_id, mob_config, expected_revision}` | `{mob: <entry>, receipt}` |
@@ -1170,14 +1170,18 @@ the mob holds:
   }
   ```
 
-  Neither the mob nor a mob below it is asked for this answer. It is the
-  same answer, byte for byte, whatever the mob holds: whether it has a
+  Neither the mob nor a mob below it is asked for this word. It is the
+  same word, with the same cause, whatever the mob holds: whether it has a
   member, whether the Console shows the caller each of its members, what
   its members are doing, and whether one of them owns a mob. Such a caller
   may be kept from a member of the mob (by a rule, or because the member is
-  private to another person) or of a mob below it, and an answer given only
+  private to another person) or of a mob below it, and a word given only
   where no member is kept would say that one exists. So this caller does
   not learn from `meta/mobs/standing` whether a loaded mob is idle.
+
+  Beside that word, such a caller reads the standing of the members the
+  Console shows it, in `members_standing`
+  (see [The members a caller is shown](#the-members-a-caller-is-shown)).
 
 Holding `runtime.admin` changes none of this for a loaded mob: a caller with
 the grant who is no administrator of the access configuration reads the
@@ -1220,6 +1224,61 @@ What the tests of this release do not show:
 
 The stdio gateway answers its host: the host reads Meerkat's verdict always
 and never `members_not_visible`.
+
+#### The members a caller is shown
+
+A caller who is no administrator does not read a loaded mob's verdict, but
+it may view some of the mob's members. For a loaded mob the Console answers
+such a caller, beside the `members_not_visible` word, the standing of the
+members it shows that caller:
+
+```json
+{
+  "mob_id": "support-desk",
+  "standing": "unknown",
+  "causes": ["members_not_visible"],
+  "members_standing": { "standing": "idle", "members_read": 2 }
+}
+```
+
+The members are the ones `meta/list_members` answers the same caller for
+the same mob. Each is read from its own session, one after another and once:
+
+| `members_standing.standing` | Meaning |
+|---|---|
+| `busy` | One of the members shown has work of its own: an entry waiting in its inbox, an input it accepted, a run in flight, a live channel, or another operation it has open. That is one fact. The answer does not say which of these it is, how many there are, or who sent a waiting entry. |
+| `idle` | Each of the members shown was read quiet in turn. They are read one after another, so this does not say that all were quiet at one instant. |
+| `unknown` | One of the members shown could not be read, and none was seen with work. `causes` says why: `sessions_not_readable` (a member has no session on this host), `member_work_unvalidated` (a fact of a member's session could not be read), `no_runtime_adapter`, or `observation_timed_out` (the reads did not finish within five seconds). With no cause, no member was read. |
+
+`members_read` is how many of the members shown were read. `causes` is
+absent when it is empty.
+
+It is read from those members and from nothing else. No other member is
+read, no mob below, and none of the mob's own work (a flow run, a roster
+change, a command waiting for admission). A member that one of the members
+shown is seating or retiring is not that member's own work. The mob's actor
+is not asked. So the answer is the same whatever the members the caller is
+not shown are doing, and whatever the mobs below hold.
+
+What it does tell, beyond what the member list shows the same caller:
+
+- A member's waiting inbox entry counts as its work, whoever sent it. A
+  viewer of a member so learns that it has work slightly before
+  `meta/member_status` would show the run.
+- The answer has `members_standing` only while the mob is loaded, since
+  nothing is loaded to read it. A host that restores mobs on demand unloads
+  a mob beside its launch mob once the whole mob answered idle, so a caller
+  who is shown a member of such a mob can tell from the absent
+  `members_standing` that the mob is not loaded now. That caller's own
+  `meta/list_members` loads the mob again.
+
+The answer has no `members_standing` for the host, for an administrator
+(both read the mob's verdict), for a caller the Console shows no member of
+the mob, and for a mob that is not loaded; also where the Console could
+not list the mob's members within five seconds, or the host refused the
+read. For a caller shown no member
+the answer is the one described above, byte for byte, whatever the mob
+holds: it gains nothing and loses nothing with the mob's load.
 
 ---
 

@@ -1106,7 +1106,19 @@ at five seconds. The stdio gateway answers its host Meerkat's verdict. A
 Console answers that verdict to an administrator of the access
 configuration; every other caller reads, for a loaded mob, `unknown` with
 the one cause `members_not_visible` and no counts, whatever the mob holds
-and whatever its members are doing or own. The call needs the gateway's `mob_standing` feature capability
+and whatever its members are doing or own. Beside that word such a caller
+reads `members_standing` (`MobMembersStanding`), the standing of the members
+the Console shows it: `busy` when one of them has work of its own, `idle`
+(`is_idle`) when each of them was read quiet in turn, `unknown` with `causes`
+when one could not be read, and `members_read`, how many were read. It is
+read from those members' own sessions and from nothing else, so it is the
+same whatever the members the caller is not shown are doing. A member's
+waiting inbox entry counts as its work whoever sent it, so a viewer of a
+member learns that it has work slightly before the member's status would
+show the run. `members_standing` is `None` for the host, for an
+administrator, for a caller shown no member, and while the mob is not
+loaded: nothing is loaded to read it, so a caller who is shown a member of a
+mob can tell from a `None` that the mob is not loaded now. The call needs the gateway's `mob_standing` feature capability
 (`supports_mob_standing`) beside `hosted_mobs`; an earlier gateway has
 neither the capability nor the method, and the call raises
 `CapabilityUnavailableError` without sending anything.

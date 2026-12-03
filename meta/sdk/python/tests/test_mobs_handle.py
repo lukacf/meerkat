@@ -1436,6 +1436,7 @@ def test_the_hosting_refusal_is_one_error_with_its_kind() -> None:
         "MOB_STANDINGS",
         "MOB_STANDING_REASONS",
         "MOB_UNKNOWN_CAUSES",
+        "MobMembersStanding",
         "MobStanding",
         "MobStandingCounts",
         "supports_mob_standing",
@@ -2224,6 +2225,37 @@ def test_a_standing_reads_idle_for_the_word_idle_and_no_other() -> None:
     assert (withheld.standing, withheld.known_standing, withheld.is_idle) == ("unknown", True, False)
     assert (withheld.causes, withheld.reason, withheld.counts) == (("members_not_visible",), None, None)
     assert "members_not_visible" in meerkat_meta.MOB_UNKNOWN_CAUSES
+    # Shown no member, that caller reads nothing beside the word.
+    assert withheld.members_standing is None
+
+    # Shown members, it reads beside the word the standing of those members:
+    # the word, the causes of an unknown, and how many were read. The mob's
+    # own word stays unknown and is never idle, whatever the members' is.
+    shown = read(
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "causes": ["members_not_visible"],
+            "members_standing": {"standing": "idle", "members_read": 2},
+        }
+    )
+    assert (shown.standing, shown.is_idle, shown.causes) == ("unknown", False, ("members_not_visible",))
+    assert type(shown.members_standing) is meerkat_meta.MobMembersStanding
+    assert shown.members_standing == meerkat_meta.MobMembersStanding("idle", (), 2)
+    assert shown.members_standing.is_idle is True
+    members = meerkat_meta.MobMembersStanding.from_dict
+    working = members({"standing": "busy", "members_read": 2})
+    assert (working.is_idle, working.causes, working.members_read) == (False, (), 2)
+    unread = members(
+        {"standing": "unknown", "causes": ["member_work_unvalidated", "a_later_cause"], "members_read": 1}
+    )
+    assert (unread.is_idle, unread.causes) == (False, ("member_work_unvalidated", "a_later_cause"))
+    none_read = members({"standing": "unknown", "members_read": 0})
+    assert (none_read.is_idle, none_read.causes, none_read.members_read) == (False, (), 0)
+    # A word newer than this SDK is kept as its text and is never idle.
+    assert members({"standing": "resting", "members_read": 1, "later": 1}).is_idle is False
+    # The host's answer and an administrator's carry no such member.
+    assert busy.members_standing is None and dormant.members_standing is None
 
     # An answer the host composed over the mobs the mob's members own: the
     # word, no causes, the mob's own counts, and the mark with what the mob
@@ -2330,6 +2362,30 @@ async def test_without_its_capability_the_standing_call_refuses_locally(
             "mob_id": "mob-b",
             "standing": "idle",
             "composed": {"own_standing": "unknown", "own_causes": ["unstable", 7]},
+        },
+        {"mob_id": "mob-b", "standing": "unknown", "members_standing": "idle"},
+        {"mob_id": "mob-b", "standing": "unknown", "members_standing": {"members_read": 1}},
+        {"mob_id": "mob-b", "standing": "unknown", "members_standing": {"standing": 7, "members_read": 1}},
+        {"mob_id": "mob-b", "standing": "unknown", "members_standing": {"standing": "idle"}},
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "members_standing": {"standing": "idle", "members_read": "1"},
+        },
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "members_standing": {"standing": "idle", "members_read": True},
+        },
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "members_standing": {"standing": "idle", "members_read": -1},
+        },
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "members_standing": {"standing": "unknown", "causes": "unstable", "members_read": 0},
         },
     ],
 )

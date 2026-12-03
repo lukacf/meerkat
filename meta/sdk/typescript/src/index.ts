@@ -583,6 +583,7 @@ export type {
   MobRedefineReceipt,
   MobRedefineResult,
   MobDestroyResult,
+  MobMembersStanding,
   MobStanding,
   MobStandingComposed,
   MobStandingCounts,

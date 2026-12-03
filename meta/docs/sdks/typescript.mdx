@@ -1131,6 +1131,19 @@ answers its host Meerkat's verdict. A Console answers that verdict to an
 administrator of the access configuration; every other caller reads, for a
 loaded mob, `unknown` with the one cause `members_not_visible` and no
 counts, whatever the mob holds and whatever its members are doing or own.
+Beside that word such a caller reads `membersStanding`
+(`MobMembersStanding`), the standing of the members the Console shows it:
+`busy` when one of them has work of its own, `idle` (`isIdle`) when each of
+them was read quiet in turn, `unknown` with `causes` when one could not be
+read, and `membersRead`, how many were read. It is read from those members'
+own sessions and from nothing else, so it is the same whatever the members
+the caller is not shown are doing. A member's waiting inbox entry counts as
+its work whoever sent it, so a viewer of a member learns that it has work
+slightly before the member's status would show the run. `membersStanding`
+is `null` for the host, for an administrator, for a caller shown no member,
+and while the mob is not loaded: nothing is loaded to read it, so a caller
+who is shown a member of a mob can tell from a `null` that the mob is not
+loaded now.
 The
 call needs the gateway's
 `mob_standing` feature capability (`supportsMobStanding`) beside

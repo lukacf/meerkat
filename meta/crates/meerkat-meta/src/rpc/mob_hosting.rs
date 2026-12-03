@@ -21,7 +21,9 @@
 //! door that has callers the answer follows what the caller is entitled to:
 //! an administrator reads it as the host does, and every other caller reads
 //! `unknown` with the one cause `members_not_visible` in its place for a
-//! loaded mob ([`StandingCaller`]).
+//! loaded mob ([`StandingCaller`]), and beside it the standing of the
+//! members the door shows that caller, read from those members alone
+//! ([`MembersShownToACaller`]).
 //! `lifecycle`, `redefine` and `destroy` act on
 //! a mob and so load one that is not loaded. They act on the mobs the host
 //! created beside its launch mob: the launch mob is listed and read, and a
@@ -51,7 +53,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use meerkat_mob::{MobError, MobId, MobLifecycleObservation, MobProvenance, MobState};
+use meerkat_mob::{
+    AgentIdentity, MobError, MobId, MobLifecycleObservation, MobProvenance, MobState,
+};
 use meerkat_mob_mcp::{MobInventory, MobMcpDestroyError, MobMcpState, QuarantinedMob};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -132,11 +136,11 @@ pub(crate) const MOB_STANDING_FEATURE: &str = "mob_standing";
 
 /// What a door with callers knows of the caller of one `meta/mobs/standing`
 /// request: two facts of what the caller is entitled to, and nothing of the
-/// mob. The family decides what that caller reads from these alone
-/// ([`HostOfMobs::standing_for_a_caller`]): what the mob's roster holds, what
-/// a member list would leave out for the caller and what the mob's members
-/// own change nothing of it. The door gives the caller no right it did not
-/// have.
+/// mob. The family decides what that caller reads of the mob's standing
+/// from these alone ([`HostOfMobs::standing_for_a_caller`]): what the mob's
+/// roster holds, what a member list would leave out for the caller and what
+/// the mob's members own change nothing of that word. The door gives the
+/// caller no right it did not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StandingCaller {
     /// Whether the caller is an administrator of the door's access
@@ -147,12 +151,47 @@ pub(crate) struct StandingCaller {
     pub(crate) told_the_mobs_state: bool,
 }
 
+/// The member of the answer of `meta/mobs/standing` that carries the
+/// standing of the members a door shows its caller
+/// ([`HostOfMobs::standing_of_the_members_shown`]). The answer has it for no
+/// other reader.
+pub(crate) const MEMBERS_STANDING_MEMBER: &str = "members_standing";
+
+/// What a door with callers shows one caller of a mob's members, for the
+/// standing of those members
+/// ([`HostOfMobs::standing_of_the_members_shown`]). The family asks it only
+/// for a caller who is no administrator, and only of a mob the records had
+/// as loaded.
+pub(crate) trait MembersShownToACaller: Send + Sync {
+    /// The members of the mob `mob_id` the door's member list shows the
+    /// caller, read where the host's mob set manages the mob now. Nothing
+    /// is loaded for it. `None` when the mob is not loaded by then, or the
+    /// door has no member list of it for the caller.
+    fn members_shown<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<AgentIdentity>>> + Send + 'a>>;
+}
+
 /// Who reads a mob's standing.
-pub(crate) enum StandingReader {
+pub(crate) enum StandingReader<'a> {
     /// The host itself (the stdio dispatch): every member is in its view.
     Host,
-    /// A caller of a door that has callers.
-    Caller(StandingCaller),
+    /// A caller of a door that has callers, with what the door shows that
+    /// caller of a mob's members.
+    Caller(StandingCaller, &'a dyn MembersShownToACaller),
+}
+
+/// The standing of named members, when it is a word about those members:
+/// `idle`, `busy` or `unknown`. The mob set answers its own word for a mob
+/// it does not serve (`dormant`, `unloading`, ...), which says where the mob
+/// stands and nothing of the members: that is not handed on, since the
+/// caller this is read for may not be told the mob's state.
+fn a_word_of_the_named_members(
+    read: meerkat_mob_mcp::MembersStandingView,
+) -> Option<meerkat_mob_mcp::MembersStandingView> {
+    use meerkat_contracts::WireMobStanding as Word;
+    matches!(read.standing, Word::Idle | Word::Busy | Word::Unknown).then_some(read)
 }
 
 /// The answer of `meta/mobs/standing` to a caller who is not entitled to
@@ -786,7 +825,7 @@ impl HostOfMobs {
     async fn standing(
         &self,
         params: &Value,
-        reader: StandingReader,
+        reader: StandingReader<'_>,
     ) -> Result<Value, JsonRpcError> {
         let mob_id = named_mob(params)?;
         let Some(placed) = standing_of(&self.inventory().await?, &mob_id) else {
@@ -795,18 +834,29 @@ impl HostOfMobs {
         let _: NamesAMob = typed(params)?;
         #[cfg(test)]
         destroy_seam::park("standing", mob_id.as_str()).await;
-        let answered = match reader {
-            StandingReader::Host => self.asked_standing(&mob_id).await?,
-            StandingReader::Caller(caller) => {
-                self.standing_for_a_caller(&mob_id, &placed, caller).await?
+        let (answered, of_the_members_shown) = match reader {
+            StandingReader::Host => (self.asked_standing(&mob_id).await?, None),
+            StandingReader::Caller(caller, shown) => {
+                self.standing_for_a_caller(&mob_id, &placed, caller, shown)
+                    .await?
             }
         };
-        serde_json::to_value(answered).map_err(|error| {
+        let did_not_serialize = |error: serde_json::Error| {
             JsonRpcError::new(
                 -32603,
                 format!("the standing of the mob '{mob_id}' did not serialize: {error}"),
             )
-        })
+        };
+        let mut answer = serde_json::to_value(answered).map_err(did_not_serialize)?;
+        if let Some(of_the_members_shown) = of_the_members_shown
+            && let Some(members_of_the_answer) = answer.as_object_mut()
+        {
+            members_of_the_answer.insert(
+                MEMBERS_STANDING_MEMBER.to_string(),
+                serde_json::to_value(of_the_members_shown).map_err(did_not_serialize)?,
+            );
+        }
+        Ok(answer)
     }
 
     /// The mob set's answer for the mob `mob_id`, asked once
@@ -856,10 +906,13 @@ impl HostOfMobs {
     /// one.
     ///
     /// Every other caller reads the withheld answer ([`standing_withheld`])
-    /// for a loaded mob, and the set is not asked: the caller may be kept
-    /// from a member of the mob or of a mob below it, and an answer that
-    /// was given only where none is kept would tell the caller that one
-    /// exists.
+    /// for a loaded mob, and the set is not asked for the mob's standing:
+    /// the caller may be kept from a member of the mob or of a mob below
+    /// it, and an answer that was given only where none is kept would tell
+    /// the caller that one exists. Beside that constant word such a caller
+    /// is given the standing of the members the door shows it
+    /// ([`Self::standing_of_the_members_shown`]), which is read from those
+    /// members alone.
     ///
     /// A mob that is not loaded has no roster and no actor to ask: the set
     /// answers a word of its own records. That word is what the `state` of
@@ -870,24 +923,35 @@ impl HostOfMobs {
     /// the door's refusal of an id the host does not have for a mob that
     /// is gone by then; and the withheld answer for everything else, which
     /// is what the actor of a mob loaded in between observed, a read that
-    /// was refused, and one that did not answer within the bound.
+    /// was refused, and one that did not answer within the bound. No
+    /// member's standing is read for a mob the records had as not loaded.
     async fn standing_for_a_caller(
         &self,
         mob_id: &MobId,
         placed: &Standing,
         caller: StandingCaller,
-    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        shown: &dyn MembersShownToACaller,
+    ) -> Result<
+        (
+            meerkat_contracts::MobStandingResult,
+            Option<meerkat_mob_mcp::MembersStandingView>,
+        ),
+        JsonRpcError,
+    > {
         if !matches!(placed, Standing::Loaded(_)) && !caller.told_the_mobs_state {
-            return Ok(standing_withheld(mob_id));
+            return Ok((standing_withheld(mob_id), None));
         }
         if caller.administrator {
-            return self.asked_standing(mob_id).await;
+            return Ok((self.asked_standing(mob_id).await?, None));
         }
         if matches!(placed, Standing::Loaded(_)) {
-            return Ok(standing_withheld(mob_id));
+            return Ok((
+                standing_withheld(mob_id),
+                self.standing_of_the_members_shown(mob_id, shown).await,
+            ));
         }
         let Some(observed) = self.observed_within_the_bound(mob_id).await else {
-            return Ok(standing_withheld(mob_id));
+            return Ok((standing_withheld(mob_id), None));
         };
         if matches!(
             observed,
@@ -895,7 +959,43 @@ impl HostOfMobs {
         ) {
             return Err(self.not_a_mob_of_the_host(mob_id));
         }
-        Ok(word_of_the_records(mob_id, &observed).unwrap_or_else(|| standing_withheld(mob_id)))
+        Ok((
+            word_of_the_records(mob_id, &observed).unwrap_or_else(|| standing_withheld(mob_id)),
+            None,
+        ))
+    }
+
+    /// The standing of the members of the mob `mob_id` that the door shows
+    /// its caller (`MobMcpState::members_standing`), for a caller who is no
+    /// administrator. The door names the members its member list shows that
+    /// caller, and the set reads those members' own sessions, one after
+    /// another and once each: `busy` when one of them has work of its own,
+    /// `idle` when each of them was read quiet in turn, `unknown` when one
+    /// could not be read. The mob's actor is not asked; no other member, no
+    /// mob below and none of the mob's own work is read, so the answer is
+    /// the same whatever those hold.
+    ///
+    /// `None`, and the answer then has no such member, when the door shows
+    /// the caller no member of the mob, when the mob is not loaded by the
+    /// time the door or the set reads it, when the door's list did not come
+    /// within the bound of a standing's answer, and when the set refused
+    /// the read. Nothing is loaded.
+    async fn standing_of_the_members_shown(
+        &self,
+        mob_id: &MobId,
+        shown: &dyn MembersShownToACaller,
+    ) -> Option<meerkat_mob_mcp::MembersStandingView> {
+        let members = tokio::time::timeout(
+            meerkat_mob_mcp::MOB_STANDING_ANSWER_BOUND,
+            shown.members_shown(mob_id),
+        )
+        .await
+        .ok()??;
+        if members.is_empty() {
+            return None;
+        }
+        let read = self.set.members_standing(mob_id, &members).await.ok()?;
+        a_word_of_the_named_members(read)
     }
 
     /// Load the mob `mob_id` for a read that names it, when the host
@@ -1689,7 +1789,9 @@ pub(crate) async fn handle_mob_hosting_method_listing(
 /// judge before it calls this ([`mob_a_request_names`]); what the caller
 /// then reads of the mob's standing is the family's to decide from what the
 /// caller is entitled to
-/// ([`HostOfMobs::standing_for_a_caller`]). Such a door hands this method to
+/// ([`HostOfMobs::standing_for_a_caller`]), and `shown` is what the door
+/// shows that caller of a mob's members, asked only for the standing of
+/// those members. Such a door hands this method to
 /// no other entry of the family: [`handle_mob_hosting_method_listing`]
 /// answers it as the host reads it.
 pub(crate) async fn handle_mob_standing_for_a_caller(
@@ -1697,9 +1799,11 @@ pub(crate) async fn handle_mob_standing_for_a_caller(
     door: MobRefusalDoor,
     params: &Value,
     caller: StandingCaller,
+    shown: &dyn MembersShownToACaller,
 ) -> Result<Value, JsonRpcError> {
     let host = HostOfMobs::of(resolver, door).await?;
-    host.standing(params, StandingReader::Caller(caller)).await
+    host.standing(params, StandingReader::Caller(caller, shown))
+        .await
 }
 
 /// Test seam: a row parks the next `destroy`, `redefine` or `lifecycle` of

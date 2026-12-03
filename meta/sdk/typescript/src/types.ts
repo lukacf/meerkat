@@ -6713,13 +6713,43 @@ export interface MobStandingComposed {
 }
 
 /**
+ * The standing of the members of a mob that a Console shows its caller
+ * ({@link MobStanding.membersStanding}): read from those members' own
+ * sessions, one after another and once each, and from nothing else.
+ *
+ * `standing` is `busy` when one of them has work of its own (an entry
+ * waiting in its inbox, an input it accepted, a run in flight or another
+ * open operation: one fact, which the answer does not divide), `idle` when
+ * each of them was read quiet in turn, and `unknown` when one could not be
+ * read, with `causes` saying why ({@link MOB_UNKNOWN_CAUSES}); `unknown`
+ * with no cause when none of them was read. `idle` does not say that all
+ * were quiet at one instant. `membersRead` is how many of the members shown
+ * were read. Read `isIdle` to decide: it is true for the word `idle` and for
+ * no other.
+ *
+ * Nothing of any other member, of a mob those members own or of the mob's
+ * own work is part of it. A member's inbox entry counts as its work whoever
+ * sent it, so a viewer of a member learns that it has work slightly before
+ * the member's status would show the run.
+ */
+export interface MobMembersStanding {
+  readonly standing: MobStandingWord | (string & {});
+  /** Whether every member shown was read quiet in turn: the word `idle`. */
+  readonly isIdle: boolean;
+  readonly causes: readonly (MobUnknownCause | (string & {}))[];
+  readonly membersRead: number;
+}
+
+/**
  * Where one mob of a host stands, as `meta/mobs/standing` answers it:
  * Meerkat's own answer for the mob, handed on by the gateway unchanged. The
  * stdio gateway this SDK starts answers its host so, and a Console an
  * administrator of its access configuration. Every other caller of a Console
  * reads, for a loaded mob, `unknown` with the one cause
  * `members_not_visible` and no counts, whatever the mob holds and whatever
- * its members are doing or own.
+ * its members are doing or own; beside that word such a caller reads
+ * `membersStanding`, the standing of the members the Console shows it, when
+ * it is shown any.
  *
  * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
  * may send another word, which is kept as its text with `knownStanding`
@@ -6766,6 +6796,11 @@ export interface MobStanding {
   readonly counts: MobStandingCounts | null;
   /** The mark of an answer the host composed; `null` for the mob's own. */
   readonly composed: MobStandingComposed | null;
+  /**
+   * The standing of the members a Console shows its caller; `null` for the
+   * host, for an administrator and for a caller shown no member.
+   */
+  readonly membersStanding: MobMembersStanding | null;
 }
 
 function standingCount(counts: Record<string, unknown>, name: string): number {
@@ -6819,6 +6854,27 @@ export function parseMobStanding(raw: unknown): MobStanding {
     }
     composed = { ownStanding: mark.own_standing, ownCauses: [...(ownCauses as string[])] };
   }
+  let membersStanding: MobMembersStanding | null = null;
+  if (answer.members_standing !== undefined && answer.members_standing !== null) {
+    const read = hostingAnswer(answer.members_standing, "MobMembersStanding");
+    if (typeof read.standing !== "string") {
+      throw new ContractMismatchError("MobMembersStanding.standing must be a string");
+    }
+    const ofTheMembers = read.causes ?? [];
+    if (!Array.isArray(ofTheMembers) || !ofTheMembers.every((cause) => typeof cause === "string")) {
+      throw new ContractMismatchError("MobMembersStanding.causes must be a list of strings");
+    }
+    const membersRead = read.members_read;
+    if (typeof membersRead !== "number" || !Number.isInteger(membersRead) || membersRead < 0) {
+      throw new ContractMismatchError("MobMembersStanding.members_read must be a whole number");
+    }
+    membersStanding = {
+      standing: read.standing,
+      isIdle: read.standing === "idle",
+      causes: [...(ofTheMembers as string[])],
+      membersRead,
+    };
+  }
   return {
     mobId: answer.mob_id,
     standing: answer.standing,
@@ -6828,6 +6884,7 @@ export function parseMobStanding(raw: unknown): MobStanding {
     causes: [...(causes as string[])],
     counts,
     composed,
+    membersStanding,
   };
 }
 

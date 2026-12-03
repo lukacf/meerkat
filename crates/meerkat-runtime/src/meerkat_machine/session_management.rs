@@ -13663,26 +13663,50 @@ Ok::<(), RuntimeDriverError>(())
     /// running: the registration has a teardown coordinator installed, from
     /// the moment the unregister takes the registration up until it has
     /// ended (the registration is removed, or the unregister failed and let
-    /// it go). The drain window, in which ingress is refused as not ready,
-    /// lies inside that span. `false` when the session is not registered
-    /// here.
+    /// it go). `false` when the session is not registered here.
     ///
     /// `false` also for a registration that is leaving while nothing runs
-    /// for it: one left draining by an unregister that failed, and one whose
-    /// unregister is owed ([`Self::unregister_owed`]). Those do not end by
-    /// waiting. The next unregister, or the next registration of the
+    /// for it ([`Self::registration_leaving`] tells those): one whose own
+    /// runtime loop opened the unregister and whose teardown has not been
+    /// taken up yet, one left draining by an unregister that failed, and one
+    /// whose unregister is owed ([`Self::unregister_owed`]). Waiting does
+    /// not end those. The next unregister, or the next registration of the
     /// session, takes them up.
     ///
-    /// A door reads it to tell a registration that will be gone in a moment
-    /// (the host retires an idle session-owned registration on its own, for
-    /// one) from one that serves: input for the first belongs to the
-    /// registration built next.
+    /// A door reads it to decide a wait: a running unregister ends, and
+    /// input that would meet it belongs to the registration built next.
     pub async fn unregistration_in_progress(&self, session_id: &SessionId) -> bool {
         self.sessions
             .read()
             .await
             .get(session_id)
             .is_some_and(|entry| entry.unregister_coordinator.is_some())
+    }
+
+    /// Report whether `session_id`'s registration is leaving: its drain
+    /// window is open (the unregister's opening is committed and ingress is
+    /// refused as not ready), an unregister of it is running
+    /// ([`Self::unregistration_in_progress`]), or its unregister is owed
+    /// ([`Self::unregister_owed`]). `false` when the session is not
+    /// registered here.
+    ///
+    /// The drain window can be open while no unregister runs. The host
+    /// retires an idle session-owned registration from its own runtime loop:
+    /// the loop commits the unregister's opening and exits, and only then is
+    /// the teardown taken up. An unregister that failed after its opening
+    /// leaves the same.
+    ///
+    /// A door reads it to tell a registration that does not serve from one
+    /// that does: input refused by a leaving registration met a teardown,
+    /// which a caller may retry, and is not a request the session cannot
+    /// take.
+    pub async fn registration_leaving(&self, session_id: &SessionId) -> bool {
+        let draining = self.session_dsl_state(session_id).await.is_ok_and(|state| {
+            state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+        });
+        draining
+            || self.unregistration_in_progress(session_id).await
+            || self.unregister_owed(session_id).await
     }
 
     /// Wait while an unregister of `session_id`'s registration is running

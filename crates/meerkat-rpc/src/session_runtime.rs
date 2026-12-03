@@ -9446,11 +9446,13 @@ impl SessionRuntime {
     /// One that outlasts [`Self::LEAVING_REGISTRATION_WAIT`] is answered as
     /// the typed, retryable teardown in progress: it is running, so it ends.
     ///
-    /// A registration that is leaving while nothing runs for it (left
-    /// draining by an unregister that failed, or its unregister owed) is not
-    /// waited for: no wait ends it. The caller's registration step takes it
-    /// up, as it did before this wait existed: the runtime joins or starts
-    /// its teardown there and registers the session again.
+    /// A registration that is leaving while nothing runs for it (its own
+    /// runtime loop opened the unregister and the teardown is not taken up
+    /// yet, an unregister that failed left it draining, or its unregister is
+    /// owed) is not waited for: no wait ends it. The caller's registration
+    /// step takes it up, as it did before this wait existed: the runtime
+    /// joins or starts its teardown there, without this wait's bound, and
+    /// registers the session again.
     async fn wait_out_leaving_registration(
         &self,
         session_id: &SessionId,
@@ -10618,8 +10620,10 @@ impl SessionRuntime {
         // an idle session-owned registration on its own, after an empty
         // resume for one) is waited out first, so a prompt that meets its
         // drain window is served by the registration these steps build next
-        // and is not refused. An unregister that begins while the steps run
-        // gets the same once more.
+        // and is not refused. A registration that is leaving while no
+        // unregister runs for it is not waited for: the registration step
+        // takes it up. A registration that begins to leave while the steps
+        // run gets the same once more.
         //
         // A wait that runs out answers at once and cleans nothing up: the
         // registration it waited for is the running unregister's to end, and
@@ -10805,12 +10809,13 @@ impl SessionRuntime {
                 }
             }
 
-            if steps_run_again
-                || !self
-                    .runtime_adapter
-                    .unregistration_in_progress(session_id)
-                    .await
-            {
+            // The steps saw a registration that serves, or built one. If it
+            // is leaving by now (the host's own retirement opened its drain
+            // window, or an unregister took it up), the steps run once more:
+            // a running unregister is waited out, and a registration that is
+            // leaving with nothing running for it is taken up by the
+            // registration step.
+            if steps_run_again || !self.runtime_adapter.registration_leaving(session_id).await {
                 break;
             }
             steps_run_again = true;
@@ -10858,18 +10863,19 @@ impl SessionRuntime {
             Ok(pair) => pair,
             Err(e) => {
                 // An admission refusal keeps its typed code and data. One
-                // refusal is reworded: an unregister that took the
-                // registration up in the last instant before this admission
-                // (after the steps above saw it serving) refuses the input
-                // as not ready. That is a teardown in progress, which a
-                // caller may retry, not a request the session cannot take.
-                // It is answered at once and cleans nothing up: the
-                // registration is that unregister's to end.
+                // refusal is reworded: a registration that began to leave in
+                // the last instant before this admission (after the steps
+                // above saw it serving) refuses the input as not ready. That
+                // is a teardown, which a caller may retry, not a request the
+                // session cannot take: the prompt sent again is waited
+                // through a running unregister, or its registration step
+                // takes up a registration nothing runs for. It is answered
+                // at once and cleans nothing up: the registration is its
+                // teardown's to end, and one this call built that is left
+                // draining with nothing running is the next call's
+                // registration step's to take up.
                 if matches!(e, RuntimeDriverError::NotReady { .. })
-                    && (self
-                        .runtime_adapter
-                        .unregistration_in_progress(session_id)
-                        .await
+                    && (self.runtime_adapter.registration_leaving(session_id).await
                         || !self.runtime_adapter.contains_session(session_id).await)
                 {
                     return Err(runtime_driver_error_to_rpc(
@@ -30550,6 +30556,98 @@ mod tests {
             .await
             .expect("the prompt sent again is answered")
             .expect("the prompt sent again is served");
+        assert!(
+            text.contains("Hello from mock"),
+            "the served prompt's answer is not the model's: {text}"
+        );
+    }
+
+    /// A prompt whose registration steps saw a registration that serves, and
+    /// whose admission then meets a drain window no unregister runs for, is
+    /// answered the typed, retryable teardown in progress, and the prompt
+    /// sent again is served. The host's own retirement of an idle
+    /// registration opens the window so: its runtime loop commits the
+    /// unregister's opening and exits, and only then is the teardown taken
+    /// up. The row stages that span with the registration left draining.
+    #[tokio::test]
+    async fn a_prompt_whose_admission_meets_a_drain_window_no_unregister_runs_for_is_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let turn = |prompt: &'static str| {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            async move {
+                let (event_tx, _event_rx) = mpsc::channel(100);
+                runtime
+                    .start_turn_via_runtime(
+                        &session_id,
+                        prompt.into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|run| run.text)
+            }
+        };
+        // A first turn, so the session has a registration that serves.
+        turn("Hello").await.expect("the first turn");
+
+        // The next prompt runs its registration steps on the serving
+        // registration and is held at its admission.
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (go_on, go_on_rx) = tokio::sync::oneshot::channel();
+        *runtime
+            .runtime_accept_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached_tx, go_on_rx));
+        let prompt = tokio::spawn(turn("Hello again"));
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .expect("the prompt reached its admission")
+            .expect("the admission's hold reports");
+
+        // The registration's drain window opens and no unregister runs.
+        runtime
+            .runtime_adapter()
+            .test_leave_registration_draining_without_unregister(&session_id)
+            .await
+            .expect("staging: the drain is committed with no unregister running");
+
+        // The admission goes on and meets the drain window.
+        let _ = go_on.send(());
+        let refused = tokio::time::timeout(Duration::from_secs(30), prompt)
+            .await
+            .expect("the prompt that met the drain window at its admission is answered")
+            .expect("the prompt's task")
+            .expect_err("the drain window admits no input");
+        assert_eq!(
+            refused.code,
+            error::SESSION_BUSY,
+            "the refusal is the teardown in progress, not a request the session cannot take: {refused:?}"
+        );
+        let data = refused.data.as_ref().expect("typed retryable data");
+        assert_eq!(
+            data["kind"],
+            SessionError::RUNTIME_TEARDOWN_IN_PROGRESS_KIND,
+            "{refused:?}"
+        );
+        assert_eq!(data["retryable"], true, "{refused:?}");
+
+        // The prompt sent again is served: its registration step takes the
+        // leaving registration up and registers the session again.
+        let text = tokio::time::timeout(Duration::from_secs(30), turn("Hello again"))
+            .await
+            .expect("the prompt sent again after a drain no unregister runs for is answered")
+            .expect("the prompt sent again after a drain no unregister runs for is served");
         assert!(
             text.contains("Hello from mock"),
             "the served prompt's answer is not the model's: {text}"

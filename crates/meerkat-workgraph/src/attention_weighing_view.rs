@@ -73,8 +73,9 @@ pub enum AttentionWeighingRecordValue {
     /// was staged: what the run did is not known. The started revision
     /// (`item_revision`), the count and the claim of that start are kept.
     /// The old request is never sent again, and nothing starts until a
-    /// write by another than a pursuer is marked past the started revision
-    /// or an operator reconciles the record.
+    /// write by a named writer other than the binding's own target is
+    /// marked past the started revision or an operator reconciles the
+    /// record.
     EndedIncomplete,
 }
 
@@ -369,6 +370,11 @@ pub enum AttentionContinuityVerdict {
     /// It does not: no attention turn starts and none is resolved in this
     /// store until a declared restore.
     NotCarried,
+    /// The witness carries the ledger, and the store was written past the
+    /// ledger by a writer that knows no ledger (an earlier build, or a
+    /// store object that holds no witness): no attention turn starts and
+    /// none is resolved in this store until a declared restore.
+    StoreWrittenPast,
     /// Not settled yet, ask again: the witness was told of a resolution it
     /// has not counted, so for this moment it names nothing. It is the
     /// witness's own word, never read from the counts, and it is not "not
@@ -384,11 +390,20 @@ impl AttentionContinuityVerdict {
     /// was told of is not counted yet, it names nothing and the machine
     /// answers "not carried" for that: the witness's word is shown in its
     /// place.
-    fn of(not_settled_yet: bool, carried: bool) -> Self {
+    pub(crate) fn of(
+        not_settled_yet: bool,
+        carried: bool,
+        cause: attention_dsl::AttentionContinuityCause,
+    ) -> Self {
         match (not_settled_yet, carried) {
             (true, true | false) => Self::AnnouncementOutstanding,
             (false, true) => Self::Carried,
-            (false, false) => Self::NotCarried,
+            // The machine's cause for a ledger that is not carried, by name.
+            (false, false) => match cause {
+                attention_dsl::AttentionContinuityCause::StoreWrittenPast => Self::StoreWrittenPast,
+                attention_dsl::AttentionContinuityCause::NotCarriedByTheWitness
+                | attention_dsl::AttentionContinuityCause::Carried => Self::NotCarried,
+            },
         }
     }
 }
@@ -431,16 +446,15 @@ pub enum AttentionContinuityView {
 
 impl AttentionContinuityView {
     /// The view of one reading of the ledger's head and the witness, with
-    /// the witness's own word for the moment and the machine's answer for
-    /// it.
+    /// the verdict for that moment ([`AttentionContinuityVerdict::of`]: the
+    /// witness's own word, or the machine's answer).
     pub(crate) fn read(
         ledger_epoch: u64,
         ledger_starts: u64,
         ledger_resolutions: u64,
         enrolled: bool,
         witness: AttentionWitnessView,
-        not_settled_yet: bool,
-        carried: bool,
+        verdict: AttentionContinuityVerdict,
     ) -> Self {
         Self::Read {
             ledger_epoch,
@@ -448,7 +462,7 @@ impl AttentionContinuityView {
             ledger_resolutions,
             enrolled,
             witness,
-            verdict: AttentionContinuityVerdict::of(not_settled_yet, carried),
+            verdict,
         }
     }
 }
@@ -566,8 +580,9 @@ impl GoalAttentionStatus {
 
 /// Who made the write a record's marked revision stands for. A mark is
 /// recorded only for a write whose commit names its writer and whose
-/// writer is another than a pursuer of the item: nobody is called
-/// "another" without a name. The tag `writer` says which answer it is.
+/// writer is not the binding's own target (another member that pursues
+/// the item is another for this record): nobody is called "another"
+/// without a name. The tag `writer` says which answer it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "writer", rename_all = "snake_case")]
@@ -644,7 +659,8 @@ pub enum AttentionWeighingView {
         /// beside any record value. While it is not `0` the effects of
         /// that start's run are not known, whatever the record says now.
         incomplete_end_starts: u64,
-        /// The item revision at which a write by another than a pursuer
+        /// The item revision at which a write by a named writer other
+        /// than the binding's own target
         /// was last marked while a start was outstanding or after it
         /// ended incomplete; `0` for none. `0` beside an `ended_incomplete`
         /// record whose item moved past `item_revision` reads "moved
@@ -743,8 +759,8 @@ pub struct AttentionIncompleteEndRecordView {
     /// The marker: the count of the start whose run ended incomplete.
     /// Never `0` in this list.
     pub incomplete_end_starts: u64,
-    /// The item revision of a marked write by another than a pursuer; `0`
-    /// for none.
+    /// The item revision of a marked write by a named writer other than
+    /// the binding's own target; `0` for none.
     pub marked_item_revision: u64,
     /// Who made that write, by name; `not_marked` exactly while
     /// `marked_item_revision` is `0`.

@@ -356,6 +356,7 @@ impl WorkGraphService {
             .store
             .insert_item_with_targets(item, event, targets.clone())
             .await?;
+        self.notify_item(&item);
         Ok(WorkItemView::new(item, targets))
     }
 
@@ -420,7 +421,10 @@ impl WorkGraphService {
             .insert_item_admitted_with_targets(item, event, admission, fence, targets)
             .await?;
         match inserted {
-            WorkItemAdmissionInsert::Inserted(item) => Ok(WorkAdmissionOutcome::Created(item)),
+            WorkItemAdmissionInsert::Inserted(item) => {
+                self.notify_item(&item);
+                Ok(WorkAdmissionOutcome::Created(item))
+            }
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
@@ -460,8 +464,37 @@ impl WorkGraphService {
         request: GoalCreateRequest,
         targets: WorkItemTargets,
     ) -> Result<WorkGoalView, WorkGraphError> {
+        self.create_goal_with_targets_as(request, targets, false)
+            .await
+    }
+
+    /// [`Self::recreate_goal`] with the targets the goal's item starts with,
+    /// in the same store write as the item and its attention binding
+    /// ([`crate::WorkGraphStore::insert_goal_with_targets_recreated`]). With
+    /// no target this is `recreate_goal`. Where the store keeps an attention
+    /// weighing ledger the new binding's first record is unresolved, as for
+    /// every re-creation, and no creator is stated for it.
+    pub async fn recreate_goal_with_targets(
+        &self,
+        request: GoalCreateRequest,
+        targets: WorkItemTargets,
+    ) -> Result<WorkGoalView, WorkGraphError> {
+        self.create_goal_with_targets_as(request, targets, true)
+            .await
+    }
+
+    async fn create_goal_with_targets_as(
+        &self,
+        request: GoalCreateRequest,
+        targets: WorkItemTargets,
+        recreated: bool,
+    ) -> Result<WorkGoalView, WorkGraphError> {
         if targets.is_none() {
-            let created = self.create_goal(request).await?;
+            let created = if recreated {
+                self.recreate_goal(request).await?
+            } else {
+                self.create_goal(request).await?
+            };
             return Ok(WorkGoalView::new(
                 WorkItemView::without_targets(created.item),
                 created.attention,
@@ -519,31 +552,47 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = match self.binding_creator(&attention.target).await {
-            Some(creator) => {
-                self.store
-                    .insert_goal_with_targets_created_by(
-                        item,
-                        item_event,
-                        attention,
-                        attention_event,
-                        targets.clone(),
-                        creator,
-                    )
-                    .await?
-            }
-            None => {
-                self.store
-                    .insert_goal_with_targets(
-                        item,
-                        item_event,
-                        attention,
-                        attention_event,
-                        targets.clone(),
-                    )
-                    .await?
+        let (item, attention) = if recreated {
+            // A re-creation is unresolved whoever makes it: no creator is
+            // stated for it.
+            self.store
+                .insert_goal_with_targets_recreated(
+                    item,
+                    item_event,
+                    attention,
+                    attention_event,
+                    targets.clone(),
+                )
+                .await?
+        } else {
+            match self.binding_creator(&attention.target, None).await {
+                Some(creator) => {
+                    self.store
+                        .insert_goal_with_targets_created_by(
+                            item,
+                            item_event,
+                            attention,
+                            attention_event,
+                            targets.clone(),
+                            creator,
+                        )
+                        .await?
+                }
+                None => {
+                    self.store
+                        .insert_goal_with_targets(
+                            item,
+                            item_event,
+                            attention,
+                            attention_event,
+                            targets.clone(),
+                        )
+                        .await?
+                }
             }
         };
+        self.notify_item(&item);
+        self.notify_binding(&attention);
         Ok(WorkGoalView::new(
             WorkItemView::new(item, targets),
             attention,
@@ -632,6 +681,7 @@ impl WorkGraphService {
                     .await?
             }
         };
+        self.notify_item(&item);
         Ok(WorkItemView::new(item, targets))
     }
 }

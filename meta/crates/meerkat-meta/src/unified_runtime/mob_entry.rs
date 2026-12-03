@@ -649,6 +649,14 @@ impl<'rt> MobEntryRef<'rt> {
         self.entry().mob_runtime.workgraph_realm_migration()
     }
 
+    /// How the resolved mob's start left the attention ledger of its
+    /// WorkGraph store.
+    pub(crate) fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.entry().mob_runtime.workgraph_attention_ledger_start()
+    }
+
     /// The resolved mob's lossy WorkGraph fact hub.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn workgraph_fact_hub(&self) -> Option<crate::workgraph_events::WorkGraphFactHub> {

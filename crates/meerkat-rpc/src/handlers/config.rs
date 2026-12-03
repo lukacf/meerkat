@@ -356,6 +356,26 @@ pub async fn handle_set(
         Err(response) => return response,
     };
 
+    // A full replace writes the typed configuration, which cannot state the
+    // two keys of the WorkGraph attention ledger and would drop them
+    // without a word. Judged on the payload as sent, wrapped or direct,
+    // before it is typed: a payload that names either, on or off, is
+    // refused, and a payload that names neither keeps what the document
+    // states. A text that is no JSON value names nothing here and is
+    // refused by the typed reader below.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(key) = [value.get("config"), Some(&value)]
+            .into_iter()
+            .flatten()
+            .find_map(meerkat_core::WorkGraphAttentionHostKeys::named_in_json)
+    {
+        return RpcResponse::error(
+            id,
+            error::INVALID_PARAMS,
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key),
+        );
+    }
+
     let (config, expected_generation) = match serde_json::from_str::<ConfigSetParams>(text) {
         Ok(ConfigSetParams::Wrapped {
             config,

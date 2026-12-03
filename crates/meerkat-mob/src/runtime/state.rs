@@ -448,6 +448,54 @@ pub(super) struct SubmitWorkPayload {
     /// any external work, and the member's native admission alone decides
     /// the input.
     pub governed_input: Option<Box<GovernedInputDelivery>>,
+    /// A WorkGraph attention continuation realized for this work in place
+    /// of a turn built from `content`. Shell dispatch carrier only: the
+    /// MobMachine admits the same identity facts as for any internal work,
+    /// and the member's native admission alone decides the input. It is
+    /// never stored and never sent to another host.
+    pub attention_continuation: Option<Box<AttentionContinuationDelivery>>,
+}
+
+/// A WorkGraph attention continuation and the channel that forwards the
+/// member session's canonical admission of it back to the one who handed it
+/// over.
+#[derive(Debug)]
+pub(super) struct AttentionContinuationDelivery {
+    pub(super) input: meerkat_runtime::ContinuationInput,
+    pub(super) admission_tx: super::handle::MemberInputAdmissionSender,
+}
+
+/// Why a WorkGraph attention continuation is refused for a member that is
+/// hosted elsewhere or has no session binding.
+pub(super) const ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION: &str =
+    "a WorkGraph attention continuation requires a local session-backed member";
+
+/// Whether `input` is the hand-over of a started attention turn: its
+/// overlay carries a start the attention ledger recorded, readable by this
+/// build, and its idempotency key is that start's attempt key.
+///
+/// It is what both doors of an attention continuation (the handle's and
+/// the provisioner's) require before they admit anything. The executor
+/// that runs the turn keys its check before dispatch on the carried start:
+/// a turn that carries one and is not on its first dispatch is not run
+/// again. An attention continuation without it would reach an executor as
+/// an ordinary input and could be sent again after a restart, so it is
+/// refused here ([`crate::MobError::AttentionContinuationUnbound`]). The
+/// key is compared too: the session takes one input per key once, and only
+/// the attempt's key makes a second hand-over of the same start the same
+/// input.
+#[cfg(feature = "runtime-adapter")]
+pub(super) fn attention_continuation_carries_its_start(
+    input: &meerkat_runtime::ContinuationInput,
+) -> bool {
+    let Ok(Some(turn)) =
+        meerkat::workgraph_attention_started_turn_from_overlay(input.turn_tool_overlay.as_ref())
+    else {
+        return false;
+    };
+    input.header.idempotency_key.as_ref().is_some_and(|key| {
+        key.0 == meerkat::workgraph_attention_attempt_continuation_key(turn.attempt())
+    })
 }
 
 /// A caller-bound governed input and the channel that forwards the member

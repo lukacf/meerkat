@@ -20,8 +20,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use meerkat::{
-    FactoryAgentBuilder, MemoryWorkGraphStore, SqliteWorkGraphStore, WorkGraphService,
-    WorkGraphStore, WorkGraphToolSurface, WorkNamespace,
+    AttentionLedgerHost, AttentionLedgerOptIn, AttentionWitnessPlace, FactoryAgentBuilder,
+    MemoryWorkGraphStore, SqliteWorkGraphStore, WorkGraphService, WorkGraphStore,
+    WorkGraphToolSurface, WorkNamespace,
 };
 
 use crate::workgraph_admission::{
@@ -59,13 +60,151 @@ pub fn open_workgraph_service(state_dir: &Path, realm_id: &str) -> Option<WorkGr
 /// swallowed, so composition sites can record the sanctioned boot-without
 /// posture as a health-visible storage-slot degradation (M4) rather than a
 /// warn line alone.
+///
+/// The service is the one of a host that stated nothing: opted out of the
+/// attention weighing ledger, with no directory for its continuity witness.
+/// A caller that holds what the host's configuration file states opens it
+/// with [`open_workgraph_service_for_host`] instead.
 pub fn open_workgraph_service_reporting(
     state_dir: &Path,
     realm_id: &str,
 ) -> Result<WorkGraphService, String> {
+    open_workgraph_service_for_host(
+        state_dir,
+        realm_id,
+        &meerkat::WorkGraphAttentionHostKeys::default(),
+    )
+}
+
+/// The place of the continuity witness of `state_dir`'s WorkGraph store in
+/// `directory`: the state directory is the root the witness must lie
+/// outside of, and the store's label is the installation's meerkat-level
+/// realm id ([`crate::storage_layout::MetaStorageLayout::meerkat_level_realm`]),
+/// the same on every start of that state directory.
+///
+/// A gateway's start and the operator's commands on the same state directory
+/// (`meta_gateway storage-declare-restore`, `storage-reconcile-attention`)
+/// all build the place here, so they name one witness file. An `Err` is an
+/// installation that has no realm id to name (unadopted, or mid-adoption).
+/// The directory is not checked here: the store's entry that takes hold of
+/// the witness refuses one that is not absolute, is not there, or lies in
+/// the state directory.
+pub fn attention_continuity_witness_place(
+    state_dir: &Path,
+    directory: &Path,
+) -> Result<AttentionWitnessPlace, String> {
+    let layout = crate::storage_layout::MetaStorageLayout::with_injected_roots(
+        state_dir.to_path_buf(),
+        None,
+    );
+    let realm = layout.meerkat_level_realm().map_err(|error| {
+        format!(
+            "the state directory {} names no meerkat-level realm: {error}",
+            state_dir.display()
+        )
+    })?;
+    Ok(AttentionWitnessPlace::in_directory(
+        directory,
+        state_dir,
+        realm.as_str(),
+    ))
+}
+
+/// Why the continuity witness of a state directory's WorkGraph store was
+/// not held on a store handle.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AttentionWitnessHoldRefusal {
+    /// The witness has no place: the state directory names no meerkat-level
+    /// realm (an unadopted installation, or one mid-adoption). Nothing was
+    /// asked of the store.
+    NoPlace { detail: String },
+    /// The store's entry that takes hold of the witness refused: the
+    /// directory is not absolute, is not there, or lies in the state
+    /// directory; another holder has the witness open; its lock cannot be
+    /// opened; or the handle holds a witness already. `reason` is that
+    /// entry's own word, which names no finer kind.
+    NotHeld { reason: String },
+}
+
+impl AttentionWitnessHoldRefusal {
+    /// The refusal's kind, as its serialized form tags it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NoPlace { .. } => "no_place",
+            Self::NotHeld { .. } => "not_held",
+        }
+    }
+}
+
+impl std::fmt::Display for AttentionWitnessHoldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPlace { detail } => write!(f, "the witness has no place: {detail}"),
+            Self::NotHeld { reason } => write!(f, "the witness is not held: {reason}"),
+        }
+    }
+}
+
+/// Take hold of the continuity witness of `state_dir`'s WorkGraph store in
+/// `witness_dir` and give it to `store`: what an operator's command does on
+/// the handle it opened, with no gateway running, before it declares a
+/// restore or reconciles a binding. It opens no store, and writes nothing
+/// but the lock beside the witness file (a witness file is written by the
+/// ledger's creation and by a declared restore, never by holding). A store
+/// handle takes one witness, once; the hold ends when the handle is
+/// dropped.
+pub fn hold_attention_continuity_witness(
+    store: &SqliteWorkGraphStore,
+    state_dir: &Path,
+    witness_dir: &Path,
+) -> Result<(), AttentionWitnessHoldRefusal> {
+    let place = attention_continuity_witness_place(state_dir, witness_dir)
+        .map_err(|detail| AttentionWitnessHoldRefusal::NoPlace { detail })?;
+    place
+        .hold_on(store)
+        .map_err(|reason| AttentionWitnessHoldRefusal::NotHeld { reason })
+}
+
+/// [`open_workgraph_service_reporting`] for a host that holds what its
+/// configuration file states about the attention weighing ledger.
+///
+/// This is the one place a gateway takes up the host's two statements about
+/// the attention weighing ledger: the opt-in
+/// (`[tools] workgraph_attention_ledger_enabled`, read by
+/// [`AttentionLedgerOptIn::from_host_keys`]) and the directory of the
+/// continuity witness (`[tools] workgraph_attention_continuity_witness_dir`,
+/// placed for this state directory by
+/// [`attention_continuity_witness_place`]). `attention` is the two keys as
+/// the host configuration file states them
+/// ([`crate::gateway_composition::load_gateway_host_workgraph_attention`],
+/// or the native realm's documents): the typed configuration the gateway's
+/// agents are built from does not carry them. The store is opened as for
+/// every host: opening hands it nothing. Both are paired with the opened
+/// store and
+/// put on the returned service
+/// ([`WorkGraphService::with_attention_ledger_host`]), from which they reach
+/// the places that receive them: the host start step
+/// (`run_workgraph_start_steps`, after the realm migration), which gives
+/// the store the witness and then the opt-in (a named witness the store
+/// refuses fails that step, and with it the launch), and the place a turn
+/// start is offered ([`WorkGraphService::attention_ledger_opt_in`]). Nothing
+/// here decides anything from either value. A directory whose place cannot be
+/// named is logged and the host holds none: an opted-in host then does not
+/// start, as one that named no directory (the ledger's step refuses a store
+/// that was given no witness).
+/// Every other WorkGraph service a Meta host builds carries the same two
+/// statements ([`with_host_workgraph_attention`]): the store answers what
+/// it keeps.
+pub fn open_workgraph_service_for_host(
+    state_dir: &Path,
+    realm_id: &str,
+    attention: &meerkat::WorkGraphAttentionHostKeys,
+) -> Result<WorkGraphService, String> {
     let path = state_dir.join(WORKGRAPH_STORE_FILE);
     let store = match SqliteWorkGraphStore::open(&path) {
-        Ok(store) => store,
+        Ok(store) => Arc::new(store),
         Err(error) => {
             tracing::warn!(
                 path = %path.display(),
@@ -75,7 +214,222 @@ pub fn open_workgraph_service_reporting(
             return Err(format!("{}: {error}", path.display()));
         }
     };
-    Ok(scoped_workgraph_service(Arc::new(store), realm_id))
+    Ok(with_host_workgraph_attention(
+        scoped_workgraph_service(store, realm_id),
+        Some(state_dir),
+        attention,
+    ))
+}
+
+/// Put what the host states about the attention weighing ledger on a
+/// WorkGraph service, whatever store the service was built over: the opt-in
+/// and the place of the continuity witness the host named.
+///
+/// One rule for every WorkGraph service of a Meta host: the host's
+/// statement goes with the service, and the STORE answers what it keeps at
+/// the host start step (`run_workgraph_start_steps`). A store that keeps
+/// an attention ledger (the state directory's own store, and an injected or
+/// a storage provider's store that is one of the same kind) takes the
+/// opt-in with the witness held, and refuses the start of an opted-in host
+/// that named no witness. A store that keeps none (the memory store of an
+/// ephemeral launch, any other store) answers `not_taken`, which the
+/// service logs as a warning for a host that opted in.
+///
+/// The witness has a place only where there is a state directory: the
+/// place is derived from it ([`attention_continuity_witness_place`]), as
+/// for the state directory's own store. A launch with no state directory
+/// names none, and a directory whose place cannot be named is logged and
+/// the host holds none: an opted-in host over a store that keeps a ledger
+/// then does not start.
+#[must_use]
+pub fn with_host_workgraph_attention(
+    service: WorkGraphService,
+    state_dir: Option<&Path>,
+    attention: &meerkat::WorkGraphAttentionHostKeys,
+) -> WorkGraphService {
+    let witness_place = match (state_dir, attention.continuity_witness_dir.as_deref()) {
+        (Some(state_dir), Some(directory)) => {
+            match attention_continuity_witness_place(state_dir, directory) {
+                Ok(place) => Some(place),
+                Err(error) => {
+                    tracing::error!(
+                        witness_directory = %directory.display(),
+                        error = %error,
+                        "the continuity witness of the WorkGraph attention ledger has no place; \
+                         nothing is started from the ledger",
+                    );
+                    None
+                }
+            }
+        }
+        (None, Some(directory)) => {
+            // Said only for a host that opted in: one that did not never
+            // touches the directory it named.
+            if attention.ledger_enabled {
+                tracing::error!(
+                    witness_directory = %directory.display(),
+                    "the continuity witness of the WorkGraph attention ledger has no place: \
+                     this launch has no state directory to place it for; nothing is started \
+                     from the ledger",
+                );
+            }
+            None
+        }
+        (Some(_) | None, None) => None,
+    };
+    let host = AttentionLedgerHost::new(AttentionLedgerOptIn::from_host_keys(attention))
+        .with_continuity_witness_place(witness_place);
+    service.with_attention_ledger_host(host)
+}
+
+/// The WorkGraph steps of a runtime's start, in their one order, before any
+/// member takes a turn:
+///
+/// 1. the realm migration
+///    ([`crate::workgraph_realm::migrate_member_bindings_to_mob_realms`]),
+///    which re-creates member-bound goals and their bindings in the mob
+///    realm;
+/// 2. the attention ledger's host start step
+///    ([`WorkGraphService::run_attention_ledger_host_start`]), which gives
+///    the store the host's continuity witness (when the host named a
+///    directory for it) and then hands the host's opt-in to the store.
+///
+/// The order is the point: what the store does at the host start reads the
+/// bindings as they stand, so a binding the migration re-creates must exist
+/// before it, or a goal that predates the ledger would begin as one created
+/// under it. The runtime runs both steps before it creates or loads its
+/// mob, so no member is revived before the host holds its witness.
+///
+/// A failure of the migration is recorded in its report and not raised, as
+/// before. A failure of the ledger's step IS raised, and the caller fails
+/// its launch on it before any member is revived: an opted-in host that
+/// named no witness directory, one whose named witness cannot be held, one
+/// whose witness refuses to be enrolled for a new ledger and one over a
+/// ledger of a version this release does not know do not start. A ledger
+/// that is closed is not a failure (no witness is enrolled for it, or the
+/// witness does not carry it, as after a state directory was put back from
+/// a copy): the host starts and nothing is started from the ledger until
+/// the restore is declared. Which of these a start was is answered typed
+/// ([`WorkGraphAttentionLedgerStart`]), kept by the runtime and reported by
+/// `meta/capabilities`; it is not read from a log line.
+pub(crate) async fn run_workgraph_start_steps(
+    service: &WorkGraphService,
+    realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationMode,
+) -> Result<WorkGraphStartSteps, meerkat::WorkGraphError> {
+    let realm_migration =
+        crate::workgraph_realm::migrate_member_bindings_to_mob_realms(service, realm_migration)
+            .await;
+    let outcome = service.run_attention_ledger_host_start().await?;
+    Ok(WorkGraphStartSteps {
+        realm_migration,
+        attention_ledger_start: WorkGraphAttentionLedgerStart::of(
+            service.attention_ledger_opt_in(),
+            outcome,
+        ),
+    })
+}
+
+/// What the WorkGraph steps of a runtime's start answered: the realm
+/// migration's report and how the start left the attention ledger.
+#[derive(Debug)]
+pub(crate) struct WorkGraphStartSteps {
+    pub(crate) realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationReport,
+    pub(crate) attention_ledger_start: WorkGraphAttentionLedgerStart,
+}
+
+/// How a runtime's start left the attention ledger of its mob's WorkGraph
+/// store: the typed answer of the ledger's host start step, set once at the
+/// start and never changed after. `meta/capabilities` reports it as
+/// `workgraph_attention_ledger_start`, tagged by `outcome`.
+///
+/// A start that was refused has none: the launch does not exist, and its
+/// `meta/init` error is the refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum WorkGraphAttentionLedgerStart {
+    /// The host did not opt in to the attention ledger: the step did
+    /// nothing, and no attention turn is started by this host.
+    NotOptedIn,
+    /// The host opted in, its witness is held and carries the ledger:
+    /// attention turns start.
+    Taken,
+    /// The host opted in and goes on with attention turns closed: nothing
+    /// is started from the ledger until a restore is declared.
+    TakenAttentionTurnsClosed {
+        reason: WorkGraphAttentionTurnsClosed,
+    },
+    /// The host opted in over a store that keeps no attention ledger (the
+    /// memory store of an ephemeral launch, a storage provider's store): no
+    /// ledger is made and no attention turn is started from one.
+    NotTaken,
+    /// The host opted in and the store answered its start with an outcome
+    /// this build does not know. Nothing is read into it: it is neither
+    /// taken nor not taken, and it is reported under a word of its own.
+    OutcomeNotKnown,
+}
+
+/// Why a host that opted in goes on with attention turns closed: the
+/// ledger's own reason, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkGraphAttentionTurnsClosed {
+    /// The ledger exists and no continuity witness is enrolled for it.
+    LedgerExistsClosed,
+    /// The store held rows of an earlier ledger whose head was lost, and
+    /// the head was made anew, closed, at this start.
+    LedgerCreatedClosedOverEarlierRows,
+    /// A witness is enrolled for the ledger and does not carry it now (a
+    /// state directory put back from a copy, a witness file that is gone).
+    ContinuityNotCarried,
+    /// The witness carries the ledger and the store was written past the
+    /// ledger by a writer that knows no ledger (an earlier build, or a store
+    /// object that holds no witness). Nothing starts until a restore is
+    /// declared.
+    StoreWrittenPastTheLedger,
+    /// The store named a reason this build does not know. Attention turns
+    /// are closed all the same: an answer that is not understood is never
+    /// read as taken.
+    ReasonNotKnown,
+}
+
+impl WorkGraphAttentionLedgerStart {
+    /// The store's answer to the host start step, for a host with this
+    /// opt-in. Every reason this build knows is named with its word; a
+    /// reason it does not know stays closed, under a word of its own.
+    fn of(opt_in: AttentionLedgerOptIn, outcome: meerkat::AttentionLedgerHostStartOutcome) -> Self {
+        use meerkat::AttentionLedgerHostStartOutcome as Outcome;
+        use meerkat::AttentionTurnsClosed as Closed;
+        if !opt_in.is_opted_in() {
+            return Self::NotOptedIn;
+        }
+        match outcome {
+            Outcome::NotTaken => Self::NotTaken,
+            Outcome::Taken => Self::Taken,
+            Outcome::TakenAttentionTurnsClosed { reason } => Self::TakenAttentionTurnsClosed {
+                reason: match reason {
+                    Closed::LedgerExistsClosed => WorkGraphAttentionTurnsClosed::LedgerExistsClosed,
+                    Closed::LedgerCreatedClosedOverEarlierRows => {
+                        WorkGraphAttentionTurnsClosed::LedgerCreatedClosedOverEarlierRows
+                    }
+                    Closed::ContinuityNotCarried => {
+                        WorkGraphAttentionTurnsClosed::ContinuityNotCarried
+                    }
+                    Closed::StoreWrittenPastTheLedger => {
+                        WorkGraphAttentionTurnsClosed::StoreWrittenPastTheLedger
+                    }
+                    // The store's reasons may grow. A reason this build
+                    // does not know is closed, never taken.
+                    #[allow(unreachable_patterns)]
+                    _ => WorkGraphAttentionTurnsClosed::ReasonNotKnown,
+                },
+            },
+            // The store's outcomes may grow. An outcome this build does not
+            // know is reported as not known, never as another outcome.
+            #[allow(unreachable_patterns)]
+            _ => Self::OutcomeNotKnown,
+        }
+    }
 }
 
 /// Build a realm-scoped [`WorkGraphService`] over an in-memory store, for
@@ -952,12 +1306,35 @@ pub fn attach_workgraph_tools(
 
 /// [`attach_workgraph_tools`] with the open failure reported instead of
 /// swallowed (see [`open_workgraph_service_reporting`]).
+///
+/// The store is opened for a host that stated nothing about the attention
+/// weighing ledger: the configuration `builder` was created with is the
+/// typed one, which does not carry the two keys. A gateway that read them
+/// from its host configuration file attaches with
+/// [`attach_workgraph_tools_for_host`].
 pub fn attach_workgraph_tools_reporting(
     builder: &FactoryAgentBuilder,
     state_dir: &Path,
     realm_id: &str,
 ) -> Result<(WorkGraphService, WorkGraphAdmissionSlot), String> {
-    let service = open_workgraph_service_reporting(state_dir, realm_id)?;
+    attach_workgraph_tools_for_host(
+        builder,
+        state_dir,
+        realm_id,
+        &meerkat::WorkGraphAttentionHostKeys::default(),
+    )
+}
+
+/// [`attach_workgraph_tools_reporting`] for a host that states `attention`
+/// about the attention weighing ledger: the two keys of its configuration
+/// file, taken up by [`open_workgraph_service_for_host`].
+pub fn attach_workgraph_tools_for_host(
+    builder: &FactoryAgentBuilder,
+    state_dir: &Path,
+    realm_id: &str,
+    attention: &meerkat::WorkGraphAttentionHostKeys,
+) -> Result<(WorkGraphService, WorkGraphAdmissionSlot), String> {
+    let service = open_workgraph_service_for_host(state_dir, realm_id, attention)?;
     let slot = install_workgraph_tools(builder, &service);
     Ok((service, slot))
 }
@@ -1131,6 +1508,545 @@ mod tests {
         assert!(
             open_workgraph_service(dir.path(), "broken-realm").is_none(),
             "open failure must degrade to None, not panic"
+        );
+    }
+
+    fn builder_with_host_config(dir: &Path, host_config: &str) -> FactoryAgentBuilder {
+        let mut config = Config::default();
+        config.merge_toml_str(host_config).expect("host config");
+        FactoryAgentBuilder::new(AgentFactory::new(dir).comms(true), config)
+    }
+
+    /// What a host configuration file with the text `host_config` states
+    /// about the attention weighing ledger, as a gateway reads it from the
+    /// file.
+    fn host_attention(host_config: &str) -> meerkat::WorkGraphAttentionHostKeys {
+        meerkat::WorkGraphAttentionHostKeys::from_toml_str(host_config).expect("host config")
+    }
+
+    /// The objects of the store file that belong to the attention weighing
+    /// ledger, by name.
+    fn ledger_objects(state_dir: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open_with_flags(
+            state_dir.join(WORKGRAPH_STORE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open the store file read-only");
+        let mut statement = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE name LIKE 'workgraph_attention_weighing%' ORDER BY name",
+            )
+            .expect("prepare");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    }
+
+    /// The host's opt-in to the attention weighing ledger is off unless the
+    /// host configuration sets it: a gateway whose configuration does not
+    /// name the key, or names it `false`, opens the store as before (the
+    /// file holds nothing of the ledger) and its service holds opted out,
+    /// as do the service of an ephemeral launch and of an injected store.
+    #[tokio::test]
+    async fn the_attention_ledger_opt_in_is_off_unless_the_host_configuration_sets_it() {
+        for host_config in [
+            "",
+            "[tools]\nworkgraph_enabled = true\n",
+            "[tools]\nworkgraph_attention_ledger_enabled = false\n",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let builder = builder_with_host_config(dir.path(), host_config);
+            let (service, _slot) = attach_workgraph_tools_for_host(
+                &builder,
+                dir.path(),
+                "opted-out",
+                &host_attention(host_config),
+            )
+            .expect("the store opens");
+            assert_eq!(
+                service.attention_ledger_opt_in(),
+                meerkat::AttentionLedgerOptIn::OptedOut,
+                "{host_config:?}"
+            );
+            assert_eq!(
+                ledger_objects(dir.path()),
+                Vec::<String>::new(),
+                "{host_config:?}"
+            );
+            // The runtime's start steps of such a host leave the file so.
+            let steps = run_workgraph_start_steps(&service, Default::default())
+                .await
+                .expect("the start steps of a host that did not opt in");
+            assert_eq!(
+                steps.attention_ledger_start,
+                WorkGraphAttentionLedgerStart::NotOptedIn,
+                "{host_config:?}"
+            );
+            assert_eq!(
+                ledger_objects(dir.path()),
+                Vec::<String>::new(),
+                "after the start steps: {host_config:?}"
+            );
+        }
+
+        // The entries that are handed no statement state none, over a
+        // memory store and over an injected one: the builder's typed
+        // configuration does not carry the key. A host puts its statement
+        // on such a service itself (`with_host_workgraph_attention`, the
+        // rows below), and then the store answers what it keeps.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let opted_in = builder_with_host_config(
+            dir.path(),
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n",
+        );
+        let (ephemeral, _slot) = attach_workgraph_tools_ephemeral(&opted_in, "ephemeral");
+        assert_eq!(
+            ephemeral.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedOut
+        );
+        let injected: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+        let (injected, _slot) = attach_workgraph_tools_with_store(&opted_in, injected, "injected");
+        assert_eq!(
+            injected.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedOut
+        );
+        // The open that takes no configuration states the default, and so
+        // does the attach that is handed only the builder: the typed
+        // configuration the builder holds does not carry the key.
+        let plain = open_workgraph_service_reporting(dir.path(), "plain").expect("the store opens");
+        assert_eq!(
+            plain.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedOut
+        );
+        let (by_builder, _slot) = attach_workgraph_tools_reporting(&opted_in, dir.path(), "plain")
+            .expect("the store opens");
+        assert_eq!(
+            by_builder.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedOut
+        );
+        assert_eq!(ledger_objects(dir.path()), Vec::<String>::new());
+    }
+
+    /// A gateway whose host configuration sets the key takes the opt-in up
+    /// where it opens the store: the service the gateway keeps (and the copy
+    /// scoped for a mob's members) answers it where a turn start is offered.
+    /// The runtime's start steps refuse a host that opted in and named no
+    /// witness directory, and nothing of the ledger is made; the row below
+    /// starts one that names it.
+    #[tokio::test]
+    async fn an_opted_in_host_configuration_reaches_the_service_and_the_start_steps() {
+        const HOST_CONFIG: &str = "[tools]\nworkgraph_attention_ledger_enabled = true\n";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let builder = builder_with_host_config(dir.path(), HOST_CONFIG);
+        let attention = host_attention(HOST_CONFIG);
+        assert_eq!(
+            meerkat::AttentionLedgerOptIn::from_host_keys(&attention),
+            meerkat::AttentionLedgerOptIn::OptedIn,
+            "what the gateway reads"
+        );
+        let (service, _slot) =
+            attach_workgraph_tools_for_host(&builder, dir.path(), "opted-in", &attention)
+                .expect("the store opens");
+        assert_eq!(
+            service.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedIn
+        );
+        assert_eq!(service.store().kind(), WorkGraphStoreKind::Sqlite);
+        assert_eq!(
+            ledger_objects(dir.path()),
+            Vec::<String>::new(),
+            "opening hands the store nothing, for an opted-in host too"
+        );
+        let scoped = meerkat_mob::mob_scoped_workgraph_service(
+            &service,
+            &meerkat_mob::MobId::from("opted-in"),
+        )
+        .expect("mob realm")
+        .expect("a mob-scoped service");
+        assert_eq!(
+            scoped.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedIn
+        );
+
+        for start in 0..2 {
+            let failed = run_workgraph_start_steps(&service, Default::default())
+                .await
+                .expect_err("an opted-in host that names no witness directory");
+            assert!(
+                failed
+                    .to_string()
+                    .contains("was given no continuity witness"),
+                "start {start}: {failed}"
+            );
+            assert_eq!(
+                ledger_objects(dir.path()),
+                Vec::<String>::new(),
+                "start {start}: no ledger was made"
+            );
+        }
+
+        let for_host = open_workgraph_service_for_host(dir.path(), "opted-in", &attention)
+            .expect("the store opens again");
+        assert_eq!(
+            for_host.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedIn
+        );
+        assert_eq!(
+            for_host.attention_ledger_host().continuity_witness_place(),
+            None,
+            "the opt-in names no directory"
+        );
+    }
+
+    /// The file names in a directory, sorted.
+    fn names_in(directory: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(directory)
+            .expect("read the directory")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// A gateway whose host configuration names a directory for the
+    /// continuity witness takes it up where it opens the store: the place is
+    /// that directory, the state directory and the installation's realm id,
+    /// the same place the operator's commands build; opening touches
+    /// neither the directory nor the store; the runtime's start steps hold
+    /// the witness before the host start step makes the ledger, so the
+    /// creation enrolls it. An opted-out host that names the directory does
+    /// not touch it and makes no ledger. A directory inside the state
+    /// directory is refused at the start steps: they answer an error that
+    /// carries the store's reason, and no ledger is made (the runtime fails
+    /// its launch on that error before it creates or loads its mob).
+    #[tokio::test]
+    async fn a_host_configuration_with_a_witness_directory_reaches_the_start_steps() {
+        let state = tempfile::tempdir().expect("state dir");
+        let witness = tempfile::tempdir().expect("witness dir");
+        let both = format!(
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+             workgraph_attention_continuity_witness_dir = \"{}\"\n",
+            witness.path().display()
+        );
+        let builder = builder_with_host_config(state.path(), &both);
+        let (service, _slot) = attach_workgraph_tools_for_host(
+            &builder,
+            state.path(),
+            "witness",
+            &host_attention(&both),
+        )
+        .expect("the store opens");
+        let place = attention_continuity_witness_place(state.path(), witness.path())
+            .expect("a fresh installation names its realm");
+        assert_eq!(place.directory, witness.path());
+        assert_eq!(place.state_root, state.path());
+        assert!(!place.store_label.is_empty());
+        assert_eq!(
+            service.attention_ledger_host().continuity_witness_place(),
+            Some(&place),
+            "the gateway and the operator's commands name one place"
+        );
+        assert!(names_in(witness.path()).is_empty(), "opening holds nothing");
+        assert_eq!(ledger_objects(state.path()), Vec::<String>::new());
+
+        let steps = run_workgraph_start_steps(&service, Default::default())
+            .await
+            .expect("the start steps of a host whose witness is held");
+        assert_eq!(
+            steps.attention_ledger_start,
+            WorkGraphAttentionLedgerStart::Taken,
+            "the witness is held and carries the ledger it was enrolled for"
+        );
+        assert_eq!(
+            serde_json::to_value(steps.attention_ledger_start).expect("the answer's wire form"),
+            serde_json::json!({ "outcome": "taken" })
+        );
+        let report = steps.realm_migration;
+        assert_eq!(
+            report.outcome,
+            crate::workgraph_realm::WorkGraphRealmMigrationOutcome::Completed,
+            "the migration ran as the first step: {report:?}"
+        );
+        assert_eq!(
+            report.mode,
+            crate::workgraph_realm::WorkGraphRealmMigrationMode::Apply
+        );
+        let names = names_in(witness.path());
+        assert!(
+            names.iter().any(|name| name.ends_with(".witness")),
+            "the ledger's creation enrolled the witness: {names:?}"
+        );
+        assert!(
+            !ledger_objects(state.path()).is_empty(),
+            "the ledger was made"
+        );
+        // The copy scoped for a mob's members is the same host.
+        let scoped = meerkat_mob::mob_scoped_workgraph_service(
+            &service,
+            &meerkat_mob::MobId::from("witness"),
+        )
+        .expect("mob realm")
+        .expect("a mob-scoped service");
+        assert_eq!(
+            scoped.attention_ledger_host().continuity_witness_place(),
+            Some(&place),
+            "the copy carries the host's place"
+        );
+        // A second runtime's start steps over the same store handle keep the
+        // witness the handle took: nothing new is written.
+        let again = run_workgraph_start_steps(&scoped, Default::default())
+            .await
+            .expect("a second runtime's start steps over the same handle");
+        assert_eq!(
+            again.attention_ledger_start,
+            WorkGraphAttentionLedgerStart::Taken
+        );
+        assert_eq!(names_in(witness.path()), names);
+        // The closed answers' wire form (the gateway row reads them from a
+        // real restart).
+        assert_eq!(
+            serde_json::to_value(WorkGraphAttentionLedgerStart::TakenAttentionTurnsClosed {
+                reason: WorkGraphAttentionTurnsClosed::ContinuityNotCarried
+            })
+            .expect("the answer's wire form"),
+            serde_json::json!({
+                "outcome": "taken_attention_turns_closed",
+                "reason": "continuity_not_carried"
+            })
+        );
+
+        // An opted-out host that names the directory.
+        let state_off = tempfile::tempdir().expect("state dir");
+        let witness_off = tempfile::tempdir().expect("witness dir");
+        let off = format!(
+            "[tools]\nworkgraph_attention_continuity_witness_dir = \"{}\"\n",
+            witness_off.path().display()
+        );
+        let builder = builder_with_host_config(state_off.path(), &off);
+        let (service, _slot) = attach_workgraph_tools_for_host(
+            &builder,
+            state_off.path(),
+            "off",
+            &host_attention(&off),
+        )
+        .expect("the store opens");
+        assert_eq!(
+            service.attention_ledger_opt_in(),
+            meerkat::AttentionLedgerOptIn::OptedOut
+        );
+        let off_steps = run_workgraph_start_steps(&service, Default::default())
+            .await
+            .expect("the start steps of an opted-out host that names a directory");
+        assert_eq!(
+            off_steps.attention_ledger_start,
+            WorkGraphAttentionLedgerStart::NotOptedIn
+        );
+        assert_eq!(
+            serde_json::to_value(off_steps.attention_ledger_start).expect("the answer's wire form"),
+            serde_json::json!({ "outcome": "not_opted_in" })
+        );
+        assert_eq!(ledger_objects(state_off.path()), Vec::<String>::new());
+        assert!(
+            names_in(witness_off.path()).is_empty(),
+            "an opted-out host leaves the witness directory untouched: {:?}",
+            names_in(witness_off.path())
+        );
+
+        // A directory inside the state directory.
+        let state_in = tempfile::tempdir().expect("state dir");
+        let inside = state_in.path().join("witness");
+        std::fs::create_dir(&inside).expect("a directory inside the state dir");
+        let bad = format!(
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+             workgraph_attention_continuity_witness_dir = \"{}\"\n",
+            inside.display()
+        );
+        let builder = builder_with_host_config(state_in.path(), &bad);
+        let (service, _slot) =
+            attach_workgraph_tools_for_host(&builder, state_in.path(), "in", &host_attention(&bad))
+                .expect("the store opens");
+        let failed = run_workgraph_start_steps(&service, Default::default())
+            .await
+            .expect_err("a named witness the store refuses fails the start steps");
+        assert!(
+            failed.to_string().contains("inside the restored root"),
+            "{failed}"
+        );
+        assert_eq!(
+            ledger_objects(state_in.path()),
+            Vec::<String>::new(),
+            "no ledger was made without its witness"
+        );
+        assert!(names_in(&inside).is_empty(), "nothing was written inside");
+        // The same directory through the commands' door: refused, typed.
+        let store = meerkat::SqliteWorkGraphStore::open(state_in.path().join(WORKGRAPH_STORE_FILE))
+            .expect("open");
+        let refusal = hold_attention_continuity_witness(&store, state_in.path(), &inside)
+            .expect_err("a directory inside the state dir");
+        assert_eq!(refusal.kind(), "not_held", "{refusal}");
+        assert!(
+            refusal.to_string().contains("inside the restored root"),
+            "{refusal}"
+        );
+    }
+
+    /// The host's statement goes with every WorkGraph service a host builds,
+    /// and the store answers what it keeps. The memory store of an
+    /// ephemeral launch keeps no attention ledger: an opted-in host's start
+    /// steps answer `not_taken` over it, with a witness directory named or
+    /// not; nothing is made and the named directory is not touched. A host
+    /// that states nothing is answered `not_opted_in`.
+    #[tokio::test]
+    async fn an_opted_in_host_over_a_store_that_keeps_no_ledger_is_answered_not_taken() {
+        let witness = tempfile::tempdir().expect("witness dir");
+        for host_config in [
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n".to_string(),
+            format!(
+                "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+                 workgraph_attention_continuity_witness_dir = \"{}\"\n",
+                witness.path().display()
+            ),
+        ] {
+            let service = with_host_workgraph_attention(
+                ephemeral_workgraph_service("ephemeral"),
+                None,
+                &host_attention(&host_config),
+            );
+            assert_eq!(
+                service.attention_ledger_opt_in(),
+                meerkat::AttentionLedgerOptIn::OptedIn,
+                "the statement goes with the service: {host_config:?}"
+            );
+            assert_eq!(
+                service.attention_ledger_host().continuity_witness_place(),
+                None,
+                "a launch with no state directory places no witness"
+            );
+            let steps = run_workgraph_start_steps(&service, Default::default())
+                .await
+                .expect("the start steps over a store that keeps no ledger");
+            assert_eq!(
+                steps.attention_ledger_start,
+                WorkGraphAttentionLedgerStart::NotTaken,
+                "{host_config:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(steps.attention_ledger_start).expect("the answer's wire form"),
+                serde_json::json!({ "outcome": "not_taken" })
+            );
+            assert!(
+                names_in(witness.path()).is_empty(),
+                "the named directory is not touched"
+            );
+        }
+        let silent = with_host_workgraph_attention(
+            ephemeral_workgraph_service("ephemeral"),
+            None,
+            &meerkat::WorkGraphAttentionHostKeys::default(),
+        );
+        let steps = run_workgraph_start_steps(&silent, Default::default())
+            .await
+            .expect("the start steps of a host that states nothing");
+        assert_eq!(
+            steps.attention_ledger_start,
+            WorkGraphAttentionLedgerStart::NotOptedIn
+        );
+    }
+
+    /// A SQLite WorkGraph store a caller opened in a directory of its own
+    /// and handed in, with the host's statement on its service.
+    fn injected_sqlite_service(
+        stores: &Path,
+        state_dir: &Path,
+        host_config: &str,
+    ) -> WorkGraphService {
+        let store: Arc<dyn WorkGraphStore> = Arc::new(
+            SqliteWorkGraphStore::open(stores.join(WORKGRAPH_STORE_FILE))
+                .expect("open the injected store"),
+        );
+        with_host_workgraph_attention(
+            scoped_workgraph_service(store, "injected"),
+            Some(state_dir),
+            &host_attention(host_config),
+        )
+    }
+
+    /// An injected store that keeps an attention ledger is a ledger host
+    /// like the state directory's own store: with the witness the host
+    /// named, placed for the state directory, the start steps hold the
+    /// witness and make the ledger in the injected store.
+    #[tokio::test]
+    async fn an_opted_in_host_over_an_injected_sqlite_store_keeps_the_ledger_with_its_witness() {
+        let state = tempfile::tempdir().expect("state dir");
+        let stores = tempfile::tempdir().expect("the injected store's directory");
+        let witness = tempfile::tempdir().expect("witness dir");
+        let both = format!(
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+             workgraph_attention_continuity_witness_dir = \"{}\"\n",
+            witness.path().display()
+        );
+        let service = injected_sqlite_service(stores.path(), state.path(), &both);
+        let place = attention_continuity_witness_place(state.path(), witness.path())
+            .expect("a fresh installation names its realm");
+        assert_eq!(
+            service.attention_ledger_host().continuity_witness_place(),
+            Some(&place),
+            "the witness is placed as for the state directory's own store"
+        );
+        assert_eq!(ledger_objects(stores.path()), Vec::<String>::new());
+
+        let steps = run_workgraph_start_steps(&service, Default::default())
+            .await
+            .expect("the start steps of a host whose witness is held");
+        assert_eq!(
+            steps.attention_ledger_start,
+            WorkGraphAttentionLedgerStart::Taken
+        );
+        let names = names_in(witness.path());
+        assert!(
+            names.iter().any(|name| name.ends_with(".witness")),
+            "the ledger's creation enrolled the witness: {names:?}"
+        );
+        assert!(
+            !ledger_objects(stores.path()).is_empty(),
+            "the ledger was made in the injected store"
+        );
+    }
+
+    /// The same store for an opted-in host that named no witness: the start
+    /// steps fail with the store's own reason, which is the true one, and
+    /// no ledger is made.
+    #[tokio::test]
+    async fn an_opted_in_host_over_an_injected_sqlite_store_without_a_witness_does_not_start() {
+        let state = tempfile::tempdir().expect("state dir");
+        let stores = tempfile::tempdir().expect("the injected store's directory");
+        let service = injected_sqlite_service(
+            stores.path(),
+            state.path(),
+            "[tools]\nworkgraph_attention_ledger_enabled = true\n",
+        );
+        let failed = run_workgraph_start_steps(&service, Default::default())
+            .await
+            .expect_err("an opted-in host that names no witness directory");
+        assert!(
+            failed
+                .to_string()
+                .contains("was given no continuity witness"),
+            "{failed}"
+        );
+        assert_eq!(
+            ledger_objects(stores.path()),
+            Vec::<String>::new(),
+            "no ledger was made"
         );
     }
 
@@ -3825,6 +4741,135 @@ comms = true
         assert_eq!(ephemeral_spec.workgraph_admission_slots.len(), 1);
     }
 
+    /// Keeps the origin of every commit notice it is told, in order.
+    #[derive(Default)]
+    struct ToldOrigins {
+        origins: std::sync::Mutex<Vec<meerkat::WorkGraphCommitOrigin>>,
+    }
+
+    impl meerkat::WorkGraphCommitObserver for ToldOrigins {
+        fn committed(&self, notice: meerkat::WorkGraphCommitNotice) {
+            self.origins
+                .lock()
+                .expect("told origins")
+                .push(notice.origin().clone());
+        }
+    }
+
+    /// WHO A WORKGRAPH WRITE IS ATTRIBUTED TO, BY THE DOOR IT CAME THROUGH.
+    /// The handler of the WorkGraph methods is the one place a host
+    /// operator is named as the origin of a write, and the name is the
+    /// principal the console authenticated for the connection. A write
+    /// through a console that authenticated a principal is told with that
+    /// principal as its operator. A console whose caller presented no
+    /// token, one whose principal is blank, and the host's stdin door name
+    /// nobody. Members of the request that spell a principal or an origin
+    /// change none of it: the request is not where the name comes from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workgraph_write_names_the_principal_its_door_authenticated_and_nobody_else() {
+        use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+        use meerkat::WorkGraphCommitOrigin as Origin;
+
+        async fn created(
+            service: &WorkGraphService,
+            admission: &crate::workgraph_admission::WorkGraphAdmission,
+            told: &ToldOrigins,
+            surface: WorkgraphSurface<'_>,
+            params: serde_json::Value,
+        ) -> Vec<Origin> {
+            handle_workgraph_method(
+                Some(service),
+                admission,
+                surface,
+                "meta/workgraph/create",
+                &params,
+            )
+            .await
+            .expect("the item is created");
+            std::mem::take(&mut *told.origins.lock().expect("told origins"))
+        }
+
+        let (runtime, service, _dispatcher, _dir, _mob_id) = bootstrapped_tool_plane().await;
+        let told = Arc::new(ToldOrigins::default());
+        let service = service.with_commit_observer(told.clone());
+        let admission = runtime.workgraph_admission();
+        let signed_in = WorkgraphSurface::Console {
+            authenticated_principal: Some("operator-alice"),
+            person: None,
+            access: None,
+        };
+        let alice = Origin::Operator {
+            principal: "operator-alice".to_string(),
+        };
+        // What a caller could type to name somebody else.
+        let naming_another = serde_json::json!({
+            "title": "made by a caller that names another",
+            "principal": "operator-mallory",
+            "authenticated_principal": "operator-mallory",
+            "origin": { "operator": { "principal": "operator-mallory" } },
+            "commit_origin": { "operator": { "principal": "operator-mallory" } },
+        });
+
+        assert_eq!(
+            created(
+                &service,
+                &admission,
+                &told,
+                signed_in,
+                serde_json::json!({ "title": "made by a signed-in operator" }),
+            )
+            .await,
+            vec![alice.clone()],
+            "a console write is attributed to the principal the console authenticated"
+        );
+        assert_eq!(
+            created(
+                &service,
+                &admission,
+                &told,
+                signed_in,
+                naming_another.clone()
+            )
+            .await,
+            vec![alice],
+            "nothing in the request changes who the write is attributed to"
+        );
+        for (authenticated_principal, why) in [
+            (None, "a console whose caller presented no token"),
+            (Some("   "), "a console whose principal is blank"),
+        ] {
+            assert_eq!(
+                created(
+                    &service,
+                    &admission,
+                    &told,
+                    WorkgraphSurface::Console {
+                        authenticated_principal,
+                        person: None,
+                        access: None,
+                    },
+                    naming_another.clone(),
+                )
+                .await,
+                vec![Origin::Unattributed],
+                "{why} names nobody, whatever its request says"
+            );
+        }
+        assert_eq!(
+            created(
+                &service,
+                &admission,
+                &told,
+                WorkgraphSurface::HostStdin,
+                naming_another,
+            )
+            .await,
+            vec![Origin::Unattributed],
+            "the host's stdin door names nobody, whatever its request says"
+        );
+        runtime.handle().stop().await.expect("stop");
+    }
+
     // -- An item and its targets come from one store read ---------------------
 
     const FINISH_BY: &str = "2030-01-02T03:04:05Z";
@@ -4101,6 +5146,26 @@ comms = true
         {
             self.inner
                 .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+                .await
+        }
+
+        async fn insert_goal_with_targets_recreated(
+            &self,
+            item: meerkat::WorkItem,
+            item_event: meerkat::WorkGraphEvent,
+            attention: meerkat::WorkAttentionBinding,
+            attention_event: meerkat::WorkGraphEvent,
+            targets: meerkat::WorkItemTargets,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkAttentionBinding), meerkat::WorkGraphError>
+        {
+            self.inner
+                .insert_goal_with_targets_recreated(
+                    item,
+                    item_event,
+                    attention,
+                    attention_event,
+                    targets,
+                )
                 .await
         }
     }

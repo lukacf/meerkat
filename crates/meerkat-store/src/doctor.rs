@@ -332,6 +332,13 @@ pub const KNOWN_LEDGER_DOMAINS: &[&str] = &[
     // it is not in any expected-domain list either.
     "runtime-tool-grants",
     "workgraph",
+    // The WorkGraph attention weighing ledger, in the WorkGraph store's
+    // file. Provisioned only by the start of a host that opted in to it
+    // (`[tools] workgraph_attention_ledger_enabled`); absent on every other
+    // realm, so it is not in any expected-domain list either. Its tables
+    // (the records, the head, the items older than the ledger, the
+    // reconciliation receipts) are all of this one domain.
+    "workgraph-attention-weighing",
     // Lazily provisioned by the first wait on a work item, in the WorkGraph
     // store's file; absent on stores that never opened a wait, so it is not
     // in any expected-domain list either.
@@ -4178,6 +4185,76 @@ mod tests {
             finding.message
         );
         assert_eq!(finding.severity, FindingSeverity::Error);
+    }
+
+    /// A WorkGraph store whose host opted in to the attention weighing
+    /// ledger carries that ledger's domain row beside the WorkGraph one. It
+    /// is a domain this build knows: it is inventoried at its version with
+    /// no unknown-domain finding. A store without the ledger reads as it
+    /// always did: the domain is not expected of the file, so it is neither
+    /// a finding nor an inventory line.
+    #[tokio::test]
+    async fn workgraph_attention_ledger_domain_is_known_and_not_expected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let with_ledger = write_manifest(&root, "opted-in", "sqlite");
+        let without_ledger = write_manifest(&root, "opted-out", "sqlite");
+        for (realm_dir, domains) in [
+            (
+                &with_ledger,
+                "('workgraph', 1), ('workgraph-attention-weighing', 1)",
+            ),
+            (&without_ledger, "('workgraph', 1)"),
+        ] {
+            let conn = Connection::open(realm_dir.join("workgraph.sqlite3")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meerkat_schema (domain TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+            )
+            .unwrap();
+            conn.execute(
+                &format!("INSERT INTO meerkat_schema (domain, version) VALUES {domains}"),
+                [],
+            )
+            .unwrap();
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+        assert!(
+            !codes(&diagnosis).contains(&FINDING_UNKNOWN_LEDGER_DOMAIN),
+            "{diagnosis:?}"
+        );
+        assert!(
+            !codes(&diagnosis).contains(&FINDING_SCHEMA_FROM_THE_FUTURE),
+            "{diagnosis:?}"
+        );
+        let workgraph_domains = |realm_dir: &std::path::Path| {
+            diagnosis
+                .inventory
+                .iter()
+                .flat_map(|entry| entry.databases.iter())
+                .find(|database| database.path == realm_dir.join("workgraph.sqlite3"))
+                .expect("the workgraph database is inventoried")
+                .domains
+                .clone()
+        };
+        assert_eq!(
+            workgraph_domains(&with_ledger),
+            vec![
+                ("workgraph".to_string(), Some(1)),
+                ("workgraph-attention-weighing".to_string(), Some(1)),
+            ]
+        );
+        assert_eq!(
+            workgraph_domains(&without_ledger),
+            vec![("workgraph".to_string(), Some(1))]
+        );
+        assert!(KNOWN_LEDGER_DOMAINS.contains(&"workgraph-attention-weighing"));
+        assert!(
+            REALM_DATABASE_FILES
+                .iter()
+                .all(|(_, expected)| !expected.contains(&"workgraph-attention-weighing")),
+            "a lazily provisioned domain is expected of no file"
+        );
     }
 
     #[tokio::test]

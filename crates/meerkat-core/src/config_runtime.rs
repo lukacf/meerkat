@@ -542,6 +542,15 @@ impl ConfigRuntime {
         let store = Arc::clone(&self.store);
         let state_path = self.state_path.clone();
         let next = custody.current.saturating_add(1);
+        // A patch that names a key of the WorkGraph attention ledger says
+        // so once it is written (below). Read here, before the write takes
+        // the delta.
+        let attention_key = match &write {
+            DocumentWrite::Patch(delta) | DocumentWrite::PatchWithWarnings(delta) => {
+                crate::WorkGraphAttentionHostKeys::named_in_json(&delta.0)
+            }
+            DocumentWrite::Set(_) => None,
+        };
         let held = Arc::clone(&guard);
         let settled = crate::realm_admission::settle_entered(guard, async move {
             let mut custody = (custody, entered);
@@ -584,6 +593,16 @@ impl ConfigRuntime {
         .await
         .map_err(|lost| ConfigRuntimeError::Io(std::io::Error::other(lost.to_string())))?;
         let (config, warnings) = settled?;
+        if let Some(key) = attention_key {
+            // The write's answer does not show the two keys, and a host
+            // that is running goes on as it started: the write says once,
+            // where it is made, when it is obeyed.
+            tracing::info!(
+                key,
+                "{}",
+                crate::WorkGraphAttentionHostKeys::next_start_note(key)
+            );
+        }
         Ok((
             ConfigSnapshot {
                 config,

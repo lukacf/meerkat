@@ -57,7 +57,20 @@ type WorkGraphParts = (
     meerkat::WorkGraphService,
     meerkat_meta::workgraph_admission::WorkGraphAdmissionSlot,
     PathBuf,
+    meerkat_mob::WorkGraphPursuit,
 );
+
+/// The launch's pursuit of WorkGraph work over `service`, the launch's
+/// WorkGraph service: it asks once at the host start what attention turn
+/// each member of the launch mob is owed, and weighs committed writes only
+/// when the host opted in to the attention ledger, which the pursuit reads
+/// from the service. The launch goes on with the pursuit's value of the
+/// service, which answers the goal status read's start-pass member; the
+/// runtime's bootstrap attaches the pursuit after the WorkGraph's start
+/// steps.
+fn launch_workgraph_pursuit(service: meerkat::WorkGraphService) -> meerkat_mob::WorkGraphPursuit {
+    meerkat_meta::workgraph_pursuit::launch_pursuit(service)
+}
 
 /// This binary's own tracing target. Feeds
 /// `gateway_composition::default_tracing_filter`, which builds the same
@@ -945,6 +958,7 @@ fn build_persistent_session_service(
     mcp_apps: bool,
     realm_id: &str,
     host_config: Option<&Config>,
+    host_workgraph_attention: &meerkat::WorkGraphAttentionHostKeys,
     compaction: Option<&meerkat_core::config::CompactionRuntimeConfig>,
     member_mcp_custody: &Arc<meerkat_meta::MemberMcpCustody>,
     provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
@@ -1093,21 +1107,33 @@ fn build_persistent_session_service(
     // WorkGraph: durable store beside the schedule store, realm scoped to
     // the mob definition id (member tools + overlays + console RPCs). The
     // state dir travels along so the bootstrap spec can place the
-    // cross-process admission sidecar beside the store.
+    // cross-process admission sidecar beside the store. What the host
+    // configuration file states about the attention ledger goes with the
+    // open: the builder's typed configuration does not carry the two keys.
     let workgraph_state_dir = layout.state_dir().to_path_buf();
     let (workgraph, workgraph_slot) =
-        match meerkat_meta::workgraph_wiring::attach_workgraph_tools_reporting(
+        match meerkat_meta::workgraph_wiring::attach_workgraph_tools_for_host(
             &builder,
             &workgraph_state_dir,
             realm_id,
+            host_workgraph_attention,
         ) {
-            Ok((service, admission_slot)) => (
-                Some((service, admission_slot, workgraph_state_dir)),
-                meerkat_meta::storage_health::StorageSlotSummary::persistent(
-                    "workgraph",
-                    "SqliteWorkGraphStore",
-                ),
-            ),
+            Ok((service, _)) => {
+                // The launch's pursuit is made over the opened service, and
+                // the tools are installed over the pursuit's value of it,
+                // as rpc_gateway installs them.
+                let pursuit = launch_workgraph_pursuit(service);
+                let service = pursuit.workgraph_service().clone();
+                let admission_slot =
+                    meerkat_meta::workgraph_wiring::install_workgraph_tools(&builder, &service);
+                (
+                    Some((service, admission_slot, workgraph_state_dir, pursuit)),
+                    meerkat_meta::storage_health::StorageSlotSummary::persistent(
+                        "workgraph",
+                        "SqliteWorkGraphStore",
+                    ),
+                )
+            }
             Err(error) => (
                 None,
                 meerkat_meta::storage_health::StorageSlotSummary::degraded(
@@ -2817,6 +2843,135 @@ fn native_refusal_remedies(
     }
 }
 
+const STORAGE_DECLARE_RESTORE_USAGE: &str = "usage: meta_gateway storage-declare-restore --state-dir <dir> \
+     [--witness-dir <dir>] [--apply] [--json]\n\
+     Declare that the WorkGraph store of one Meta state directory was put back from an older \
+     copy. For a host that opted in to the WorkGraph attention ledger: run it once, after the \
+     files are in place and before a gateway starts on them. It raises the ledger's epoch, so \
+     nothing recorded before it starts an attention turn until an operator reconciles it.\n\
+     --witness-dir is the host's continuity witness directory (the value of [tools] \
+     workgraph_attention_continuity_witness_dir): with it the declaration seats the witness on \
+     the ledger again; without it the epoch is raised and no witness is seated, and a host that \
+     keeps a witness starts nothing from the ledger.\n\
+     Dry-run by default: a dry run declares NOTHING; --apply declares. Refuses a directory a \
+     runtime is using. Running it again declares again.\n\
+     Exit codes: 0 declared or nothing to declare, 1 refused or not completed, 2 usage error.";
+
+/// Maintenance verb: `meta_gateway storage-declare-restore`.
+fn run_storage_declare_restore(args: &[String]) -> i32 {
+    use meerkat_meta::workgraph_restore::{DeclareRestoreOutcome, DeclaredWitness};
+
+    let mut state_dir: Option<PathBuf> = None;
+    let mut witness_dir: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--state-dir" => match iter.next() {
+                Some(value) => state_dir = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!("--state-dir requires a directory\n{STORAGE_DECLARE_RESTORE_USAGE}");
+                    return 2;
+                }
+            },
+            "--witness-dir" => match iter.next() {
+                Some(value) => witness_dir = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!(
+                        "--witness-dir requires a directory\n{STORAGE_DECLARE_RESTORE_USAGE}"
+                    );
+                    return 2;
+                }
+            },
+            "--apply" => apply = true,
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("{STORAGE_DECLARE_RESTORE_USAGE}");
+                return 0;
+            }
+            other => {
+                eprintln!("unknown argument {other:?}\n{STORAGE_DECLARE_RESTORE_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(state_dir) = state_dir else {
+        eprintln!("--state-dir is required\n{STORAGE_DECLARE_RESTORE_USAGE}");
+        return 2;
+    };
+    let report = meerkat_meta::workgraph_restore::declare_workgraph_restore(
+        &state_dir,
+        witness_dir.as_deref(),
+        apply,
+    );
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("failed to serialize the declare-restore report: {error}");
+                return 1;
+            }
+        }
+    } else {
+        let mode = if apply { "apply" } else { "dry-run" };
+        println!(
+            "Storage declare-restore ({mode}) over {}:",
+            report.state_dir.display()
+        );
+        println!("  store: {}", report.store.display());
+        match &report.witness_dir {
+            Some(directory) => println!("  witness directory: {}", directory.display()),
+            None => println!("  witness directory: none given"),
+        }
+        match &report.outcome {
+            DeclareRestoreOutcome::NoStore => {
+                println!("  nothing to declare: the directory holds no WorkGraph store.");
+            }
+            DeclareRestoreOutcome::WouldDeclare => {
+                println!(
+                    "  NOTHING IS DECLARED (dry run). The directory holds a WorkGraph store and \
+                     no runtime is using it; run again with --apply to declare the restore."
+                );
+            }
+            DeclareRestoreOutcome::NoLedger => {
+                println!(
+                    "  nothing to declare: the store holds no attention ledger, so it holds no \
+                     record of a start. Nothing was written to it."
+                );
+            }
+            DeclareRestoreOutcome::Declared { epoch, witness } => {
+                println!(
+                    "  declared: the attention ledger's epoch is now {epoch}. Nothing recorded \
+                     before this run starts an attention turn until it is reconciled."
+                );
+                match witness {
+                    DeclaredWitness::Seated => println!(
+                        "  the continuity witness is seated on the ledger at the new epoch."
+                    ),
+                    DeclaredWitness::NotGiven => println!(
+                        "  NO WITNESS IS SEATED (no --witness-dir). A host that keeps a \
+                         continuity witness starts nothing from this ledger until the restore \
+                         is declared with its witness directory."
+                    ),
+                    _ => println!("  witness: {witness:?}"),
+                }
+            }
+            DeclareRestoreOutcome::Refused { reason } => {
+                println!("  refused, nothing was written to the store: {reason}");
+            }
+            DeclareRestoreOutcome::Incomplete { reason } => {
+                println!(
+                    "  NOT COMPLETED: {reason}. The ledger may hold the raised epoch with no \
+                     witness seated; it starts nothing. Run the command again."
+                );
+            }
+            _ => println!("  {:?}", report.outcome),
+        }
+    }
+    i32::from(report.is_failure())
+}
+
 const STORAGE_PRUNE_USAGE: &str = "usage: meta_gateway storage-prune --state-dir <dir> \
      [--apply] [--older-than-days N] [--json]\n\
      Lifecycle of registered maintenance artifacts (`*.pre-*` backups, \
@@ -2986,6 +3141,14 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("identity-census") {
         std::process::exit(run_identity_census(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("storage-declare-restore") {
+        std::process::exit(run_storage_declare_restore(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("storage-reconcile-attention") {
+        std::process::exit(
+            meerkat_meta::workgraph_reconcile::run_storage_reconcile_attention(&args[1..]),
+        );
     }
     // Predecessor environment variables would be silently ignored by this
     // build; refuse instead (the maintenance verbs above stay usable).
@@ -3365,6 +3528,24 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             })
         })
         .transpose()?;
+    // The two keys about the WorkGraph attention ledger, from the same
+    // file: the typed configuration above does not carry them.
+    let host_workgraph_attention = paths
+        .meerkat_config_toml
+        .as_deref()
+        .map(|path| {
+            meerkat_meta::gateway_composition::load_gateway_host_workgraph_attention(path).map_err(
+                |error| {
+                    refuse_init(
+                        &request_id,
+                        -32602,
+                        format!("init params: meerkat_config_path: {error}"),
+                    )
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
     let key = config_fingerprint(
         &workspace_root,
         realm,
@@ -3637,6 +3818,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             console_ui.mcp_apps_sandbox_url.is_some(),
             &runtime_id,
             host_config.as_ref(),
+            &host_workgraph_attention,
             compaction_policy.as_ref(),
             &member_mcp_custody,
             provider_auth_persistence.clone(),
@@ -3659,7 +3841,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             schedule_host_inputs.map(|(sched, registry, svc, path, binding)| {
                 (sched, registry, svc, path, binding, adapter.clone())
             });
-        let workgraph_service = workgraph.as_ref().map(|(service, _, _)| service.clone());
+        let workgraph_service = workgraph.as_ref().map(|(service, _, _, _)| service.clone());
         // The explicit runtime adapter must share the session service's runtime
         // persistence authority or meerkat 0.7 fails the bootstrap closed.
         // `with_session_runtime_adapter` wires the SAME adapter into the session
@@ -3722,12 +3904,15 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         // The concrete persistent session owner pins controllers for governed
         // binding (the erased MobSessionService carries no pin method).
         spec.controller_pin_source = Some(Arc::clone(&voice_inputs.0) as _);
-        if let Some((_, admission_slot, state_dir)) = &workgraph {
+        if let Some((_, admission_slot, state_dir, pursuit)) = &workgraph {
             // Durable (cross-process shareable) store: register the tool-plane
-            // admission slot and the sidecar lock beside the store.
+            // admission slot and the sidecar lock beside the store. The
+            // launch's pursuit goes with them: the spec's WorkGraph service
+            // above is the pursuit's value of it.
             spec = spec
                 .with_workgraph_admission_slot(admission_slot.clone())
-                .with_workgraph_admission_sidecar(state_dir);
+                .with_workgraph_admission_sidecar(state_dir)
+                .with_workgraph_pursuit(pursuit.clone());
         }
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
@@ -3857,8 +4042,23 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         // The default TUX launch is ephemeral: a memory-backed workgraph
         // keeps the feature available (tools stay profile-gated). Memory
         // store = single process, so no admission sidecar.
-        let (ephemeral_workgraph, workgraph_admission_slot) =
+        let (ephemeral_workgraph, _) =
             meerkat_meta::workgraph_wiring::attach_workgraph_tools_ephemeral(&builder, &runtime_id);
+        // The memory store keeps no attention ledger. The host's statement
+        // goes with its service all the same, as with every WorkGraph
+        // service of a gateway: an opted-in host's start then answers
+        // `not_taken` for it.
+        let ephemeral_workgraph = meerkat_meta::workgraph_wiring::with_host_workgraph_attention(
+            ephemeral_workgraph,
+            None,
+            &host_workgraph_attention,
+        );
+        // The launch's pursuit, as on the persistent launch: the tools are
+        // installed over the pursuit's value of the service.
+        let workgraph_pursuit = launch_workgraph_pursuit(ephemeral_workgraph);
+        let ephemeral_workgraph = workgraph_pursuit.workgraph_service().clone();
+        let workgraph_admission_slot =
+            meerkat_meta::workgraph_wiring::install_workgraph_tools(&builder, &ephemeral_workgraph);
         let workgraph_service = Some(ephemeral_workgraph);
         let session_service = Arc::new(PersistentSessionService::new(
             builder,
@@ -3885,6 +4085,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .with_session_runtime_adapter(adapter.clone())
         .context("failed to acquire the gateway session runtime owner")?
         .with_workgraph_service(workgraph_service.clone())
+        .with_workgraph_pursuit(workgraph_pursuit)
         .with_workgraph_admission_slot(workgraph_admission_slot)
         .with_runtime_delivery(runtime_delivery)
         .with_agent_mob_tools(agent_mob_tools_slot)

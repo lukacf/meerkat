@@ -2575,6 +2575,45 @@ async fn governed_jsonl_mcp_feature_setup_is_unsupported_before_runtime_or_provi
     http.reap().await;
 }
 
+/// The governed JSONL host has no WorkGraph: a configuration that enables
+/// the WorkGraph tools is refused as an unsupported scope before any
+/// runtime or provider work, where the same setup without that one setting
+/// is served. So nothing on this host reads a goal, runs the attention
+/// ledger's start step or starts an attention turn, and the two keys of the
+/// attention ledger mean nothing to it. The row runs in the build with the
+/// MCP feature, where the profile serves a commissioned connection.
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn governed_jsonl_refuses_a_configuration_that_enables_the_workgraph_tools() {
+    let mut http = Server::start().await;
+
+    let Fixture { setup, .. } = fixture_with(&http, "actual-jsonl-authentication", true).await;
+    let (r, w) = tokio::io::duplex(1024);
+    assert!(
+        construct(BufReader::new(r), w, setup).is_ok(),
+        "the control: this setup is served without the WorkGraph tools"
+    );
+
+    let Fixture {
+        mut setup,
+        produced,
+        ..
+    } = fixture_with(&http, "actual-jsonl-authentication", true).await;
+    setup.config.tools.workgraph_enabled = true;
+    let (r, w) = tokio::io::duplex(1024);
+    assert!(matches!(
+        construct(BufReader::new(r), w, setup),
+        Err(GovernedJsonlError::Runtime(
+            meerkat_runtime::RuntimeDriverError::ControllerReadinessUnavailable {
+                reason: meerkat_runtime::traits::ControllerReadinessFailure::UnsupportedScope
+            }
+        ))
+    ));
+    assert!(produced.lock().unwrap().is_empty());
+    assert!(http.receiver.bodies.lock().unwrap().is_empty());
+    http.reap().await;
+}
+
 /// One sentinel MCP server whose only effect, if it were ever spawned, is to
 /// create `marker`.
 #[cfg(feature = "mcp")]
@@ -3303,6 +3342,204 @@ async fn stock_governed_realm_binds_sessions_and_stages_its_installation() {
             .await;
     let cleanup_failures = cleanup_jsonl(r, &mut w, server_task, &mut http).await;
     finish_scenario(result, cleanup_failures);
+}
+
+/// A stock-governed realm whose own document states both keys of the
+/// attention ledger (the opt-in and the witness directory, set by patch as
+/// an operator sets them), served as governed JSONL through
+/// [`stock::stock_governed_jsonl_setup`]. The host serves a session and a
+/// turn, and nothing of the ledger exists afterwards: the governed JSONL
+/// host has no WorkGraph, so it runs no start step of the ledger. The
+/// realm's WorkGraph store holds no weighing ledger, the named witness
+/// directory holds nothing, and the document still states both keys.
+///
+/// The control at the end is a host that has a WorkGraph, over the same
+/// store and the same document: its start step takes the statement, and
+/// the store holds a ledger from then on. So the absence above is what the
+/// governed host left, not what this store or this document always
+/// answers.
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_governed_realm_that_states_the_attention_keys_is_served_without_a_ledger() {
+    use meerkat::WorkGraphStore as _;
+    use meerkat::governed_realm::stock::issuance::{
+        DEFAULT_STOCK_AGENT, StockGrantRequest, StockGrantTarget, grant_stock_agent,
+    };
+    use meerkat::governed_realm::stock::{StockGovernance, StockPrincipals, govern_stock_realm};
+    use meerkat::governed_realm::{RealmGovernance, open_governed_realm_persistence_with_provider};
+    use meerkat_core::WorkGraphAttentionHostKeys;
+    const REALM: &str = "stock-jsonl-attention-keys";
+    let mut http = Server::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let witness = tempfile::tempdir().unwrap();
+    let paths = meerkat_store::realm_paths_in(root.path(), REALM);
+    let open = |governance: RealmGovernance| {
+        open_governed_realm_persistence_with_provider(
+            &meerkat::DiskStorageProvider,
+            root.path(),
+            REALM,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+            None,
+            governance,
+        )
+    };
+    drop(open(RealmGovernance::Ungoverned).await.unwrap());
+    let realm_config = meerkat_core::ConfigRuntime::new(
+        Arc::new(meerkat_core::FileConfigStore::new(
+            paths.config_path.clone(),
+            meerkat_models::canonical(),
+        )),
+        paths.config_path.with_file_name("config_state.json"),
+    );
+    realm_config
+        .patch(
+            meerkat_core::ConfigDelta(json!({ WorkGraphAttentionHostKeys::TABLE: {
+                WorkGraphAttentionHostKeys::LEDGER_ENABLED: true,
+                WorkGraphAttentionHostKeys::CONTINUITY_WITNESS_DIR: witness.path(),
+            }})),
+            None,
+        )
+        .await
+        .expect("the realm's document takes the two keys by patch");
+    let stated = || {
+        WorkGraphAttentionHostKeys::from_toml_str(
+            &std::fs::read_to_string(&paths.config_path).expect("the realm's document"),
+        )
+        .expect("the two keys of the realm's document")
+    };
+    let opted_in = stated();
+    assert!(opted_in.ledger_enabled, "the document states the opt-in");
+    assert_eq!(
+        opted_in.continuity_witness_dir.as_deref(),
+        Some(witness.path()),
+        "the document states the witness directory"
+    );
+
+    let realm = RealmId::parse(REALM).unwrap();
+    let principals = StockPrincipals::for_user(&realm, 4242).unwrap();
+    govern_stock_realm(root.path(), REALM, &principals)
+        .await
+        .expect("governed");
+    let client = http_client_in(&http, REALM);
+    let selected = client.controller_model_selection().unwrap();
+    let pin = {
+        use meerkat_core::AgentLlmClient as _;
+        Arc::new(meerkat_llm_core::LlmClientAdapter::new(
+            Arc::clone(&client),
+            selected.model().to_string(),
+        ))
+        .pin_controller()
+        .expect("the controller pin")
+    };
+    let route = meerkat::governed_realm::stock::controller::controller_route_key(&pin)
+        .expect("the controller's actual route");
+    grant_stock_agent(
+        root.path(),
+        REALM,
+        &principals,
+        &StockGrantRequest {
+            agent: DEFAULT_STOCK_AGENT.into(),
+            target: StockGrantTarget::Controller {
+                routes: [route].into(),
+            },
+            expires_in_ms: None,
+        },
+    )
+    .await
+    .expect("issued and selected");
+
+    let governance = StockGovernance::new(realm.clone(), principals.clone());
+    let (_, bundle) = open(RealmGovernance::Stock(Arc::clone(&governance)))
+        .await
+        .unwrap();
+    // The realm's WorkGraph store, as a host with a WorkGraph would be
+    // handed it.
+    let store = bundle.workgraph_store();
+    let namespace = meerkat::WorkNamespace::default();
+    let (config, _) = governed_client_config(&http, &selected, &bundle).await;
+    let setup = stock::stock_governed_jsonl_setup(&governance, config, bundle, client, Vec::new())
+        .expect("the stock host's governed JSONL setup");
+    http.receiver.direct_answer.store(true, Ordering::SeqCst);
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let (r, w) = tokio::io::split(server_io);
+    let (mut server, _runtime) = construct(BufReader::new(r), w, setup).unwrap();
+    let server_task = tokio::spawn(async move { server.run().await });
+    let (r, mut w) = tokio::io::split(client_io);
+    let mut r = BufReader::new(r);
+    let effects: Arc<Mutex<Vec<String>>> = Arc::default();
+    let scenario = async {
+        send(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":360,"method":"session/create","params":{
+                "prompt":"deferred-seed-attention-keys", "initial_turn":"deferred"
+            }}),
+        )
+        .await;
+        let created = response(&mut r, &mut w, 360, &effects).await;
+        assert!(created.get("error").is_none(), "{created}");
+        let sid = SessionId::parse(created["result"]["session_id"].as_str().unwrap()).unwrap();
+        send(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":361,"method":"turn/start","params":{
+                "session_id":sid.to_string(), "prompt":"turn-prompt-attention-keys"
+            }}),
+        )
+        .await;
+        let turn = response(&mut r, &mut w, 361, &effects).await;
+        assert!(turn.get("error").is_none(), "{turn}");
+        assert_eq!(turn["result"]["text"], FINISHED);
+    };
+    let result =
+        std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_mins(1), scenario))
+            .catch_unwind()
+            .await;
+    let cleanup_failures = cleanup_jsonl(r, &mut w, server_task, &mut http).await;
+    finish_scenario(result, cleanup_failures);
+
+    // The host served, and left nothing of the ledger.
+    assert_eq!(
+        store
+            .read_attention_incomplete_ends(REALM, &namespace)
+            .await
+            .expect("the read of the realm's WorkGraph store"),
+        meerkat::AttentionIncompleteEndsView::NoLedger,
+        "the governed host's realm holds no weighing ledger"
+    );
+    assert!(
+        std::fs::read_dir(witness.path())
+            .expect("the witness directory")
+            .next()
+            .is_none(),
+        "the governed host wrote nothing into the named witness directory"
+    );
+    assert_eq!(stated(), opted_in, "the document still states both keys");
+
+    // The control: a host with a WorkGraph, over the same store and the
+    // same document.
+    let service = meerkat::surface::host_workgraph_service(
+        Arc::clone(&store),
+        REALM,
+        &opted_in,
+        Some(paths.root.as_path()),
+    );
+    assert_eq!(
+        meerkat::surface::run_host_workgraph_start(&service)
+            .await
+            .expect("the control host's start step"),
+        meerkat::AttentionLedgerHostStartOutcome::Taken,
+        "a host with a WorkGraph takes the same statement over the same store"
+    );
+    assert!(
+        matches!(
+            store
+                .read_attention_incomplete_ends(REALM, &namespace)
+                .await
+                .expect("the read after the control host's start"),
+            meerkat::AttentionIncompleteEndsView::Read { .. }
+        ),
+        "the store holds a ledger once a host with a WorkGraph started over it"
+    );
 }
 
 /// Without the realm's native work host the stock setup is refused before

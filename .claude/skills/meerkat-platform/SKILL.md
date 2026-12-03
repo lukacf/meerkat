@@ -298,7 +298,7 @@ references, and event snapshots. It is optional and enabled through
 - Agents mutate WorkGraph items through `workgraph_*` tools.
 - CLI/REST/RPC/SDK expose WorkGraph observability. CLI and trusted in-process
   hosts additionally expose narrow goal/attention controls.
-- CLI: `rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume`.
+- CLI: `rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume|attention-declare-restore|attention-reconcile`.
 - RPC: `workgraph/get`, `workgraph/list`, `workgraph/ready`,
   `workgraph/snapshot`, `workgraph/events`, `workgraph/goal/status`,
   `workgraph/attention/list`.

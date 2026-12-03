@@ -3863,9 +3863,10 @@ as it was given, tagged by `kind`:
 | `up_to_date` | No turn is owed. |
 | `already_started` | A start is outstanding. `starts` is its count, when the row gives it. |
 | `claim_lost`, `not_active`, `no_record`, `untrusted`, `unresolved` | The lifecycle machine's verdict of that name: nothing starts. |
-| `ended_incomplete` | The record's latest start ended incomplete, with effects unknown, and no write by another than a pursuer is marked past it: nothing starts. The item waits for such a write or for an operator. |
+| `ended_incomplete` | The record's latest start ended incomplete, with effects unknown, and no write by a named writer other than the binding's own target is marked past it: nothing starts. The item waits for such a write or for an operator. |
 | `offer_refused` | A turn is owed and the machine refused this offer of a start. |
 | `continuity_not_carried` | The host's continuity witness does not carry the ledger: nothing starts in the store until a declared restore. |
+| `store_written_past_the_ledger` | The host's continuity witness carries the ledger, and the store was written past the ledger by a writer that knows no ledger (a 0.9.19 build, or a store object that holds no witness, such as a host that did not opt in): nothing starts in the store until a declared restore. |
 | `continuity_witness_failed` | The host's continuity witness could not make the start's intent durable or could not be told of the commit. Nothing was handed over. |
 | `witness_not_held` | The store handle holds no witness for a ledger that has one enrolled; the act is the witness holder's. |
 | `commit_not_known` | The start's commit call failed, and whether the start is recorded is not known. The `attention_weighing` row of the same answer says what the ledger holds now. |
@@ -3910,7 +3911,14 @@ the witness's values as they are stored (while the witness names nothing,
 counts; where it was told of a resolution it has not counted, `epoch` is still its own); the read settles none of the
 witness's pending intents. `verdict` is the lifecycle machine's verdict over
 the two: `carried` or `not_carried` (no attention turn starts and none is
-resolved in the store until a declared restore). A third value is the
+resolved in the store until a declared restore). `store_written_past` is the
+machine's verdict too, with a cause of its own: the witness carries the
+ledger (`names_ledger` is `true` and the counts agree), and the store was
+written past the ledger by a writer that knows no ledger, a 0.9.19 build or
+a store object that holds no witness, such as a host that did not opt in.
+Nothing starts and nothing is resolved in the
+store until a declared restore, as for `not_carried`; the read carries the
+cause and no count of the store's writes. A fourth value is the
 witness's own word and not the machine's: `announcement_outstanding`, not
 settled yet, ask again. The witness was told of a resolution it has not
 counted (the process stopped between the ledger's commit and the witness's
@@ -3946,8 +3954,8 @@ A `row` answer carries:
 | `item_revision` | The item revision the record was baselined, weighed or started at; `0` while it carries none. For an `ended_incomplete` record it is the revision the ended start was decided at: `item.revision` of the same answer is the item's revision now, so the two say whether the item moved since. |
 | `started_claimed_at_utc_ms` | The `claimed_at` time, in milliseconds, of the claim the latest start was made under (the item's `machine_state.claimed_at_utc_ms` of that moment); `0` with no start yet or for a start made with no claim. |
 | `incomplete_end_starts` | The marker of unknown effects: the count of the latest start whose run ended incomplete; `0` for none, or once an operator's act acknowledged it. It is kept through a later start, its completion and an ordinary reconciliation, so it can stand beside any `record` value. While it is not `0`, what that start's run did is not known. |
-| `marked_item_revision` | The item revision at which a write by another than a pursuer was last marked while a start was outstanding or after it ended incomplete; `0` for none. Beside an `ended_incomplete` record whose item moved past `item_revision`, `0` reads "moved since, writer not known": a write nobody observed (the host was down) is not marked, and nothing is inferred for it. |
-| `marked_by` | Who made the write `marked_item_revision` stands for, by name, tagged by `writer`: `{"writer": "member", "owner": {"kind", "id"}}` (a member, by the owner key its tools write under), `{"writer": "host_operator", "principal"}` (the host's operator), or `{"writer": "not_marked"}` exactly while `marked_item_revision` is `0`. A mark is recorded only for a write whose commit names its writer and whose writer is another than a pursuer of the item. A start made for the mark while the marker stands keeps the mark and its writer until that start completes or ends incomplete, so an outstanding start shows whose write it was made for. |
+| `marked_item_revision` | The item revision at which a write by a named writer other than the binding's own target was last marked while a start was outstanding or after it ended incomplete; `0` for none. Beside an `ended_incomplete` record whose item moved past `item_revision`, `0` reads "moved since, writer not known": a write nobody observed (the host was down) is not marked, and nothing is inferred for it. |
+| `marked_by` | Who made the write `marked_item_revision` stands for, by name, tagged by `writer`: `{"writer": "member", "owner": {"kind", "id"}}` (a member, by the owner key its tools write under), `{"writer": "host_operator", "principal"}` (the host's operator), or `{"writer": "not_marked"}` exactly while `marked_item_revision` is `0`. A mark is recorded only for a write whose commit names its writer and whose writer is not the binding's own target: another member that pursues the item is another for this record. A start made for the mark while the marker stands keeps the mark and its writer until that start completes or ends incomplete, so an outstanding start shows whose write it was made for. |
 | `started_over_record` | For a start made while an incomplete end stands unacknowledged: the record value that start was made over (`ended_incomplete`, `baselined` or `weighed`); `no_record` while no such start stands. A start that proves to have started nothing puts the record back there. |
 | `started_over_item_revision` | The item revision the record stood at when such a start was made; `0` while no such start stands. |
 | `row_revision` | The count of the row's writes. |
@@ -3990,12 +3998,10 @@ reports no pass is answered `"attention_turn_starts": "opted_out"`,
 present, and none is a number or an empty value. They are absent only
 in an answer from a server older than this read.
 
-What a host answers: no host puts an opt-in or a source of start-time
-passes on its service yet, and a mob's own copy of the host's service (the
-one a mob member's goals are read through) carries neither. So
-`attention_turn_starts` is `opted_out` (or `not_active`) and
-`attention_start_pass` is `unanswered` on every surface. A Rust host that
-puts both on a service reads them through
+What a host answers: the stock hosts put their opt-in on the service they
+build, and a mob's own copy of the host's service (the one a mob member's
+goals are read through) carries it, so `attention_turn_starts` answers what
+the host stated. A Rust host reads the four members through
 `WorkGraphService::goal_attention_status` of that service. No wire
 method reads a mob realm's work graph: no Core host wire method does, so on
 a Core host this method and `POST /workgraph/goal/status` answer

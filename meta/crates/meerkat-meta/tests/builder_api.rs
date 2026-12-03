@@ -316,11 +316,247 @@ async fn builder_workgraph_store_injection_suppresses_the_local_sqlite_fallback(
     assert!(
         !state_path.join("workgraph.sqlite3").exists(),
         "an injected workgraph store must suppress the local SQLite fallback; \
-         the file's presence means the injected store was dropped and \
-         attach_workgraph_tools_reporting ran instead"
+         the file's presence means the injected store was dropped and the \
+         runtime's own store was opened instead"
     );
 
     runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A library runtime states what its host says about the WorkGraph
+/// attention weighing ledger through its builder, and reads what its start
+/// came to from the runtime.
+///
+/// Given no statement it is not opted in. Given the opt-in and a witness
+/// directory outside its state directory, its start takes the ledger. Given
+/// the opt-in and no witness directory it does not start.
+///
+/// The statement goes with every WorkGraph service the runtime builds, and
+/// the store answers what it keeps: an injected store that keeps no
+/// attention ledger and the memory store of a runtime with no state
+/// directory answer `not_taken`; an injected SQLite store takes the ledger
+/// with the witness the host named, and without one the runtime does not
+/// start, as over its own store.
+#[tokio::test]
+async fn builder_states_the_attention_ledger_keys_and_the_runtime_reads_what_it_obeys() {
+    use meerkat_meta::workgraph_wiring::WorkGraphAttentionLedgerStart as Start;
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let witness = tmp.path().join("witness");
+    std::fs::create_dir_all(&witness).expect("the witness directory");
+    let opted_in = meerkat::WorkGraphAttentionHostKeys::from_toml_str(&format!(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+         workgraph_attention_continuity_witness_dir = \"{}\"\n",
+        witness.display()
+    ))
+    .expect("the keys of a document");
+    let without_a_witness = meerkat::WorkGraphAttentionHostKeys::from_toml_str(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n",
+    )
+    .expect("the keys of a document");
+    let state = |name: &str| {
+        let state_path = tmp.path().join(name);
+        std::fs::create_dir_all(&state_path).expect("create state dir");
+        state_path
+    };
+
+    // No statement: not opted in.
+    let silent = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("silent"))
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .expect("a runtime that states nothing builds");
+    assert_eq!(
+        silent.workgraph_attention_ledger_start(),
+        Some(Start::NotOptedIn)
+    );
+    silent.mob_handle().stop().await.expect("stop");
+
+    // The opt-in and a witness: the start takes the ledger.
+    let stated = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("stated"))
+            .workgraph_attention_host_keys(opted_in.clone())
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .expect("an opted-in runtime with its witness builds");
+    assert_eq!(
+        stated.workgraph_attention_ledger_start(),
+        Some(Start::Taken),
+        "the builder's statement reached the runtime's start step"
+    );
+    assert_eq!(
+        stated
+            .workgraph_service()
+            .expect("the WorkGraph service")
+            .attention_ledger_opt_in(),
+        meerkat::AttentionLedgerOptIn::OptedIn
+    );
+    stated.mob_handle().stop().await.expect("stop");
+
+    // The opt-in and no witness: the runtime does not start.
+    let refused = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("no-witness"))
+            .workgraph_attention_host_keys(without_a_witness.clone())
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await;
+    let Err(refused) = refused else {
+        panic!("an opted-in runtime that names no witness directory must not start");
+    };
+    assert!(
+        refused
+            .to_string()
+            .contains("was given no continuity witness"),
+        "{refused}"
+    );
+
+    // The statement goes with every WorkGraph service the runtime builds,
+    // and the store answers what it keeps. An injected store that keeps no
+    // attention ledger: the opted-in start is not taken.
+    let injected: Arc<dyn meerkat::WorkGraphStore> = Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let over_injected = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("injected"))
+            .workgraph_store(injected)
+            .workgraph_attention_host_keys(opted_in)
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .expect("a runtime over an injected store builds");
+    assert_eq!(
+        over_injected.workgraph_attention_ledger_start(),
+        Some(Start::NotTaken),
+        "an injected store that keeps no attention ledger does not take the opt-in"
+    );
+    over_injected.mob_handle().stop().await.expect("stop");
+
+    // A runtime with no state directory: its memory store keeps no ledger.
+    let ephemeral = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .workgraph_attention_host_keys(without_a_witness.clone())
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .expect("an opted-in ephemeral runtime builds");
+    assert_eq!(
+        ephemeral.workgraph_attention_ledger_start(),
+        Some(Start::NotTaken),
+        "an ephemeral runtime's memory store does not take the opt-in"
+    );
+    ephemeral.mob_handle().stop().await.expect("stop");
+
+    // An injected store that keeps a ledger (a SQLite store the embedder
+    // opened) is a ledger host like the runtime's own store: with the
+    // witness the host named it takes the ledger.
+    let open_sqlite = |name: &str| -> Arc<dyn meerkat::WorkGraphStore> {
+        let stores = tmp.path().join(name);
+        std::fs::create_dir_all(&stores).expect("the injected store's directory");
+        Arc::new(
+            meerkat::SqliteWorkGraphStore::open(stores.join("workgraph.sqlite3"))
+                .expect("open the injected SQLite store"),
+        )
+    };
+    let second_witness = tmp.path().join("second-witness");
+    std::fs::create_dir_all(&second_witness).expect("the second witness directory");
+    let opted_in_again = meerkat::WorkGraphAttentionHostKeys::from_toml_str(&format!(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+         workgraph_attention_continuity_witness_dir = \"{}\"\n",
+        second_witness.display()
+    ))
+    .expect("the keys of a document");
+    let over_sqlite = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("injected-sqlite"))
+            .workgraph_store(open_sqlite("stores-with-witness"))
+            .workgraph_attention_host_keys(opted_in_again)
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .expect("an opted-in runtime over an injected SQLite store with its witness builds");
+    assert_eq!(
+        over_sqlite.workgraph_attention_ledger_start(),
+        Some(Start::Taken),
+        "an injected store that keeps a ledger takes it with the witness held"
+    );
+    over_sqlite.mob_handle().stop().await.expect("stop");
+
+    // The same kind of store with no witness named: the runtime does not
+    // start, for the true reason.
+    let refused = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .persistent_state(state("injected-sqlite-no-witness"))
+            .workgraph_store(open_sqlite("stores-without-witness"))
+            .workgraph_attention_host_keys(without_a_witness)
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await;
+    let Err(refused) = refused else {
+        panic!("an opted-in runtime over an injected SQLite store with no witness must not start");
+    };
+    assert!(
+        refused
+            .to_string()
+            .contains("was given no continuity witness"),
+        "{refused}"
+    );
+
+    // A runtime with no state directory over such a store, for a host that
+    // did name a witness directory: the witness has no place there, the
+    // runtime does not start, and its error says why beside the store's
+    // refusal.
+    let third_witness = tmp.path().join("third-witness");
+    std::fs::create_dir_all(&third_witness).expect("the third witness directory");
+    let named_a_witness = meerkat::WorkGraphAttentionHostKeys::from_toml_str(&format!(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+         workgraph_attention_continuity_witness_dir = \"{}\"\n",
+        third_witness.display()
+    ))
+    .expect("the keys of a document");
+    let refused = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(test_definition())
+            .workgraph_store(open_sqlite("stores-without-state-directory"))
+            .workgraph_attention_host_keys(named_a_witness)
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await;
+    let Err(refused) = refused else {
+        panic!("an opted-in runtime with no state directory over a SQLite store must not start");
+    };
+    let said = refused.to_string();
+    assert!(
+        said.contains("was given no continuity witness")
+            && said.contains("has no state directory")
+            && said.contains(&third_witness.display().to_string()),
+        "{said}"
+    );
+    assert!(
+        std::fs::read_dir(&third_witness)
+            .expect("the third witness directory")
+            .next()
+            .is_none(),
+        "the directory that had no place is not touched"
+    );
 }
 
 #[tokio::test]

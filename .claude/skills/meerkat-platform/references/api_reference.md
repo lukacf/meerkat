@@ -171,6 +171,9 @@ rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--namespace <NS>
 rkat workgraph attention-list [--namespace <NS>] [--status active|paused|stopped|superseded] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --binding <BINDING_ID> [--mob <MOB_ID>] [--namespace <NS>] [--starts <N> --binding-revision <N> --item-revision <N> --principal <WHO> --reason <WHY> --apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting [--mob <MOB_ID>] [--namespace <NS>] [--principal <WHO> --reason <WHY> --apply] [--json]
 ```
 
 These namespace flags are syntactically valid, but the current CLI composes a

@@ -95,6 +95,15 @@ pub enum WorkGraphError {
     /// store said is written to the host's log. A store's own answer
     /// (`AttentionMarkedWriteError`, converted by `From`) carries the
     /// store's binding and text as they are.
+    ///
+    /// The same answer, with `binding_id` `None`, is given to any write that
+    /// appends an event through a store object that was built for a host
+    /// that opted in to the ledger and holds no continuity witness, over a
+    /// file that holds a ledger: only a witness holder's write is accounted
+    /// for by the ledger, so that write would pass it. Nothing was committed
+    /// there either; the write is made through the host that holds the
+    /// witness. Its `detail` is a fixed sentence of its own that says so; it
+    /// names no binding, and the service answers it as it is.
     #[error(
         "the item write was not made: its part in the attention weighing ledger could not be recorded (binding {binding_id:?}): {detail}"
     )]

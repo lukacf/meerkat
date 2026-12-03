@@ -2,9 +2,11 @@
 # Bounded TLC audit of the decision whether an owed attention turn may start,
 # over the generated WorkAttentionLifecycleMachine model: a record begins by
 # one input only, baselined (an Active binding only) or unresolved; a start
-# commits only while the host has opted in, only while the host's
-# continuity witness carries the ledger (a completion, a withdrawal and a
-# reconciliation are taken only then too), only on a trusted record, only
+# commits only while the host has opted in, only while the store is level
+# with the ledger and the host's continuity witness carries the ledger (a
+# completion, a withdrawal and a reconciliation are taken only then too; a
+# store written past the ledger is answered by an arm of its own, which
+# writes nothing), only on a trusted record, only
 # while the record's claim stands (never beside another owner's claim), only
 # once per offered count, only from Active, only when a turn is owed and
 # only for the item's current revision, and keeps the claim it was made
@@ -34,7 +36,7 @@
 # --mutants, the seeded defects, in that order. --part quiet makes only
 # the quiet-world run; --part space only the three whole-space runs
 # (--part space-a the first, which checks every action property and three
-# audit invariants; --part space-c the third, which checks two; --part
+# audit invariants; --part space-c the third, which checks five; --part
 # space-b the second, which checks every other audit invariant;
 # see "Three runs" in the audit module's head); --part witnesses only the
 # witness runs (the state witnesses, then the step witnesses; --part
@@ -257,6 +259,8 @@ arms = [
     "ObserveContinuityCarriedSuperseded", "ObserveContinuityCarriedStopped",
     "ObserveContinuityNotCarriedActive", "ObserveContinuityNotCarriedPaused",
     "ObserveContinuityNotCarriedSuperseded", "ObserveContinuityNotCarriedStopped",
+    "ObserveContinuityStoreWrittenPastActive", "ObserveContinuityStoreWrittenPastPaused",
+    "ObserveContinuityStoreWrittenPastSuperseded", "ObserveContinuityStoreWrittenPastStopped",
     "ClassifyAttemptOptedOut", "ClassifyAttemptContinuityNotCarried",
     "ClassifyAttemptUntrusted", "ClassifyAttemptNotTheStandingStart",
     "ClassifyAttemptClaimLost", "ClassifyAttemptAnotherTarget",
@@ -351,6 +355,7 @@ PHASED_FAMILIES = (
     "AcknowledgeIncompleteEndAwaitsTheLaterStart",
     "ObserveContinuityCarried",
     "ObserveContinuityNotCarried",
+    "ObserveContinuityStoreWrittenPast",
 )
 PHASED_COPIES = [(family, copy) for family in PHASED_FAMILIES
                  for copy in ("Active", "Paused", "Superseded", "Stopped")]
@@ -482,6 +487,9 @@ replace_exact_line() {
 audit_invariants=(
   AuditVerdictExactlyOne
   AuditContinuityAnswersTheComparison
+  AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore
+  AuditCarriedOnlyOnALevelStore
+  AuditTheStoreObservationWritesNothing
   AuditAttemptVerdictExactlyOne
   AuditHandOverAgainOnlyForTheStandingAttempt
   AuditBindOnlyWhileContinuityIsCarried
@@ -502,8 +510,9 @@ audit_invariants=(
 )
 # The whole space is checked in three runs. The first checks every action
 # property and the three audit invariants listed here (the weighing
-# verdict, the hand-over answer and its table); the third checks the two
-# listed for it (the attempt verdict and the continuity answer); the
+# verdict, the hand-over answer and its table); the third checks the five
+# listed for it (the attempt verdict, the continuity answer and the three
+# on the store's part of that answer); the
 # second checks every other audit invariant. A name may stand on one of
 # the two lists only, and must be an audit invariant.
 audit_invariants_of_the_first_run=(
@@ -514,6 +523,9 @@ audit_invariants_of_the_first_run=(
 audit_invariants_of_the_third_run=(
   AuditAttemptVerdictExactlyOne
   AuditContinuityAnswersTheComparison
+  AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore
+  AuditCarriedOnlyOnALevelStore
+  AuditTheStoreObservationWritesNothing
 )
 for name in "${audit_invariants_of_the_first_run[@]}" "${audit_invariants_of_the_third_run[@]}"; do
   if [[ " ${audit_invariants[*]} " != *" ${name} "* ]]; then
@@ -888,7 +900,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   ReconciledAttemptStartsNothing \
   StartAfterAReconciliationUnderTheNextCount \
   ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled \
-  ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity \
+  ContinuityNotCarriedStartsNothing AStoreNeverSeenStartsNothing \
+  AStoreWrittenPastStartsNothing OptedOutIsAnsweredBeforeContinuity \
   StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain \
   AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion \
   AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
@@ -1091,7 +1104,7 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
         '# ordinary reconciliation acknowledges nothing: the audit offers a copy' \
         '# only in its phase, those arms only where a marker stands and the' \
         '# ordinary reconciliation only without the word.' \
-        'PHASED_COPIES = [(family, copy) for family in ("TurnCompleted", "TurnCompletedKeepingAnothersMark", "TurnCompletedOverItsOwnWrites", "TurnCompletedOverItsOwnWritesKeepingAnothersMark", "WithdrawTurnStart", "ReconcileWeighing", "ReconcileAcknowledgingIncompleteEnd", "AcknowledgeIncompleteEnd", "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndAwaitsTheLaterStart", "ObserveContinuityCarried", "ObserveContinuityNotCarried") for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
+        'PHASED_COPIES = [(family, copy) for family in ("TurnCompleted", "TurnCompletedKeepingAnothersMark", "TurnCompletedOverItsOwnWrites", "TurnCompletedOverItsOwnWritesKeepingAnothersMark", "WithdrawTurnStart", "ReconcileWeighing", "ReconcileAcknowledgingIncompleteEnd", "AcknowledgeIncompleteEnd", "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndAwaitsTheLaterStart", "ObserveContinuityCarried", "ObserveContinuityNotCarried", "ObserveContinuityStoreWrittenPast") for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
         'PHASED_COPIES += [("WithdrawTurnStartUnderTheMarkerNotActive", copy) for copy in ("Paused", "Superseded", "Stopped")]' \
         'UNDER_THE_MARKER = [family + copy for family, copy in PHASED_COPIES' \
         '                    if "Acknowledg" in family or family == "WithdrawTurnStartUnderTheMarkerNotActive"]' \
@@ -1786,14 +1799,15 @@ PY
   boundary_line='    /\ (IF (scope = "NamedRecord") THEN TRUE ELSE (IF ((weighing_record # "Started") /\ (weighing_record # "EndedIncomplete")) THEN TRUE ELSE (record_epoch # ledger_epoch)))'
   carried_line_of_the_answer='    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)'
   not_carried_line_of_the_answer='    /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)'
+  store_not_level_line_of_the_answer='    /\ (attention_store_level(ledger_store_seen, store_sequence) = FALSE)'
 
   # One defect at least in each phase's copy of the first record, the
-  # completion, the withdrawal, the reconciliation and the two continuity
+  # completion, the withdrawal, the reconciliation and the three continuity
   # answers: a baselined first record and one that owes a turn (only an
   # Active binding's creation owes one), an end taken whatever count it was
   # offered under, a reconciliation with no grant, a reconciliation behind
   # the boundary that takes a standing start, and an answer given whatever
-  # the comparison says.
+  # the comparison says (for the store's answer: on a level store too).
   for phase in Paused Superseded Stopped; do
     while_phase="while_$(lower "${phase}")"
     arm_defect "first_record_baselined_${while_phase}" "Action property" \
@@ -1817,6 +1831,9 @@ PY
     arm_defect "continuity_called_not_carried_${while_phase}" Invariant \
       AuditContinuityAnswersTheComparison "ObserveContinuityNotCarried${phase}" \
       "${not_carried_line_of_the_answer}"
+    arm_defect "store_called_written_past_${while_phase}" Invariant \
+      AuditContinuityAnswersTheComparison "ObserveContinuityStoreWrittenPast${phase}" \
+      "${store_not_level_line_of_the_answer}"
   done
 
   # The copies of the two acknowledgments that keep no mark, each taken
@@ -2710,6 +2727,61 @@ replace_arm_line(
     "    /\\ (exchange_depth <= 4)",
     "    /\\ (exchange_depth <= 3)",
     whole_line=True,
+)
+PY
+
+  # The store's event sequence, one defect for each guard of the two arms
+  # of an Active binding that ask whether the store is level with the
+  # ledger, and one for the comparison itself. Each but the first shows in
+  # the initial state: the answers are asked there, of an Active binding.
+  STORE_LEVEL_GUARD='    /\ attention_store_level(ledger_store_seen, store_sequence)'
+  WITNESS_CARRIES_GUARD="${carried_line_of_the_answer}"
+  export STORE_LEVEL_GUARD WITNESS_CARRIES_GUARD
+  export STORE_NOT_LEVEL_GUARD="${store_not_level_line_of_the_answer}"
+  # Carried answered without asking the store: a start is taken on a ledger
+  # the store was written past.
+  mutate carried_without_a_level_store AuditStartOnlyWhileContinuityIsCarried \
+    "Action property AuditStartOnlyWhileContinuityIsCarried" <<'PY'
+replace_arm_line(
+    "ObserveContinuityCarriedActive", os.environ["STORE_LEVEL_GUARD"], "    /\\ TRUE", whole_line=True
+)
+PY
+  # "The store was written past the ledger" answered without asking the
+  # witness: two answers for a witness that names nothing beside a store
+  # written past.
+  mutate store_written_past_without_the_witness \
+    AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore \
+    "Invariant AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore" initial <<'PY'
+replace_arm_line(
+    "ObserveContinuityStoreWrittenPastActive", os.environ["WITNESS_CARRIES_GUARD"], "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+  # "The store was written past the ledger" answered on a level store too:
+  # two answers for the carried reading.
+  mutate store_written_past_on_a_level_store AuditContinuityAnswersTheComparison \
+    "Invariant AuditContinuityAnswersTheComparison" initial <<'PY'
+replace_arm_line(
+    "ObserveContinuityStoreWrittenPastActive", os.environ["STORE_NOT_LEVEL_GUARD"], "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+  # A ledger head that never recorded how far it has seen the store taken as
+  # level: carried is answered where no value was ever compared.
+  mutate no_value_taken_as_level AuditCarriedOnlyOnALevelStore \
+    "Invariant AuditCarriedOnlyOnALevelStore" initial <<'PY'
+replace_definition(
+    "attention_store_level",
+    "((ledger_store_seen = None) \\/ (ledger_store_seen = Some(store_sequence)))",
+)
+PY
+  # The observation of a store written past the ledger that pauses the
+  # binding: it writes.
+  mutate store_observation_moves_the_phase AuditTheStoreObservationWritesNothing \
+    "Invariant AuditTheStoreObservationWritesNothing" initial <<'PY'
+replace_arm_line(
+    "ObserveContinuityStoreWrittenPastActive", "    /\\ phase' = \"Active\"",
+    "    /\\ phase' = \"Paused\"", whole_line=True,
 )
 PY
   echo "seeded defects refused: ${mutants_run} of the ${mutant_number} in the list"

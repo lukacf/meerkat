@@ -62,7 +62,11 @@ struct LedgerRead<'a> {
     /// The ledger's head, and what the witness this store handle holds
     /// reads for it (`None`: the handle holds no witness). `None` where no
     /// head could be read.
-    head: Option<(AttentionLedgerHeadFacts, Option<AttentionContinuityReading>)>,
+    head: Option<(
+        AttentionLedgerHeadFacts,
+        Option<AttentionContinuityReading>,
+        super::StoreLevel,
+    )>,
 }
 
 impl LedgerRead<'_> {
@@ -165,11 +169,16 @@ fn continuity_of(
     scene: &WeighingScene,
     head: &AttentionLedgerHeadFacts,
     witness: Option<AttentionContinuityReading>,
+    store: super::StoreLevel,
 ) -> Result<AttentionContinuityView, WorkGraphError> {
+    // The store's event sequence and the ledger's record of it go to the
+    // machine with the rest: a store written past the ledger is shown as
+    // not carried, as every act answers it.
     let observed = scene.clone().with_continuity(ContinuityObservation {
         reading: witness.unwrap_or(AttentionContinuityReading::names_nothing()),
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
+        store,
     })?;
     // Every member of the witness's reading is named: one added later does
     // not pass through this read unseen.
@@ -201,8 +210,11 @@ fn continuity_of(
         head.committed_resolutions,
         head.enrolled,
         witness,
-        not_settled_yet,
-        observed.continuity_carried,
+        crate::AttentionContinuityVerdict::of(
+            not_settled_yet,
+            observed.continuity_carried,
+            observed.continuity_cause,
+        ),
     ))
 }
 
@@ -224,7 +236,7 @@ fn answer(
         turn_starts_enabled,
     )?);
     let continuity = match &ledger.head {
-        Some((head, witness)) => continuity_of(&scene, head, *witness)?,
+        Some((head, witness, store)) => continuity_of(&scene, head, *witness, *store)?,
         None => AttentionContinuityView::NoHead,
     };
     let ledger = match ledger.unread {
@@ -475,6 +487,7 @@ impl MemoryWorkGraphStore {
                             .attention_continuity_witness
                             .as_ref()
                             .map(|witness| witness.observed_reading(&view)),
+                        guard.store_level(),
                     )),
                 }
             }
@@ -635,7 +648,7 @@ impl SqliteWorkGraphStore {
                             head: head.clone(),
                         })
                     });
-                    let head = Some((head, witness));
+                    let head = Some((head, witness, super::store_level_in(conn)?));
                     match select_ledger_row(conn, realm_id, namespace, binding_id.as_str()) {
                         Ok(found) => {
                             row = found;
@@ -1084,8 +1097,12 @@ mod tests {
         }
 
         async fn goal(&self, title: &str) -> (WorkItem, WorkAttentionBinding) {
+            // Made by its own target: the service carries the target's key
+            // as its commit origin, so the binding begins baselined.
+            let target = session_target();
             let goal = self
                 .service
+                .as_the_target_of(&target)
                 .create_goal(GoalCreateRequest {
                     failed_child_join_policy: Default::default(),
                     cancelled_child_join_policy: Default::default(),
@@ -1101,7 +1118,7 @@ mod tests {
                     namespace: None,
                     title: title.to_string(),
                     description: None,
-                    target: session_target(),
+                    target,
                     mode: WorkAttentionMode::Pursue,
                     completion_policy: WorkCompletionPolicy::SelfAttest,
                     delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
@@ -1400,9 +1417,9 @@ mod tests {
             .expect("the incomplete end");
         }
 
-        /// Mark a write by `writer`, another than a pursuer, at the item's
-        /// revision, as the pursuit does from an authenticated commit
-        /// notice that names its writer.
+        /// Mark a write by `writer`, a named writer other than the
+        /// binding's own target, at the item's revision, through the
+        /// ledger's own mark entry.
         async fn mark_anothers_write(
             &self,
             binding: &WorkAttentionBinding,
@@ -3581,7 +3598,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("the ledger's version");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let status = bench
             .service
             .goal_attention_status(reconciled)

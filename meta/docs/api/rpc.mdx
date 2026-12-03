@@ -6272,7 +6272,7 @@ construction and agent tool calls are scope-pinned to it.
 | `meta/workgraph/events` | `{namespace?, all_namespaces?, after_seq?, limit?}` | `{events: WorkGraphEvent[], truncated, next_after_seq?, event_high_water_mark?}` |
 | `meta/workgraph/facts` | `{after_seq?, limit?}` (default 256, clamped to 1..=1000) | `{facts, next_after_seq?, more_may_be_pending, events_without_seq}`; the cursor-tail projection behind the SSE wake stream |
 | `meta/workgraph/attention/list` | `{namespace?, status?}`; `status` accepts `active`, `paused`, `superseded`, `stopped`, or the tagged `{state}` form | `{attention: WorkAttentionBinding[]}` |
-| `meta/workgraph/goal/status` | `{binding_id, namespace?}` | `{item, attention}` |
+| `meta/workgraph/goal/status` | `{binding_id, namespace?}` | `{item, attention, attention_weighing?, attention_turn_starts?, attention_continuity?, attention_start_pass?}` |
 
 A list, ready or snapshot page that ended early has `truncated: true` and a
 `next_cursor`; pass it back as `cursor` (same method) for the next page. A
@@ -6287,8 +6287,8 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, not_before?, snoozed_until?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked` | `{item}` |
-| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, not_before?, snoozed_until?, namespace?}` | `{item}` |
+| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
+| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
 | `meta/workgraph/claim` | `{id, expected_revision, owner: {kind, id, display_name?}, lease_seconds?, namespace?}`; the nested `{key: {kind, id}}` owner form is also accepted, and results always use it. On the console (`POST /console/rpc`) the claim is owned by its caller, owner `{kind: "principal", id}` of the caller's access principal: `owner` may be left out, one that names anyone else or carries `display_name` is refused `-32602`, and an open console's caller without a token is refused `-32057` `person_authentication_required` | `{item}` |
 | `meta/workgraph/release` | `{id, expected_revision, namespace?}`; on the console the claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, whose Released event in the work graph's events records the admin and the released claim under `break_glass`. Anyone else is refused `-32030` `access_denied`, an open console's caller without a token `-32057` `person_authentication_required`. The release is bound to `expected_revision`, and the console reads the caller's grants again after its item read. The stdio gateway releases any claim | `{item}` |
 | `meta/workgraph/close` | `{id, expected_revision, status?, namespace?}`; `status` is `completed` (default), `cancelled`, or `failed` | `{item}` |
@@ -6296,7 +6296,7 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/link` | `{kind, from_id, to_id, namespace?}`; `kind` is `blocks`, `parent`, `related`, `supersedes`, or `derived_from` | `{edge: WorkEdge}` |
 | `meta/workgraph/evidence/add` | `{id, expected_revision, evidence: {kind, id, label?, summary?, withdraws?}, namespace?}`; `evidence` is an object, not a string; `withdraws` lists the ids of earlier evidence on the item that the new ref withdraws (nothing is removed; a withdrawal of an unknown id, of the ref's own id, of another withdrawal, or of confirmation or execution evidence is refused `-32602`) | `{item}` |
 | `meta/workgraph/policy/escalate` | `{binding_id, id, expected_revision, completion_policy, namespace?}`; the authority witness is fetched server-side from `binding_id`, `authority_projection` is rejected | `{item}` |
-| `meta/workgraph/goal/create` | `{title, description?, target, mode?, completion_policy?, delegated_authority?, namespace?}`; `target` is `{kind: "session", session_id}`, `{kind: "identity", identity}`, or `{kind: "owner", owner_key: {kind, id}}`; `mode` defaults to `pursue` | `{item, attention}` |
+| `meta/workgraph/goal/create` | `{title, description?, finish_by?, target, mode?, completion_policy?, delegated_authority?, namespace?}`; `finish_by` is an RFC 3339 timestamp; `target` is `{kind: "session", session_id}`, `{kind: "identity", identity}`, or `{kind: "owner", owner_key: {kind, id}}` (see "Target forms" below); `mode` defaults to `pursue` | `{item, attention}` |
 | `meta/workgraph/goal/confirm` | `{binding_id, expected_revision, evidence?: {kind, id, label?, summary?}, namespace?}`; omitted evidence is derived from the goal's completion policy; `confirmation_kind` / `confirming_owner_key` are rejected. On the console only a signed-in, current person confirms, as itself; any other caller is refused `-32057` `approver_unauthenticated` (a login that ended before the console took the request up is `-32056` `caller_not_current`). After the evidence read, right before the confirmation is applied, the console checks the person and reads the caller's grants again: a grant withdrawn while the confirmation waited is refused `-32030` | `{item, attention}` |
 | `meta/workgraph/goal/request_close` | `{binding_id, expected_revision, status?, namespace?}` | `{item, attention}` |
 | `meta/workgraph/attention/pause` | `{binding_id, expected_revision, until?, namespace?}` | `{attention}` |
@@ -6304,6 +6304,7 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/attention/reassign` | `{binding_id, expected_revision, target (as goal/create), namespace?}`; coordinate-mode bindings only | `{previous, attention}` |
 | `meta/workgraph/attention/prune` | `{updated_before?: RFC3339, namespace?}`; deletes terminal (superseded/stopped) binding rows only | `{pruned}` |
 | `meta/workgraph/attention/break_glass_reassign` | console surface only: `{binding_id, expected_revision, target, reason (required, non-empty), namespace?}`; the principal is the authenticated console principal, never a wire param (a caller without one gets `-32030`, and `meta/capabilities` does not list the method to it) | `{previous, attention}` |
+| `meta/workgraph/attention/reconcile` | console surface only, access admins only: `{binding_id, expected_revision, item_revision, starts, reason (required, non-empty), namespace?}`; reconciles the one attention ledger record it names, while the gateway runs (the offline form is `meta_gateway storage-reconcile-attention`; see the configuration reference, "WorkGraph"). `expected_revision` is the binding's revision, `item_revision` the item's and `starts` the record's start count, as `goal/status` shows them; the ledger compares them with what the store holds. The principal is the authenticated console principal, never a wire param. A caller that is not an access admin, and every caller of a console with no access configuration, gets `-32030`, and `meta/capabilities` does not list the method to it | `{reconciled: {record, item_revision, starts}}` |
 
 A write that committed is never answered as an error for the read made after
 it. `claim`, `release`, `close`, `block`, `evidence/add`, `policy/escalate`,
@@ -6334,7 +6335,36 @@ names a member of another mob is refused with `-32602` and
 `data.kind = "attention_target_realm_mismatch"` before anything is written;
 create that work through the other mob's own runtime. Bindings that predate
 this rule are moved at bootstrap; `meta/capabilities` reports the result
-under `workgraph_realm_migration`.
+under `workgraph_realm_migration`. Beside it, `meta/capabilities` reports
+how the mob's start left the WorkGraph attention ledger, under
+`workgraph_attention_ledger_start`: `null`, or an object tagged by
+`outcome` (`not_opted_in`, `taken`, `taken_attention_turns_closed` with a
+`reason`, `not_taken`), set once at the start; see the
+[configuration reference](/meta/reference/configuration).
+
+Target forms. `goal/create`, `attention/reassign` and
+`attention/break_glass_reassign` take one of three forms, and each names
+something different. `{kind: "identity", identity}` takes an identity's name
+and names the member seated for that name in this mob; the stored target is
+that member's owner key. A name that begins with `mk--` is refused (`-32602`):
+that prefix marks an encoded member id, which is not a name. A name that holds
+a `/` is refused (`-32602`). A generated runtime alias
+(`rt:<identity>:<generation>`) is taken as a name like any other and is not
+reduced to its identity: no member holds that name, so such a goal is active
+and reaches no turn.
+`{kind: "session", session_id}` takes a session id; a session a member of this
+mob holds is stored as that member's owner key, any other session as the
+session. `{kind: "owner", owner_key: {kind, id}}` takes an owner key and
+stores it as written (`lowered_owner` is the same form under the spelling
+answers use). A member's owner key is
+`{kind: "agent", id: "mob/<mob_id>/agent/<member_id>"}`: its last segment is
+the member's id in the mob. That is the identity's name only where the name is
+a valid member id as written: an ASCII letter or `_` first, then only ASCII
+letters, digits, `-` and `_` (`helper`). Any other name is seated under its
+encoded form: a name with a colon (`team:helper` is `mk--team_chelper`), and
+likewise one with a dot, a space, a leading digit or a non-ASCII letter.
+Answers always carry the stored target
+(`attention.target`, kind `lowered_owner` or `session`).
 
 ### Errors
 
@@ -6343,16 +6373,19 @@ under `workgraph_realm_migration`.
 | `-32041` | WorkGraph service not configured | `workgraph_unavailable` |
 | `-32042` | revision conflict or target already bound; refetch the revision and retry | `workgraph_conflict` (`data.detail` carries the upstream message) |
 | `-32000` | other WorkGraph error | `workgraph_error` |
+| `-32042`, `-32000` or `-32602` | `attention/reconcile` was refused by the attention ledger and nothing was written: `-32042` when the ledger's machine refuses the statement (it differs from what the store holds, or the record is not one a reconciliation takes; read `goal/status` again), `-32602` when the store refuses the statement itself, `-32000` otherwise (the store has no ledger, or its continuity witness does not carry it) | `attention_reconciliation_refused` (`data.refusal` is the ledger's refusal, `data.refusal.kind` its kind: `machine_refused`, `no_ledger`, `continuity_not_carried`, `witness_not_held`, ...) |
 | `-32602` | invalid params (including `realm_id`, a non-default namespace where refused, or `limit` above 1000) | none |
+| `-32602` | the target of `goal/create`, `attention/reassign` or `attention/break_glass_reassign` is in the identity form and its `identity` begins with `mk--` (an encoded member id, not a name); nothing is written | none |
 | `-32602` | the target of `goal/create`, `attention/reassign` or `attention/break_glass_reassign` names a member of another mob; its bindings live only in that mob's realm (`mob.<mob_id>`), so the write is refused before it happens | `attention_target_realm_mismatch` (`data.owner_key`, `data.mob_id`, `data.required_realm_id`, `data.realm_id`) |
-| `-32602` | the target of `goal/create`, `attention/reassign` or `attention/break_glass_reassign`, or the supervisor key of `goal/create` or `policy/escalate`, names a member private to a person (a private side chat, or a member one created), in any form; such a member is built without WorkGraph tools, so no binding can serve it and it confirms nothing. Refused for every caller who may see the member, its owner and access admins included; to anyone else it names an unknown member (`-32001`; from 0.9.17, for the target of those three methods, a caller the access rules refuse the request reads their refusal, `-32030`, as for any other name) | `private_member_workgraph_target` (`data.member`) |
+| `-32602` | the target of `goal/create`, `attention/reassign` or `attention/break_glass_reassign`, or the supervisor key of `goal/create` or `policy/escalate`, names a member private to a person (a private side chat, or a member one created), in any form; such a member is built without WorkGraph tools, so no binding can serve it and it confirms nothing. Refused for every caller who may see the member, its owner and access admins included; to anyone else it names an unknown member (`-32001`; from 0.9.17, for the target of those three methods, a caller the access rules refuse the request reads their refusal, `-32030`, as for any other name) | `private_member_workgraph_target` (`data.member`: the member's id in the mob, which the message names too; for a name that is not a valid member id as written it is the encoded form, `mk--...`, not the name the request sent) |
 | `-32030` | ABAC denial on the console surface | `access_denied` |
 
 SDK method names are the RPC names with the `meta/workgraph/` prefix
 dropped, in `snake_case` for Python (`workgraph_snapshot` through
 `workgraph_attention_prune`, plus `workgraph_add_evidence` and
 `workgraph_escalate_policy`) and `camelCase` for TypeScript.
-`attention/break_glass_reassign` is deliberately in neither SDK, and
+`attention/break_glass_reassign` and `attention/reconcile` are deliberately in
+neither SDK, and
 `meta/workgraph/facts` (the cursor-tail projection behind the SSE wake
 stream) has no SDK wrapper either.
 

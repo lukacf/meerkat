@@ -56,7 +56,11 @@ items are ordered by priority, creation time, and id.
 `finish_by` records when the work is intended to finish. It gates no
 readiness, claim, order, wake or close; a keyed create's identity covers it,
 as the last paragraph of this section describes. It changes no attention
-authority. An otherwise ready
+authority. Setting or clearing it is an ordinary item write: a host that
+composes a `WorkGraphPursuit` weighs that write like any other write of the
+item, and it can start a turn of a member whose attention is bound to the
+item. The target's value starts nothing: no turn waits for its time, and its
+passing starts none. An otherwise ready
 item with only a future `finish_by` remains ready. Passing that target does
 not create an overdue fact or close the item. Use Schedule when an agent
 needs a timed wakeup.
@@ -1086,6 +1090,390 @@ Delegated authority is one of `add_evidence`, `close_own_review_item`,
 carries bounded item/parent context and its exact binding and item revisions.
 Reassignment and policy escalation require that current projection.
 
+A turn that runs under a binding is given the projection once, when it
+starts, and every WorkGraph tool call of that turn, a read included, is served
+only while the projection is still the current one: the binding and its
+revision, mode and authority, the item's revision and evidence, and the parent
+context must be what the turn was given. A write to the bound item changes
+the item's revision, so after a bound turn's own first write to that item
+every further WorkGraph call of the turn is refused with
+`<tool> cannot use stale or inactive WorkGraph attention projection`,
+`workgraph_get` included.
+
+That refusal is a stale projection, not a revision conflict. A revision
+conflict is a write whose `expected_revision` is no longer the item's, and
+reading the item and retrying cures it. A stale projection is not cured
+within the turn: only a later turn is given the current projection, and
+nothing starts that turn; it starts when another input reaches the target.
+So a bound turn makes at most one write to its bound item. Tool use without
+a binding is not checked this way: there a caller chains calls on the
+revision each write returns, and reloads after a revision conflict.
+
+### Attention Ledger (Opt-In)
+
+A host can opt in to the attention ledger by setting
+`workgraph_attention_ledger_enabled = true` under `[tools]` in its
+[configuration](/cli/configuration). The key is off by default. With it off
+or absent, nothing in this section applies: the store has no ledger, a host
+opens and starts on the store file exactly as earlier releases do, and, as
+in every earlier release, no host starts a turn on account of an attention
+binding. Starting an owed attention turn is what an opted-in host does, and
+the ledger is what it does it from. The key is read by the Meta gateways
+(`meta_gateway`, `rpc_gateway`) for the durable store they open in their
+state directory (`workgraph.sqlite3`), and by the stock Core hosts
+(`rkat-rpc`, `rkat-rest`, `rkat-mcp` and the CLI's mob host) for the
+WorkGraph store of the realm they serve
+([on the stock Core hosts](#attention-ledger-on-the-stock-core-hosts)). A
+program that embeds a runtime reads no document and states the key itself
+where it builds its host (a Meta library runtime through its builder's
+`workgraph_attention_host_keys`); built without that statement it is not
+opted in. A mobpack deploy (`rkat mob deploy`, on either surface) states
+nothing and starts no attention turns, whatever the realm's document says:
+run the mob under `rkat run` or a stock host for that. A host's statement goes with whichever store it runs on, and the
+store answers what it keeps: a SQLite WorkGraph store keeps the ledger (a
+Meta host's own, or one it was handed), and the memory store of an
+ephemeral launch and any other store keep none, so an opted-in host over
+one starts no attention turn and says so at its start (`not_taken`). The key
+and the witness directory's key are read from the configuration document
+itself: `config get` does not show them, `config patch` writes them, a full
+`config set` keeps what the document states and refuses a payload that names
+either, and a running host obeys what it read at its start until its next
+start ([configuration](/cli/configuration), under `[tools]`).
+
+**Opting in closes what the store already holds.** This is the first effect
+of turning the key on for a store that has work in it, and it is meant: at
+the first opted-in start, every goal that existed before the ledger did, with
+an active attention binding, is closed. The host starts no attention turn for
+it until an operator reconciles it. No record is made up for a binding that
+is older than the ledger, so the upgrade makes nothing eligible for a turn. A
+goal that the realm migration moves at that same start is one of them: the
+migration runs first, and the goal it re-creates is closed with the rest. An
+operator opens a closed goal with the reconciliation, which names the binding
+and the item revision it was read at and is refused when either has moved;
+how to call it is described here once it is merged.
+
+**What the ledger is.** One record for each attention binding, kept in the
+WorkGraph store's file in tables of their own (schema domain
+`workgraph-attention-weighing`, beside the `workgraph` domain, whose tables
+and version it does not change). A record says whether an attention turn is
+owed for its item's revision, how many turn starts were committed for the
+binding and under which claim the latest start was made. The record of a
+binding is written by the transaction that creates the binding (a goal, an
+attention binding added to an existing item, a reassignment) and by nothing
+else.
+
+**When the host hands the opt-in to the store.** Opening the store hands it
+nothing: every host opens the file the same way. A host reads the key when it
+starts and hands it to the store once in each runtime's start, in a fixed
+order: first every step that moves or re-creates attention bindings (the
+realm migration of member bindings), then the continuity witness, then the
+adoption of the ledger, and only then anything that can start a turn. The
+adoption runs at every start of an opted-in host, not only the first: a
+binding it finds without a record is closed, whenever it was created.
+
+**How a turn starts with it on.** An owed attention turn on a claimed item is
+started only when `WorkAttentionLifecycleMachine` says it may, and the start
+is committed to the binding's record before the turn is handed over. When
+the turn completes, its completion is recorded against that same start, and
+the next owed turn of the binding starts in the ordinary way, in the same
+process or after an ordinary restart, with no reconciliation. A record with a
+committed start whose completion was never recorded starts no second turn: a
+host that stopped between the start and the completion does not start that
+turn again when it comes back. Nothing is replayed or queued again
+automatically.
+
+**What closed means.** A closed binding is one the host starts no attention
+turn for. That is every binding with no record, with a record the ledger's
+evidence does not carry (written under another ledger epoch, naming another
+item or target than its binding, or ahead of its item), and with an
+unresolved record: one created beside a start of its item that nobody had
+accounted for. A reassignment does not reopen an item: the replacement
+binding of an item with a started or unresolved record begins unresolved
+itself. The binding and its item are otherwise unchanged: they are listed
+and projected as before, and the item is claimed, worked on and closed with
+the same tools. Closed is not an error, and nothing clears it on its own: not
+a restart, not a reassignment, not a lapsed claim and not an abandoned run.
+Only the operator's reconciliation does.
+
+**Reading the state.** The goal status read answers, for a binding, what the
+host's switch says (`attention_turn_starts`: `opted_out` on a host that did
+not opt in) and what the ledger holds (`attention_weighing`: `no_ledger` on
+a store that has none), each as an answer of its own: see
+[Attention Weighing Read](#attention-weighing-read).
+
+**The continuity witness.** An opted-in host keeps a small file outside its
+state directory, the continuity witness, in the directory its configuration
+names with `workgraph_attention_continuity_witness_dir` under `[tools]`
+([configuration](/cli/configuration)): an absolute path with no default, a
+directory that exists, is not the state directory and is not inside it, and
+serves that one state directory. The witness records how far the ledger had
+come: the ledger's identity and epoch and its counts of committed starts and
+of resolutions (the recorded end of a turn, a withdrawn start, a
+reconciliation). The host takes hold of the witness when it starts, before the
+ledger is made, and the ledger's creation enrolls it; one process holds a
+witness at a time. From then on a turn starts, and the end of a turn is
+recorded, only while the witness carries the ledger, which is while the two
+agree. They stop agreeing when the state directory is put back from an older
+copy, and the witness does not carry the ledger either when its file is gone
+or belongs to another store, when the directory is not there, or when
+another process holds it. Then nothing starts and no end of a turn is
+recorded, and nothing clears that but a declared restore: not a restart and
+not a reconciliation. The goal status read shows it as `attention_continuity`
+([Attention Weighing Read](#attention-weighing-read)).
+
+An opted-in host that names no directory, or whose directory is refused
+(not absolute, not there, in the state directory, or held by another
+process), does not start. Its start step fails before the ledger is made,
+so no ledger is made without its witness, and a gateway fails its launch
+there, before it creates or loads its mob: no member is revived. Name the
+directory, or put it right, and start again. The start fails the same way
+when the witness refuses to be enrolled for a new ledger, and when the
+store's ledger is of a version this release does not know: a host stepped
+back to this release from a later one that wrote a newer ledger starts only
+with the key off, or on the release that wrote the ledger.
+
+One more answer fails the start, and it alone is not a start that failed
+before the ledger was made: the store's commit call for the ledger failed
+and it is not known whether it was written (the start's error says "whether
+the ledger was created is not known"). The host does not start; start it
+again, and that start reads what the store holds.
+
+A ledger that is closed does not stop the host. One that exists with no
+witness enrolled for it, and one the witness is held for and does not carry
+(the state directory was put back from a copy, the witness file is gone),
+let the host start with attention turns closed: it says so once in its log,
+the goal status read shows it (`attention_continuity`), and nothing starts
+from the ledger until the restore is declared. At every start the host also
+settles the witness once: the end of a turn that the ledger had committed
+when the last process died, and that the witness had not counted yet, is
+counted then. A host that
+names the directory and did not opt in does not touch it: it holds no
+witness. On a ledger made earlier, the end of a turn that was started
+before the key was turned off is therefore not recorded while the key is
+off; that record stays started and waits for its reconciliation.
+
+**Restoring a store from a copy.** Putting the state directory back from an
+older copy takes the ledger back to records that no longer say what was
+started since. The witness, which was not put back, no longer agrees with
+it, so the host starts nothing from the ledger. The supported procedure,
+with the gateway stopped:
+
+1. Put the files of the state directory back. Leave the witness directory
+   as it is.
+2. Declare the restore:
+   `meta_gateway storage-declare-restore --state-dir <state directory> --witness-dir <witness directory> --apply`.
+   Without `--apply` it is a dry run that declares nothing. It refuses a
+   state directory a runtime is using. The declaration raises the ledger's
+   epoch, so nothing recorded before it starts anything after it, and it
+   seats the witness on the ledger again. Without `--witness-dir` the epoch
+   is raised and no witness is seated, and a host that keeps a witness goes
+   on starting nothing. Running the command again declares again and closes
+   again what was reconciled in between.
+3. Reconcile each binding that is to run again. After a declared restore
+   every record waits for its reconciliation, whatever it said before. The
+   declaration comes first: a reconciliation made on a ledger the witness
+   does not carry is refused.
+4. Start the gateway.
+
+The same command opens a ledger that exists with no witness enrolled for it
+(an opted-in host starts beside one with attention turns closed, and says
+so): declare the restore with the witness directory, then reconcile.
+
+What is not detected: a copy of the state directory and the witness
+directory taken at one moment and put back together reads exactly as a
+normal restart does, from inside both. No detection is promised for it,
+which is why the witness directory belongs outside whatever is backed up
+and restored with the state directory. The absence of a declaration is not
+evidence that a store was never put back. If a store may have been put back
+and nobody declared it, declare it.
+
+**A store written past the ledger.** The ledger's head records how far the
+store's event sequence had come when a writer that holds the witness last
+wrote. Every write of an item, an attention binding, an edge or an execution
+binding appends an event in its own transaction, in 0.9.19 as on main, so a
+store whose event sequence is not level with that record was written by a
+writer that knows no ledger: a 0.9.19 build run on the store, or a store
+object that holds no witness, such as a host that did not opt in. Such a
+write may have moved an item the ledger weighs, or
+made a binding that has no record, with nothing in the ledger to say so. The
+ledger is then closed although the witness carries it: an opted-in host
+starts with attention turns closed and says so once in its log, a running
+host's next decision starts nothing, the ledger's reads and every resolution
+(the end of a turn, a withdrawn start, a reconciliation) are refused, and
+the goal status read shows it
+([Attention Weighing Read](#attention-weighing-read)). Each of these answers
+names the cause and carries no number; how far the store was written past
+the record is in the host's log line only. Nothing clears it but the declared
+restore, as above, after which every earlier record waits for its
+reconciliation: declare, then reconcile. What is seen is every write that
+appends an event. Not seen: a prune of ended bindings and a rebuild of the
+item rows from the events by a 0.9.19 build
+(`SqliteWorkGraphStore::rebuild_projection_from_events`, which no stock host
+calls); neither moves an item or a revision. Writes made while the ledger's
+head does not read are not recorded by the ledger; after the head is mended
+in place, a declared restore is required before any turn starts again.
+
+A build from main does not write past its own ledger where its host stated
+the opt-in. Some hosts open a realm's store more than once in one process,
+and only the store object the host's start step ran on holds the witness. A
+store object that was built for a host that opted in and holds no witness
+makes no write that appends an event over a store that holds a ledger (a
+prune of ended bindings appends none and is made): the write is refused before
+anything is committed (the tool error `attention_mark_not_made`), and the
+ledger stays open. A host that did not opt in is not touched by this, and
+neither is a write over a store that holds no ledger yet. On main this
+refuses, on an opted-in realm whose store holds a ledger, the WorkGraph tool
+writes of a command-line run's own session (`rkat run`, `rkat resume`; the
+members of a mob that run's mob host hosts write through the store object
+that holds the witness) and the CLI's own WorkGraph write commands
+(`rkat workgraph goal-create` and the other writers): each goes through a
+store object of its own. The sessions and mob members of a running
+`rkat-rpc`, `rkat-rest` or `rkat-mcp` write through the store object that
+holds the witness; no Core wire method creates a goal, so on such a realm a
+goal is made by a Rust host through its own service. A mobpack deploy (`rkat mob deploy`, on either
+surface) states nothing about the ledger, so it is not refused: what it
+writes to the WorkGraph of an opted-in realm is written past the ledger. The
+refusal is the SQLite store's: the memory store has none, and a store of an
+embedder that wraps a SQLite WorkGraph store and does not forward the host's
+statement (`WorkGraphStore::attention_ledger_host_stated`) is not told, so
+what is written through it is written past the ledger.
+
+**Turning it off again.** The host reads the key again at its next start.
+While the key is off nothing starts. A binding created meanwhile still gets
+its first record where the ledger exists. A host that runs with the key off
+holds no witness, so anything it writes is written past the ledger: turning
+the key on again then starts with attention turns closed, and the restore is
+declared and the bindings reconciled before anything starts again. With the
+host stopped, declare the restore
+(`rkat workgraph attention-declare-restore --witness-dir <DIR> --apply`),
+reconcile the bindings that are to run again
+(`rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting`,
+then the same with a principal, a reason and `--apply`), and start the host;
+for a gateway's state directory the two verbs are
+`meta_gateway storage-declare-restore` and `storage-reconcile-attention`.
+Where
+nothing was written while the key was off, turning it on again resumes from
+the ledger as it stands. The ledger's tables stay in the file; an opted-out
+host does not create, migrate or remove them.
+
+Bindings created by an older binary while the ledger existed have no record,
+and that binary's writes are written past the ledger: the next opted-in
+start goes on with attention turns closed. After the declared restore each
+such binding is closed (it begins unresolved) and is opened by a
+reconciliation.
+
+**Limits.** The ledger records that a start was attempted, not that the turn
+ran: a started record's end is unknown until its completion. A binding
+removed together with its record leaves nothing to read, so the absence of
+records is not evidence that no start was attempted.
+
+#### Attention ledger on the stock Core hosts
+
+`rkat-rpc`, `rkat-rest`, `rkat-mcp` and the CLI's mob host read both keys
+from their realm's configuration. For them the state directory of this
+section is the realm's own directory, and the witness file in the witness
+directory is named for the realm, so one witness directory holds a file for
+each realm that names it. Keep the witness directory outside everything that
+is backed up and put back together with the realm.
+
+- **When the store is handed the opt-in.** `rkat-rpc`, `rkat-rest` and
+  `rkat-mcp` hand it over where they start, before they compose their mob
+  host or serve anything: the witness is held and the ledger adopted before
+  a session or a mob member is loaded or revived, and before anything of the
+  host writes a binding. A start whose step fails does not go on: the host
+  stops before it has revived anything. That is an opted-in host with no
+  witness directory, or with one the store refuses (not absolute, not
+  there, in the realm's directory, held by another process). The step runs
+  once in a start. The CLI runs it in its mob host, before that creates or
+  loads its first mob, and the mob host creates and loads no mob when the
+  step fails: the CLI's mob host opens the realm's store on a handle of its
+  own, so a session a CLI run resumes is loaded before the step, and a CLI
+  run that composes no mob host hands nothing over.
+- **No migration.** A Core host moves or re-creates no attention binding
+  when it starts; the realm migration of member bindings is a step of the
+  Meta gateways.
+- **What an opted-in Core host starts.** The owed attention turns of the
+  members of the mobs it hosts: a goal in the `pursue` mode that another than
+  the member made for it owes the member a first turn, and the host starts
+  that turn when the goal is written, or asks about it at its next start
+  ([the start pass](#attention-weighing-read)). No Core host starts a turn
+  for a session outside a mob: such a session's bindings get their records
+  and nothing more.
+- **Who made a binding.** A session outside a mob holds its WorkGraph tools
+  under its own key: what it writes is attributed to that session, read from
+  the runtime's own fact of which session is dispatching and never from a
+  tool argument. The one tool by which a session makes a binding is
+  `workgraph_attention_reassign`, which is offered on a binding in the
+  `coordinate` mode only: the replacement a session makes onto itself is its
+  target's own and begins `baselined`. No session makes a binding in the
+  `pursue` mode through its tools. A `pursue` goal made for a session
+  through a service value that names another writer than the session (a
+  member, or an operator the host named), or made through a value that
+  names nobody (the host's own service: nobody stated who made the binding,
+  and that is not taken to mean the session made it), begins
+  `never_weighed`:
+  no Core
+  wire method creates a goal, so that is a Rust host through its own service.
+  A reassignment through a value that names nobody is unchanged: it states
+  no maker, and over a binding that was owed a turn the replacement begins
+  `unresolved` until a reconciliation.
+  `rkat workgraph goal-create` is a process of its own, whose store object
+  holds no witness: once the store of an opted-in realm holds a ledger its
+  write is refused, as every write that appends an event through such a
+  store object is ("A store written past the ledger" above).
+- **One process holds a realm's witness.** A second opted-in host on the
+  same realm cannot take it, so its step fails: a second `rkat-rpc`,
+  `rkat-rest` or `rkat-mcp` does not start, and the mob host of a CLI run
+  beside a running host creates and loads no mob. The CLI's other commands
+  run no step; their reads are not affected, and their WorkGraph writes are
+  refused once the realm's store holds a ledger ("A store written past the
+  ledger" above).
+- **After a kill.** A turn that was in flight when the host's process was
+  killed is not asked for again. Its start stays recorded, the next
+  start's pass answers `already_started` for it, no second turn starts,
+  and the binding waits for the operator's reconciliation
+  (`rkat workgraph attention-reconcile --binding`).
+- **The operator's commands.** `meta_gateway`'s storage verbs act on a
+  gateway's state directory and name another witness file, so a Core realm
+  has commands of its own, with the same acts and the same typed answers:
+  `rkat workgraph attention-declare-restore` and
+  `rkat workgraph attention-reconcile`, for the realm the command line
+  selects. Stop the realm's host first; both are refused while a host holds
+  a lease on the realm, and both hold the realm's witness in `--witness-dir`
+  while they run. Without `--apply` a run writes nothing to the store.
+
+  Opting in on a realm whose store already holds goals closes them: at the
+  first opted-in start the record of each earlier goal is `unresolved`,
+  and the host starts nothing for it. The witness carries the new ledger,
+  so the reconciliation opens them at once, with the host stopped:
+
+  ```bash
+  rkat --realm ops workgraph attention-reconcile --witness-dir /var/lib/meerkat-witness --all-awaiting --mob review-team
+  rkat --realm ops workgraph attention-reconcile --witness-dir /var/lib/meerkat-witness --all-awaiting --mob review-team --principal ops --reason opted-in --apply
+  ```
+
+  After the realm's files were put back from a copy the witness no longer
+  carries the ledger, and for a ledger that exists with no witness enrolled
+  for it it never did: declare the restore first, then reconcile. The
+  declaration raises the ledger's epoch and seats the witness on it, and
+  every earlier record then waits for its reconciliation:
+
+  ```bash
+  rkat --realm ops workgraph attention-declare-restore --witness-dir /var/lib/meerkat-witness
+  rkat --realm ops workgraph attention-declare-restore --witness-dir /var/lib/meerkat-witness --apply
+  ```
+
+  A host of this release makes no ledger without its witness: an opted-in
+  host that cannot hold it does not start. A
+  reconciliation leaves a record baselined at its item's revision: nothing
+  is owed for the work already there, and a turn is owed from the item's
+  next write. `--all-awaiting` reconciles what the ledger itself lists
+  behind the boundary; `--binding` names one record, a standing start
+  included, and `--apply` then needs the record's start count, the
+  binding's revision and the item's revision as you read them from the dry
+  run. `--mob` selects the records of a mob's members (`mob.<id>`); without
+  it the records are those of the realm's own sessions.
+
 On a host that opted in to attention turn starts, a member's own write of an
 item it pursues owes that member no turn. The store takes a binding as the
 writer's own by its target: a lowered owner that is the writer's key, or a
@@ -1191,8 +1579,13 @@ the ledger's epoch and its counts of committed starts and resolutions, what
 the host's continuity witness holds (`not_held`, or its own epoch and
 counts as stored; while it names nothing the counts read `0` and are not
 its stored counts), and the lifecycle machine's `verdict` over the two
-(`carried`, `not_carried`). While it is `not_carried` nothing starts in the
-store until a declared restore. `announcement_outstanding` is the witness's
+(`carried`, `not_carried`, `store_written_past`). While it is `not_carried`
+nothing starts in the store until a declared restore. `store_written_past`
+closes the store the same way for another cause: the witness carries the
+ledger, and a writer that knows no ledger wrote to the store ("A store
+written past the ledger" under
+[Attention Ledger (Opt-In)](#attention-ledger-opt-in)).
+`announcement_outstanding` is the witness's
 own word in the place of that verdict: it was told of a resolution it has
 not counted yet, so the answer is not settled. Read again: the store's next
 attention decision (the host's next start pass, or the next offered turn
@@ -1209,19 +1602,35 @@ pass stands for the binding, tagged by `pass`: `not_run` (with a `reason`:
 installs an `AttentionStartPassSource` on its service
 (`WorkGraphService::with_attention_start_pass_source`).
 
+The stock hosts (`rkat-rpc`, `rkat-rest`, `rkat-mcp` and the CLI's mob host)
+run such a pass for each mob they host. For a mob, a host start is each time
+the mob comes up in the process: its create, the load of its store when the
+host starts or when the mob is first addressed, a reload after an idle
+unload, and a handle the host inserts. Each makes a new pass, which replaces
+the mob's earlier one, so the read shows the newest. A mob that ended (it
+was destroyed, or an idle unload closed it) keeps no pass: the read of its
+realm says `not_run` with `no_pass_began` until the mob comes up again. The
+pass asks about the active bindings in the `pursue` mode whose target is a
+member on the mob's roster; a binding created after it reads `not_asked`
+until the next host start. The passes are of the mobs' realms (`mob.<id>`).
+
 A host that has not opted in, whose store has no weighing ledger and that
 reports no pass is answered `"attention_turn_starts": "opted_out"` beside
 `"attention_weighing": {"ledger": "no_ledger"}`,
 `"attention_continuity": {"continuity": "no_head"}` and
 `"attention_start_pass": {"pass": "unanswered"}`: each of the four is
-present, and none is a number or an empty value.
+present, and none is a number or an empty value. A pass of a host that did
+not opt in answers `opted_out` for each binding it asks about. On a host
+that opted in the same reads answer `opted_in`, the binding's `row` and what
+the witness holds, and a pass answers from the ledger: `up_to_date` when no
+turn is owed, `handed_over` when it started one, `continuity_not_carried`
+while no witness carries the ledger, `store_written_past_the_ledger` while
+the store was written past it.
 
-What a host answers: no host puts an opt-in or a source of start-time
-passes on its service yet, and a mob's own copy of the host's service (the
-one a mob member's goals are read through) carries neither. So
-`attention_turn_starts` is `opted_out` (or `not_active`) and
-`attention_start_pass` is `unanswered` on every surface. A Rust host that
-puts both on a service reads them through
+What a host answers: the stock hosts put their opt-in on the service they
+build, and a mob's own copy of the host's service (the one a mob member's
+goals are read through) carries it, so `attention_turn_starts` answers what
+the host stated. A Rust host reads the four members through
 `WorkGraphService::goal_attention_status` of that service. No wire
 method reads a mob realm's work graph: no Core host wire method does, so on
 a Core host `workgraph/goal/status` and `POST /workgraph/goal/status` answer
@@ -1645,6 +2054,9 @@ rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--status complet
 rkat workgraph attention-list [--namespace <NS>] [--status <STATUS>] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --binding <BINDING_ID> [--mob <MOB_ID>] [--namespace <NS>] [--starts <N> --binding-revision <N> --item-revision <N> --principal <WHO> --reason <WHY> --apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting [--mob <MOB_ID>] [--namespace <NS>] [--principal <WHO> --reason <WHY> --apply] [--json]
 rkat workgraph waits [--namespace <NS>] [--session <SESSION_ID>] [--wait <WAIT_ID>] [--item <ID>] [--owed] [--limit <N>] [--json]
 ```
 

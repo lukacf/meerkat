@@ -381,9 +381,9 @@ with unknown effects: closed until a named write or the acknowledgment.
 
 The cost is availability. Once the runtime reports such ends, a deploy, a
 stop or a crash that lands inside an attention turn after a request was
-staged closes that goal until a named writer other than its pursuers
-writes the item or an operator acts, and a goal nobody else writes waits
-for an operator. A write whose commit names no writer (one made through a
+staged closes that goal until a named writer other than the binding's own
+target writes the item or an operator acts, and a goal nobody else writes
+waits for an operator. A write whose commit names no writer (one made through a
 path that sets no origin, or while no host was running) is attributed to
 nobody and starts no turn.
 
@@ -411,8 +411,9 @@ acknowledges it: through a reconciliation of the named record, which
 settles it at the item's revision, and through a later turn. While the
 marker stands the ledger stays as cautious as it was at the end itself. A
 record that was reconciled or weighed since still opens only for a write
-by a named writer other than its pursuers; a write nobody is named for,
-and a write made before the record was settled, owe nothing. No turn is
+by a named writer other than the binding's own target; a write nobody is
+named for, and a write made before the record was settled, owe nothing. No
+turn is
 started without such a named write: a turn that was started for one and
 proved to have started nothing (its hand-over was refused, or its receipt
 shows that no request was staged) puts the record back where it stood, and
@@ -440,7 +441,8 @@ that binding is outstanding, and the refusal says so. An acknowledgment
 records who saw the end, never that its effects are known or safe.
 
 An operator therefore has three choices for such a record: wait for the
-next write by a named writer other than the pursuers; make such a write
+next write by a named writer other than the binding's own target; make
+such a write
 as the operator, through a door that names the operator as its writer,
 which is a new instruction (the ledger has no such door of its own: it
 takes the name from the path that marks); or

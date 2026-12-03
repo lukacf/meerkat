@@ -3887,6 +3887,7 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/prune",
     "meta/workgraph/attention/reassign",
+    "meta/workgraph/attention/reconcile",
     "meta/workgraph/attention/resume",
     "meta/workgraph/block",
     "meta/workgraph/claim",
@@ -19828,8 +19829,18 @@ async fn handle_console_runtime_rpc_with_visibility(
                             }),
                     );
                     if owns {
-                        methods.extend_from_slice(
-                            crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS,
+                        // The reconciliation of an attention record is an
+                        // access admin's: every other caller is always
+                        // refused it.
+                        let administers = access_view.is_some_and(AccessView::can_administer);
+                        methods.extend(
+                            crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS
+                                .iter()
+                                .copied()
+                                .filter(|method| match *method {
+                                    "meta/workgraph/attention/reconcile" => administers,
+                                    _ => true,
+                                }),
                         );
                     }
                 }

@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated composition model for workgraph_attention_bundle.
 
-CONSTANTS AttentionAttemptVerdictValues, AttentionBindingCreatorValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionRunTerminalValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, AttentionWriteAttributionValues, BooleanValues, CancelledChildJoinPolicyValues, ChildJoinDispositionValues, FailedChildJoinPolicyValues, NatValues, SetOfWorkDependencyPathKeyValues, SetOfWorkEdgeKeyValues, SetOfWorkItemKeyValues, SetOfWorkOwnerKeyValues, WorkAdmissionDigestRefValues, WorkAdmissionKeyRefValues, WorkAdmissionReplayKindValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues, WorkAudienceRefValues, WorkCloseStatusAdmissionKindValues, WorkCompletionPolicyMutationAdmissionKindValues, WorkCompletionPolicyValues, WorkConfirmationAdmissionKindValues, WorkConfirmationEvidenceObservationValues, WorkCreateCompletionPolicyAdmissionKindValues, WorkCreateStatusAdmissionKindValues, WorkDependencyPathKeyValues, WorkEdgeKeyValues, WorkEdgeKindValues, WorkEvidenceKindValues, WorkGraphErrorKindValues, WorkGraphPublicErrorClassValues, WorkItemKeyValues, WorkLifecycleStateValues, WorkOwnerKeyValues, WorkOwnerKindValues, WorkPolicyEscalationAdmissionKindValues, WorkPublicConfirmationAdmissionKindValues
+CONSTANTS AttentionAttemptVerdictValues, AttentionBindingCreatorValues, AttentionContinuityCauseValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionRunTerminalValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, AttentionWriteAttributionValues, BooleanValues, CancelledChildJoinPolicyValues, ChildJoinDispositionValues, FailedChildJoinPolicyValues, NatValues, SetOfWorkDependencyPathKeyValues, SetOfWorkEdgeKeyValues, SetOfWorkItemKeyValues, SetOfWorkOwnerKeyValues, WorkAdmissionDigestRefValues, WorkAdmissionKeyRefValues, WorkAdmissionReplayKindValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues, WorkAudienceRefValues, WorkCloseStatusAdmissionKindValues, WorkCompletionPolicyMutationAdmissionKindValues, WorkCompletionPolicyValues, WorkConfirmationAdmissionKindValues, WorkConfirmationEvidenceObservationValues, WorkCreateCompletionPolicyAdmissionKindValues, WorkCreateStatusAdmissionKindValues, WorkDependencyPathKeyValues, WorkEdgeKeyValues, WorkEdgeKindValues, WorkEvidenceKindValues, WorkGraphErrorKindValues, WorkGraphPublicErrorClassValues, WorkItemKeyValues, WorkLifecycleStateValues, WorkOwnerKeyValues, WorkOwnerKindValues, WorkPolicyEscalationAdmissionKindValues, WorkPublicConfirmationAdmissionKindValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -7309,6 +7309,8 @@ workgraph_non_reviewer_quorum_policy_has_no_threshold == (IF (workgraph_completi
 
 attention__attention_replaced_turn_owed(replaced_record, replaced_weighed_item_revision, item_revision) == (IF (replaced_record = "NeverWeighed") THEN TRUE ELSE ((IF (replaced_record = "Baselined") THEN TRUE ELSE (replaced_record = "Weighed")) /\ (replaced_weighed_item_revision < item_revision)))
 
+attention__attention_store_level(ledger_store_seen, store_sequence) == (ledger_store_seen = Some(store_sequence))
+
 attention__attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) == (IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)
 
 attention__attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) == (IF (claimed_at_utc_ms > 0) THEN (IF (lease_expires_at_utc_ms = 0) THEN TRUE ELSE (lease_expires_at_utc_ms > now_utc_ms)) ELSE FALSE)
@@ -8155,7 +8157,7 @@ attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8166,21 +8168,24 @@ attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_e
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence)
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_ccffb40cda1a6a1f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE, cause |-> "Carried"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8191,21 +8196,24 @@ attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_e
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Paused"
        /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence)
        /\ attention_phase' = "Paused"
        /\ UnchangedFrame_ccffb40cda1a6a1f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE, cause |-> "Carried"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8216,21 +8224,24 @@ attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witne
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Superseded"
        /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence)
        /\ attention_phase' = "Superseded"
        /\ UnchangedFrame_ccffb40cda1a6a1f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE, cause |-> "Carried"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8241,21 +8252,24 @@ attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Stopped"
        /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence)
        /\ attention_phase' = "Stopped"
        /\ UnchangedFrame_ccffb40cda1a6a1f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE, cause |-> "Carried"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8266,6 +8280,8 @@ attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witnes
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
@@ -8275,12 +8291,12 @@ attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witnes
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "NotCarriedByTheWitness"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8291,6 +8307,8 @@ attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witnes
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Paused"
        /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
@@ -8300,12 +8318,12 @@ attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witnes
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "NotCarriedByTheWitness"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8316,6 +8334,8 @@ attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_wi
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Superseded"
        /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
@@ -8325,12 +8345,12 @@ attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_wi
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "NotCarriedByTheWitness"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ObserveAttentionContinuity"
@@ -8341,6 +8361,8 @@ attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witne
        /\ packet.payload.ledger_starts = arg_ledger_starts
        /\ packet.payload.witness_resolutions = arg_witness_resolutions
        /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Stopped"
        /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
@@ -8350,8 +8372,120 @@ attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witne
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "NotCarriedByTheWitness"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityStoreWrittenPastActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE)
+       /\ attention_phase' = "Active"
+       /\ UnchangedFrame_ccffb40cda1a6a1f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "StoreWrittenPast"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityStoreWrittenPastActive"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityStoreWrittenPastActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityStoreWrittenPastPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE)
+       /\ attention_phase' = "Paused"
+       /\ UnchangedFrame_ccffb40cda1a6a1f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "StoreWrittenPast"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityStoreWrittenPastPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityStoreWrittenPastPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityStoreWrittenPastSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Superseded"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE)
+       /\ attention_phase' = "Superseded"
+       /\ UnchangedFrame_ccffb40cda1a6a1f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "StoreWrittenPast"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityStoreWrittenPastSuperseded"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityStoreWrittenPastSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityStoreWrittenPastStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.ledger_store_seen = arg_ledger_store_seen
+       /\ packet.payload.store_sequence = arg_store_sequence
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Stopped"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (attention__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE)
+       /\ attention_phase' = "Stopped"
+       /\ UnchangedFrame_ccffb40cda1a6a1f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE, cause |-> "StoreWrittenPast"], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityStoreWrittenPastStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityStoreWrittenPastStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
 
@@ -12711,6 +12845,8 @@ EntryPacketAdmissible_workgraph(packet) ==
 
 attention__entry_packet__attention_replaced_turn_owed(replaced_record, replaced_weighed_item_revision, item_revision) == (IF (replaced_record = "NeverWeighed") THEN TRUE ELSE ((IF (replaced_record = "Baselined") THEN TRUE ELSE (replaced_record = "Weighed")) /\ (replaced_weighed_item_revision < item_revision)))
 
+attention__entry_packet__attention_store_level(ledger_store_seen, store_sequence) == (ledger_store_seen = Some(store_sequence))
+
 attention__entry_packet__attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) == (IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)
 
 attention__entry_packet__attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) == (IF (claimed_at_utc_ms > 0) THEN (IF (lease_expires_at_utc_ms = 0) THEN TRUE ELSE (lease_expires_at_utc_ms > now_utc_ms)) ELSE FALSE)
@@ -12777,14 +12913,18 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Paused")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Stopped")
-    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
-    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
-    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
-    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ (attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ (attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ (attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ (attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence))
     \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
     \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
     \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
     \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention__entry_packet__attention_store_level(packet.payload.ledger_store_seen, packet.payload.store_sequence) = FALSE))
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = FALSE))
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = FALSE))
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))
@@ -13511,14 +13651,18 @@ CoreNext ==
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
-    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityStoreWrittenPastActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityStoreWrittenPastPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityStoreWrittenPastSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_ledger_store_seen \in OptionU64Values : \E arg_store_sequence \in 0..2 : attention_ObserveContinuityStoreWrittenPastStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_ledger_store_seen, arg_store_sequence)
     \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, FALSE, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, FALSE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)

@@ -175,7 +175,7 @@ them.
     `AttentionAttemptClassified`, `AttentionContinuityObserved`,
     `AttentionAnothersWriteMarked`, `AttentionIncompleteEndAcknowledged` and
     `AttentionIncompleteEndAcknowledgmentDeferred`.
-  - `meerkat-machine-kernels` adds 118 variants to
+  - `meerkat-machine-kernels` adds 122 variants to
     `generated::work_attention_lifecycle::TransitionId`:
     `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
     `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
@@ -189,7 +189,11 @@ them.
     `ObserveContinuityCarriedStopped`, `ObserveContinuityNotCarriedActive`,
     `ObserveContinuityNotCarriedPaused`,
     `ObserveContinuityNotCarriedSuperseded`,
-    `ObserveContinuityNotCarriedStopped`, `ClassifyAttemptOptedOut`,
+    `ObserveContinuityNotCarriedStopped`,
+    `ObserveContinuityStoreWrittenPastActive`,
+    `ObserveContinuityStoreWrittenPastPaused`,
+    `ObserveContinuityStoreWrittenPastSuperseded`,
+    `ObserveContinuityStoreWrittenPastStopped`, `ClassifyAttemptOptedOut`,
     `ClassifyAttemptContinuityNotCarried`, `ClassifyAttemptUntrusted`,
     `ClassifyAttemptNotTheStandingStart`, `ClassifyAttemptClaimLost`,
     `ClassifyAttemptAnotherTarget`, `ClassifyAttemptDoNotResubmit`,
@@ -260,7 +264,19 @@ them.
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
     same twelve variants, and `WorkAttentionLifecycleEffect` and
     `WorkAttentionLifecycleEffectVariant` the same nine.
-
+  - `meerkat-machine-kernels` and `meerkat-machine-schema`: the machine is
+    handed the store's event sequence with the witness's reading and
+    answers why a ledger is not carried (see "The attention ledger notices
+    a store that was written past it"). The input
+    `ObserveAttentionContinuity` has two more members, `ledger_store_seen`
+    (an optional `u64`) and `store_sequence` (a `u64`),
+    the effect `AttentionContinuityObserved` has the member `cause` beside
+    `carried`, and the value enum `AttentionContinuityCause`
+    (`NotCarriedByTheWitness`, `Carried`, `StoreWrittenPast`) is new in both
+    crates. Four of the 122 transition variants are that input's third
+    answer, one for each phase (`ObserveContinuityStoreWrittenPast...`).
+    Code that builds that input names the two members, and code that takes
+    that effect apart names `cause` or ends the pattern with `..`.
 - Rust API: a WorkGraph item write that carries a mark for the attention
   weighing ledger and does not simply commit now answers one of two typed
   errors, and three published exhaustive enums gain two variants each,
@@ -301,6 +317,35 @@ them.
     turn starts makes such a write: a host that did not opt in makes the
     plain write, never answers either code, and answers a failed commit
     call as a store error, as before.
+- Rust `AttentionContinuityVerdict`, the `verdict` of
+  `AttentionContinuityView::Read` (both new in this release), has four
+  variants: `Carried`, `NotCarried`,
+  `AttentionContinuityVerdict::StoreWrittenPast` (wire value
+  `store_written_past`) and
+  `AttentionContinuityVerdict::AnnouncementOutstanding` (wire value
+  `announcement_outstanding`). The enum is non-exhaustive: a `match` over it
+  names the four and has a wildcard arm.
+  The schema `AttentionContinuityVerdict` and the generated
+  `AttentionContinuityVerdict` types of the Python and TypeScript SDKs list
+  the same four values, and their parsers read the vocabulary tolerantly: a
+  word outside the list is kept as it came, and a verdict that is not a
+  string is refused as an invalid response.
+- Rust API of `meerkat-runtime`, `meerkat-machine-schema` and `meerkat-machine-kernels`: the runtime machine (`MeerkatMachine`) records the inputs its own staged rollback resolution ended, and its defer sweep has an arm for them (see Fixed). The arm answers the failed run's own sweep only: the record is one run's, the arm requires that run to be the run whose terminal the machine holds, and the record is cleared when an input is staged again. `MeerkatMachineState` (meerkat-machine-schema `catalog::dsl::meerkat_machine` and meerkat-runtime `meerkat_machine::dsl`) and the kernel `generated::meerkat::State` gain the public fields `staged_rollback_ended_run: Option<RunId>` and `staged_rollback_ended_inputs` (a set of input ids), appended last. The kernel `generated::meerkat::TransitionId` gains five variants, appended last, so no existing variant's implicit discriminant moves:
+  - `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+  - `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+  - `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+  - `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+  - `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+
+  Rust hosts only: a host that matches `TransitionId` exhaustively adds arms or a wildcard arm, and a struct literal of either state type names the two fields (one that ends with `..Default::default()` keeps compiling). No input, effect or outcome value changes, no wire form changes, and nothing new is stored: the two fields are facts of the running process. The kernel `State` derives serde, so its serialized form gains the two members, with no default, as for every earlier member; no product code serializes or deserializes that type, and a host that stored it itself with an earlier kernel adds the two members before reading it back.
+
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`: the contract of a `RuntimeStore`'s recovery input write gains a refusal (see Changed). `store::RuntimeStoreError` gains the variant `RecoveryInputDeleteRefused { runtime_id, input_id, refusal }`, and the new enum `store::RecoveryInputDeleteRefusal` has the values `TerminalRow` and `NotEphemeral`; `store::refuse_recovery_delete_of_a_kept_input_row` is new. `RuntimeStoreError` and `RecoveryInputDeleteRefusal` are non-exhaustive, so no match stops compiling. What changes is the contract: a custom `RuntimeStore` MUST refuse a recovery delete of a row it keeps (call the new function on the stored row before deleting it), and a cold start whose recovery delete a store refuses fails with `RuntimeDriverError::RecoveryCorruption`, naming the runtime, the input and the refusal, where it failed with the retryable `RecoveryBackoff` for every store failure of that write before. Through a session service that failure is the session's internal error with the same text; no wire code or SDK error is added.
+
+- `meerkat-machine-schema`, `meerkat-machine-kernels`, `meerkat-runtime`: the MeerkatMachine records the outcome of an accepted peer input that ended before a run finished with it (see Added). Every enum named here is exhaustive, so a downstream exhaustive match needs the new arms, or a wildcard arm. Inputs: `MeerkatMachineInput` and `MeerkatMachineInputVariant` (meerkat-runtime `meerkat_machine::dsl` and meerkat-machine-schema `catalog::dsl::meerkat_machine`) and the kernel `generated::meerkat::Input` and `InputKind` gain `PeerMessageSent { corr_id, addressee }`, `PeerMessageEndAnswerArrived { corr_id, responder }`, `PeerMessageReceived { corr_id, sender }`, `PeerInputEnded { corr_id, sender, is_request, input_id }`, `PeerEndAnswerClaimed { corr_id, addressee }`, `PeerMessageInputSettled { corr_id, sender }` and `PeerMarkedInputSessionEnded { corr_id, reason }`. Signal: `MeerkatMachineSignal` and `MeerkatMachineSignalVariant` (the same two modules) and the kernel `generated::meerkat::Signal` and `SignalKind` gain `ResolveInboundPeerIdClaim { corr_id, sender, is_message }`. Effect: `MeerkatMachineEffect` and `MeerkatMachineEffectVariant` (the same two modules) and the kernel `generated::meerkat::Effect` and `EffectKind` gain `InboundPeerIdClaimResolved { verdict }`. The two modules and the kernel gain the value enums `PeerInputEndOutcome` and `InboundPeerIdClaimVerdict`. State: `MeerkatMachineState` (the same two modules) and the kernel `generated::meerkat::State` gain the fields `input_abandoned_from_phase`, `inbound_peer_message_senders`, `peer_end_answers_owed`, `peer_end_answer_outcomes`, `peer_inputs_ended_in_history`, `sent_peer_message_addressees_a`, `sent_peer_message_addressees_b` and `sent_peer_messages_recording_b` (`input_abandoned_from_phase` is the phase each abandoned input was abandoned from, written by the six abandoning transitions). Transitions: the kernel `generated::meerkat::TransitionId` gains 131 variants, appended last: `PeerMessageSentRecordingAIdle`, `PeerMessageSentRecordingAAttached`, `PeerMessageSentRecordingARunning`, `PeerMessageSentRecordingARetired`, `PeerMessageSentRecordingAStopped`, `PeerMessageSentRecordingBIdle`, `PeerMessageSentRecordingBAttached`, `PeerMessageSentRecordingBRunning`, `PeerMessageSentRecordingBRetired`, `PeerMessageSentRecordingBStopped`, `PeerMessageEndAnswerArrivedRecordedAIdle`, `PeerMessageEndAnswerArrivedRecordedAAttached`, `PeerMessageEndAnswerArrivedRecordedARunning`, `PeerMessageEndAnswerArrivedRecordedARetired`, `PeerMessageEndAnswerArrivedRecordedAStopped`, `PeerMessageEndAnswerArrivedRecordedBIdle`, `PeerMessageEndAnswerArrivedRecordedBAttached`, `PeerMessageEndAnswerArrivedRecordedBRunning`, `PeerMessageEndAnswerArrivedRecordedBRetired`, `PeerMessageEndAnswerArrivedRecordedBStopped`, `PeerMessageReceivedIdle`, `PeerMessageReceivedAttached`, `PeerMessageReceivedRunning`, `PeerMessageReceivedRetired`, `PeerMessageReceivedStopped`, `PeerInputEndedUnrunRequestIdle`, `PeerInputEndedUnrunRequestAttached`, `PeerInputEndedUnrunRequestRunning`, `PeerInputEndedUnrunRequestRetired`, `PeerInputEndedUnrunRequestStopped`, `PeerInputEndedUnfinishedRequestIdle`, `PeerInputEndedUnfinishedRequestAttached`, `PeerInputEndedUnfinishedRequestRunning`, `PeerInputEndedUnfinishedRequestRetired`, `PeerInputEndedUnfinishedRequestStopped`, `PeerInputEndedUnrunMessageIdle`, `PeerInputEndedUnrunMessageAttached`, `PeerInputEndedUnrunMessageRunning`, `PeerInputEndedUnrunMessageRetired`, `PeerInputEndedUnrunMessageStopped`, `PeerInputEndedUnfinishedMessageIdle`, `PeerInputEndedUnfinishedMessageAttached`, `PeerInputEndedUnfinishedMessageRunning`, `PeerInputEndedUnfinishedMessageRetired`, `PeerInputEndedUnfinishedMessageStopped`, `PeerEndAnswerClaimedIdle`, `PeerEndAnswerClaimedAttached`, `PeerEndAnswerClaimedRunning`, `PeerEndAnswerClaimedRetired`, `PeerEndAnswerClaimedStopped`, `PeerEndAnswerClaimedDestroyed`, `PeerMessageInputSettledIdle`, `PeerMessageInputSettledAttached`, `PeerMessageInputSettledRunning`, `PeerMessageInputSettledRetired`, `PeerMessageInputSettledStopped`, `PeerMessageInputSettledDestroyed`, `ResolveInboundPeerIdClaimRequestBySenderInitializing`, `ResolveInboundPeerIdClaimRequestBySenderIdle`, `ResolveInboundPeerIdClaimRequestBySenderAttached`, `ResolveInboundPeerIdClaimRequestBySenderRunning`, `ResolveInboundPeerIdClaimRequestBySenderRetired`, `ResolveInboundPeerIdClaimRequestBySenderStopped`, `ResolveInboundPeerIdClaimRequestBySenderDestroyed`, `ResolveInboundPeerIdClaimRequestByAnotherInitializing`, `ResolveInboundPeerIdClaimRequestByAnotherIdle`, `ResolveInboundPeerIdClaimRequestByAnotherAttached`, `ResolveInboundPeerIdClaimRequestByAnotherRunning`, `ResolveInboundPeerIdClaimRequestByAnotherRetired`, `ResolveInboundPeerIdClaimRequestByAnotherStopped`, `ResolveInboundPeerIdClaimRequestByAnotherDestroyed`, `ResolveInboundPeerIdClaimMessageBySenderInitializing`, `ResolveInboundPeerIdClaimMessageBySenderIdle`, `ResolveInboundPeerIdClaimMessageBySenderAttached`, `ResolveInboundPeerIdClaimMessageBySenderRunning`, `ResolveInboundPeerIdClaimMessageBySenderRetired`, `ResolveInboundPeerIdClaimMessageBySenderStopped`, `ResolveInboundPeerIdClaimMessageBySenderDestroyed`, `ResolveInboundPeerIdClaimMessageByAnotherInitializing`, `ResolveInboundPeerIdClaimMessageByAnotherIdle`, `ResolveInboundPeerIdClaimMessageByAnotherAttached`, `ResolveInboundPeerIdClaimMessageByAnotherRunning`, `ResolveInboundPeerIdClaimMessageByAnotherRetired`, `ResolveInboundPeerIdClaimMessageByAnotherStopped`, `ResolveInboundPeerIdClaimMessageByAnotherDestroyed`, `ResolveInboundPeerIdClaimOwedBySenderInitializing`, `ResolveInboundPeerIdClaimOwedBySenderIdle`, `ResolveInboundPeerIdClaimOwedBySenderAttached`, `ResolveInboundPeerIdClaimOwedBySenderRunning`, `ResolveInboundPeerIdClaimOwedBySenderRetired`, `ResolveInboundPeerIdClaimOwedBySenderStopped`, `ResolveInboundPeerIdClaimOwedBySenderDestroyed`, `ResolveInboundPeerIdClaimOwedByAnotherInitializing`, `ResolveInboundPeerIdClaimOwedByAnotherIdle`, `ResolveInboundPeerIdClaimOwedByAnotherAttached`, `ResolveInboundPeerIdClaimOwedByAnotherRunning`, `ResolveInboundPeerIdClaimOwedByAnotherRetired`, `ResolveInboundPeerIdClaimOwedByAnotherStopped`, `ResolveInboundPeerIdClaimOwedByAnotherDestroyed`, `ResolveInboundPeerIdClaimUnclaimedInitializing`, `ResolveInboundPeerIdClaimUnclaimedIdle`, `ResolveInboundPeerIdClaimUnclaimedAttached`, `ResolveInboundPeerIdClaimUnclaimedRunning`, `ResolveInboundPeerIdClaimUnclaimedRetired`, `ResolveInboundPeerIdClaimUnclaimedStopped`, `ResolveInboundPeerIdClaimUnclaimedDestroyed`, `PeerInputEndedInHistoryRequestIdle`, `PeerInputEndedInHistoryRequestAttached`, `PeerInputEndedInHistoryRequestRunning`, `PeerInputEndedInHistoryRequestRetired`, `PeerInputEndedInHistoryRequestStopped`, `PeerInputEndedInHistoryMessageIdle`, `PeerInputEndedInHistoryMessageAttached`, `PeerInputEndedInHistoryMessageRunning`, `PeerInputEndedInHistoryMessageRetired`, `PeerInputEndedInHistoryMessageStopped`, `PeerMarkedInputSessionEndedRequestIdle`, `PeerMarkedInputSessionEndedRequestAttached`, `PeerMarkedInputSessionEndedRequestRunning`, `PeerMarkedInputSessionEndedRequestRetired`, `PeerMarkedInputSessionEndedRequestStopped`, `PeerMarkedInputSessionEndedMessageIdle`, `PeerMarkedInputSessionEndedMessageAttached`, `PeerMarkedInputSessionEndedMessageRunning`, `PeerMarkedInputSessionEndedMessageRetired`, `PeerMarkedInputSessionEndedMessageStopped`, `PeerInputEndedSettledMessageIdle`, `PeerInputEndedSettledMessageAttached`, `PeerInputEndedSettledMessageRunning`, `PeerInputEndedSettledMessageRetired`, `PeerInputEndedSettledMessageStopped`. Every new input and every new `TransitionId` variant is appended last, so no existing variant of those enums moves. The new signal and the new effect are appended last as well: `ResolveInboundPeerIdClaim` is the last variant of `MeerkatMachineSignal`, `MeerkatMachineSignalVariant` and the kernel `Signal` and `SignalKind`, and `InboundPeerIdClaimResolved` is the last variant of `MeerkatMachineEffect`, `MeerkatMachineEffectVariant` and the kernel `Effect` and `EffectKind`, so no existing variant of those enums moves either. An inbound request's record now ends when its input is abandoned and an answer becomes owed (`inbound_peer_requests` and `inbound_peer_request_requesters` lose the entry there; `inbound_peer_request_lanes` keeps it until the owed answer is claimed). No Meerkat store holds the machine's state: only an embedder that builds or serializes it itself meets the new fields.
+
+- Rust API of `meerkat-runtime`, `meerkat-machine-schema` and `meerkat-machine-kernels`: the machine's abandon reason gains the value `ResumedRunFailed` (see Fixed, "a resumed run that fails ahead of the session service"). The three exhaustive public enums named `InputAbandonReason` (meerkat-machine-schema `catalog::dsl::meerkat_machine`, meerkat-runtime `meerkat_machine::dsl`, and the kernel `generated::meerkat`) gain the variant, declared last, so no existing variant's implicit discriminant moves. Rust hosts only: a host that matches one of them exhaustively adds an arm or a wildcard arm. The stored reason `meerkat_runtime::input_state::InputAbandonReason` gains `ResumedRunFailed` too (wire form `resumed_run_failed`); that enum is non-exhaustive, so no match stops compiling. No wire type, schema artifact or SDK type changes.
+
+- Not measured by the gate (the items were hidden from the documentation), Rust API of `meerkat-mob-mcp`: `MobMcpState::fail_next_store_restore_for_tests`, `fork_relink::RelinkDelivery::with_child_retirement_script`, `fork_relink::RelinkDelivery::with_child_retirement_faults` and the enum `fork_relink::InjectedChildRetirement`, four test controls that were never meant for callers, now exist in the crate's own test build only, so a crate outside this repository that called one of them stops compiling and has no replacement.
 
 - Rust API of `meerkat-machine-schema`, `meerkat-machine-kernels` and `meerkat-runtime`: the runtime machine records an agent's declaration that it takes no action (see Added). `MeerkatMachineState` (meerkat-machine-schema `catalog::dsl::meerkat_machine` and meerkat-runtime `meerkat_machine::dsl`) and the kernel `generated::meerkat::State` gain one public field, `turn_no_action_reason`, after every field 0.9.19 published; `MeerkatMachineInput` and `MeerkatMachineInputVariant` (the same two modules) and the kernel `generated::meerkat::Input` and `InputKind` gain `DeclareNoAction { run_id, reason }` and `ResumeDeclaredNoAction { run_id, reason }`, declared after every input 0.9.19 published, and `inputs::DeclareNoAction` and `inputs::ResumeDeclaredNoAction` are new; the kernel `TransitionId` gains `DeclareNoActionRecorded` and `ResumeDeclaredNoActionToBoundary`, appended after every transition id 0.9.19 published, so no released variant's implicit discriminant moves. The enum `NoActionReason` is new in all three. Both inputs are runtime-internal: `meerkat-runtime` classifies them in `MeerkatMachineLaterRuntimeInternalInput`, which is non-exhaustive, and the published `MeerkatMachineRuntimeInternalInput` gains nothing. Rust hosts only: a host that matches the machine's input, its `InputKind` or `TransitionId` exhaustively adds an arm or a wildcard arm; a full struct literal of the machine's state names the one new field; a 0.9.19 host that only reads the state is unaffected. No other released Rust type changes: `RunResult`, `WireRunResult`, `AgentEvent`, `SessionEffect`, `TurnExecutionInput`, `TurnStateSnapshot`, `TurnStateScalars`, `SessionInfo` and `TurnToolOverlay` are what they were, and no existing stored or wire value changes.
 
@@ -433,10 +478,76 @@ them.
   `AttentionWeighingVerdict` have the value `EndedIncomplete`: a start whose
   run ended without completing after a request was staged, with effects
   unknown.
+
+- **A host opts in to the WorkGraph attention ledger with one configuration key.** `workgraph_attention_ledger_enabled` under `[tools]`, a boolean, off by default. With it absent or `false` nothing changes: a host opens and starts on its WorkGraph store as 0.9.19 does, the store file gains nothing and, as before, no host starts a turn on account of an attention binding. The key is read once, when a host starts: by the Meta gateways, for the durable store they open in their state directory, and by `rkat-rpc`, `rkat-rest`, `rkat-mcp` and the CLI's mob host, for the WorkGraph store of the realm they serve. One `rkat run` or `rkat resume` process reads it once, and every WorkGraph service that process builds takes that one read. A host that is running obeys what it read at its start: a change to the key takes effect at that host's next start. A program that embeds a runtime reads no document and states the key itself where it builds its host (a Meta library runtime through its builder); built without that statement it is not opted in. The key is read from the configuration document itself and is not part of the configuration the `config` commands and methods exchange: `config get`, the config schema and the SDK configuration types do not show it, `config patch` writes and removes it, and `config set` keeps what the document states and refuses a payload that names the key, on or off, with the key's name (the key is set by patch; the refusal is read by its message). A patch that names the key says when it is obeyed (a host that is running obeys the change at its next start): `rkat config patch` prints one line, and a host logs the same line where it writes the patch. A configuration store that holds no document refuses a patch that names the key, and the preview of that patch ([configuration](docs/cli/configuration.mdx), under `[tools]`). `meerkat_core::ToolsConfig` is unchanged. What an opted-in host does, and that opting in closes every goal a store already holds until an operator reconciles it, is in [the WorkGraph reference](docs/reference/workgraph-reference.mdx) under "Attention Ledger (Opt-In)". 0.9.19 loads a document that holds the key without an error and runs opted out; its patches keep the key in the file, and a whole-document `config set` of a document without it removes it, silently ([upgrading](docs/guides/upgrading.mdx)).
+
+  - `meerkat-core` (re-exported by `meerkat`): `WorkGraphAttentionHostKeys`, a non-exhaustive struct of the two statements (`ledger_enabled`, `continuity_witness_dir`) as configuration documents make them, read by `WorkGraphAttentionHostKeys::from_toml_str` and `from_document`, layered key by key with `layer_document`, and answered for a realm's chain by `EffectiveConfigReader::workgraph_attention_host_keys`. `FileConfigStore` keeps the two keys of its document across a full replace; a `MemoryConfigStore` holds no document and so neither key, and a realm source that gives no raw documents answers none.
+  - `meerkat-workgraph` (re-exported by `meerkat`): `AttentionLedgerOptIn` (`OptedOut`, the default, and `OptedIn`), read from those keys by `AttentionLedgerOptIn::from_host_keys`, the only reader of the statement. It is a host fact that is carried and not judged. A host puts it on its service as an `AttentionLedgerHost` (`AttentionLedgerHost::new(opt_in)`, which holds no store; `WorkGraphService::with_attention_ledger_host`; `attention_ledger_host` reads it back for a rescoped copy). From there `WorkGraphService::run_attention_ledger_host_start` hands it to the service's own store once in the host's start (`WorkGraphStore::attention_ledger_host_start`, which takes an `AttentionLedgerHostStart`: the opt-in as the raw fact and the witness's place), after every step that moves or re-creates attention bindings and before anything that can start a turn, and answers whether the store took it (`AttentionLedgerHostStartOutcome`: `Taken`; `NotTaken` for a memory or provider store, which takes nothing and is logged for a host that opted in; `TakenAttentionTurnsClosed { reason }` for an opted-in host that goes on over a closed ledger, logged once with its reason: see the entry on the variant `TakenAttentionTurnsClosed` of `AttentionLedgerHostStartOutcome`; its reason type `AttentionTurnsClosed` is re-exported by `meerkat` with it). `WorkGraphService::attention_ledger_opt_in` reads the value where an attention turn start is offered. Opening a store hands it nothing, and a service holds `OptedOut` until its host says otherwise.
+  - `meerkat-mob`: `mob_scoped_workgraph_service` carries the host service's opt-in to the mob-scoped copy.
+  - **The continuity witness directory.** `workgraph_attention_continuity_witness_dir` under `[tools]`, an absolute path with no default, names the directory in which an opted-in host keeps the continuity witness of its attention ledger: a small file outside the state directory that notices when the state directory was put back from an older copy. Nobody creates the directory, and it must not be the state directory or lie inside it. An opted-in host with no directory, or whose directory is refused (not absolute, not there, in the state directory, held by another process), does not start: its host start step fails before a ledger is made. It fails the same way when the witness refuses to be enrolled for a new ledger and when the store's ledger is of a version this release does not know (a step back from a later release needs the key off). It also fails when the store's commit call for the ledger failed and it is not known whether it was written; for that one answer it is not claimed that no ledger was made. A host whose ledger is closed (no witness enrolled for it, or one the witness does not carry) starts, with attention turns closed until a restore is declared. A copy of the state directory and the witness directory taken at one moment and put back together is not noticed. See [the WorkGraph reference](docs/reference/workgraph-reference.mdx), "The continuity witness" and "Restoring a store from a copy".
+  - `meerkat-workgraph` (re-exported by `meerkat`): the witness's place is `AttentionWitnessPlace` (the directory, the state root it must lie outside of, and the store's label on the host; `AttentionContinuityWitnessPlace` is an alias), read by `AttentionWitnessPlace::from_host_keys`, the only reader of the statement, or built by `in_directory`. A host adds it to its host value with `AttentionLedgerHost::with_continuity_witness_place`; the durable store's host start then takes hold of the witness before it makes the ledger. A host that did not opt in is not asked and leaves the directory untouched. The start step (`WorkGraphService::run_attention_ledger_host_start`) answers an `Err`, with nothing of a ledger made, for an opted-in host whose store holds no witness (it named no directory, or the one it named was refused), whose witness refuses the enrollment, or whose ledger is of a version this release does not know. It also answers an `Err` when the ledger's commit call failed and whether it was written is not known; for that answer alone "nothing of a ledger made" is not claimed. A closed ledger is not an `Err`. After the adoption the step settles the witness once. Several launches of one process share one store handle, which keeps the witness it took. `AttentionWitnessPlace::hold_on(store)` is the door for an operator's command that opens the store on its own, before `SqliteWorkGraphStore::declare_attention_ledger_restored`.
+
+- **The attention ledger notices a store that was written past it.** The ledger's head records how far the store's event sequence had come when a writer that holds the continuity witness last wrote. Every write of an item, an attention binding, an edge or an execution binding appends an event in its own transaction, in 0.9.19 as on main, so a store whose event sequence is not level with that record was written by a writer that knows no ledger: a 0.9.19 build run on the store, or a store object that holds no witness, such as a host that did not opt in. Such a write may have moved an item the ledger weighs, or made a binding that has no record. The ledger is then closed although the witness carries it: an opted-in host starts with attention turns closed and logs it once, a running host's next decision starts nothing, and the ledger's reads and every resolution (the end of a turn, a withdrawn start, a reconciliation) are refused before anything is listed or written. Nothing clears it but the declared restore (`rkat workgraph attention-declare-restore`, `meta_gateway storage-declare-restore`), after which every earlier record waits for its reconciliation. What the detection sees is every write that appends an event; it does not see a prune of ended bindings or a rebuild of the item rows from the events by a 0.9.19 build (`SqliteWorkGraphStore::rebuild_projection_from_events`, which no stock host calls), neither of which moves an item or a revision. A host that ran with the key off wrote past the ledger too, so turning the key on again after such a run starts closed ([the WorkGraph reference](docs/reference/workgraph-reference.mdx), "A store written past the ledger" and "Turning it off again").
+  - Every answer names the cause and carries no number: the host start's reason `AttentionTurnsClosed::StoreWrittenPastTheLedger` (Meta's `meta/capabilities` reports it as `store_written_past_the_ledger`); `AttentionTurnNotStarted::StoreWrittenPastTheLedger` for a turn that is owed and `AttentionTurnRefusal::StoreWrittenPastTheLedger` for a read or a resolution; a completed start pass's decision `store_written_past_the_ledger` (`AttentionStartPassDecision::StoreWrittenPastTheLedger`); the goal status read's `attention_continuity.verdict` `store_written_past`, beside a witness that still names the ledger (`AttentionContinuityVerdict::StoreWrittenPast`); and the reconciliation refusal `store_written_past_the_ledger`. How far the store was written past the record is in the host's log line only. `AttentionTurnNotStarted` and `AttentionTurnRefusal`, neither of them in 0.9.19, are now non-exhaustive, as `AttentionContinuityVerdict` is. `meerkat-mob`'s pursuit records an answer or a refusal it does not know as `store_error`, never as a start.
+  - A build from main does not write past its own ledger where its host stated the opt-in. Some hosts open a realm's store more than once in one process, and only the store object the host's start step ran on holds the witness. A durable store object that was built for a host that opted in and holds no witness makes no write that appends an event over a store that holds a ledger (a prune of ended bindings appends none and is made): the write is refused before anything is committed, with `WorkGraphError::AttentionMarkNotMade { binding_id: None, .. }` (tool error code `attention_mark_not_made`), and the ledger stays open. A host that did not opt in is not touched, and neither is a write over a store that holds no ledger yet. On main this refuses, on an opted-in realm whose store holds a ledger, the WorkGraph tool writes of a command-line run's own session (`rkat run`, `rkat resume`; the members of a mob that run's mob host hosts write through the store object that holds the witness) and the CLI's own WorkGraph write commands (`rkat workgraph goal-create` and the other writers). A mobpack deploy (`rkat mob deploy`) states nothing about the ledger and is not refused: what it writes to the WorkGraph of an opted-in realm is written past the ledger.
+  - Rust: `WorkGraphStore` gains one provided method, `attention_ledger_host_stated(&AttentionLedgerHostStart)`, which a service calls where its host puts its statement on it (`WorkGraphService::with_attention_ledger_host`). The provided body does nothing, so a store written against the earlier trait compiles as it stands; a store that wraps a SQLite WorkGraph store forwards the call, or the store it wraps is not told and writes as a host that did not opt in.
+  - Stored form: the ledger's head has one more column, the record of the store's event sequence. No release made a ledger. A ledger file written by an earlier build from main is brought forward at an opted-in host's start with no record, which is never read as level: that ledger is closed with this cause until a restore is declared.
+
+- **A host's operator can reconcile attention ledger records.** The attention ledger resolves some records only by an explicit, attributed act: a turn start whose outcome was never recorded (`started`), a binding that began beside such a start or is older than the ledger (`unresolved`), a row of an older ledger epoch (after a declared restore) and a row ahead of its item. `meerkat-workgraph` (re-exported by `meerkat`) now has the entries a host calls for it, on `SqliteWorkGraphStore`:
+  - `reconcile_attention_ledger_record(realm_id, namespace, binding_id, &AttentionOperatorReconciliation)`. The statement names what the operator read (the binding's revision, the item's revision, the record's start count), a principal and a reason, and its `scope` (`AttentionReconciliationScope`): `NamedRecord`, one record the operator judges, a standing start included; or `RecordsBehindTheBoundary`, under which the machine refuses a record started in the ledger's current epoch. The call carries the host's grant, and what makes a caller the host's operator is the host's to establish before it calls. The machine compares the statement with what the store holds and leaves the record baselined at the item's revision as it is then, with its start count kept: nothing is owed for the work already there, and a turn is owed from the item's next write. That is the only result a reconciliation has. The answer is an `AttentionReconciledRecord`, or an `AttentionReconciliationRefusal` whose `kind()` is the store's or the machine's own refusal (`no_ledger`, `unknown_ledger_version`, `earlier_ledger_version`, `binding_not_found`, `item_not_found`, `unreadable_row`, `stale_row`, `invalid_input`, `machine_refused` with an `AttentionMachineRefusal`, `witness_not_held`, `continuity_not_carried`, `store_written_past_the_ledger`, `announcement_outstanding`, `acknowledgment_awaits_a_later_start`, `continuity_witness`, `commit_not_known`, `store_unavailable`, `store`); a refusal writes nothing, with one exception: `commit_not_known` says that the store's commit call failed and whether the reconciliation was written is not known, so the record is read again; the same reconciliation a second time is refused.
+  - `attention_ledger_records_awaiting_reconciliation(realm_id, namespace, scope)`: the records that await a reconciliation, as the ledger itself reads them (`AttentionRecordAwaitingReconciliation`: the binding's id, revision and status, the item's id and revision, the record's start count, value and epoch, the ledger's epoch and the machine's verdict). A record is in the list exactly when the machine's reconciliation arm would take it under that scope; a host lists and applies what the read returns and selects nothing itself. `attention_ledger_namespace_rows()` lists the ledger's realms and namespaces with their rows and the rows no reconciliation can take (`AttentionLedgerNamespaceRows`). Both refuse before any row: a store without a ledger, a handle without the witness of an enrolled ledger, a ledger its witness does not carry, and a ledger whose witness holds a resolution it has not counted yet (`announcement_outstanding`: not closed, the read may be asked again after an act that settles it, such as the reconciliation of a named record or the host's next start).
+  - `reconcile_attention_ledger_records_behind_the_boundary(realm_id, namespace, &records, principal, reason)` reconciles each listed record by a single act of its own, fenced by the values its entry carries, and answers one `AttentionAwaitingRecordOutcome` per record (`reconciled`, `refused`, `not_attempted`). A record whose item moved since the list was read is refused and the others go on; the run stops at the first act the continuity witness refuses.
+  - `open_existing(path)`: a handle on a store file that already exists, for an operator's offline command. Unlike `open` it creates no file and applies no migration.
+
+  A reconciliation is a resolution: on a ledger a continuity witness is enrolled for it goes through a store handle that holds the witness, and the machine takes it only while the witness carries the ledger, so a ledger that is not carried is opened by a declared restore first. Meta's `meta_gateway storage-reconcile-attention` is the first caller.
+- `meerkat-workgraph` and `meerkat`: a host can record how a started
+  attention turn's run ended when it did not complete.
+  `WorkGraphService::record_attention_turn_ended(turn, AttentionTurnRunEnd)`
+  offers raw facts for that start and no other: how the turn's input ended
+  (`AttentionTurnRunTerminal`: none on record, completed, ended without
+  completing), the runtime's count of its stage attempts, and whether the
+  record read is the input whose key is the start's attempt identity. The
+  attention machine decides: with any stage attempt the start is recorded
+  as ended incomplete, with effects unknown, and it is never handed over
+  again; with none it is what a withdrawal leaves (never weighed, or, for
+  a start made while an earlier incomplete end stood unacknowledged, the
+  record that start was made over); a completed run, no record and a
+  record of another input write nothing. The answer,
+  `AttentionTurnEndRecorded`, says which of these the record reads after
+  (`EndedIncomplete`, `NeverStaged`,
+  `NeverStagedUnderAnEarlierIncompleteEnd`, `RecordedOtherwise`), and
+  its `settles_the_start()` says whether the start is no longer
+  outstanding.
+  `meerkat::surface::workgraph_attention_turn_run_read` reads those facts
+  from the runtime of the session the turn was handed over to (the stored
+  state of the input under the start's key; a consumed input is a completed
+  run only by its stored completion with the run's result), and
+  `meerkat::surface::record_workgraph_attention_turn_run_end` reads and
+  offers; with no terminal on record the WorkGraph is not asked.
+  `AttentionTurnNotStarted` has the variant `EndedIncomplete` for the
+  machine's decision of that name, and a started turn says whether an
+  earlier start of its binding ended incomplete and was not acknowledged
+  (`StartedAttentionTurn::earlier_incomplete_end_starts`, also an optional
+  member of its carrier). No entry of the attention turn's start takes the
+  writer of a mark from its caller: a mark that names no writer opens no
+  record whose start is outstanding or ended incomplete, and the mark is
+  made where a commit's notice is taken. `AttentionTurnRefusal` has the
+  variant `EarlierLedgerVersion { version }` for a store file whose ledger
+  an earlier build wrote, until a host's start migrates it, and the
+  variant `AcknowledgmentAwaitsALaterStart { outstanding_starts }` for an
+  acknowledgment of an incomplete end asked while a later start of the
+  binding is outstanding (nothing is written; it is asked again after
+  that start ends), and the variant `CommitNotKnown { detail }` for an
+  act whose ledger commit failed with its outcome not known: the caller
+  reads the record before repeating the act, and a start answers it
+  before anything is handed over. Additive: new
+  functions and types, and new variants and a member on types that are new
+  in this release.
 - `meerkat-workgraph`: `AttentionLedgerHostStartOutcome` has the variant
   `TakenAttentionTurnsClosed { reason }`, and its reason is the public enum
   `AttentionTurnsClosed` (`LedgerExistsClosed`,
-  `LedgerCreatedClosedOverEarlierRows`, `ContinuityNotCarried`). A store
+  `LedgerCreatedClosedOverEarlierRows`, `ContinuityNotCarried`,
+  `StoreWrittenPastTheLedger`). A store
   answers it to the start of a host that opted in to starting attention
   turns and goes on with them closed: a state of its attention weighing
   ledger, not a failure of the start. Both enums are non-exhaustive: a
@@ -517,8 +628,11 @@ them.
   makes the write. A store handle that holds no continuity witness marks
   nothing, answers a failed commit call with the store's error as the
   methods without the suffix answer it, and states no creator of a
-  binding; the methods without the suffix mark nothing and are never
-  failed by the ledger. A write that carries a mark that names its writer
+  binding; the methods without the suffix mark nothing; the ledger fails a
+  write of either kind in one case only, the refusal of a store object that
+  was built for a host that opted in and holds no witness (see "The
+  attention ledger notices a store that was written past it"). A write
+  that carries a mark that names its writer
   records that writer as the actor of every event it appends (a member by
   its own key, the host operator by the key of its principal, kind
   `Principal`; a principal that is no valid owner key is recorded as
@@ -545,6 +659,8 @@ them.
   ties to their bindings: a member that writes through a helper under
   the helper's own key is not counted through it, and a host that names
   no writer has no such limit.
+
+  A host whose runtime has the store open reconciles through its service: `WorkGraphService::reconcile_attention_ledger_record(binding_id, &AttentionOperatorReconciliation)` hands the statement, in the service's realm and default namespace, to the store the service was built over, by a new provided method of `WorkGraphStore`, `reconcile_attention_ledger_record_for_host`. The durable store answers with its own entry through the handle the host opened, which holds the host's continuity witness; a store with no durable ledger of its own keeps the default and answers `no_ledger`. Meta's console method `meta/workgraph/attention/reconcile` is its caller.
 - `meerkat-mob`: `MobStorage::read_stored_owner_bridge_binding(path)` reads whose a stored mob is from its store file, with no running mob: the owner bridge-session binding the mob was created with (the owner session, whether the mob is destroyed when that session is archived, whether it is the session's implicit delegation mob), recovered from the journal as a cold resume recovers it. It answers `None` for a store that holds no mob, otherwise a `StoredMobOwner { mob_id, owner }` whose `owner` is `None` for a mob no session owns. It opens the file read-only and never creates, migrates, leases or fences a store. A read that cannot answer is a `MobStoredOwnerReadError` (`StoreMissing`, `ForeignSchema`, `Read`, `History` for a journal whose history a resume refuses), never a mob without an owner. It reads the whole journal.
 - `meerkat-mob-mcp`: `MobMcpState::mobs_owned_by_bridge_session(session)` answers the mobs a bridge session owns among every mob the state knows, whatever the mob's load state, and loads none: a `BridgeSessionOwnedMobs` with `owned` (each an `OwnedMob { mob_id, owner, quarantined }`: the mob, its owner record, and the class of its quarantine when its store is quarantined and its owner record read all the same) and `not_known` (each mob whose owner record could not be read, as an `OwnerNotKnown { mob_id, cause }`; `OwnerNotKnownCause` is `Quarantined { class }`, `ForeignSchema` or `ReadFailed`). A caller knows that a session owns no mob only when both lists are empty. A mob whose actor runs is read from its machine state; a mob held before activation from its hold (it reads as destroyed with its owner and as not the delegation mob, which the hold does not record); a mob that is not loaded, one whose load is in flight and one whose store is quarantined from the journal of its store file. Limits: each such store's whole journal is read on every call and nothing is kept; a mob whose create is in flight is not seen; a store filed under another id than its mob's is not counted.
 - `meerkat-workgraph`: the verbs of the service that change an item or
@@ -605,10 +721,26 @@ them.
   before. Neither the read nor a question ever refuses the write: a
   session the resolver cannot answer for is left out, and so is every
   session when the read fails. Limits. A
-  service value bound to no caller names nobody at every verb: a host's
+  service value bound to no caller, to which its host gave no commit
+  origin that names a writer, names nobody at every verb that changes an
+  item: a host's
   own write, and one through a door with no bound caller, is made as
   before and marks nothing, also on a host that opted in; the mark of a
-  write that names nobody is not made by the service. The verbs that
+  write that names nobody is not made by the service. A binding made
+  through such a value (a goal's first binding, or one bound onto an
+  item that exists) is another's than its target on a host that opted
+  in: nobody stated who made it, and a maker nobody stated is not taken
+  to be the target, so a goal that a host makes for a member in the
+  `pursue` mode through its own service, or through a door with no bound
+  caller, owes that member its first turn. A binding that replaces a
+  standing one through such a value (a reassignment) states no creator,
+  as before: nobody can authenticate the replacement, so over a binding
+  that was owed a turn it begins unresolved and the owed turn waits for
+  a reconciliation. On a host that did not opt in
+  such a binding states no creator, as before. (A value bound to
+  no caller whose host named a member or an operator as its commit origin,
+  `WorkGraphService::with_commit_origin`, names that writer on a host
+  that opted in.) The verbs that
   create an item carry no writer, a re-created goal
   states no creator, and the reconciliation of a parent's join carries
   no writer. A binding that names another session of the same member
@@ -735,6 +867,146 @@ them.
 - `workgraph_get` answers an item with its links in one read, and so a parent with its checklist. Until now what an item is part of, what it blocks and what blocks it could only be read from a snapshot of the namespace. The new optional argument `include_links` (`true` or `false`) adds `links` to the answer: every edge that starts or ends at the item, each with its `kind`, its `direction` from the item (`outgoing` when the item is the edge's `from_id`, `incoming` when it is its `to_id`) and the item at the other end in short: `id`, `title` (its first 120 characters), `status`, `owner`, `due_at`, `evidence_count` and `ready`, whether `workgraph_ready` would list it now. `links_total` counts the item's links; at most 100 are answered and `links_truncated: true` says more exist. A closed item answers its links the same way. A checklist is a parent item with a child item for each entry (a `parent` edge from the child to the parent): the parent's children are its `parent` links with direction `incoming`, so one read of the parent answers each entry's owner, due time, evidence count and readiness. No new type is stored. The read asks the store for the item's edges and reads the linked items by their ids (and, for their readiness, their own children and blockers): it reads no list of the namespace's items and none of its history. Its cost follows the links and, in the SQLite store, the number of edges in the namespace, whose rows are passed over by their two id columns to find the item's. An entry with a due time is not ready and cannot be claimed before that time: a due time is a "not before", not a deadline. A session confined to one work item (an attention-scoped session) may read no other item, and its read with `include_links` answers nothing of one: of the item's links it is answered only those to the items its attention context names (its parents), each as `kind`, `direction` and `id`, and a link to any other item is neither answered nor counted. Without the argument the answer is what it was. The MCP server serves the same handler.
 
 - `meerkat-schedule` (Rust): `ScheduleService::update_and_resume(schedule_id, request)` updates a schedule and resumes it in one write. The update is applied to the schedule as it is read, the resume to the schedule the update leaves, the occurrences are planned for the schedule both leave, and the store commits once: the update and the resume are both written or neither is, so a caller that reads a refusal reads a schedule the call did not change. The request is judged as `update` judges it (`expected_revision` included), and a commit another writer overtook is applied again from a new read, the same bounded number of times as an update's. A caller that made the two calls one after the other could be left with the update written and the resume refused. A `ScheduleStore` implemented outside this repository receives a write of a new shape for this call (the `ScheduleStore` entry under Changed). Nothing on a wire, no store method, no machine input and no error member is new, and no CLI, REST, JSON-RPC or MCP surface or schedule tool calls it; Meta's Console schedule door does (Meta's changelog has that).
+- `meerkat-workgraph`: a host can be told of each committed WorkGraph write.
+  `WorkGraphService::with_commit_observer` installs a
+  `WorkGraphCommitObserver`. The service calls it after the store answered a
+  write that advanced an item's revision or made or advanced an attention
+  binding, with a `WorkGraphCommitNotice`: the realm, the namespace, the
+  item, the item revision the write produced when the write is an item's
+  (`item_revision`), the binding when the write is a binding's, and the
+  origin of the write. A notice is made by the service alone: its members
+  are private, it has no constructor, and it is read through accessors of
+  the same names. `WorkGraphService::with_commit_origin` says who a copy
+  of the service writes for (`WorkGraphCommitOrigin`): a member, by its
+  key (`Member`), or a host operator that a door of the host
+  authenticated, by that door's principal (`Operator`); a service nobody
+  set an origin on writes unattributed. The origin has no wire form and
+  is never read from a request. On a host that opted in to the attention
+  ledger every entry of the service that writes an item hands the store
+  who makes the write, from that origin, and the store records what the
+  write owes each attention record of the item in the write's own
+  transaction; a write whose part in the ledger cannot be recorded is not
+  committed and answers `WorkGraphError::AttentionMarkNotMade`, and a
+  write whose commit call failed answers `WorkGraphError::CommitNotKnown`
+  (both named under Breaking). On a host that did not opt in
+  the entries write and answer as before.
+  `WorkGraphService::mark_attention_unweighed_for_write(binding, notice)`
+  is the mark a producer sends for a write it was told of: it takes the
+  notice of that write and reads the writer from the notice's origin and
+  from nothing its caller types. A notice whose origin names nobody, and
+  a notice that names a binding, state no writer; a notice of an item's
+  write by a member or a host operator names that writer, and after a
+  run that ended incomplete, or behind an outstanding start, only such a
+  mark by another than the binding's own target owes a turn, once. A
+  notice of another item or of another binding of the item is refused
+  (`AttentionTurnRefusal::NotTheBindingsItem`). The
+  copies of a service share its observer. A refused write and a read tell
+  nothing. The observer's provided method `attention_turn_resolved` is
+  called with an `AttentionTurnResolvedNotice` (realm, namespace, binding)
+  after a started attention turn is completed or withdrawn through the
+  service. `meerkat` re-exports the four types. Additive: new items; a
+  service with no observer behaves as before.
+- `meerkat-runtime`: `ContinuationInput::workgraph_attention` builds the
+  continuation that gives a session one turn of its own under a WorkGraph
+  attention projection, and `meerkat::surface::workgraph_attention_continuation`
+  builds it from a binding's projection. Additive: new functions.
+- `meerkat-runtime`: when a WorkGraph attention continuation is admitted
+  while an earlier one of the same binding still waits, the earlier one ends
+  superseded and takes no turn; an input that was staged or runs keeps its
+  turn. The completion waiters of an input that ends superseded are answered
+  `CompletionWaitError::Superseded { superseded_by }`, read with
+  `is_superseded()` and `superseded_by()`; they were left waiting before.
+  Additive: a new variant of a non-exhaustive enum and two methods.
+- `meerkat-core`: the public non-exhaustive enum
+  `lifecycle::core_executor::CoreApplyFailureCauseKind` gains the variant
+  `RequestRefused` (text form `RequestRefused`), with the constructors
+  `CoreApplyFailureCause::request_refused` and
+  `CoreExecutorError::apply_failed_request_refused`. An executor answers a
+  failed apply with it when it refused the request before anything of it
+  ran, under that apply or an earlier one. The runtime then ends the run's
+  inputs after that one apply with the stored reason "never executed", does
+  not offer them again, and keeps the runtime that refused the request.
+  What a caller may rely on is the cause kind of the failed apply it was
+  answered, not the stored reason: other ends store "never executed" too (a
+  run that never began executing, a request refused for its reasoning
+  effort level), and nothing is said of those here. Shown by parts: a row
+  of the runtime whose test executor answers the kind (one apply, the
+  stored reason, the runtime kept) and rows of the WorkGraph check that it
+  answers the kind. Additive: a match outside the crate already has a
+  wildcard arm.
+- **The stock Core hosts read the attention ledger opt-in and start the owed attention turns of their mobs' members.** `rkat-rpc`, `rkat-rest`, `rkat-mcp` and the CLI's mob host read `workgraph_attention_ledger_enabled` and `workgraph_attention_continuity_witness_dir` from their realm's configuration documents (the realm's own document over its parent chain; a host that serves a governed realm as governed JSONL has no WorkGraph, so the keys mean nothing to it; Rust: `meerkat::surface::host_workgraph_service` takes the keys, and `rkat-rpc`'s `SessionRuntime::new_with_config_store_and_workgraph_attention` is the constructor that is handed them, the two earlier constructors state neither); the realm's directory is the state directory the witness must lie outside of, and the witness file is named for the realm. `rkat-rpc`, `rkat-rest` and `rkat-mcp` hand both to the realm's store where they start, before they compose their mob host or serve anything, so the witness is held and the ledger adopted before a session or a mob member is loaded or revived, and a start whose step fails does not go on; every host's mob host runs the same step before it creates or loads its first mob and refuses that create or load when the step fails, which is the CLI's only run of it. Each of these hosts composes the WorkGraph pursuit for the mobs it hosts: when a mob comes up in the process (its create, the load of its store, a reload after an idle unload, a handle the host inserts) the host asks once what attention turn each member is owed, and an opted-in host is also told of committed writes, so a `pursue` goal that another than the member made for it starts the member's first turn when it is written. A host that did not opt in is answered `opted_out` for each binding, starts nothing and writes nothing, as before. Limits: no Core host starts a turn for a session outside a mob; a mobpack deploy (`rkat mob deploy`, either surface) states nothing about the ledger and starts no attention turns, whatever the realm's document says: run the mob under `rkat run` or a stock host for that; no Core host wire method reads a mob realm's work graph, so the start pass of a member's goal is read in Rust there (`MobMcpState::workgraph_service_for_mob`, `MobMcpState::workgraph_pursuit`); an opted-in host that cannot hold the witness it names (no directory, one that is not there, one another process holds) does not start, and the CLI's mob host then creates and loads no mob; a turn that was in flight when a host's process was killed is not asked for again: the next start ends its start incomplete, and nothing starts for the binding until a write by a named writer other than the binding's own target is marked past that start, or the operator reconciles it; and opting in on a realm that already holds goals closes their bindings until the operator reconciles them with `rkat workgraph attention-reconcile` ([the WorkGraph reference](docs/reference/workgraph-reference.mdx), "Attention ledger on the stock Core hosts").
+  - `meerkat`: `surface::host_workgraph_service(store, realm_id, keys, state_root)` builds a host's WorkGraph service with what its configuration documents state about the ledger (`WorkGraphAttentionHostKeys`), `surface::run_host_workgraph_start(service)` is the ledger's step of a host's start, and `surface::session_workgraph_tools(service)` (`SessionOwnedWorkGraphTools`) is the WorkGraph tool surface of a host's sessions outside a mob: each call writes under the calling session's own key, read from the dispatch context, so a `pursue` binding a session makes onto itself begins `baselined` and one the host makes for it begins `never_weighed`. The stock hosts install it as their default WorkGraph tools; a call that carries no session writes unattributed, as before.
+  - `meerkat-mob-mcp`: `MobMcpState::with_workgraph_host_start_pursuit(service)` gives a mob set the host's service with the host's pursuit over it (`host_start_workgraph_pursuit`), and stands where the stock hosts called `with_workgraph_service`; `with_workgraph_pursuit(pursuit)` takes a pursuit the host made; `with_workgraph_pursuit_held(pursuit)` and `release_workgraph_host_starts()` are for a host that runs start steps of its own first; `workgraph_pursuit()` reads it back. The set opens a mob's pursuit before the mob is created or loaded and binds it when the mob is managed, runs the ledger's host start step once, before it creates or loads its first mob, unless the host keeps that order or says that it ran the step itself (`with_workgraph_ledger_host_start_run()`), refuses every create and load of a mob after a failed step, and forgets a mob that ended.
+  - `meerkat-rpc`: `SessionRuntime::run_workgraph_host_start()` is the step `rkat-rpc` runs before it composes its mob host, and fails its start on; `workgraph_host_start_ran()` says that it finished.
+  - `rkat`: `rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply]` and `rkat workgraph attention-reconcile --witness-dir <DIR> (--binding <BINDING_ID> | --all-awaiting) [--mob <MOB_ID>] ... [--apply]` are the operator's two offline acts on the attention ledger of the selected realm's WorkGraph store, the Core counterparts of `meta_gateway storage-declare-restore` and `storage-reconcile-attention` (whose state directory and witness label are a gateway's): thin callers of the store's own `declare_attention_ledger_restored`, `attention_ledger_records_awaiting_reconciliation`, `reconcile_attention_ledger_record` and `reconcile_attention_ledger_records_behind_the_boundary`, with the same typed refusals. Both are refused while a host holds a lease on the realm, hold the realm's continuity witness while they run, and write nothing without `--apply`.
+- `meerkat-mob`: `WorkGraphPursuit`, with `WorkGraphPursuitPredicate`, starts
+  a member's turn when WorkGraph work its attention is bound to is written.
+  A host makes one from its WorkGraph service and a predicate that says
+  which bindings are pursued, builds its mobs with the service
+  `WorkGraphPursuit::workgraph_service` returns, writes through it, and
+  attaches each mob with `WorkGraphPursuit::attach`. A host that loads a
+  mob from a store opens the pursuit first (`WorkGraphPursuit::open`) and
+  binds it to the loaded mob (`OpenedWorkGraphPursuit::bind`), so that a
+  write a member makes while the mob loads is weighed. The notices that wait
+  for the bind are held in the memory of that process: this is not recovery
+  across a kill, and a notice that waits when the process is killed is lost
+  with it. The pursuit marks nothing: on a host that opted in to the
+  attention ledger the store records, inside each item write, who the
+  writing service says made it, and the pursuit asks the start entry for
+  each pursued binding of the written item. A member takes no turn for its
+  own write; every other member that pursues the item takes exactly one
+  turn for it, so two pursuers that each write in their turns give each
+  other a turn per write until a turn writes nothing; a write that names
+  nobody gives each pursuer one turn. Native
+  targets with the `runtime-adapter` feature. Additive: new items; a host
+  that makes no pursuit has none. Limits: a peer's message that waits
+  in a member's queue beside an attention continuation is answered in the
+  continuation's turn, with that turn's tools only; and a member that is
+  hosted on another host, or that has no session, takes no pursuit turn
+  (the hand-over is refused and logged). And a weighing that dies (a host
+  predicate that panics, say) is logged as an error with the mob and the
+  written item and starts no turn for that write: nothing weighs that write
+  again, and a predicate that panics on every write costs one error line
+  and no turn per write for as long as it does. A turn whose run did not
+  complete is not settled by the pursuit's own choice: once the member
+  session's runtime holds the terminal of the turn's input, and when a
+  write finds the start still outstanding, the pursuit reads that record
+  (`meerkat::surface::workgraph_attention_turn_run_read`) and offers an
+  end without a completed run to
+  `WorkGraphService::record_attention_turn_ended` as the facts read; an
+  input that was never staged leaves the turn owed again, and one that
+  was staged is recorded as ended incomplete. After that the binding
+  starts no turn for a write nobody is named for or for its pursuer's own
+  write: one turn is owed only for a write the store recorded as made by
+  another member's own tools or by a host operator; that turn's notice
+  tells its model that an earlier turn for the work ended without
+  completing and that what it did is not known. A start whose commit call
+  failed, so that
+  whether it is recorded is not known, is recorded by the pass as the
+  decision `commit_not_known` (`AttentionStartPassDecision::CommitNotKnown`)
+  and not as `store_error`; nothing is handed over on that answer and the
+  next ask reads the record.
+- `meerkat-mob`: `MobProvisioner::admit_attention_continuation` admits a
+  WorkGraph attention continuation to a member's session (with the
+  `runtime-adapter` feature). Additive: a provided method whose default
+  refuses, so an implementor of the trait compiles unchanged; the
+  session-backed provisioner implements it. It admits a continuation only
+  as the hand-over of a started attention turn: one whose overlay carries
+  no readable start, or whose key is not that start's attempt key, is
+  refused before anything is admitted, with the new
+  `MobError::AttentionContinuationUnbound { session_id }` (a variant of a
+  non-exhaustive enum). The executor's check before dispatch keys on the
+  carried start, so an attention continuation without it never reaches a
+  member's session through the mob.
+- `meerkat`: `meerkat::surface::validate_workgraph_attention_turn_overlay`
+  refuses a turn whose stored WorkGraph attention projection is no longer
+  current. Additive: a new function; the runtime-backed surfaces and the CLI
+  call it for the check they already made. It takes which dispatch of the
+  turn's inputs the apply is (`WorkGraphAttentionTurnDispatch`, read with
+  `WorkGraphAttentionTurnDispatch::of` from what the runtime stated to the
+  executor and from the primitive), as the entry under
+  Changed says, and answers the proof of the check
+  (`WorkGraphAttentionTurnChecked`) for a turn it lets through.
 - **The goal status read says where an attention turn start stands.**
   `workgraph/goal/status` (JSON-RPC) and `POST /workgraph/goal/status` (REST)
   answer four more members for the binding, and in Rust the new
@@ -751,7 +1023,8 @@ them.
   `unreadable_row`, `unknown_ledger_version`, `earlier_ledger_version`,
   `unreadable_ledger`, `unanswered`);
   `attention_continuity` (the ledger's and the continuity witness's epoch and
-  counts, and the machine's `carried` or `not_carried`, or the witness's own
+  counts, and the machine's `carried`, `not_carried` or `store_written_past`,
+  or the witness's own
   `announcement_outstanding` while a resolution it was told of is not
   counted yet: not settled, ask again; or `no_head`, `unanswered`); and
   `attention_start_pass` (the host's newest start-time pass by its identity:
@@ -772,15 +1045,14 @@ them.
     `attention_ledger_host` and `attention_ledger_opt_in`. A copy of the
     service carries it. The default is a host that stated nothing: opted
     out.
-  - What a host answers: no host puts an opt-in or a source of
-    start-time passes on its service yet, and a mob's own copy of the
-    host's service carries neither. So `attention_turn_starts` is
-    `opted_out` (or `not_active`) and `attention_start_pass` is
-    `unanswered` on every surface. A Rust host that puts both on a service
-    reads them through `WorkGraphService::goal_attention_status` of that
-    service. No wire method reads a mob realm's work graph: no Core host
-    wire method does, and Meta's `meta/workgraph/goal/status` answers the
-    goal status without the four attention members.
+  - What a host answers: the stock hosts put their opt-in on the service
+    they build, and a mob's own copy of the host's service carries it, so
+    `attention_turn_starts` answers what the host stated. A Rust host reads
+    the four members through `WorkGraphService::goal_attention_status` of
+    that service. No Core host wire method reads a mob realm's work graph.
+    Meta's `meta/workgraph/goal/status` does, and answers the four
+    attention members beside the item with its targets and the binding
+    (the answer of `WorkGraphService::goal_attention_status`).
   - Rust: `GoalAttentionStatus`, `AttentionWeighingView`,
     `AttentionTurnStarts`, `AttentionContinuityView`, `AttentionStartPass` and
     `AttentionStartPassDecision`. The new types are non-exhaustive: a match
@@ -844,6 +1116,59 @@ them.
     next start pass, or the next offered turn start) counts the resolution,
     and the read then says `carried`, or `not_carried` where the counts do
     not agree.
+- **The host's continuity witness of a store's attention weighing ledger is a
+  state machine.** `WorkAttentionContinuityWitnessMachine` (catalog slug
+  `work_attention_continuity_witness`, owned by `meerkat-workgraph`) decides
+  the whole life of the witness a host keeps outside the root that holds the
+  ledger: when it is enrolled (by the ledger's creation, over no witness or
+  one nothing was counted under) and seated again (by the declared restore
+  only); what a reading settles (a pending start rolled forward from the row
+  of its own binding, rolled back or left; an announced resolution counted);
+  what the announcement, the commit and the withdrawal of a start and of a
+  resolution change; and when the witness unseats itself for good: on a ledger
+  of its identity and epoch whose counts of starts and of resolutions are not
+  exactly its own once the pending start was settled, on level counts with a
+  start the settling left pending, on an announcement at or below what it
+  holds, and on the commit of a resolution that was never announced. A read
+  that settles nothing names nothing while an announced resolution is not
+  counted, and says so as a condition of its own; the file witness reports
+  it in the reading as `announcement_outstanding` with the witness's own
+  epoch. Whether
+  continuity is carried stays the comparison of
+  `WorkAttentionLifecycleMachine`. The witness file holds exactly this
+  machine's state and its code keeps no rule.
+  - Rust, all new: the module
+    `meerkat_machine_schema::catalog::dsl::work_attention_continuity_witness`
+    (the machine with its `State`, `Phase`, `Input` and `Effect` types, and
+    `AttentionLedgerIdentity`, `AttentionAttemptBinding`,
+    `AttentionWitnessStartSettlement`, `AttentionWitnessCondition`); the
+    functions `dsl_work_attention_continuity_witness_machine`,
+    `dsl_work_attention_continuity_witness_machine_production_schema` and
+    `work_attention_continuity_witness_schema_metadata` and the constants
+    `WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE` and
+    `WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE` beside it; the
+    generated kernel module
+    `meerkat_machine_kernels::generated::work_attention_continuity_witness`;
+    and `meerkat_workgraph::machine_schema_exports::
+    work_attention_continuity_witness_schema`. The machine is one more entry
+    at the end of `canonical_machine_schemas()`.
+  - Nothing of it was published before, so none of its generated members
+    (its 48 transitions, 11 inputs and their effects among them) is a change
+    to an existing type and nothing of it is named under Breaking. It adds
+    no member to any type that existed: its registrations are new modules,
+    new functions and constants, and one more entry in two lists.
+- Rust `meerkat::surface::prepare_workgraph_attention_turn` and
+  `prepare_workgraph_attention_turn_from_labels` prepare the turns that
+  `inject_workgraph_attention_turn_overlay` and its `_from_labels` form
+  prepare, and return `WorkGraphAttentionTurnEnd`, which an executor gives
+  back with the turn's result (`WorkGraphAttentionTurnEnd::ended`; the value
+  is `#[must_use]`). They answer the refusals of a started attention turn
+  typed, in the new non-exhaustive `WorkGraphAttentionTurnPreparationError`
+  (`StartedTurnCarrier`, `StartedTurnNotChecked`, and `Overlay` for the four
+  cases of `WorkGraphAttentionTurnOverlayError`). The enums an executor
+  reads and states with them, `WorkGraphAttentionTurnOutcome`,
+  `WorkGraphAttentionTurnEnded` and `WorkGraphAttentionTurnDispatch`, are
+  non-exhaustive.
 - `meerkat-contracts` (Rust): four functions under `meerkat_contracts::wire` hold what a door checks before it types a caller's JSON as a config or applies it as a patch of one, so the doors answer in one wording. `require_config_object(value)` answers the members of a config stated as JSON, and refuses a value that is no JSON object (`invalid type: sequence, expected a config object`). `check_config_member_names(names)` refuses a top-level member name the typed config does not hold, by the names the config type's own `Deserialize` states (`agnt: unknown member: the config holds no top-level member of this name`); it takes the names, so a TOML table's keys can be checked too. `check_config_patch(patch)` refuses a merge patch that is no JSON object or that names such a member with a value other than `null`. `read_config_patch_body(body)` reads a patch body by its form (a direct patch, or `{patch, expected_generation}`) from a JSON deserializer over its text (one that hands out a raw JSON value, as `serde_json` does) into the patch and the generation it expects, with those checks, and refuses an object that names a member twice. The three checks are called, each where its body needs it, by the readers of the set and patch bodies of REST and JSON-RPC, by the MCP `meerkat_config` tool and by `rkat config set` and `config patch`; `read_config_patch_body` is called by the JSON-RPC `config/patch` handler, and the REST patch type reads its body the same way.
 
 - **An agent can end its turn by declaring that it takes no action.** A woken agent that looked at what woke it (a peer's message, a schedule, a work item) and rightly did nothing had two ways to end the turn: answer in prose, which every reader sees as an ordinary completion, or reply with nothing, which fails the turn. The new builtin tool `no_action` takes one `reason`: `nothing_to_do`, `already_done`, `not_addressed_to_me`, `waiting_on_another` or `superseded`. The call ends the turn at the end of its tool batch, the model is not asked again, and the run completes. The run's result and its terminal events are those of any completed run and carry nothing of the declaration, so every existing reader, a flow step, a watcher and a journal row included, reads a completed turn. The declaration is kept in one place: the session keeps a record of a run that ended this way (the run and the reason), and a caller asks for it: `session/no_action_record` over JSON-RPC and `GET /sessions/{id}/no_action_record` over REST (each takes an optional `run_id`), and in Rust `Session::no_action_record()`, `Session::no_action_record_for_run(run_id)` and the provided `SessionService::read_no_action_record`. The answer is the record (the run's id and the reason), or `record: null` when nothing is on record: that run did not declare, something was stored after it, or the stored member is not consistent with the session. The reason is typed from end to end: the tool's arguments, a typed member of the tool dispatch's outcome, a field of the runtime machine, which refuses to continue a turn that declared, and the session's record. Nothing is read from the agent's prose: a reply that only says there is nothing to do is an ordinary completion with nothing on record, and a reply with no text and no call still fails. What the record says and does not say:
@@ -1080,6 +1405,124 @@ them.
   A receipt never carries a description, labels, an evidence list, a trigger, a target's action, a policy or a configuration. Every string in a WorkGraph receipt is cut to its first 120 characters, so its size has a ceiling whatever the item holds: a few hundred bytes for an ordinary write, under a kibibyte for text of one byte a character. The whole item or schedule is one `workgraph_get` or `meerkat_schedule_get` away, and `answer: "full"` answers it in the write's own answer: `{"item": ...}` or the schedule, byte for byte what the read answers right after the write. A WorkGraph write that is no create and no update and is asked whole reads the item's targets after it committed, and it is never answered as a failure because that read failed: the call succeeds and answers the item without a target and, beside it, `targets_not_read: {"cause": "read_failed_after_write"}` (read the item with `workgraph_get`; do not repeat the write). A create and an update answer the target from their own write, an update that names no target with the target the item keeps, and read nothing after it. On a host that opted in to the attention weighing ledger, an agent's call of a WorkGraph tool that changes an item (claim, release, update, policy escalation, block, close, add evidence) can also end as a tool error and answer no receipt: `attention_mark_not_made` (the write was not made and may be asked again) or `commit_not_known` (whether the write was committed is not known: read the item with `workgraph_get` before asking again). Rust API of `meerkat-workgraph`: `WorkGraphService::written_item_answer` answers that object for a committed item, for a surface that answers a write with the whole item. An `answer` that is neither word is refused as invalid arguments and nothing is written. The tools' descriptions and input schemas name the argument for every caller. No request type of the domain, stored object, typed host method or generated schema file changes.
 - **To an agent, `workgraph_list` and `workgraph_ready` answer short rows.** Until now a list answered every item whole, so a page of items with long descriptions and many references cost its whole text to find one item to take. Both tools now take the optional argument `answer`: `summary` answers one row for each item as `rows`, `full` the whole items as `items`. A call that names none gets the answer of its surface, as a write does: the rows on an agent's own tool call, the whole items on a host's direct call through the MCP server, which so answers what it always answered. A row carries the item's `id`, `title` (its first 120 characters), `status`, `priority`, `owner`, `revision`, `due_at`, `finish_by` when the item has a finish-by target, `labels` (the first eight, with `labels_total` when more exist), `evidence_count`, `created_at` and `updated_at`, and never the description, the references, the policies or the machine state. The page's own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the same in both answers. `workgraph_snapshot` is unchanged and takes no `answer`. Any other `answer` is refused.
 - A provider, MCP-server OAuth or connector lease that is restored from a stored record of another publication than the last one it carried (another process's later sign-in, login or refresh) now counts one generation further than before. What an operator or an SDK user can observe of it is that number alone, where a surface shows a lease's credential generation (`AuthLeaseSnapshot::generation` in Rust, and the publication a lease names): which credential is served and which request is refused is the same as before, except that a refusal of the earlier publication that arrives after the restore no longer withdraws the restored one (the stored sign-in entry under Breaking has the rule).
+- **The check an executor makes before an attention turn refuses a turn
+  that carries a started attention turn on every dispatch the runtime does
+  not state as its first, and writes nothing for it.** Before its turn, an
+  executor checks the WorkGraph attention the turn's input was stored with.
+  That check is now told which dispatch of the input it is: the runtime's
+  loop says to the executor, right before each apply, whether it can show
+  that this is the first dispatch of the run's inputs
+  (`CoreExecutor::state_first_dispatch` with a `RunFirstDispatch`, both new
+  in `meerkat-core`; the method is provided, so an executor that asks
+  nothing of a first dispatch needs no change, and an executor that hands
+  `apply` on to another executor hands the statement on to it too). Only on
+  a dispatch stated as shown first may a stale projection take the turn's
+  recorded start back ("it never ran"), once; the executor then answers
+  the failed apply with the cause kind
+  `CoreApplyFailureCauseKind::RequestRefused`. That kind, from this check,
+  is what tells a caller that no model request and no tool call of the
+  turn was made. The stored reason of the input ("never executed") does
+  not tell it by itself: other ends store the same reason. On every other
+  dispatch (inputs that were staged before, a resumed run with or without
+  a committed round, or no statement by the runtime at all) a
+  turn that carries a recorded start is refused whatever its projection
+  says, and nothing is written to the ledger: an earlier attempt may have
+  sent the turn's model request, so neither "it never ran" nor "it ended" is
+  known. The runtime's machine counts more than dispatches (a refused
+  staging counts, and a batch takes the highest count among its inputs), so
+  a turn of which nothing ran can be refused in the same way;
+  it waits for the reconciliation like the others.
+
+  The check and the turn's preparation also refuse where the identity
+  they need is missing, so that an attention turn never falls through as
+  an ordinary input that is sent again. (1) An executor that holds no
+  WorkGraph refuses a turn that carries a started attention turn,
+  readable or not: it has nothing to check it against. (2) The
+  preparation every executor calls
+  (`prepare_workgraph_attention_turn` and its `_from_labels` form, and
+  the entries of the released names,
+  `inject_workgraph_attention_turn_overlay` and its `_from_labels` form)
+  refuses a turn that carries a started attention turn unless the
+  executor hands in the proof the check answers
+  (`inject_checked_workgraph_attention_turn_overlay`). The runtime-backed
+  executor, the mob member's executor and the CLI's make the check and
+  hand its proof in; an executor that makes no check runs no such turn.
+  (3) On a host whose attention ledger is opted in, a turn whose stored
+  overlay holds an attention projection and no started attention turn is
+  refused on every dispatch: every attention turn of such a host starts
+  through the ledger and carries its start. On a host that did not opt in
+  that turn is checked as before on every dispatch, and a turn that
+  carries neither a projection nor a start passes everywhere as before.
+  Shown by rows that call the check and the preparation directly, with
+  overlays and dispatches made by hand, and by one row that drives the
+  REST executor, which makes no check, through its session's runtime: a
+  marked attention continuation is refused at each offer up to the
+  attempt cap, ends abandoned, and no request of it reaches the model.
+  The RPC and MCP executors call the same entry and are not driven by a
+  row. A turn the check let through can still be refused by its
+  preparation, when its item is written in between (the binding's
+  projection as the store holds it then does not compose over the stored
+  one). Before, the start then stayed recorded, the input was offered
+  again up to the attempt cap, and the start ended incomplete although
+  nothing of the turn had been dispatched. Now the start is taken back
+  when three typed facts are held at that failure: the proof of this
+  apply's check holds the start (the check let it through on a first
+  dispatch the runtime stated), the request carries that same start, and
+  the store then answers the checked projection stale. That is the
+  check's own stale answer read a moment later: the executor answers the
+  refused-request kind, the old input ends once, and the ledger machine
+  takes back the outstanding start only, so a start a later decision
+  replaced stays. What follows is a new turn by the ordinary decision,
+  under a new count with an input of its own; nothing of the refused
+  turn is sent again. A preparation that fails for any other reason, a
+  turn that carries no start, and a dispatch that is not a stated first
+  one are refused as before, with nothing written.
+  `inject_checked_workgraph_attention_turn_overlay` answers the
+  executor's error (`CoreExecutorError`) for that. Not covered, and
+  listed in the check's documentation as starts that stay recorded with
+  nothing written: the mob executor's LLM reconfiguration for the turn
+  when it fails or its apply is cancelled (its error does not say
+  whether anything was applied), a refused peer-response terminal apply
+  intent, and a session that lost its host's runtime. When a turn that
+  carries a started attention turn
+  passes the check on its first dispatch, the check logs one line at
+  info level, "a started attention turn passed the pre-dispatch check on
+  its first dispatch", with the binding and the start's count: a log
+  that holds it shows that an executor that makes the check ran that
+  start. Nothing reads the line.
+
+  Shown by parts, not yet by one row that joins them. (1) The runtime: a
+  row whose executor fails every apply shows the loop stating a first
+  dispatch as shown for the first stage of the input, as not shown for the
+  second and the third, each for the run of the apply that follows, and
+  abandoning the input at its cap; rows on the loop's own function show
+  that it shows no first dispatch for a resumed run and none when a count
+  cannot be read; a row shows that the executor the machine wraps for its
+  post-stop cleanup hands the statement on; a row whose executor
+  answers `RequestRefused` shows the input ended after one apply, stored
+  as never executed, with the runtime kept. (2) The check: rows that call
+  it with a dispatch made by hand, on an opted-in ledger, show the refusal
+  and the unchanged record on a not-first dispatch (a stale projection, a
+  current one, an unreadable carrier, a claim that moved), the start taken
+  back only on a first dispatch, and which cause kind each refusal carries.
+  No row yet stops or kills a host in the middle of an attention turn and
+  reads the next start. What an operator then sees follows from those
+  parts and is not shown joined: the refusals up to the attempt cap, the
+  goal's status still reading `started`, the start pass answering "already
+  started", no new turn for a later write, a resumed run refused in the
+  same way, and, on a host that has not opted in, one apply in place of
+  three for a turn refused as stale on its first dispatch. The
+  refusal's log line begins "a turn that carries a started attention turn
+  is not on a first dispatch"; the runtime's own line for the run, just
+  before it, says why a first dispatch could not be shown.
+  `meerkat::surface::validate_workgraph_attention_turn_overlay` and
+  `validate_workgraph_attention_turn_projection` take the dispatch as
+  `WorkGraphAttentionTurnDispatch` (`First`, `StagedBefore`), read with
+  `WorkGraphAttentionTurnDispatch::of` from what the runtime stated to the
+  executor and from the primitive. An executor keeps the statement between
+  the two calls in a `meerkat::surface::StatedRunFirstDispatch`, which gives
+  it to the apply of the run it names and to no other.
+
 - `meerkat-runtime`: the runtime store itself now refuses to delete an input row it keeps. The one delete of a stored input row is a cold start's removal of unfinished ephemeral work (its idempotency key goes with it). Until now the store applied any recovery delete whose predecessor matched, so a durable or a terminal row was kept only because nothing asked for its deletion. Now both store backends (SQLite and in-memory; the host store uses the latter) read the row first: a terminal row, or a row whose durability is not ephemeral (durable, derived or not recorded), is not deleted, the write fails with the new `RuntimeStoreError::RecoveryInputDeleteRefused { runtime_id, input_id, refusal }` (`store::RecoveryInputDeleteRefusal::TerminalRow` or `NotEphemeral`) and nothing of its mutation set is written. The rule's two tests are the cold start's own (the same unfinished-phase predicate, the same stored durability), so a cold start is never refused for a row it would have deleted before: nothing changes for a session today, no code produces another delete, and unfinished ephemeral rows are deleted as before. If a store does refuse one, the start fails once with `RuntimeDriverError::RecoveryCorruption`, naming the row and the reason, and is not tried again as a backoff. A custom `RuntimeStore` applies the same rule with the new `store::refuse_recovery_delete_of_a_kept_input_row` (see Breaking).
 - `mob/retire` and the MCP host tool `meerkat_mob_retire`: the answer gains `reporting_members`, the members whose dispatched work reported to the retired member's session and that were not retired with it (see the release entry under Added for what the list is and how it is scoped). Their dispatches are refused until the member's session is next built: a release by the host (`mob/release_member`) followed by its next delivery does that (the release entry names the other ways); the retire releases and re-owns none of them. `meerkat-mob-mcp`: `MobMcpState::mob_retire_reporting` retires and answers the list; `MobMcpState::mob_retire` is unchanged.
 - `meerkat-mob`: a dispatch refused because the member's operation owner has ended is the typed `MobError::MemberOperationOwnerEnded`, where it was `MobError::Internal` with the same text (`operation owner is retired`). The failure class and the wire codes are unchanged; the message loses its `internal error: ` prefix (it was `internal error: operation owner is retired` and is `operation owner is retired`); the structured data gains `{"kind": "member_operation_owner_ended", "retryable": false}`, so a host can tell this refusal from other internal errors and release the member. `MobError` is `#[non_exhaustive]`.
@@ -1129,7 +1572,32 @@ them.
   stands. A reader of an earlier release reads past them. The Rust type of
   the released read does not change: `WorkGraphService::goal_status` answers
   `GoalStatusResult` with its two members. Meta's `meta/workgraph/goal/status`
-  answers as before, without the four.
+  answers the four members too, beside the item with its targets and the
+  binding.
+
+- `meerkat-workgraph`, guidance only (no behaviour change): the WorkGraph
+  reference, the built-in `workgraph-workflow` skill and the text of the
+  stale attention projection refusal now state the limit of a turn that runs
+  under an attention binding. Every WorkGraph call of such a turn, a read
+  included, is served only while the projection the turn was given is still
+  current, so after the turn's own first write to the bound item its further
+  WorkGraph calls are refused. That is a stale projection, not a revision
+  conflict: reloading or another `expected_revision` does not cure it, a
+  later turn does, and that turn starts only when another input arrives.
+  Tool use without a binding chains calls and reloads as before. The check
+  is the one 0.9.17 has; only the words changed, and the refusal message is
+  longer.
+- Rust `meerkat::surface::inject_workgraph_attention_turn_overlay` and
+  `inject_workgraph_attention_turn_overlay_from_labels` refuse a request
+  that carries a started attention turn, as
+  `WorkGraphAttentionTurnOverlayError::WorkGraph` with an invalid input
+  error whose text is the refusal's: a turn that was started through the
+  attention weighing ledger is prepared only by an executor that made the
+  pre-dispatch check, with `inject_checked_workgraph_attention_turn_overlay`
+  and the proof the check answers (`WorkGraphAttentionTurnChecked`). Their
+  signatures and the four variants of `WorkGraphAttentionTurnOverlayError`
+  are as released, and a request that carries no started attention turn is
+  prepared as before.
 - Behaviour change, config set on REST `PUT /config`, JSON-RPC `config/set` and `rkat config set`: **a top-level member that the config does not hold is refused.** A config set states a full config. A top-level member of it that the typed config does not hold (a misspelled section name such as `agnt`, a key of another release, a key a client adds for itself) was skipped, and the section the caller meant was written as its default with every other key left out. Such a request is now refused and nothing is written, on REST and JSON-RPC in a direct body and in the `config` member of a wrapped body, and on the CLI in `--json`, in `--toml` (a table or a key) and in a file of either kind. REST answers `422`, JSON-RPC `-32602`, and the CLI fails with `Failed to parse JSON config: ...` or `Failed to parse TOML config: ...`; the text names the member (`agnt: unknown member: the config holds no top-level member of this name`, or `config.agnt: ...` in a wrapped body). The names accepted are the ones the config type itself reads. On REST and JSON-RPC an `expected_generation` beside a direct config is such a member and is refused: it asked for no check there, since only the wrapped form states one. What a client of 0.9.19 is newly refused: a set whose config holds a top-level member that the config does not hold. The limit: only the top level is checked. A misspelled key inside a section (`{"retry": {"max_retrys": 9}}`) is still skipped, and the key the caller meant is written as its default. On REST and JSON-RPC a wrapped body's other top-level members (the members beside `config` and `expected_generation`) are still ignored, so a read envelope sent back (`config` beside `generation` and `realm_id`) is still written, with no generation check unless it names `expected_generation`. The MCP `meerkat_config` tool refuses such a member by its own stricter rule, in its released words (`unknown field ...`; it refuses a member at any depth that the typed config does not write back, and a config that leaves a member out), and is unchanged in this. Rust: the check is `meerkat_contracts::wire::check_config_member_names` (under Added). No wire type, schema or SDK file changes.
 - Behaviour change, config patch (REST `PATCH /config`, JSON-RPC `config/patch`, the MCP `meerkat_config` tool's patch, `rkat config patch`): **a patch that is not a patch of a config is refused.** A config document is a JSON object, and so is a patch of one. Three patches were accepted and are now refused, with nothing written.
 
@@ -1415,6 +1883,18 @@ them.
   Where another step ends the session after a failed cleanup, nothing was left bound before this change either. Three rows pin that, each with the waiting connection closed with nothing written and nothing listening on the member's socket afterwards: a provision that fails before its runtime attachment is made (the claim it prepared rolls back when it is dropped), one that fails at the serving commit of its attachment, while the attachment is pending (the pending attachment is torn down), and an explicit resume whose retirement of a serving attachment fails once (the resume retries the cleanup of what it retained). What ends the session in each is shown too, by switching it off in a scratch build, whereupon its row fails with something still listening on the member's socket: the dropped claim's rollback, which ends the actor through the claim's own cleanup of it; the attachment's cleanup of its actor, for the pending attachment and for the explicit resume (that the pending attachment's teardown is what runs it is read, not shown); and the resume's retry.
 
   Limits, read from the code and not reached by a row. Of the ways a provision can fail after its attachment serves, one is run, an error at its last step; a member closed during its publication, and a caller that was cancelled and takes no result, pass through the same cleanup. Of the six error ends of a retirement that fails, one is run (the retirement could not be prepared); the other five pass the same release. The comms runtime a provision releases is taken before its cleanup begins; that it is therefore never one found by the session's id afterwards, which could belong to a session that replaced this one, is read: no row puts a successor under that id during a cleanup. Before its attachment is made, a provision whose own cleanup and whose drop-time rollback both fail leaves its session standing, with the listener released at the first of the two failures. An explicit resume's worker that finds the mob's actor gone while it holds a provision failure it could not prove undone releases nothing of its own; where that failure was a failed cleanup of the provision, the provision has released by then. One path has no cleanup of the provision and so no release: the actor-only recovery of a member whose attachment still serves releases nothing when it fails after its rebuild (its four arms that discard the recovered actor, and a finish that fails after the actor is committed). With the mob's actor alive the resume releases that listener itself; with it gone nothing does. That path is reached only by a request no ordinary resume makes: a resume retires the member's attachment before it rebuilds the member. A rebuild's provision that is dropped with no rollback at all releases nothing, as the entry on those three rebuilds says. Not read: what a shutdown's runtime teardown does to a session such a cleanup left standing; whether a later load of the mob in the same process can meet a listener that is still held; whether the mob's actor can drop a queued step that carries a finished provision without running it. A member placed on another host is not part of this change. No public Rust item, wire format, schema or SDK changes. 0.9.19 holds no listener, so it has none of these cases.
+- `meerkat-mob`: When a mob member processes a stored turn, it abandons the
+  turn before calling the model if the turn's WorkGraph attention projection
+  is no longer current. A current projection, or the absence of one, does
+  not cause the turn to be abandoned.
+- `meerkat-runtime`: recovery accepts a continuation that is stored as a
+  content turn at a run's start, the form a WorkGraph attention
+  continuation is stored in. A session that held one waiting when its
+  process stopped registers again after a restart and the continuation
+  takes its turn; without this the session's registration was refused. An
+  earlier release does not take such a stored continuation back: its
+  recovery refuses that pair, so a state directory in which one waits
+  does not register that session there.
 
 - `meerkat-runtime`, `meerkat-comms`: a kept delivery ends its reserved interaction stream with its run's completion. A host input sent with a reserved interaction stream (`InputStreamMode::ReserveInteraction`) is a durable delivery: when its admission as session input fails with a mechanism error (the session's runtime is stopped, for one), the delivery stays queued and is admitted when the runtime is back. The drain takes the stream's sender out of the comms runtime when it routes the delivery, and it dropped that sender with the admission that failed, so the run of the kept delivery completed with nothing to send its terminal event to. By a read of the 0.9.19 source (not run there), the stream's consumer then read, for a run that completed, `InteractionFailed` with `InteractionStreamAbandoned { reason: TerminalDeliveryFailed }` where the machine owns the stream's lifecycle (the comms runtime holds the session's interaction stream handle), and a stream that closed with no terminal event where the stream is a channel only. Now the drain gives the sender back to the comms runtime when such an admission fails, the comms runtime puts it back only if the stream's entry still stands, and the consumer reads `InteractionComplete` in both cases.
 
@@ -1539,6 +2019,90 @@ them.
   - A custom `WorkGraphStore`: nothing is required. Answer `latest_event_seq` from an index, or override `item_revision_event_seq`, if the store holds many events, since every receipt asks once; override `list_edges_touching` if a namespace holds many edges, since a read of an item with its links asks it twice.
 
   Changed with it, in this repository: the skills `workgraph-workflow` and `schedule-workflow`; the documentation pages `docs/guides/workgraph.mdx`, `docs/guides/scheduling.mdx`, `docs/reference/workgraph-reference.mdx` ("Mutation receipts"), `docs/reference/builtin-tools.mdx` and `docs/examples/workgraph.mdx`; the SDK READMEs `sdks/python/README.md` and `sdks/typescript/README.md`. The examples under `examples/` needed no change.
+
+- **WorkGraph attention ledger opt-in.** Two configuration keys are added
+  under `[tools]`: `workgraph_attention_ledger_enabled`, off by default, and
+  `workgraph_attention_continuity_witness_dir`, a directory with no default
+  that only an opted-in host needs
+  ([configuration](https://docs.rkat.ai/cli/configuration),
+  [what they do](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in)).
+  - **You do not have to do anything.** With the key absent or `false`, a
+    host opens and starts on its WorkGraph store as 0.9.19 does: no ledger is
+    created, the store file is not migrated and no host starts a turn on
+    account of an attention binding. Meerkat does not write either key into
+    a configuration document on its own: a document holds one only after a
+    `config patch` that names it or an edit of the file, so a document of a
+    host that never set it holds no new key.
+  - **The keys are read from the document, not from the configuration the
+    `config` commands exchange.** `config get` does not show them, `config
+    patch` writes and removes them, and `config set` (a full replace) keeps
+    what the document states and cannot change them. A host that reads no
+    document (a governed realm served as governed JSONL, a program that
+    builds its runtime from a configuration in memory) runs opted out.
+  - **Rust hosts.** `meerkat_core::ToolsConfig` is unchanged. The two keys
+    are `meerkat_core::WorkGraphAttentionHostKeys`, read from the documents
+    (`from_toml_str`, `EffectiveConfigReader::workgraph_attention_host_keys`)
+    and handed to the host's WorkGraph service
+    (`meerkat::surface::host_workgraph_service`).
+  - **Opting in closes every goal the store already holds.** Back up the
+    state directory first. At the first start with the key on, every goal
+    that is older than the ledger, with an active attention binding, is
+    closed: the host starts no attention turn for it until an operator
+    reconciles it, and nothing else reopens it. A goal created after that
+    start is not affected. Read
+    [Attention Ledger (Opt-In)](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in)
+    before turning the key on for a store with work in flight.
+  - **Name a witness directory when you opt in.** Create a directory outside
+    the state directory and outside whatever you back up and restore with
+    it, and name it with `workgraph_attention_continuity_witness_dir` before
+    the first start with the key on. The host keeps its continuity witness
+    there. An opted-in host with no witness directory, or with one the store
+    refuses (not absolute, not there, in the state directory, held by
+    another process), does not start. Stepping back: a host does not start
+    with the key on over a store in which a later release wrote a newer
+    attention ledger than the host knows; turn the key off for it, or run
+    the release that wrote the ledger.
+  - **A restore from a copy is declared.** Once a store is opted in, putting
+    its state directory back from an older copy is followed, before the
+    gateway starts, by
+    `meta_gateway storage-declare-restore --state-dir <dir> --witness-dir <dir> --apply`
+    and then by the reconciliation of each binding that is to run again
+    ([Restoring a store from a copy](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in)).
+    Without the declaration the host starts nothing from the restored
+    ledger.
+  - **A store that is opted in stays with opted-in hosts.** What a 0.9.19
+    build, or a host started with the key off, writes to a store that holds
+    a ledger is written past the ledger. The next start with the key on then
+    goes on with attention turns closed, and the restore is declared and the
+    bindings reconciled before anything starts again
+    ([A store written past the ledger](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in)).
+    On a realm that opted in, the CLI's WorkGraph write commands and the
+    WorkGraph tool writes of a command-line run's own session are refused
+    once the realm's store holds a ledger: they go through a store object
+    that holds no witness.
+  - **Stepping back to 0.9.19 with the key in a document.** 0.9.19 does not
+    know the key and does not refuse it: the published 0.9.19 binaries load
+    a document that holds it without an error or a warning, never show it
+    (`rkat config get` prints the `[tools]` table without it) and run opted
+    out. A patch made by 0.9.19 keeps the key in the file: `rkat config
+    patch`, `--default-model`, the RPC `config/patch` and the MCP config
+    patch all left it where it was, so the opt-in is on again at the next
+    start of a release that knows the key. A whole-document write by 0.9.19
+    removes it, silently: `rkat config set` of a document that does not hold
+    the key, which is what a `config get`, edit and `config set` round trip
+    through 0.9.19 produces. Check the document for the key after you move
+    forward again, and set it again if it is gone.
+  - **Stepping back to 0.9.19 on a store that was opted in.** The ledger
+    lives in a schema domain of its own that 0.9.19 does not know, and
+    0.9.19 leaves it alone. Its `rkat storage doctor` names it in one
+    finding of severity warning, code `unknown-ledger-domain` ("ledger
+    domain 'workgraph-attention-weighing' (version N) is not in this
+    binary's domain registry", N being the version the file records), and
+    exits 0; its `rkat storage migrate` lists the domain as recorded and
+    already current. 0.9.19 starts no attention turn, and a binding it
+    creates while the ledger's tables are in the file gets no record: the
+    next opted-in start closes that binding, and an operator's
+    reconciliation opens it.
 
 ## [0.9.19] - 2026-11-26
 

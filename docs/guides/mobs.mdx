@@ -176,13 +176,14 @@ by a member that was retired earlier is ended too: it is found by its
 creation record, which names the mob its creator sat in. A mob a member
 made that cannot be ended keeps the destroy incomplete
 (`mob_destroy_incomplete`), with nothing of the destroyed mob released;
-ask the destroy again. Two limits: a mob whose owner record or creation
+ask the destroy again. Three limits: a mob whose owner record or creation
 record cannot be read at that moment, and a quarantined mob, are not ended
 by the destroy (the host's next restore pass ends them once their record
-reads); and the retire of a member alone ends none of its mobs at once,
-they end at the next restore pass or load. To find those mobs, a destroy
-of a mob that has members makes one read-only open of the store of each
-mob of the host that is not loaded.
+reads); a mob its host kept past its owner's archive is not ended by the
+destroy, as it is not ended by that archive; and the retire of a member
+alone ends none of its mobs at once, they end at the next restore pass or
+load. To find those mobs, a destroy of a mob that has members makes one
+read-only open of the store of each mob of the host that is not loaded.
 
 <Warning>
 Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See

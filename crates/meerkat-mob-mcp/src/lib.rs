@@ -1891,14 +1891,16 @@ struct OwedMemberMobs {
     /// rows are gone after it).
     members: Vec<(AgentIdentity, Option<SessionId>)>,
     /// `None` once a walk found none of their mobs standing. While the walk
-    /// is owed: the mobs whose own destroy an earlier walk started, on the
-    /// proof that their owner was archived, and could not complete. The
-    /// next walk takes those up again whether the set still reads them as
-    /// owned or not (a mob whose own destroy still owes its cleanup is no
-    /// longer read as anybody's). A mob whose owner could not be observed
-    /// is never listed: it keeps the walk owed, and the next walk reads
-    /// the set and observes its owner again. Held across a walk, so walks
-    /// run one at a time.
+    /// is owed: the mobs an earlier walk found, with the proof that their
+    /// owner was archived, and could not end. The next walk takes those up
+    /// again without a new observation, whether the set still reads them
+    /// as owned or not (a mob whose own destroy still owes its cleanup is
+    /// no longer read as anybody's), with one exception: a listed mob that
+    /// still records an owner has its keep read again, and one its host
+    /// kept since is not ended. A mob whose owner could not be observed is
+    /// never listed: it keeps the walk owed, and the next walk reads the
+    /// set and observes its owner again. Held across a walk, so walks run
+    /// one at a time.
     owed: Mutex<Option<Vec<MobId>>>,
 }
 
@@ -4778,17 +4780,23 @@ impl MobMcpState {
         retired: &RetiredMob,
     ) -> Result<(), String> {
         let mut owed = retired.member_mobs.owed.lock().await;
-        let Some(earlier) = owed.as_ref() else {
+        // The record keeps its list until this walk writes its own, so a
+        // walk that is dropped half way loses none of it.
+        let Some(named) = owed.clone() else {
             return Ok(());
         };
         let sessions = retired.member_mobs.sessions();
-        let below = self.mobs_made_below(mob_id, retired).await;
-        if sessions.is_empty() && below.is_empty() && earlier.is_empty() {
+        let mut asked = self.mobs_made_below(mob_id, retired).await;
+        if sessions.is_empty() && asked.is_empty() && named.is_empty() {
             *owed = None;
             return Ok(());
         }
+        // The mobs the record names are asked for by their id as well: the
+        // read then says of each that still records an owner whether its
+        // host kept it since.
+        asked.extend(named.iter().cloned());
         let read = self
-            .owner_records_of(&sessions, &below)
+            .owner_records_of(&sessions, &asked)
             .await
             .map_err(|error| format!("the mobs its members made could not be read: {error}"))?;
         for unread in &read.not_known {
@@ -4800,23 +4808,41 @@ impl MobMcpState {
                  its mob's members made: the mob is left as it is"
             );
         }
-        // The mobs to end: the ones whose own destroy an earlier walk
-        // started and could not complete (taken up as they are: the proof
-        // of their owner was read when their destroy started), then the
+        // A mob its host kept past its owner's archive does not end with
+        // that archive: it is no mob this destroy owes an end, also when an
+        // earlier walk named it (its own destroy was refused before
+        // anything of it was destroyed, and its host kept it since).
+        let kept: BTreeSet<MobId> = read
+            .owned
+            .iter()
+            .filter(|made| !made.destroys_at_owner_archive())
+            .map(|made| made.mob_id.clone())
+            .collect();
+        // The mobs to end: the ones an earlier walk could not end and that
+        // are not kept (taken up without a new observation: the proof of
+        // their owner was read when their destroy was asked, and one whose
+        // own destroy still owes something is read as nobody's), then the
         // ones the set reads as the members' now, each on a proof read now.
-        // The record keeps its list until this walk writes its own, so a
-        // walk that is dropped half way loses none of it.
-        let mut to_end: Vec<MobId> = earlier.clone();
-        // The mobs whose own destroy this walk started and did not
-        // complete: the only ones the record names for the next walk.
+        let mut to_end: Vec<MobId> = Vec::with_capacity(named.len());
+        for made in named {
+            if kept.contains(&made) {
+                tracing::info!(
+                    destroyed_mob_id = %mob_id,
+                    mob_id = %made,
+                    "a mob a destroy could not end was kept by its host since: it is not ended"
+                );
+            } else {
+                to_end.push(made);
+            }
+        }
+        // The mobs this walk could not end: the ones the record names for
+        // the next walk.
         let mut started: Vec<MobId> = Vec::new();
         // The mobs whose owner could not be observed: they hold the
         // destroy, and the next walk observes them again. A fault is no
         // proof, so the record does not name them.
         let mut unobserved: usize = 0;
         for made in read.owned {
-            // A mob its host kept past its owner's archive does not end
-            // with that archive: it is no mob this destroy owes an end.
             if made.mob_id == *mob_id
                 || !made.destroys_at_owner_archive()
                 || to_end.contains(&made.mob_id)
@@ -41785,7 +41811,8 @@ mod tests {
     }
 
     /// A state shared with its self-reference over the scripted session
-    /// service and no persistent root, the mob `upper` with one member, and
+    /// service (with no persistent root, or with its mob stores under
+    /// `root`), the mob `upper` with one member, and
     /// the mob `lower` made for that member's session as a mob that ends
     /// with its owner, with one member of its own. Returns the state, the
     /// two mobs, the session that owns `lower`, and the session of
@@ -41794,6 +41821,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     async fn upper_mob_whose_member_owns_a_lower_mob(
         svc: &Arc<MockSessionSvc>,
+        root: Option<&std::path::Path>,
         upper: &str,
         lower: &str,
     ) -> (
@@ -41806,6 +41834,7 @@ mod tests {
     ) {
         let state = MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
             .expect("construct runtime authority")
+            .with_persistent_storage_root(root.map(std::path::Path::to_path_buf))
             .into_shared();
         let released: Arc<std::sync::Mutex<Vec<MobId>>> = Arc::default();
         let seen = Arc::clone(&released);
@@ -41882,6 +41911,7 @@ mod tests {
         let (state, upper, lower, owner, lower_member, released) =
             upper_mob_whose_member_owns_a_lower_mob(
                 &svc,
+                None,
                 "destroy-hook-upper",
                 "destroy-hook-lower",
             )
@@ -41948,6 +41978,7 @@ mod tests {
         let (state, upper, lower, owner, _lower_member, _released) =
             upper_mob_whose_member_owns_a_lower_mob(
                 &svc,
+                None,
                 "destroy-observe-upper",
                 "destroy-observe-lower",
             )
@@ -41987,6 +42018,119 @@ mod tests {
         assert!(
             state.handle_for(&lower).await.is_ok(),
             "the lower mob was ended without an observation that reads its owner as archived"
+        );
+    }
+
+    /// A MOB ITS HOST KEEPS AFTER A DESTROY COULD NOT END IT STANDS ON. The
+    /// lower mob's own destroy is refused at the first walk before anything
+    /// of it is destroyed (its store cannot be looked at: the directory of
+    /// the stores is closed to the look while that destroy is held at its
+    /// lookup), so the upper mob's destroy answers incomplete; the lower
+    /// mob has no destroy record and runs on whole. Its host then keeps it
+    /// past its owner's archive. The same destroy asked again reads the
+    /// lower mob's keep with its owner record: the mob does not end with
+    /// that archive any more, so it is not ended, and the destroy completes
+    /// with the hook called for the upper mob.
+    ///
+    /// The refusal needs a host that honours permission bits. A run whose
+    /// user reads through them (a privileged user) cannot make the store
+    /// unreadable: the row says so and judges nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mob_kept_by_its_host_after_a_destroy_could_not_end_it_stands_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let svc = Arc::new(MockSessionSvc::new());
+        let root = tempfile::tempdir().expect("tempdir");
+        let (state, upper, lower, _owner, _lower_member, released) =
+            upper_mob_whose_member_owns_a_lower_mob(
+                &svc,
+                Some(root.path()),
+                "destroy-keep-upper",
+                "destroy-keep-lower",
+            )
+            .await;
+        let stores = MobMcpState::persistent_mob_root(root.path());
+        let lower_store = destroy_test_storage_path(root.path(), &lower);
+        assert!(
+            std::fs::symlink_metadata(&lower_store).is_ok(),
+            "the control: the lower mob has a store on disk"
+        );
+        let hold_at_lookup = |state: &Arc<MobMcpState>| {
+            let hold = Arc::new(InsertHold::default());
+            state
+                .test_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert("destroy lookup", Arc::clone(&hold));
+            hold
+        };
+
+        // The upper mob's destroy is held at its own lookup first, so that
+        // the next hold at that point is the lower mob's: the destroy the
+        // walk starts once the upper mob is destroyed natively.
+        let upper_hold = hold_at_lookup(&state);
+        let first = {
+            let (state, upper) = (Arc::clone(&state), upper.clone());
+            tokio::spawn(async move { state.mob_destroy(&upper).await })
+        };
+        wait_until_reached(&upper_hold).await;
+        let lower_hold = hold_at_lookup(&state);
+        upper_hold.release.notify_one();
+        wait_until_reached(&lower_hold).await;
+        std::fs::set_permissions(&stores, std::fs::Permissions::from_mode(0o000))
+            .expect("close the directory of the stores");
+        let closed = std::fs::symlink_metadata(&lower_store).is_err();
+        lower_hold.release.notify_one();
+        let first = first.await.expect("the destroy's caller");
+        std::fs::set_permissions(&stores, std::fs::Permissions::from_mode(0o755))
+            .expect("open the directory of the stores again");
+        if !closed {
+            println!(
+                "ROW not judged: this run's user reads through permission bits, so the lower mob's store could not be closed to the look"
+            );
+            return;
+        }
+        println!(
+            "ROW the destroy beside a lower mob whose own destroy is refused: incomplete {}; the lower mob stands: {}",
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. })),
+            state.handle_for(&lower).await.is_ok()
+        );
+        assert!(
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. })),
+            "the destroy did not answer incomplete beside a lower mob that still stood: {first:?}"
+        );
+
+        let kept = state
+            .handle_for(&lower)
+            .await
+            .expect("the lower mob is still managed after the destroy that could not end it")
+            .clear_owner_archive_cleanup()
+            .await;
+        println!("ROW the host keeps the lower mob past its owner's archive: {kept:?}");
+        assert!(
+            matches!(kept, Ok(meerkat_mob::OwnerArchiveCleanupClear::Cleared)),
+            "setup: the host's keep of the lower mob is recorded: {kept:?}"
+        );
+
+        let retried = state.mob_destroy(&upper).await;
+        let after_retry = released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        println!(
+            "ROW the same destroy asked again, the lower mob kept: ok {}; the lower mob stands: {}; released: {after_retry:?}",
+            retried.is_ok(),
+            state.handle_for(&lower).await.is_ok()
+        );
+        retried.expect("the destroy completes: a mob its host kept is not owed its end");
+        assert!(
+            state.handle_for(&lower).await.is_ok(),
+            "a mob its host kept past its owner's archive was ended by the destroy asked again"
+        );
+        assert!(
+            after_retry.contains(&upper),
+            "the completed destroy never told the host to release the upper mob"
         );
     }
 

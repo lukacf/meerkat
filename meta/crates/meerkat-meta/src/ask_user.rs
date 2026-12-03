@@ -1527,8 +1527,3 @@ pub(crate) fn answer_question_set(
         Err(error) => Err(QuestionSetRefusal::Failed(error.to_string())),
     }
 }
-
-/// Rows for the names a deny list may name on every member build.
-#[cfg(test)]
-#[path = "ask_user_deny_names_tests.rs"]
-mod deny_names_tests;

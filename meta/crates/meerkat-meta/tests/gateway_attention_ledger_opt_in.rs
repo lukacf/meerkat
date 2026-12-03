@@ -3092,6 +3092,31 @@ fn a_signed_in_operators_write_through_the_console_door_gets_its_one_turn() {
         ended.weighing
     );
     assert_carried(&ended, 3, 3);
+    let (http_status, answer) = gateway.console_rpc(
+        &door,
+        Some(OPERATOR),
+        "meta/workgraph/goal/status",
+        json!({ "binding_id": binding_id }),
+    );
+    assert_eq!(http_status, 200);
+    let continuity = &answer["result"]["attention_continuity"];
+    assert_eq!(continuity["verdict"], json!("carried"));
+    assert_eq!(continuity["ledger_epoch"], ended.continuity["ledger_epoch"]);
+    assert_eq!(continuity["witness"]["names_ledger"], json!(true));
+    for key in ["ledger_starts", "ledger_resolutions"] {
+        assert!(continuity.get(key).is_none(), "Console returned {key}");
+    }
+    for key in ["starts", "resolutions"] {
+        assert!(
+            continuity["witness"].get(key).is_none(),
+            "Console returned witness {key}"
+        );
+    }
+    assert_eq!(
+        answer["result"]["attention_weighing"]["starts"],
+        json!(3),
+        "the binding's own count is unchanged"
+    );
     thread::sleep(QUIET_WINDOW);
     assert_eq!(
         site.requests(),

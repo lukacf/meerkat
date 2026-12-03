@@ -198,6 +198,70 @@ async fn each_item_write_is_told_once_for_the_item() {
     assert_eq!(recorder.taken(), vec![of_item(&released, unattributed)]);
 }
 
+async fn observed_audience_service() -> (
+    WorkGraphService,
+    Arc<Recorder>,
+    meerkat_workgraph::WorkAudience,
+) {
+    let (service, recorder) = observed_service();
+    service
+        .store()
+        .opt_into_named_audiences()
+        .await
+        .expect("enable audiences");
+    let audience = meerkat_workgraph::WorkAudience::new("reviewers").expect("valid audience");
+    let service = service.with_audience_grant(
+        meerkat_workgraph::WorkGraphAudienceGrant::host().assigning([audience.clone()]),
+    );
+    (service, recorder, audience)
+}
+
+#[tokio::test]
+async fn creating_an_item_in_an_audience_notifies_its_committed_revision_once() {
+    let (service, recorder, audience) = observed_audience_service().await;
+    let origin = WorkGraphCommitOrigin::Operator {
+        principal: "writer".into(),
+    };
+    let item = service
+        .with_commit_origin(origin.clone())
+        .create_with_audience(
+            CreateWorkItemRequest {
+                title: "review notes".into(),
+                ..Default::default()
+            },
+            audience,
+        )
+        .await
+        .expect("create the confidential item");
+    assert_eq!(recorder.taken(), vec![of_item(&item, origin)]);
+}
+
+#[tokio::test]
+async fn setting_or_clearing_an_audience_notifies_only_committed_revisions() {
+    let (service, recorder, audience) = observed_audience_service().await;
+    let origin = WorkGraphCommitOrigin::Operator {
+        principal: "writer".into(),
+    };
+    let service = service.with_commit_origin(origin.clone());
+    let item = created(&service, "review notes").await;
+    assert_eq!(recorder.taken(), vec![of_item(&item, origin.clone())]);
+    let assigned = service
+        .set_audience(None, None, item.id.clone(), item.revision, Some(audience))
+        .await
+        .expect("set the audience");
+    assert_eq!(recorder.taken(), vec![of_item(&assigned, origin.clone())]);
+    service
+        .set_audience(None, None, item.id.clone(), item.revision, None)
+        .await
+        .expect_err("the old revision is refused");
+    assert!(recorder.taken().is_empty());
+    let cleared = service
+        .set_audience(None, None, item.id, assigned.revision, None)
+        .await
+        .expect("clear the audience");
+    assert_eq!(recorder.taken(), vec![of_item(&cleared, origin)]);
+}
+
 /// A goal's creation advances its item and its binding and is told once
 /// for each. A pause and a resume of the binding are told for the binding.
 /// The close of the item is told for the item alone: the stop of its

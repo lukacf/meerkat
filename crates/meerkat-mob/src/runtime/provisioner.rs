@@ -14598,8 +14598,22 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
         // this apply is. The overlay injected further down is read from the
         // store at this apply and needs no such check.
         let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
+        // Re-read membership at dispatch from the executor's own session,
+        // not from the queued projection or the writer that triggered it.
+        let member_reader = match self.workgraph_service.as_ref() {
+            Some(service) if service.audience_membership_installed() => Some(
+                service
+                    .for_session_caller(&self.bridge_session_id)
+                    .await
+                    .map_err(|error| {
+                        CoreExecutorError::apply_failed_primitive_rejected(error.to_string())
+                    })?,
+            ),
+            _ => None,
+        };
+        let workgraph = member_reader.as_ref().or(self.workgraph_service.as_ref());
         let attention_checked = meerkat::surface::validate_workgraph_attention_turn_overlay(
-            self.workgraph_service.as_ref(),
+            workgraph,
             primitive
                 .turn_metadata()
                 .and_then(|meta| meta.turn_tool_overlay.as_ref()),
@@ -14650,7 +14664,7 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
         let attention_turn = meerkat::surface::inject_checked_workgraph_attention_turn_overlay(
             attention_checked,
             self.session_service.as_ref(),
-            self.workgraph_service.as_ref(),
+            workgraph,
             &self.bridge_session_id,
             &mut req,
         )

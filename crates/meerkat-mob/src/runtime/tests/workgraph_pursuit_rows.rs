@@ -1074,6 +1074,108 @@ async fn a_close_before_a_continuation_is_applied_starts_no_turn() {
     pursued.mob.handle.shutdown().await.expect("shutdown");
 }
 
+/// A host membership source that admits exactly the configured owner to the audience.
+struct ReviewAudience {
+    reader: std::sync::Mutex<Option<meerkat::WorkOwnerKey>>,
+    audience: meerkat::WorkAudience,
+}
+
+#[async_trait::async_trait]
+impl meerkat::WorkGraphAudienceMembership for ReviewAudience {
+    async fn grant_for(
+        &self,
+        caller: &meerkat::WorkOwnerKey,
+    ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+        let allowed = self.reader.lock().expect("reader").as_ref() == Some(caller);
+        Ok(meerkat::WorkGraphAudienceGrant::member_of(
+            allowed.then(|| self.audience.clone()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn the_start_pass_pursues_a_confidential_goal_only_for_a_target_in_its_audience() {
+    let (host, _directories) = opted_in_host_service().await;
+    host.store()
+        .opt_into_named_audiences()
+        .await
+        .expect("enable audiences");
+    let audience = meerkat::WorkAudience::new("reviewers").expect("valid audience");
+    let membership = Arc::new(ReviewAudience {
+        reader: Default::default(),
+        audience: audience.clone(),
+    });
+    let host = host.with_audience_membership(membership.clone());
+    let pursuit = crate::WorkGraphPursuit::new(host, Arc::new(|_| true));
+    let mob = ProbeMob::new("pursuit-audience-at-start", pursuit.workgraph_service()).await;
+    let (inside, inside_session) = mob.spawn("inside").await;
+    let (outside, outside_session) = mob.spawn("outside").await;
+    *membership.reader.lock().expect("reader") = Some(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &inside).expect("member key"),
+    );
+    let allowed = mob.goal("inside goal", mob.owner_target(&inside)).await;
+    let withheld = mob.goal("outside goal", mob.owner_target(&outside)).await;
+    let writer = mob
+        .workgraph
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+    for goal in [&allowed, &withheld] {
+        writer
+            .set_audience(
+                None,
+                None,
+                goal.item.id.clone(),
+                goal.item.revision,
+                Some(audience.clone()),
+            )
+            .await
+            .expect("restrict goal before attachment");
+    }
+    let before_inside = mob.calls(&inside_session);
+    let before_outside = mob.calls(&outside_session);
+    pursuit.attach(&mob.handle).expect("attach");
+    let pass = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(pass) = pursuit.host_start_pass(mob.handle.mob_id())
+                && pass.complete
+            {
+                break pass;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("start pass completes");
+    assert!(
+        pass.bindings
+            .iter()
+            .any(|entry| entry.binding_id == allowed.attention.binding_id
+                && matches!(
+                    entry.decision,
+                    meerkat::AttentionStartPassDecision::HandedOver { starts: 1 }
+                )),
+        "the target in the audience must be handed its owed turn"
+    );
+    mob.wait_calls(&inside_session, before_inside + 1).await;
+    let read = writer
+        .goal_attention_status(meerkat::GoalStatusRequest {
+            binding_id: withheld.attention.binding_id,
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("host reads the excluded target's ledger record");
+    assert!(
+        matches!(
+            read.attention_weighing,
+            Some(meerkat::AttentionWeighingView::Row { starts: 0, .. })
+        ),
+        "no start is recorded for the excluded target"
+    );
+    assert_eq!(mob.calls(&outside_session), before_outside);
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
 /// The attach is a host start: its pass asks the start entry about each
 /// eligible binding. A goal the host made while no pursuit was attached
 /// owes its member the first turn, and the attach starts that one turn; a
@@ -2956,6 +3058,15 @@ fn only_a_typed_answer_that_nothing_was_delivered_is_reported_as_a_refusal() {
     };
     let report = crate::runtime::workgraph_pursuit::hand_over_error;
 
+    let closed = MobError::AdmissionClosed {
+        mob_id: crate::MobId::from("closed-before-admission"),
+        reason: crate::runtime::MobAdmissionCloseReason::IdleClose,
+    };
+    assert!(matches!(
+        report(closed),
+        Reported::Refused(MobError::AdmissionClosed { .. })
+    ));
+
     for kind in [
         meerkat_core::OperationRefusalKind::ReprepareRequired,
         meerkat_core::OperationRefusalKind::Denied,
@@ -4309,6 +4420,49 @@ async fn a_mob_lifted_right_after_the_bind_gets_its_one_pass() {
     owed.the_one_turn_was_taken("a mob lifted right after the bind")
         .await;
     owed.pursued.mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// Unbound notices belong to no actor. Binding accounts for the backlog
+/// before returning, and later writes take their guards at enqueue. A
+/// stopped mob cannot process either write; forgetting it discards both.
+#[tokio::test]
+async fn queued_pursuit_writes_hold_guards_until_the_pursuit_is_forgotten() {
+    let owed = a_turn_owed_on_a_stopped_mob("pursuit-queued-guards").await;
+    let mob = &owed.pursued.mob;
+    let guards = &mob.handle.work_guards;
+    let pending = || {
+        guards
+            .open_labels()
+            .into_iter()
+            .filter(|label| *label == "workgraph_pursuit_notice")
+            .count()
+    };
+    let lost = guards.lost();
+    let opening = owed
+        .pursued
+        .pursuit
+        .open(&owed.mob_id)
+        .expect("open pursuit");
+    mob.revise(&owed.goal.item.id, "before bind").await;
+    assert_eq!(pending(), 0);
+    opening.bind(&mob.handle).expect("bind stopped mob");
+    assert_eq!(pending(), 1, "the queued write belongs to the bound mob");
+    mob.revise(&owed.goal.item.id, "after bind").await;
+    assert_eq!(
+        pending(),
+        2,
+        "the observer accounts for the write before it returns"
+    );
+    owed.pursued.pursuit.forget(&owed.mob_id);
+    tokio::time::timeout(WAIT, async {
+        while pending() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("forget releases both queued writes");
+    assert_eq!(guards.lost(), lost, "discarded notices are not lost work");
+    mob.handle.shutdown().await.expect("shutdown");
 }
 
 /// A PURSUIT THAT THE HOST FORGOT WHILE ITS MOB DID NOT RUN BEGINS NO PASS.

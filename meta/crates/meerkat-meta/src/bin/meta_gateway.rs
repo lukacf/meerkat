@@ -413,6 +413,89 @@ fn resume_key_with_provider_credentials_root(key: String, root: Option<&Path>) -
     }
 }
 
+/// A launch that sets the scoped tool grants' maximum lifetime
+/// (`tool_grants.max_lifetime_ms`) resumes only a runtime that issues grants
+/// under that same maximum: a live runtime keeps the grant policy of the
+/// launch that started it. The value compared is the effective policy, so a
+/// launch that names the default maximum has the key of a launch that names
+/// none, and that key is unchanged.
+fn resume_key_with_tool_grant_policy(
+    key: String,
+    options: Option<meerkat_meta::tool_grant_options::ToolGrantLaunchOptions>,
+) -> String {
+    let default = meerkat_runtime::tool_grant::ToolGrantPolicy::default();
+    match options.map(|options| options.policy()) {
+        Some(policy) if policy != default => {
+            let mut digest = Sha256::new();
+            digest.update(key.as_bytes());
+            digest.update(b"\ntool-grant-max-lifetime-ms\n");
+            digest.update(policy.max_lifetime_ms().to_le_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        _ => key,
+    }
+}
+
+/// A launch that turns mob announcements on resumes only a runtime started
+/// with the same announcement settings: a live runtime keeps the owner, the
+/// member tool bundle and the limits of the launch that started it, or has
+/// none. The value compared is the parsed configuration with every default
+/// filled in, so a launch that names a default has the key of a launch that
+/// leaves it out. A launch with announcements absent or disabled keeps its
+/// key unchanged.
+///
+/// Declarations are not settings a runtime keeps for its life: they have a
+/// door after launch (`declarations/apply`), so a live runtime's are not the
+/// ones its launch read. What a runtime does keep for its life is which kind
+/// of gateway it is at that door: one whose declarations come from a sidecar
+/// file, which an apply reads again, or one without a sidecar, where an
+/// apply carries the declarations, whether the launch had inline ones or
+/// none. So of the declarations the key holds only a sidecar's path, and
+/// nothing at all where there is no sidecar; never their content. A launch
+/// of the same kind (and, with a sidecar, the same path) whose declarations
+/// differ in content from the live ones is still answered with that
+/// runtime's address; the resumed launch applies nothing, and it is for its
+/// host to apply them afterwards through that door.
+///
+/// The configuration's text form is key material only while no member's
+/// `Debug` hides or shortens a value; it is the same within one build, and a
+/// key never crosses builds: the fingerprint under it holds the build's
+/// version.
+fn resume_key_with_mob_announcements(
+    key: String,
+    config: Option<&meerkat_meta::mob_announcements::AnnouncementConfig>,
+) -> String {
+    let Some(config) = config else {
+        return key;
+    };
+    let mut settings = config.clone();
+    let declarations = settings.declarations.take();
+    let mut digest = Sha256::new();
+    digest.update(key.as_bytes());
+    digest.update(b"\nmob-announcements\n");
+    digest.update(format!("{settings:?}").as_bytes());
+    let sidecar = declarations
+        .as_deref()
+        .and_then(meerkat_meta::mob_announcements::DeclarationsSource::sidecar);
+    if let Some(path) = sidecar {
+        digest.update(b"\ndeclarations sidecar\n");
+        digest.update(path.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// A launch that turns the identity substrate off (`identity_first: false`)
+/// resumes only a runtime started without it, and a launch that leaves it on
+/// (the default, named or not) only a runtime started with it. Keys of
+/// launches that leave it on stay as they were.
+fn resume_key_with_identity_first(key: String, identity_first: bool) -> String {
+    if identity_first {
+        key
+    } else {
+        format!("{:x}", Sha256::digest(format!("{key}\nidentity-first-off")))
+    }
+}
+
 /// The launch's fingerprint as the registry's resume key uses it: every
 /// launch input and this build's version, so a launch never resumes a
 /// runtime another release started.
@@ -3160,15 +3243,18 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // shares: the member tool bundle goes on the persistent mob spec, and the
     // owner attaches after the identity-first attachment. The options keep
     // the default peer request window: this gateway's control listener
-    // serves keyed injects with it.
-    let announcements = match params.mob_announcements.as_ref() {
+    // serves keyed injects with it. The parsed configuration is kept beside
+    // the composition: it joins the registry's resume key.
+    let announcement_config = match params.mob_announcements.as_ref() {
         Some(value) => meerkat_meta::mob_announcements::parse_options(value, "mob_announcements")
-            .map_err(|error| anyhow!("{error}"))?
-            .map(meerkat_meta::mob_announcements::AnnouncementComposition::new)
-            .transpose()
-            .map_err(|error| anyhow!("mob_announcements: {error}"))?,
+            .map_err(|error| anyhow!("{error}"))?,
         None => None,
     };
+    let announcements = announcement_config
+        .clone()
+        .map(meerkat_meta::mob_announcements::AnnouncementComposition::new)
+        .transpose()
+        .map_err(|error| anyhow!("mob_announcements: {error}"))?;
     let identity_roster_seed = params.identity_roster.clone().unwrap_or_default();
     let role_migration_declarations = params.role_migrations.clone().unwrap_or_default();
     let realm = params.realm.as_deref();
@@ -3340,6 +3426,16 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         key.clone(),
         provider_credentials_root.as_deref(),
     );
+    // Three policy settings a live runtime keeps from the launch that
+    // started it join the registry's resume key the same way, each alone
+    // and only where the launch's effective value is not the default: a
+    // launch with `--resume-from-registry` is never answered by a runtime
+    // whose grant policy, announcement settings or identity substrate differ
+    // from what it asked for. The discovery namespace and the default mob's
+    // id do not follow them.
+    let resume_key = resume_key_with_tool_grant_policy(resume_key, tool_grant_options);
+    let resume_key = resume_key_with_mob_announcements(resume_key, announcement_config.as_ref());
+    let resume_key = resume_key_with_identity_first(resume_key, identity_first);
     let registry_file = layout
         .registry_file()
         .ok_or_else(|| anyhow!("gateway storage layout carries no gateway home"))?;
@@ -5684,6 +5780,233 @@ command = "files-server"
             (key, false, opted_in),
             "without the flag the key is unchanged; with it the key differs, stably"
         );
+    }
+
+    /// The tool grants' maximum lifetime joins the resume key by its
+    /// effective value: a launch that names no maximum and a launch that
+    /// names the default of 24 hours keep the key, and every other maximum
+    /// gives its own stable key.
+    #[test]
+    fn the_tool_grant_maximum_separates_resume_keys_by_its_effective_value() -> anyhow::Result<()> {
+        use meerkat_meta::tool_grant_options::ToolGrantLaunchOptions;
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: Option<serde_json::Value>| -> anyhow::Result<String> {
+            let options = ToolGrantLaunchOptions::parse(value.as_ref(), "tool_grants")?;
+            Ok(resume_key_with_tool_grant_policy(key.clone(), options))
+        };
+        let default_ms = meerkat_runtime::tool_grant::ToolGrantPolicy::default().max_lifetime_ms();
+        let one_hour = keyed(Some(serde_json::json!({ "max_lifetime_ms": 3_600_000 })))?;
+        assert_eq!(
+            (
+                keyed(None)?,
+                keyed(Some(serde_json::json!({})))?,
+                keyed(Some(serde_json::json!({ "max_lifetime_ms": default_ms })))?,
+                one_hour == key,
+                keyed(Some(serde_json::json!({ "max_lifetime_ms": 3_600_000 })))?,
+                one_hour == keyed(Some(serde_json::json!({ "max_lifetime_ms": 7_200_000 })))?,
+            ),
+            (
+                key.clone(),
+                key.clone(),
+                key.clone(),
+                false,
+                one_hour,
+                false
+            ),
+            "no maximum and the default maximum keep the key; every other maximum has its own"
+        );
+        Ok(())
+    }
+
+    /// Mob announcements join the resume key by their effective settings: a
+    /// launch without them and a launch that names them disabled keep the
+    /// key; a launch that turns them on has a key of its own, the same
+    /// whether it leaves a setting out or names that setting's default, and
+    /// another one for every setting that differs.
+    #[test]
+    fn the_mob_announcement_settings_separate_resume_keys_by_their_effective_values()
+    -> anyhow::Result<()> {
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: Option<serde_json::Value>| -> anyhow::Result<String> {
+            let config = match value.as_ref() {
+                Some(value) => {
+                    meerkat_meta::mob_announcements::parse_options(value, "mob_announcements")
+                        .map_err(|error| anyhow!("{error}"))?
+                }
+                None => None,
+            };
+            Ok(resume_key_with_mob_announcements(
+                key.clone(),
+                config.as_ref(),
+            ))
+        };
+        let defaults = meerkat_meta::mob_announcements::AnnouncementConfig::default();
+        let default_count = defaults.policy.max_count;
+        let on = keyed(Some(serde_json::json!({ "enabled": true })))?;
+        assert_eq!(
+            (
+                keyed(None)?,
+                keyed(Some(serde_json::json!({ "enabled": false })))?,
+                keyed(Some(serde_json::json!({
+                    "enabled": false,
+                    "batch": { "max_count": default_count - 1 }
+                })))?,
+                on == key,
+                keyed(Some(serde_json::json!({ "enabled": true })))?,
+                keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "batch": { "max_count": default_count },
+                    "retention_ms": defaults.retention_ms
+                })))?,
+                on == keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "batch": { "max_count": default_count - 1 }
+                })))?,
+                on == keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "member_tools_in_child_mobs": true
+                })))?,
+            ),
+            (
+                key.clone(),
+                key.clone(),
+                key.clone(),
+                false,
+                on.clone(),
+                on,
+                false,
+                false
+            ),
+            "absent and disabled keep the key; enabled has its own, the same with a default \
+             named or left out, and another for each setting that differs"
+        );
+        Ok(())
+    }
+
+    /// Declarations have a door after launch (`declarations/apply`), so a
+    /// live runtime's declarations are not the ones its launch read. That
+    /// door has two kinds of gateway: one whose declarations come from a
+    /// sidecar file, where an apply reads that file again, and one without a
+    /// sidecar, where an apply carries the declarations, whether the launch
+    /// had inline ones or none. The key holds that kind and nothing else of
+    /// them: a launch with no declarations and a launch with inline ones
+    /// share a key, a sidecar path has its own, each path its own, and their
+    /// content never matters, inline or in the sidecar.
+    #[test]
+    fn the_mob_announcement_declarations_join_the_resume_key_by_their_source_not_their_content()
+    -> anyhow::Result<()> {
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: serde_json::Value| -> anyhow::Result<String> {
+            let config =
+                meerkat_meta::mob_announcements::parse_options(&value, "mob_announcements")
+                    .map_err(|error| anyhow!("{error}"))?;
+            anyhow::ensure!(config.is_some(), "the row's options are enabled");
+            Ok(resume_key_with_mob_announcements(
+                key.clone(),
+                config.as_ref(),
+            ))
+        };
+        let inline = |revision: u64| serde_json::json!({ "enabled": true, "declarations": { "revision": revision } });
+        let directory = tempfile::tempdir()?;
+        let first_sidecar = directory.path().join("declarations.json");
+        let second_sidecar = directory.path().join("other-declarations.json");
+        let write = |path: &Path, revision: u64| {
+            std::fs::write(
+                path,
+                serde_json::json!({ "revision": revision }).to_string(),
+            )
+        };
+        let sidecar =
+            |path: &Path| serde_json::json!({ "enabled": true, "declarations_path": path });
+
+        let none = keyed(serde_json::json!({ "enabled": true }))?;
+        let inline_first = keyed(inline(1))?;
+        let inline_changed = keyed(inline(2))?;
+        write(&first_sidecar, 1)?;
+        write(&second_sidecar, 1)?;
+        let sidecar_first = keyed(sidecar(&first_sidecar))?;
+        let other_sidecar = keyed(sidecar(&second_sidecar))?;
+        write(&first_sidecar, 2)?;
+        let sidecar_changed = keyed(sidecar(&first_sidecar))?;
+
+        assert_eq!(
+            (inline_changed, sidecar_changed),
+            (inline_first.clone(), sidecar_first.clone()),
+            "a change of the declarations' content, inline or in the sidecar, keeps the key"
+        );
+        assert_eq!(
+            inline_first, none,
+            "a launch with no declarations and a launch with inline ones share a key: an apply \
+             carries declarations to either"
+        );
+        let sources = [&key, &none, &sidecar_first, &other_sidecar];
+        let distinct: std::collections::BTreeSet<&String> = sources.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            sources.len(),
+            "no announcements, announcements without a sidecar and each sidecar path have a \
+             key each: {sources:?}"
+        );
+        Ok(())
+    }
+
+    /// The identity substrate joins the resume key only where a launch turns
+    /// it off: a launch that leaves it on, named or not, keeps the key.
+    #[test]
+    fn the_identity_first_switch_separates_resume_keys_only_where_it_is_off() {
+        let key = "launch-fingerprint".to_string();
+        let resolved = |param: Option<bool>| {
+            resume_key_with_identity_first(key.clone(), param.unwrap_or(true))
+        };
+        let off = resolved(Some(false));
+        assert_eq!(
+            (
+                resolved(None),
+                resolved(Some(true)),
+                off == key,
+                resolved(Some(false))
+            ),
+            (key.clone(), key.clone(), false, off),
+            "left on, named or not, the key is unchanged; off, the key differs, stably"
+        );
+    }
+
+    /// The three settings join one key independently: each changes the key
+    /// the other two left, so no two of the eight combinations share a key.
+    #[test]
+    fn the_three_policy_settings_join_the_resume_key_independently() -> anyhow::Result<()> {
+        use meerkat_meta::tool_grant_options::ToolGrantLaunchOptions;
+        let grants = ToolGrantLaunchOptions::parse(
+            Some(&serde_json::json!({ "max_lifetime_ms": 3_600_000 })),
+            "tool_grants",
+        )?;
+        let announcements = meerkat_meta::mob_announcements::parse_options(
+            &serde_json::json!({ "enabled": true }),
+            "mob_announcements",
+        )
+        .map_err(|error| anyhow!("{error}"))?;
+        let mut keys = std::collections::BTreeSet::new();
+        for with_grants in [false, true] {
+            for with_announcements in [false, true] {
+                for identity_first in [true, false] {
+                    let key = resume_key_with_tool_grant_policy(
+                        "launch-fingerprint".to_string(),
+                        grants.filter(|_| with_grants),
+                    );
+                    let key = resume_key_with_mob_announcements(
+                        key,
+                        announcements.as_ref().filter(|_| with_announcements),
+                    );
+                    keys.insert(resume_key_with_identity_first(key, identity_first));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 8, "eight combinations, eight keys: {keys:?}");
+        assert!(
+            keys.contains("launch-fingerprint"),
+            "the launch that sets none of the three keeps the key it had"
+        );
+        Ok(())
     }
 
     #[test]

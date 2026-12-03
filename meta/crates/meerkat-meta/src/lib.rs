@@ -251,6 +251,7 @@ pub use governance::{
     GovernanceValidationError, STRICT_TRACEABILITY_STATUSES, validate_governance_contracts,
     validate_governance_state, validate_traceability_statuses,
 };
+pub use host_blob_stores::HostBlobStores;
 pub use host_store::{
     HostStoreMetaStorageProvider, HostStoreMetaStores, HostStoreOpenError, HostStoreReadiness,
     HostStoreRealm, ROOT_MOB_STORAGE_KEY,

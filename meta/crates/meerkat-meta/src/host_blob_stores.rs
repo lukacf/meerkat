@@ -29,11 +29,14 @@
 //! before, and from the moment the record decides their reads and writes
 //! go where it says.
 //!
-//! A mob's store has no lifecycle of its own. It is found by the mob's id
-//! (`<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`), is made by the
-//! mob's first write, is read as empty while nothing was written, and is
-//! released before a mob is created under its id
-//! ([`HostBlobStores::release_mob`]).
+//! A mob's store has no lifecycle of its own. It lies in the directory the
+//! launch keeps for that mob ([`HostedMobState`], the piece [`BLOBS`]), is
+//! made by the mob's first write and is read as empty while nothing was
+//! written. Nothing here removes a file. When the mob is gone, or a mob is
+//! about to be created under its id, the mob's store is closed and its
+//! handle dropped ([`HostBlobStores::forget_mob`]): it takes no write from
+//! then on, and the one release of the mob's directory takes the files
+//! away.
 //!
 //! A read of a host-created mob that does not find a blob in the mob's own
 //! store reads the launch's ([`ReadsThroughToTheLaunch`]). Before a host
@@ -42,10 +45,12 @@
 //! only: a write and a delete of the mob reach its own store alone. So a
 //! member of a host-created mob reads a blob of the launch's store by its
 //! address, as every mob did before, while the launch's readers and
-//! another host-created mob's read nothing of this mob's own store.
+//! another host-created mob's read nothing of this mob's own store. A
+//! closed store reads nothing, of its own or of the launch's.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use async_trait::async_trait;
@@ -58,17 +63,16 @@ use crate::blob_store::{
     Base64BlobStoreAdapter, BinaryBlobPayload, BinaryBlobStore, BinaryBlobStoreAdapter,
     ObjectStoreBlobStore,
 };
+use crate::hosted_mob_state::{BLOBS, HostedMobState};
 use crate::private_owners::{PrivateOwners, StoreHome};
-
-/// The name, below a hosted mob's own directory, of its blob store.
-const HOSTED_MOB_BLOBS_DIR: &str = "blobs";
 
 /// Where the stores of the mobs a host created are kept.
 enum HostedRoot {
-    /// One directory per mob below this one
-    /// (`<this>/<the mob's segment>/blobs`): the launch's store is a
-    /// directory of the host too.
-    Dir(PathBuf),
+    /// Where the launch keeps the directory of each such mob
+    /// ([`HostBlobStores::keep_where_the_launch_keeps_a_mobs_stores`]), in
+    /// that mob's `blobs`: the launch's store is a directory of the host
+    /// too.
+    OfTheLaunch,
     /// In this process's memory: the launch's store is in memory.
     Memory,
     /// Nowhere of the host's: the launch's store was given by the
@@ -86,12 +90,20 @@ enum HostedRoot {
 struct HostedMobBlobs {
     binary: Arc<dyn BinaryBlobStore>,
     core: Arc<dyn BlobStore>,
+    /// The store itself, where the host made it: what is closed when the
+    /// mob is forgotten. `None` for a store the embedder's answers.
+    own: Option<Arc<HostedMobBlobStore>>,
 }
 
 struct Inner {
     /// The launch's store.
     launch: Arc<dyn BlobStore>,
     hosted_root: HostedRoot,
+    /// Where the launch keeps the directories of the mobs it creates, once
+    /// the launch that owns these stores said it
+    /// ([`HostBlobStores::keep_where_the_launch_keeps_a_mobs_stores`]);
+    /// `Some(None)` for a launch that keeps them nowhere.
+    place: OnceLock<Option<HostedMobState>>,
     /// The launch's record of its mobs, once the launch that owns these
     /// stores named it ([`HostBlobStores::follow`]).
     owners: OnceLock<PrivateOwners>,
@@ -101,10 +113,28 @@ struct Inner {
     hosted: std::sync::Mutex<BTreeMap<String, HostedMobBlobs>>,
 }
 
-/// The blob stores of one host: see the module.
+/// The blob stores of one host, by mob: the launch's store, and one store
+/// for each mob the host creates beside its launch mob, made by that mob's
+/// first write.
+///
+/// A composition makes the set over its launch's store
+/// ([`Self::over_directory`], [`Self::in_memory`]), gives its session
+/// service and its runtime machine the Core face ([`Self::core`]) and gives
+/// the launch the set itself
+/// ([`MobBootstrapSpec::with_host_blob_stores`](crate::MobBootstrapSpec::with_host_blob_stores)).
+/// The sessions of the members of a mob the host creates then read and
+/// write that mob's own store, and a read that finds no blob there reads
+/// the launch's. A launch that is given no set keeps every mob's blobs in
+/// its one store.
 #[derive(Clone)]
-pub(crate) struct HostBlobStores {
+pub struct HostBlobStores {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for HostBlobStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBlobStores").finish_non_exhaustive()
+    }
 }
 
 impl HostBlobStores {
@@ -113,6 +143,7 @@ impl HostBlobStores {
             inner: Arc::new(Inner {
                 launch,
                 hosted_root,
+                place: OnceLock::new(),
                 owners: OnceLock::new(),
                 hosted: std::sync::Mutex::new(BTreeMap::new()),
             }),
@@ -120,14 +151,15 @@ impl HostBlobStores {
     }
 
     /// The stores of a host whose launch store is a directory: each mob the
-    /// host creates keeps its blobs below `hosted_mobs_dir`, in a directory
-    /// of its own.
-    pub(crate) fn over_directory(launch: Arc<dyn BlobStore>, hosted_mobs_dir: PathBuf) -> Self {
-        Self::new(launch, HostedRoot::Dir(hosted_mobs_dir))
+    /// host creates keeps its blobs in the directory the launch keeps for
+    /// that mob (`<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`).
+    pub fn over_directory(launch: Arc<dyn BlobStore>) -> Self {
+        Self::new(launch, HostedRoot::OfTheLaunch)
     }
 
-    /// The stores of a host whose launch store is in memory.
-    pub(crate) fn in_memory(launch: Arc<dyn BlobStore>) -> Self {
+    /// The stores of a host whose launch store is in memory: each mob the
+    /// host creates keeps its blobs in a store in memory of its own.
+    pub fn in_memory(launch: Arc<dyn BlobStore>) -> Self {
         Self::new(launch, HostedRoot::Memory)
     }
 
@@ -138,14 +170,31 @@ impl HostBlobStores {
         Self::new(launch, HostedRoot::None)
     }
 
+    /// The launch that owns these stores says where it keeps the
+    /// directories of the mobs it creates beside its launch mob
+    /// ([`crate::mob_handle_runtime::MobBootstrapSpec::hosted_mob_state`],
+    /// the one answer every store of such a mob follows); `None` for a
+    /// launch that keeps them nowhere. The first word stands.
+    ///
+    /// It is asked only by stores over a directory
+    /// ([`Self::over_directory`]). Until it is said such stores give a mob
+    /// the host created no store; a launch that keeps the directories
+    /// nowhere keeps such a mob's blobs in this process's memory, as it
+    /// keeps that mob's other stores.
+    pub(crate) fn keep_where_the_launch_keeps_a_mobs_stores(&self, place: Option<HostedMobState>) {
+        let _ = self.inner.place.set(place);
+    }
+
     /// The launch that owns these stores names the record of its mobs. The
     /// first word stands. Until it is said no mob is given a store.
     pub(crate) fn follow(&self, owners: PrivateOwners) {
         let _ = self.inner.owners.set(owners);
     }
 
-    /// The Core face: the launch's store, which answers a mob's own.
-    pub(crate) fn core(&self) -> Arc<dyn BlobStore> {
+    /// The Core face: the launch's store, which answers a mob's own
+    /// ([`BlobStore::store_of_mob`]). It is the store a composition gives
+    /// its session service and its runtime machine.
+    pub fn core(&self) -> Arc<dyn BlobStore> {
         Arc::new(HostBlobStore {
             stores: self.clone(),
         })
@@ -222,21 +271,40 @@ impl HostBlobStores {
         // The mob's own raw-bytes store, read through to the launch's for a
         // blob it does not hold. The launch's raw bytes are read through
         // its Core face, the one these stores were made with.
-        let of_raw_bytes = |own: Arc<dyn BinaryBlobStore>| {
+        let of_the_hosts = |own: HostedMobBlobStore| {
+            let own = Arc::new(own);
             let binary: Arc<dyn BinaryBlobStore> = Arc::new(ReadsThroughToTheLaunch {
-                own,
+                own: Arc::clone(&own),
                 launch: Arc::new(BinaryBlobStoreAdapter::new(Arc::clone(&self.inner.launch))),
             });
             HostedMobBlobs {
                 core: Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&binary))),
                 binary,
+                own: Some(own),
             }
         };
         let blobs = match &self.inner.hosted_root {
-            HostedRoot::Dir(dir) => of_raw_bytes(Arc::new(HostedMobBlobStore::at(
-                hosted_mob_blob_dir(dir, mob_id)?,
-            ))),
-            HostedRoot::Memory => of_raw_bytes(Arc::new(ObjectStoreBlobStore::memory())),
+            HostedRoot::OfTheLaunch => match self.inner.place.get() {
+                None => {
+                    return Err(BlobStoreError::Unsupported(
+                        "the host's blob stores were asked for a mob's store before their \
+                         launch said where it keeps a mob's stores"
+                            .to_string(),
+                    ));
+                }
+                Some(Some(place)) => {
+                    let root = place
+                        .path_of(&meerkat_mob::MobId::from(mob_id), &BLOBS)
+                        .ok_or_else(|| {
+                            BlobStoreError::Unsupported(
+                                "a mob with an empty id has no blob store".to_string(),
+                            )
+                        })?;
+                    of_the_hosts(HostedMobBlobStore::at(root))
+                }
+                Some(None) => of_the_hosts(HostedMobBlobStore::in_memory()),
+            },
+            HostedRoot::Memory => of_the_hosts(HostedMobBlobStore::in_memory()),
             HostedRoot::None => {
                 // The embedder's store is asked for the mob's own. One
                 // that answers none says it keeps every mob's blobs itself
@@ -249,6 +317,7 @@ impl HostBlobStores {
                 HostedMobBlobs {
                     binary: Arc::new(BinaryBlobStoreAdapter::new(Arc::clone(&core))),
                     core,
+                    own: None,
                 }
             }
         };
@@ -257,40 +326,25 @@ impl HostBlobStores {
     }
 
     /// The mob `mob_id` is gone, or a mob is about to be created under its
-    /// id: its store goes, with every blob in it, so that a later mob of
-    /// the id reads none of them. Opens nothing; a mob that wrote no blob
-    /// has nothing to remove.
+    /// id: the store the host made for it is closed and its handle is
+    /// dropped. A closed store takes no write and finds no blob, whoever
+    /// still holds it, and a later mob of the id is given a new one. A
+    /// store in memory goes with its handle.
     ///
-    /// # Errors
-    /// The directory is there and cannot be removed.
-    pub(crate) fn release_mob(&self, mob_id: &str) -> std::io::Result<()> {
-        self.inner
+    /// It removes no file and opens nothing: the one release of the mob's
+    /// directory ([`HostedMobState`]) does, and is called after this. A
+    /// store the embedder's answers is the embedder's to keep or close.
+    pub(crate) fn forget_mob(&self, mob_id: &str) {
+        let forgotten = self
+            .inner
             .hosted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(mob_id);
-        let HostedRoot::Dir(dir) = &self.inner.hosted_root else {
-            return Ok(());
-        };
-        let Ok(blobs) = hosted_mob_blob_dir(dir, mob_id) else {
-            return Ok(());
-        };
-        match std::fs::remove_dir_all(&blobs) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+        if let Some(own) = forgotten.and_then(|blobs| blobs.own) {
+            own.close();
         }
     }
-}
-
-/// `<dir>/<the mob's segment>/blobs`: the blob store of the host-created
-/// mob `mob_id`. The segment is the stored name a hosted mob's directory
-/// has everywhere ([`crate::memory::sqlite_store::hosted_mob_segment`]).
-fn hosted_mob_blob_dir(dir: &std::path::Path, mob_id: &str) -> Result<PathBuf, BlobStoreError> {
-    let segment = crate::memory::sqlite_store::hosted_mob_segment(mob_id).ok_or_else(|| {
-        BlobStoreError::Unsupported("a mob with an empty id has no blob store".to_string())
-    })?;
-    Ok(dir.join(segment).join(HOSTED_MOB_BLOBS_DIR))
 }
 
 /// The Core face of a host's stores: the launch's store for every read and
@@ -366,9 +420,11 @@ impl BlobStore for HostBlobStore {
 /// every write and every delete, and for a read the mob's own store first
 /// and, where that holds no such blob, the launch's. What the mob wrote to
 /// the launch's store before its host kept its blobs apart is read there;
-/// nothing is copied and nothing of the launch's is removed.
+/// nothing is copied and nothing of the launch's is removed. Once the
+/// mob's own store is closed ([`HostBlobStores::forget_mob`]) nothing is
+/// read through: the mob is gone, and a holder of its store finds no blob.
 struct ReadsThroughToTheLaunch {
-    own: Arc<dyn BinaryBlobStore>,
+    own: Arc<HostedMobBlobStore>,
     launch: Arc<dyn BinaryBlobStore>,
 }
 
@@ -391,7 +447,9 @@ impl BinaryBlobStore for ReadsThroughToTheLaunch {
 
     async fn get_bytes(&self, blob_id: &BlobId) -> Result<BinaryBlobPayload, BlobStoreError> {
         match self.own.get_bytes(blob_id).await {
-            Err(BlobStoreError::NotFound(_)) => self.launch.get_bytes(blob_id).await,
+            Err(BlobStoreError::NotFound(_)) if !self.own.is_closed() => {
+                self.launch.get_bytes(blob_id).await
+            }
             answered => answered,
         }
     }
@@ -408,7 +466,9 @@ impl BinaryBlobStore for ReadsThroughToTheLaunch {
     /// holds no such blob, what the launch's states.
     async fn stored_size(&self, blob_id: &BlobId) -> Result<Option<u64>, BlobStoreError> {
         match self.own.stored_size(blob_id).await {
-            Ok(None) | Err(BlobStoreError::NotFound(_)) => self.launch.stored_size(blob_id).await,
+            Ok(None) | Err(BlobStoreError::NotFound(_)) if !self.own.is_closed() => {
+                self.launch.stored_size(blob_id).await
+            }
             answered => answered,
         }
     }
@@ -486,42 +546,93 @@ impl BlobStore for UndecidedMobBlobStore {
     }
 }
 
-/// The store of one host-created mob, over a directory of its own. Nothing
-/// is opened or made until the mob's first write: a read of a mob that
-/// wrote nothing finds no blob and leaves no directory behind.
+/// Where one host-created mob's blobs are.
+enum HostedMobBlobPlace {
+    /// A directory of the mob's own, opened by the mob's first write or by
+    /// the first read that finds it.
+    Dir {
+        root: PathBuf,
+        opened: OnceLock<ObjectStoreBlobStore>,
+    },
+    /// This process's memory.
+    Memory(ObjectStoreBlobStore),
+}
+
+/// The store of one host-created mob. Over a directory nothing is opened or
+/// made until the mob's first write: a read of a mob that wrote nothing
+/// finds no blob and leaves no directory behind. Once closed
+/// ([`HostBlobStores::forget_mob`]) it takes no write and finds no blob.
 struct HostedMobBlobStore {
-    root: PathBuf,
-    opened: OnceLock<ObjectStoreBlobStore>,
+    place: HostedMobBlobPlace,
+    closed: AtomicBool,
 }
 
 impl HostedMobBlobStore {
     fn at(root: PathBuf) -> Self {
         Self {
-            root,
-            opened: OnceLock::new(),
+            place: HostedMobBlobPlace::Dir {
+                root,
+                opened: OnceLock::new(),
+            },
+            closed: AtomicBool::new(false),
         }
+    }
+
+    fn in_memory() -> Self {
+        Self {
+            place: HostedMobBlobPlace::Memory(ObjectStoreBlobStore::memory()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// The mob this store was made for is gone: no write is taken and no
+    /// blob is found from now on.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// The store, made if this is the mob's first write.
     fn for_a_write(&self) -> Result<&ObjectStoreBlobStore, BlobStoreError> {
-        if let Some(store) = self.opened.get() {
-            return Ok(store);
+        if self.is_closed() {
+            return Err(BlobStoreError::Unsupported(
+                "this blob store was a mob's own, and that mob is gone".to_string(),
+            ));
         }
-        let store = ObjectStoreBlobStore::local(self.root.clone())?;
-        Ok(self.opened.get_or_init(|| store))
+        match &self.place {
+            HostedMobBlobPlace::Memory(store) => Ok(store),
+            HostedMobBlobPlace::Dir { root, opened } => {
+                if let Some(store) = opened.get() {
+                    return Ok(store);
+                }
+                let store = ObjectStoreBlobStore::local(root.clone())?;
+                Ok(opened.get_or_init(|| store))
+            }
+        }
     }
 
     /// The store, when something was written to it: by this handle, or to
     /// its directory by an earlier process.
     fn for_a_read(&self) -> Result<Option<&ObjectStoreBlobStore>, BlobStoreError> {
-        if let Some(store) = self.opened.get() {
-            return Ok(Some(store));
-        }
-        if !self.root.is_dir() {
+        if self.is_closed() {
             return Ok(None);
         }
-        let store = ObjectStoreBlobStore::local(self.root.clone())?;
-        Ok(Some(self.opened.get_or_init(|| store)))
+        match &self.place {
+            HostedMobBlobPlace::Memory(store) => Ok(Some(store)),
+            HostedMobBlobPlace::Dir { root, opened } => {
+                if let Some(store) = opened.get() {
+                    return Ok(Some(store));
+                }
+                if !root.is_dir() {
+                    return Ok(None);
+                }
+                let store = ObjectStoreBlobStore::local(root.clone())?;
+                Ok(Some(opened.get_or_init(|| store)))
+            }
+        }
     }
 }
 
@@ -557,7 +668,7 @@ impl BinaryBlobStore for HostedMobBlobStore {
     }
 
     fn is_persistent(&self) -> bool {
-        true
+        matches!(self.place, HostedMobBlobPlace::Dir { .. })
     }
 
     /// What the mob's store states: a mob that wrote nothing holds no blob
@@ -603,7 +714,8 @@ mod tests {
 
     fn stores_of_a_host(dir: &std::path::Path) -> (HostBlobStores, Arc<dyn BinaryBlobStore>) {
         let (launch_binary, launch) = launch_store();
-        let stores = HostBlobStores::over_directory(launch, dir.join("hosted-mobs.d"));
+        let stores = HostBlobStores::over_directory(launch);
+        stores.keep_where_the_launch_keeps_a_mobs_stores(Some(HostedMobState::under(dir)));
         stores.follow(owners_of_a_host());
         (stores, launch_binary)
     }
@@ -817,12 +929,75 @@ mod tests {
         assert!(std::ptr::addr_eq(Arc::as_ptr(&first), Arc::as_ptr(&again)));
     }
 
-    /// A released mob's store is gone with its blobs: a mob created again
-    /// under the id reads none of them.
+    /// A forgotten mob's store is closed: it takes no write and finds no
+    /// blob, whoever still holds it, and its files are left for the one
+    /// release of the mob's directory. Once that release ran, a mob created
+    /// again under the id reads none of the earlier mob's blobs, and its
+    /// own first write makes the directory anew.
     #[tokio::test]
-    async fn a_released_mobs_blobs_are_not_read_by_a_later_mob_of_its_id() {
+    async fn a_forgotten_mobs_store_is_closed_and_a_later_mob_of_its_id_reads_none_of_its_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let (stores, _launch_binary) = stores_of_a_host(dir.path());
+        let core = stores.core();
+        let of_the_earlier_mob = core.store_of_mob("second").unwrap().unwrap();
+        let written = of_the_earlier_mob
+            .put_image("image/png", PNG)
+            .await
+            .unwrap();
+        let blobs = dir
+            .path()
+            .join("hosted-mobs.d")
+            .join("second")
+            .join("blobs");
+        assert!(blobs.is_dir());
+        // A blob of the launch's store, which the mob reads through to.
+        let of_the_launch = core.put_image("image/png", OTHER_PNG).await.unwrap();
+        assert!(of_the_earlier_mob.get(&of_the_launch.blob_id).await.is_ok());
+
+        stores.forget_mob("second");
+        // The store a session of the earlier mob may still hold.
+        assert!(matches!(
+            of_the_earlier_mob.put_image("image/png", PNG).await,
+            Err(BlobStoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            of_the_earlier_mob.get(&written.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        // A closed store reads nothing through to the launch's either.
+        assert!(matches!(
+            of_the_earlier_mob.get(&of_the_launch.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        // Forgetting removed no file: the release of the directory does.
+        assert!(blobs.is_dir());
+        HostedMobState::under(dir.path())
+            .release_before_create(&meerkat_mob::MobId::from("second"))
+            .unwrap();
+        assert!(!blobs.exists());
+
+        let of_the_later_mob = core.store_of_mob("second").unwrap().unwrap();
+        assert!(!std::ptr::addr_eq(
+            Arc::as_ptr(&of_the_earlier_mob),
+            Arc::as_ptr(&of_the_later_mob)
+        ));
+        assert!(matches!(
+            of_the_later_mob.get(&written.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        of_the_later_mob.put_image("image/png", PNG).await.unwrap();
+        assert!(blobs.is_dir());
+        // A mob that was never asked for has nothing to forget.
+        stores.forget_mob("never-wrote");
+    }
+
+    /// A store in memory goes with its handle: a later mob of a forgotten
+    /// mob's id reads none of its blobs.
+    #[tokio::test]
+    async fn a_forgotten_mobs_blobs_in_memory_are_not_read_by_a_later_mob_of_its_id() {
+        let (_launch_binary, launch) = launch_store();
+        let stores = HostBlobStores::in_memory(launch);
+        stores.follow(owners_of_a_host());
         let core = stores.core();
         let written = core
             .store_of_mob("second")
@@ -832,22 +1007,43 @@ mod tests {
             .await
             .unwrap();
 
-        stores.release_mob("second").unwrap();
-        assert!(
-            !dir.path()
-                .join("hosted-mobs.d")
-                .join("second")
-                .join("blobs")
-                .exists()
-        );
+        stores.forget_mob("second");
         let of_the_later_mob = core.store_of_mob("second").unwrap().unwrap();
         assert!(matches!(
             of_the_later_mob.get(&written.blob_id).await,
             Err(BlobStoreError::NotFound(_))
         ));
-        // A release of a mob that wrote nothing removes nothing and fails
-        // at nothing.
-        stores.release_mob("never-wrote").unwrap();
+    }
+
+    /// Stores over a directory give a mob the host created no store until
+    /// their launch said where it keeps such a mob's stores, and never the
+    /// launch's. A launch that keeps them nowhere keeps the mob's blobs in
+    /// memory, apart from the launch's.
+    #[tokio::test]
+    async fn stores_over_a_directory_wait_for_the_launch_to_say_where_a_mobs_stores_are() {
+        let (launch_binary, launch) = launch_store();
+        let stores = HostBlobStores::over_directory(launch);
+        stores.follow(owners_of_a_host());
+        assert!(matches!(
+            stores.core().store_of_mob("second"),
+            Err(BlobStoreError::Unsupported(_))
+        ));
+        assert!(
+            stores
+                .binary_of_mob("second", Some(&launch_binary))
+                .is_none()
+        );
+        // The launch mob's members need no such place.
+        assert!(stores.core().store_of_mob("launch").unwrap().is_none());
+
+        stores.keep_where_the_launch_keeps_a_mobs_stores(None);
+        let of_second = stores.core().store_of_mob("second").unwrap().unwrap();
+        let written = of_second.put_image("image/png", PNG).await.unwrap();
+        assert!(!of_second.is_persistent());
+        assert!(matches!(
+            launch_binary.get_bytes(&written.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
     }
 
     /// The members of a mob whose creation the record does not hold yet use

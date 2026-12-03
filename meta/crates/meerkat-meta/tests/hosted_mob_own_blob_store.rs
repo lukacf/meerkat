@@ -21,6 +21,10 @@
 //! turns: the runtime machine's driver (it keeps the admitted input's
 //! image), the session service (it keeps the transcript's) and the agent
 //! (it reads the image back for the model).
+//!
+//! A second row destroys the second mob through `meta/mobs/destroy`: its
+//! blob directory is gone when the destroy answered, and a mob created
+//! under the id starts with none and reads no blob of the earlier mob's.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -53,6 +57,11 @@ const TURN_OF_THE_SECOND_MOB: &str = "SECOND-TURN say what you see";
 /// address, and one that names the second mob's image by its address.
 const TURN_BY_ITS_OWN_ADDRESS: &str = "OWN-ADDRESS-TURN say what you see";
 const TURN_BY_THE_OTHER_ADDRESS: &str = "OTHER-ADDRESS-TURN say what you see";
+/// The turns of the mob created under a destroyed mob's id: one with an
+/// image of its own, and one that names the destroyed mob's image by its
+/// address.
+const TURN_OF_THE_LATER_MOB: &str = "LATER-TURN say what you see";
+const TURN_BY_THE_EARLIER_ADDRESS: &str = "EARLIER-ADDRESS-TURN say what you see";
 
 /// Two PNG files of one pixel each, base64: two contents, so two addresses.
 const IMAGE_OF_THE_LAUNCH_MOB: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -445,39 +454,41 @@ impl Gateway {
         );
     }
 
-    /// One tracked turn of the launch mob's agent with the text `text` and
-    /// a reference to the blob at `address`, waited until it ends: what
-    /// the send or the wait answered, as one text.
-    fn reference_turn(&mut self, text: &str, address: &str) -> String {
-        let sent = self.answer_to(
-            "meta/send",
-            json!({
-                "identity": OF_THE_LAUNCH_MOB,
-                "content": [
-                    { "type": "text", "text": text },
-                    {
-                        "type": "image",
-                        "media_type": "image/png",
-                        "source": "blob",
-                        "blob_id": address,
-                    },
-                ],
-                "track_turn": true,
-            }),
-            ANSWER_WAIT,
-        );
+    /// One tracked turn of the agent `name` of the mob `mob` (the launch
+    /// mob when none is named) with the text `text` and a reference to the
+    /// blob at `address`, waited until it ends: what the send or the wait
+    /// answered, as one text.
+    fn reference_turn(
+        &mut self,
+        mob: Option<&str>,
+        name: &str,
+        text: &str,
+        address: &str,
+    ) -> String {
+        let mut send = json!({
+            "identity": name,
+            "content": [
+                { "type": "text", "text": text },
+                {
+                    "type": "image",
+                    "media_type": "image/png",
+                    "source": "blob",
+                    "blob_id": address,
+                },
+            ],
+            "track_turn": true,
+        });
+        let mut wait = json!({ "identity": name, "timeout_ms": 90_000 });
+        if let Some(mob) = mob {
+            send["mob_id"] = json!(mob);
+            wait["mob_id"] = json!(mob);
+        }
+        let sent = self.answer_to("meta/send", send, ANSWER_WAIT);
         let Some(ticket) = sent["result"]["turn"]["ticket"].as_str() else {
             return format!("the send answered {sent}");
         };
-        let waited = self.answer_to(
-            "meta/wait_for_turn",
-            json!({
-                "identity": OF_THE_LAUNCH_MOB,
-                "ticket": ticket,
-                "timeout_ms": 90_000,
-            }),
-            ANSWER_WAIT,
-        );
+        wait["ticket"] = json!(ticket);
+        let waited = self.answer_to("meta/wait_for_turn", wait, ANSWER_WAIT);
         match waited["result"]["state"].as_str() {
             Some(state) => state.to_string(),
             None => format!("the wait answered {waited}"),
@@ -630,10 +641,14 @@ fn a_mob_created_beside_the_launch_mob_keeps_its_images_out_of_the_launchs_blob_
     // sent a reference to the second mob's image: its session reads its
     // own mob's store, where that address names nothing.
     let by_its_own_address = gateway.reference_turn(
+        None,
+        OF_THE_LAUNCH_MOB,
         TURN_BY_ITS_OWN_ADDRESS,
         address_of(IMAGE_OF_THE_LAUNCH_MOB).as_str(),
     );
     let by_the_other_address = gateway.reference_turn(
+        None,
+        OF_THE_LAUNCH_MOB,
         TURN_BY_THE_OTHER_ADDRESS,
         address_of(IMAGE_OF_THE_SECOND_MOB).as_str(),
     );
@@ -702,4 +717,162 @@ fn a_mob_created_beside_the_launch_mob_keeps_its_images_out_of_the_launchs_blob_
         of_the_launch_mobs_turn.contains(IMAGE_OF_THE_LAUNCH_MOB),
         "the launch mob's agent's model request carries its image"
     );
+}
+
+/// The host creates the second mob and its agent on `gateway`.
+fn create_the_second_mob_and_its_agent(gateway: &mut Gateway, request_id: &str) {
+    let created = gateway.result(
+        "meta/mobs/create",
+        json!({ "mob_config": mob_config(SECOND_MOB) }),
+    );
+    assert_eq!(created["mob"]["mob_id"], json!(SECOND_MOB), "{created}");
+    let agent = gateway.result(
+        "meta/identity/create",
+        json!({
+            "mob_id": SECOND_MOB,
+            "request_id": request_id,
+            "agents": [{ "name": OF_THE_SECOND_MOB, "profile": PROFILE }],
+        }),
+    );
+    assert_eq!(
+        agent["outcome"],
+        json!("done"),
+        "the host creates the second mob's agent: {agent}"
+    );
+}
+
+/// A host creates a second mob, whose agent takes a turn with an image, and
+/// destroys the mob through `meta/mobs/destroy`, asked once. Three
+/// observations of the gateway's state directory and of its model:
+/// 1. after the destroy answered and BEFORE any create under the id, the
+///    mob's blob directory is gone;
+/// 2. a mob then created under the same id, with an agent of its own, has no
+///    blob directory until it stores a blob, and after its agent's turn with
+///    another image its store holds that image and no object of the earlier
+///    mob's image's address;
+/// 3. the later mob's agent, sent a reference to the earlier mob's image by
+///    its address, is sent nothing of that image.
+#[test]
+fn a_destroy_through_a_real_gateway_removes_the_mobs_blob_directory_and_a_mob_created_under_its_id_starts_with_none()
+ {
+    let model = Model::start();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let state = scratch.path().join("state");
+    let host_config = scratch.path().join("host-config.toml");
+    std::fs::write(&host_config, host_config_text(&model.base_url)).expect("write host config");
+    let of_the_second_mob = state.join(HOSTED_MOBS_DIR).join(SECOND_MOB).join("blobs");
+
+    let mut gateway = Gateway::launched(scratch.path(), &state, &host_config);
+    create_the_second_mob_and_its_agent(&mut gateway, "create-second-clerk");
+    gateway.image_turn(
+        Some(SECOND_MOB),
+        OF_THE_SECOND_MOB,
+        TURN_OF_THE_SECOND_MOB,
+        IMAGE_OF_THE_SECOND_MOB,
+    );
+    assert!(
+        object_of(&of_the_second_mob, IMAGE_OF_THE_SECOND_MOB).is_file(),
+        "the second mob's image is in that mob's own store before the destroy: {:?}",
+        files_below(&of_the_second_mob)
+    );
+
+    // The destroy, asked once: its first answer is the report.
+    let destroyed = gateway.result("meta/mobs/destroy", json!({ "mob_id": SECOND_MOB }));
+    assert!(
+        destroyed["destroy_report"].is_object(),
+        "the destroy answers its report: {destroyed}"
+    );
+
+    // OBSERVATION 1: after the destroy and before any create under the id.
+    assert!(
+        !of_the_second_mob.exists(),
+        "a destroyed mob's blob directory is gone when the destroy answered: {:?}\n{}",
+        files_below(&of_the_second_mob),
+        gateway.stderr_tail()
+    );
+
+    // OBSERVATION 2: a mob created under the id starts with no blob.
+    create_the_second_mob_and_its_agent(&mut gateway, "create-later-clerk");
+    assert!(
+        !of_the_second_mob.exists(),
+        "a mob created under a destroyed mob's id has no blob directory until it stores a blob"
+    );
+    gateway.image_turn(
+        Some(SECOND_MOB),
+        OF_THE_SECOND_MOB,
+        TURN_OF_THE_LATER_MOB,
+        IMAGE_OF_THE_LAUNCH_MOB,
+    );
+    let in_the_later_mobs_store = files_below(&of_the_second_mob);
+    assert!(
+        object_of(&of_the_second_mob, IMAGE_OF_THE_LAUNCH_MOB).is_file(),
+        "the later mob's image is in the store of the mob of that id: \
+         {in_the_later_mobs_store:?}"
+    );
+    assert!(
+        !object_of(&of_the_second_mob, IMAGE_OF_THE_SECOND_MOB).exists(),
+        "the later mob's store holds no object of the earlier mob's image's address: \
+         {in_the_later_mobs_store:?}"
+    );
+
+    // OBSERVATION 3: the earlier mob's image, named by its address.
+    let by_the_earlier_address = gateway.reference_turn(
+        Some(SECOND_MOB),
+        OF_THE_SECOND_MOB,
+        TURN_BY_THE_EARLIER_ADDRESS,
+        address_of(IMAGE_OF_THE_SECOND_MOB).as_str(),
+    );
+    gateway.shut_down("the launch in which a mob was destroyed and one created under its id");
+
+    assert_ne!(
+        by_the_earlier_address, "completed",
+        "a reference to the destroyed mob's image names nothing in the later mob's store"
+    );
+    for request in model.requests_of(TURN_BY_THE_EARLIER_ADDRESS) {
+        assert!(
+            !request.contains(IMAGE_OF_THE_SECOND_MOB),
+            "the later mob's agent's model request carries nothing of the destroyed mob's \
+             image, though the request named its address ({by_the_earlier_address})"
+        );
+    }
+    let of_the_later_mobs_turn = model.first_request_of(TURN_OF_THE_LATER_MOB);
+    assert!(
+        of_the_later_mobs_turn.contains(IMAGE_OF_THE_LAUNCH_MOB),
+        "the later mob's agent's model request carries its own image"
+    );
+    assert!(
+        !of_the_later_mobs_turn.contains(IMAGE_OF_THE_SECOND_MOB),
+        "the later mob's agent's model request carries nothing of the destroyed mob's image"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Every gateway launch composes the stores
+// ---------------------------------------------------------------------------
+
+/// The rows above run the stdio gateway. The HTTP gateway composes the same
+/// set: each launch of each gateway binary makes the host's blob stores
+/// over its launch store, takes that set's Core face as its Core blob store
+/// and gives the set to its launch's spec. A launch that kept a plain store
+/// would keep every mob's blobs in it.
+#[test]
+fn every_launch_of_both_gateways_composes_the_hosts_blob_stores() {
+    for source in ["src/rpc_gateway.rs", "src/bin/meta_gateway.rs"] {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(source))
+            .unwrap_or_else(|error| panic!("read {source}: {error}"));
+        let made = text.matches("HostBlobStores::over_directory(").count()
+            + text.matches("HostBlobStores::in_memory(").count();
+        let faces = text
+            .matches("let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();")
+            .count();
+        let given = text
+            .matches("spec = spec.with_host_blob_stores(host_blob_stores);")
+            .count();
+        assert_eq!(
+            (made, faces, given),
+            (2, 2, 2),
+            "{source}: its persistent and its in-memory launch each make the stores, take \
+             their Core face as the launch's blob store and give the stores to the spec"
+        );
+    }
 }

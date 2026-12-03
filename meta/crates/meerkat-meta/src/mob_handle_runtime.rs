@@ -8395,6 +8395,11 @@ pub struct MobBootstrapSpec {
     /// directory claim can open too), `None` for memory-backed runtimes
     /// (single-process by construction).
     pub(crate) workgraph_admission_sidecar: Option<PathBuf>,
+    /// The directory a persistent launch was composed over, where it keeps
+    /// what it stores on disk itself (its blob store among them). `None`
+    /// for a launch that was composed over no directory. It is the third
+    /// place of [`Self::hosted_mob_state`]'s rule.
+    pub(crate) persistent_store_dir: Option<PathBuf>,
     /// Whether bootstrap migrates member-bound attention bindings that
     /// predate meerkat's mob-realm rescoping (see
     /// [`crate::workgraph_realm::migrate_member_bindings_to_mob_realms`]).
@@ -8724,6 +8729,7 @@ impl MobBootstrapSpec {
             member_workgraph_tools,
             composition_release: CompositionRelease::default(),
             workgraph_admission_sidecar: None,
+            persistent_store_dir: None,
             workgraph_realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationMode::default(
             ),
             resolved_storage: None,
@@ -8887,13 +8893,13 @@ impl MobBootstrapSpec {
     }
 
     /// Give the launch the host's blob stores by mob
-    /// ([`crate::host_blob_stores::HostBlobStores`]): the set whose Core
+    /// ([`crate::HostBlobStores`]): the set whose Core
     /// face the composition already gave its session service and runtime
     /// machine. The stores are told this launch's record of its mobs here,
     /// before the launch builds any mob, and a mob the host creates beside
     /// its launch mob then reads and writes a store of its own.
     #[must_use]
-    pub(crate) fn with_host_blob_stores(
+    pub fn with_host_blob_stores(
         mut self,
         stores: crate::host_blob_stores::HostBlobStores,
     ) -> Self {
@@ -9112,7 +9118,8 @@ impl MobBootstrapSpec {
     /// the state directory of the layout the launch was composed over
     /// ([`Self::with_meta_storage_layout`]) when that layout is not declared
     /// ephemeral; else the directory the launch declared for its WorkGraph
-    /// store ([`Self::with_workgraph_admission_sidecar`]); else nowhere.
+    /// store ([`Self::with_workgraph_admission_sidecar`]); else the
+    /// directory a persistent launch was composed over; else nowhere.
     pub(crate) fn hosted_mob_state(&self) -> Option<crate::hosted_mob_state::HostedMobState> {
         let state_dir = self
             .meta_storage_layout
@@ -9123,7 +9130,11 @@ impl MobBootstrapSpec {
             .workgraph_admission_sidecar
             .as_deref()
             .and_then(Path::parent);
-        crate::hosted_mob_state::HostedMobState::of_launch(state_dir, workgraph_dir)
+        crate::hosted_mob_state::HostedMobState::of_launch(
+            state_dir,
+            workgraph_dir,
+            self.persistent_store_dir.as_deref(),
+        )
     }
 
     /// Choose whether bootstrap migrates member-bound WorkGraph attention
@@ -10942,15 +10953,13 @@ impl MobBootstrapSpec {
             return Err(BlobStoreResolutionError::NonPersistentUndeclared.into());
         }
         // The launch's store, and beside it one store for each mob this
-        // host creates: below the state directory, in memory, or none where
-        // the embedder gave the store (such a mob is refused blob storage,
-        // never given the launch's). Every holder below is given this face.
+        // host creates: in the directory the launch keeps for that mob, in
+        // memory, or the one the embedder's store answers for that mob
+        // where the embedder gave the store. Every holder below is given
+        // this face.
         let host_blob_stores = match blob_durability {
             BlobDurability::PersistentDisk => {
-                crate::host_blob_stores::HostBlobStores::over_directory(
-                    blob_store,
-                    store_path.join(crate::memory::sqlite_store::HOSTED_MOBS_DIR),
-                )
+                crate::host_blob_stores::HostBlobStores::over_directory(blob_store)
             }
             BlobDurability::DeclaredEphemeral => {
                 crate::host_blob_stores::HostBlobStores::in_memory(blob_store)
@@ -11319,6 +11328,10 @@ impl MobBootstrapSpec {
         spec.runtime_adapter = Some(runtime_adapter);
         spec.binary_blob_store = Some(binary_blob_store);
         spec = spec.with_host_blob_stores(host_blob_stores);
+        // Where this launch keeps what it stores on disk itself: the place
+        // of the directories of the mobs it creates when it has neither a
+        // state directory of its own nor a WorkGraph store file.
+        spec.persistent_store_dir = Some(store_path.clone());
         spec.workgraph_service = workgraph_service;
         if let Some(slot) = workgraph_admission_slot {
             // SQLite- or provider-backed store: the backend is shareable
@@ -11493,8 +11506,8 @@ impl MobBootstrapSpec {
             )
         };
         // The launch's store, and beside it a store in memory for each mob
-        // this host creates; none where the embedder gave the store (such
-        // a mob is refused blob storage, never given the launch's).
+        // this host creates; the one the embedder's store answers for that
+        // mob where the embedder gave the store.
         let host_blob_stores = match blob_durability {
             BlobDurability::Custom { .. } => {
                 crate::host_blob_stores::HostBlobStores::over_injected(blob_store)
@@ -13562,6 +13575,12 @@ impl MobRuntime {
         let member_model_config = spec.member_model_config.clone();
         let binary_blob_store = spec.binary_blob_store.clone();
         let host_blob_stores = spec.host_blob_stores.clone();
+        if let Some(stores) = &host_blob_stores {
+            // A mob this launch creates keeps its blobs where the launch
+            // keeps that mob's other stores: the one answer is said here,
+            // before any such mob exists.
+            stores.keep_where_the_launch_keeps_a_mobs_stores(hosted_mob_state.clone());
+        }
         let agent_mob_mcp_state = spec.agent_mob_mcp_state.clone();
         let implicit_delegate_retirement_overrides =
             spec.implicit_delegate_retirement_overrides.clone();

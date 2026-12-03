@@ -20146,15 +20146,13 @@ external_addressable = true
                 }
             };
         // The launch's store, and beside it one store for each mob this
-        // host creates, below the state directory: the session service, the
-        // runtime machine and the job runtime are all given this one face,
-        // which answers a mob's own store for that mob's members.
-        let host_blob_stores = crate::host_blob_stores::HostBlobStores::over_directory(
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone())),
-            storage_layout
-                .state_dir()
-                .join(crate::memory::sqlite_store::HOSTED_MOBS_DIR),
-        );
+        // host creates, in the directory the launch keeps for that mob: the
+        // session service, the runtime machine and the job runtime are all
+        // given this one face, which answers a mob's own store for that
+        // mob's members.
+        let host_blob_stores = crate::host_blob_stores::HostBlobStores::over_directory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
         let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         // The typed source of the repair commands in a session repair hold:
         // the exact database this launch opened.

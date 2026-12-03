@@ -15041,6 +15041,24 @@ impl MobRuntime {
         earlier.identities_not_told(&now)
     }
 
+    /// The console identities of the roster rows `rows` (each the row's mob
+    /// and its console identity) whose spawn facts cannot be told now that
+    /// the roster is read
+    /// ([`crate::console_spawn::SpawnRegistry::rows_not_told`]): the rows of
+    /// [`Self::spawn_entries_not_told`], and every row of a mob that
+    /// `earlier`, or the registry settled once more, notes as not read,
+    /// whether or not the registry holds an entry of the row. A member list
+    /// decides every row of such a mob as not told; a reader that records
+    /// the rows for the access rules records them so too.
+    pub(crate) async fn spawn_facts_not_told(
+        &self,
+        earlier: &crate::console_spawn::SpawnRegistry,
+        rows: &[(String, String)],
+    ) -> BTreeSet<String> {
+        let now = self.console_identity_labels().await;
+        earlier.rows_not_told(&now, rows)
+    }
+
     pub(crate) fn implicit_delegate_retirement_overrides(
         &self,
     ) -> Option<ImplicitDelegateRetirementOverrides> {

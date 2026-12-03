@@ -26644,8 +26644,23 @@ async fn prime_access_cache_from_runtime_in_namespace(
     // The registry was taken before the rosters were read. It is settled
     // once more now that they are: a name seated anew by no rotation in
     // between has no entry any more, and what was read of it may be
-    // either member's.
-    let not_told = runtime.spawn_entries_not_told(&registered).await;
+    // either member's. Every row of a mob whose journal was not read is
+    // among them, a row the registry holds no entry of included: a member
+    // list decides each as not told, and the records hold each so.
+    let rows: Vec<(String, String)> = members
+        .iter()
+        .map(|member| {
+            (
+                member
+                    .labels
+                    .get("source_mob_id")
+                    .cloned()
+                    .unwrap_or_else(|| own_mob_id.clone()),
+                member.identity.clone(),
+            )
+        })
+        .collect();
+    let not_told = runtime.spawn_facts_not_told(&registered, &rows).await;
     let mut recorded = record_live_and_registered_attributes_of(
         access,
         members,

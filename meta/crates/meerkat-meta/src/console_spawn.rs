@@ -289,6 +289,36 @@ impl SpawnRegistry {
         self.unread_mobs.insert(mob_id.to_string());
     }
 
+    /// Whether this copy notes `mob_id` as not read
+    /// ([`Self::note_unread_mob`]): it cannot tell what a spawn registered
+    /// for any roster row of that mob ([`Self::evidence_of_row`]), a row it
+    /// holds no entry of included.
+    pub(crate) fn notes_unread_mob(&self, mob_id: &str) -> bool {
+        self.unread_mobs.contains(mob_id)
+    }
+
+    /// The console identities of the roster rows `rows` (each the row's mob
+    /// and its console identity) whose spawn facts this copy cannot tell
+    /// for its request: the identities of [`Self::identities_not_told`],
+    /// and every row of a mob that this copy or `now`, a later copy, notes
+    /// as not read, whether or not an entry is held of the row. They are
+    /// the rows [`Self::evidence_of_row`] answers as not told, so a reader
+    /// that records the rows for the access rules and a reader that decides
+    /// them one by one hold the same rows as not told.
+    pub(crate) fn rows_not_told(
+        &self,
+        now: &Self,
+        rows: &[(String, String)],
+    ) -> std::collections::BTreeSet<String> {
+        let mut not_told = self.identities_not_told(now);
+        not_told.extend(
+            rows.iter()
+                .filter(|(mob_id, _)| self.notes_unread_mob(mob_id) || now.notes_unread_mob(mob_id))
+                .map(|(_, identity)| identity.clone()),
+        );
+        not_told
+    }
+
     /// The console identities whose entry this copy cannot tell for its
     /// request: the entries of the mobs noted as unread, and every entry
     /// that `now`, a later copy, holds no more or holds changed. A request
@@ -2931,7 +2961,7 @@ mod spawn_registry_settle_tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod spawn_evidence_rows {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{SPAWNED_BY_LABEL, SpawnEvidence, SpawnRegistry};
     use crate::access::{
@@ -3414,5 +3444,74 @@ mod spawn_evidence_rows {
             [ROOT, GRACE],
             "recorded without its spawn facts"
         );
+    }
+
+    /// A reader that records a mob's roster rows for the access rules holds
+    /// every row of a mob that was not read as not told, a row no spawn
+    /// registered anything for included, and the records then decide such
+    /// a row as the member lists decide it.
+    #[test]
+    fn a_row_with_no_entry_of_a_mob_that_was_not_read_is_recorded_as_the_lists_decide_it() {
+        let people: Vec<&'static str> = REFUSED_BY_SELECTOR
+            .into_iter()
+            .chain(ALLOWED_BY_SELECTOR)
+            .collect();
+        let row = open_row();
+        // The member the rows decide, of which the registry holds no entry,
+        // a member of the same mob with an entry, and one of another mob.
+        let rows = [
+            (MOB.to_string(), MEMBER.to_string()),
+            (MOB.to_string(), "worker-2".to_string()),
+            ("side".to_string(), "helper".to_string()),
+        ];
+        let mut read = SpawnRegistry::default();
+        read.register(
+            MOB,
+            "worker-2",
+            "worker-2",
+            labels(&[(SPAWNED_BY_LABEL, LEAD)]),
+        );
+        let mut unread = read.clone();
+        unread.note_unread_mob(MOB);
+
+        assert!(
+            read.rows_not_told(&read.clone(), &rows).is_empty(),
+            "every row of a mob that was read is told"
+        );
+        let of_the_unread_mob = BTreeSet::from([MEMBER.to_string(), "worker-2".to_string()]);
+        for (earlier, now) in [(&read, &unread), (&unread, &read), (&unread, &unread)] {
+            assert_eq!(
+                earlier.rows_not_told(now, &rows),
+                of_the_unread_mob,
+                "the rows of the mob either copy notes as not read, with or without an entry"
+            );
+        }
+
+        // Recorded as that reader records a row that is not told, the
+        // member is shown to the people the member lists show it to.
+        let listed = shown_among(
+            &selector_access(),
+            &people,
+            &row,
+            unread.evidence_of_row(MOB, MEMBER),
+        );
+        let access = selector_access();
+        access.record_agent_spawn_facts_not_known(AgentResourceAttributes {
+            identity: MEMBER.to_string(),
+            agent_id: Some(MEMBER.to_string()),
+            role: Some("worker".to_string()),
+            labels: row,
+        });
+        let recorded: Vec<&'static str> = people
+            .iter()
+            .copied()
+            .filter(|person| {
+                access
+                    .view_for_caller(Some(*person), Some(&own_key(person)))
+                    .can_view_agent(MEMBER)
+            })
+            .collect();
+        assert_eq!(listed, [ROOT, GRACE], "the member lists");
+        assert_eq!(recorded, listed, "the access records");
     }
 }

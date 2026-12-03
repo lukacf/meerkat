@@ -751,6 +751,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   rules, on every surface that asks them by the agent's name; a deny keyed
   on a role other than the agent's own, or on a label the agent carries
   with another value, did not apply to such an agent there before. The
+  records now hold every member of such a mob so, a member no spawn
+  registered anything for included, as the lists decide it; such a member
+  was recorded whole from its row before. The
   cost: a caller with a deny on agents by role or by label is not shown
   such a member until a request that can tell its spawn facts. An
   administrator, and a caller no such rule concerns, see the member as

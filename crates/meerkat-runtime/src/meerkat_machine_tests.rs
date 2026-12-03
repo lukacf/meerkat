@@ -64324,9 +64324,10 @@ fn a_preparation_refused_for_a_teardown_in_progress_keeps_its_typed_cause() {
             &teardown,
         );
         assert!(
-            !matches!(
-                error,
-                crate::meerkat_machine::RuntimeBindingsError::PrepareFailed(..)
+            matches!(
+                &error,
+                crate::meerkat_machine::RuntimeBindingsError::TeardownInProgress(refused, cause)
+                    if refused == &session_id && cause.is_runtime_teardown_in_progress()
             ),
             "the teardown in progress is a typed cause, not a text-only failure: {error:?}"
         );

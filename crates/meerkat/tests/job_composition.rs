@@ -4079,8 +4079,15 @@ mod job_end_wakes_starter_rows {
     const CANCEL_BOUND: Duration = Duration::from_secs(90);
     /// How long a row waits for a registration it took down to be gone.
     const TAKE_DOWN_BOUND: Duration = Duration::from_mins(1);
-    /// The realm every session of a row is built in.
+    /// The host's realm. Every session of a row is built in it, except a
+    /// session built as a mob member's ([`member_realm`]).
     const REALM: &str = "default";
+
+    /// The realm a mob member's session is built in: the mob's own, which
+    /// is not the host's [`REALM`].
+    fn member_realm() -> meerkat_core::RealmId {
+        meerkat_core::mob_realm_id("job-end-mob").expect("mob realm id")
+    }
     /// How long a row keeps watching after the thing it waited for: a second
     /// run, or a run nobody is owed, would show there.
     const QUIET_WINDOW: Duration = Duration::from_secs(4);
@@ -4860,6 +4867,17 @@ mod job_end_wakes_starter_rows {
         /// Builds `session` on the service (a new one, or a stored one built
         /// again) and reads its event channel.
         async fn build(&self, session: Session) -> Agent<'_> {
+            self.build_in(session, None).await
+        }
+
+        /// [`Self::build`] of a session whose build names `realm`. The
+        /// session's own tools then keep its jobs under that realm, as a
+        /// mob member's do, and not under the host's.
+        async fn build_in(
+            &self,
+            session: Session,
+            realm: Option<meerkat_core::RealmId>,
+        ) -> Agent<'_> {
             let row = self.row;
             let session_id = session.id().clone();
             let service_for_executor = Arc::clone(&self.service);
@@ -4870,6 +4888,10 @@ mod job_end_wakes_starter_rows {
                 session,
                 CreateSessionRequest {
                     model: self.model.clone(),
+                    build: Some(SessionBuildOptions {
+                        realm_id: realm,
+                        ..SessionBuildOptions::default()
+                    }),
                     ..session_request()
                 },
                 move |session_id| {
@@ -4902,6 +4924,23 @@ mod job_end_wakes_starter_rows {
 
         async fn agent(&self) -> Agent<'_> {
             self.build(Session::new()).await
+        }
+
+        /// A new session built as a mob member's is: its build names the
+        /// mob's realm, not the host's.
+        async fn member_agent(&self) -> Agent<'_> {
+            self.build_in(Session::new(), Some(member_realm())).await
+        }
+
+        /// [`Self::rebuild`] of a session [`Self::member_agent`] built.
+        async fn rebuild_member(&self, session_id: &meerkat::SessionId) -> Agent<'_> {
+            let stored = self
+                .service
+                .load_authoritative_session(session_id)
+                .await
+                .expect("load the stored session")
+                .expect("the store holds the session");
+            self.build_in(stored, Some(member_realm())).await
         }
 
         /// When `path` first exists, within `bound`.
@@ -9702,6 +9741,141 @@ mod job_end_wakes_starter_rows {
             "the host started again did not emit exactly the one event that was still owed"
         );
         assert_eq!(events_after, 1);
+    }
+
+    /// R34. A mob member's session on a host of another realm. The session's
+    /// build names the mob's realm, so its own tools keep its jobs under
+    /// that realm; the host's own job route for the session is built under
+    /// the host's realm on the session's registry, after the session's
+    /// tools. The agent's own job ends while its turn runs; the turn's next
+    /// request tells it and the turn completes: the end is settled, and the
+    /// job's durable record holds that a completed run took it. The host
+    /// unloads the session and builds it again, and its route after it. The
+    /// registration built next tells the agent nothing of the settled end,
+    /// neither before nor at the first use of its shell, and emits no host
+    /// event for it; `shell_job_status` still answers the job from its
+    /// record.
+    #[tokio::test]
+    async fn a_member_realm_sessions_settled_end_stays_settled_beside_the_hosts_route_of_another_realm()
+     {
+        let host = Host::open("R34").await;
+        let row = host.row;
+        let agent = host.member_agent().await;
+        let session_id = agent.session_id.clone();
+        // The host's own job route for the session, built after the
+        // session's tools: the host's realm on the session's registry.
+        let route = host.host_route_manager(&session_id).await;
+        // One turn: the agent starts a short job, then runs a foreground
+        // command that outlasts it, so the job ends while the turn runs.
+        host.stand_in.push(
+            "r34_start",
+            "shell",
+            serde_json::json!({ "command": "printf r34-token", "background": true }),
+        );
+        host.stand_in.push(
+            "r34_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 2" }),
+        );
+        let from = host.now();
+        let before = host.stand_in.calls();
+        let settling_turn = agent.host_prompt(START_PROMPT).await;
+        let job_id = job_id_in(&host.stand_in.answer("r34_start").unwrap_or_default())
+            .expect("the start call's answer names no job id");
+        let after_settled = host.stand_in.calls();
+        let told_settling = told_in(&host, before..after_settled);
+        let events_before = job_end_events(&agent, from);
+        let follow_up = agent.host_prompt("anything else?").await;
+        let after_follow_up = host.stand_in.calls();
+        let told_follow_up = told_in(&host, after_settled..after_follow_up);
+        let stored = meerkat::DetachedJobStore::get(
+            host.job_store.as_ref(),
+            &meerkat::JobId::new(job_id.as_str()).expect("job id"),
+        )
+        .await
+        .expect("read the job's record")
+        .expect("the store holds the job");
+        let stored_realm = stored.spec.realm_id.clone();
+        let taken_recorded = stored.machine_state.end_taken_by_completed_run;
+        drop(route);
+
+        host.take_down(&session_id).await;
+        let rebuilt = host.rebuild_member(&session_id).await;
+        let route = host.host_route_manager(&session_id).await;
+        let rebuilt_from = host.now();
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, after_follow_up..after_first);
+        host.stand_in.push(
+            "r34_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_first..after_shell);
+        let status_answer = host.stand_in.answer("r34_status").unwrap_or_default();
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        drop(route);
+        println!(
+            "OBS {row} job {job_id} kept under realm {stored_realm:?} (the host's is {REALM:?}): the turn {settling_turn}, told {told_settling:?}; background_job_completed events before the unload {events_before}; its record holds the take of a completed run: {taken_recorded}; the follow-up {follow_up}, told {told_follow_up:?}"
+        );
+        println!(
+            "OBS {row} job {job_id}: after the unload and the rebuild: the first prompt {first_turn}, told {told_first:?}; the shell turn {shell_turn}, told {told_shell:?}; the last prompt {last_turn}, told {told_last:?}; model requests after it {unasked}; background_job_completed events after the rebuild {events_after}; the status answer {}",
+            clip(&status_answer)
+        );
+
+        assert_eq!(
+            stored_realm,
+            member_realm().as_str(),
+            "staging: the member session's own job is kept under the mob's realm"
+        );
+        assert_ne!(
+            stored_realm, REALM,
+            "staging: the mob's realm is the host's own"
+        );
+        assert_eq!(
+            settling_turn, "completed",
+            "the turn that told the end did not complete"
+        );
+        assert_eq!(
+            told_settling.len(),
+            1,
+            "one request of the turn told the end: {told_settling:?}"
+        );
+        assert_eq!(told_settling[0].1.len(), 1);
+        assert_eq!(told_settling[0].1[0].job_id, job_id);
+        assert_eq!(events_before, 1, "the end's host event");
+        assert_eq!(follow_up, "completed");
+        assert!(
+            told_follow_up.is_empty(),
+            "the end a completed turn took was told again: {told_follow_up:?}"
+        );
+        assert!(
+            taken_recorded,
+            "the job's durable record does not hold that a completed run took the end"
+        );
+        assert_eq!(first_turn, "completed");
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        assert_eq!(unasked, 0);
+        assert!(
+            told_first.is_empty() && told_shell.is_empty() && told_last.is_empty(),
+            "the registration built after the unload told the agent an end that a completed turn had taken: first {told_first:?}, shell {told_shell:?}, last {told_last:?}"
+        );
+        assert_eq!(
+            events_after, 0,
+            "the rebuilt session emitted a host event for a settled end"
+        );
+        assert!(
+            status_answer.contains("completed") && status_answer.contains("r34-token"),
+            "the job's status is not answered from its record after the rebuild: {status_answer}"
+        );
     }
 
     /// The live row: R1's rig with a provider's model in the stand-in's

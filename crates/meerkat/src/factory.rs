@@ -4531,6 +4531,43 @@ struct AccountModelDefinition {
     connection: meerkat_llm_core::provider_runtime::ResolvedConnection,
 }
 
+/// Build the text client of `target`. When the route does not build the
+/// client and the account behind the connection states that it does not
+/// serve the model
+/// ([`meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::account_model`]:
+/// it does not offer it, lists it with a policy that is not enabled, lists
+/// it with no endpoints, or offers it only on endpoints Meerkat does not
+/// speak), the failure is that statement ([`FactoryError::AccountModel`])
+/// in place of the client error. The account is asked only after its route
+/// did not build the client: a model whose route builds is never asked
+/// about. An account whose model list is not loaded, and one that offers
+/// the model, keep the client error. Nothing is read from the error's text.
+fn build_text_client_or_account_refusal(
+    registry: &meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry,
+    target: meerkat_llm_core::provider_runtime::ResolvedTextTarget,
+) -> Result<Arc<dyn LlmClient>, FactoryError> {
+    use meerkat_llm_core::provider_runtime::{
+        AccountModelLookup, AccountModelRefusal, ProviderClientError,
+    };
+
+    let connection = target.connection().clone();
+    let model = target.identity().model.clone();
+    let error = match registry.build_text_client(target) {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if matches!(error, ProviderClientError::ClientInit(_)) {
+        match registry.account_model(&connection, &model) {
+            AccountModelLookup::Refused(AccountModelRefusal::ModelsUnavailable { .. }) => {}
+            AccountModelLookup::Refused(refusal) => {
+                return Err(FactoryError::AccountModel(Box::new(refusal)));
+            }
+            _ => {}
+        }
+    }
+    Err(FactoryError::ClientBuild(error))
+}
+
 /// Output of `AgentFactory::resolve_llm_client_phase` (build_agent phase 3).
 struct ResolvedLlmClientPhase {
     llm_client: Option<Arc<dyn LlmClient>>,
@@ -7356,9 +7393,8 @@ impl AgentFactory {
                             "resolved text target identity mismatch".to_string(),
                         )
                     })?;
-                    let client = provider_registry
-                        .build_text_client(text_target)
-                        .map_err(FactoryError::ClientBuild)?;
+                    let client =
+                        build_text_client_or_account_refusal(&provider_registry, text_target)?;
                     return Ok(LlmClientForIdentity { client, selection });
                 }
                 // A credential command the host refused ends resolution with
@@ -13455,19 +13491,13 @@ impl AgentFactory {
                                     BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
                                 })?
                         } else {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                         #[cfg(not(feature = "openai-realtime"))]
                         {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                     }
                 }

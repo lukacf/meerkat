@@ -317,7 +317,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refused. (Shown by tests over a stand-in for the schedule tools.)
   Limits: the gate compares the revision and the target, so a write that
   changes neither (a pause, a resume, or an update of only the name, the
-  description, the labels or the planning horizon) is not told apart; the
+  description, the labels, the planning horizon, `read_at_wake`,
+  `condition` or `successor`) is not told apart; the
   answer is then the schedule as the tools read it, at the revision and
   target the gate judged. Two more, as in 0.9.19:
   `meerkat_schedule_occurrences` for a schedule by id is answered on the

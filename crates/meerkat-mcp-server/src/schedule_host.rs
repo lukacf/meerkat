@@ -2018,6 +2018,78 @@ mod tests {
         );
     }
 
+    /// A rebuild whose claim of the session the runtime refuses because a
+    /// teardown of the session's runtime is still in progress leaves the
+    /// due delivery owed: the fact is read from the variant of the
+    /// runtime's bindings error, the tool error keeps the words this step
+    /// has always answered, and the occurrence ends as the typed deferral,
+    /// as it does for a claim another materialization holds. A refused
+    /// preparation that carries no typed fact stays an internal failure of
+    /// the delivery, whatever its text says.
+    #[test]
+    fn a_claim_refused_for_a_teardown_in_progress_leaves_the_delivery_owed() {
+        let session_id = SessionId::new();
+        let occurrence = sample_occurrence();
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let teardown_text =
+            format!("Unregister teardown is still in progress for runtime rt:session:{session_id}");
+
+        let typed = crate::materialization_claim_refusal(
+            &session_id,
+            meerkat_runtime::RuntimeBindingsError::TeardownInProgress(
+                session_id.clone(),
+                meerkat_core::service::SessionError::runtime_teardown_in_progress(
+                    teardown_text.clone(),
+                    format!("rt:session:{session_id}"),
+                    "unregister",
+                ),
+            ),
+        );
+        assert!(
+            matches!(
+                typed.refusal,
+                Some(crate::McpActorMaterializationRefusal::TeardownInProgress)
+            ),
+            "the teardown in progress is read from the variant: {:?}",
+            typed.refusal
+        );
+        assert_eq!(
+            typed.tool_error.message,
+            format!(
+                "failed to prepare exact actor materialization for {session_id}: failed to prepare runtime bindings for session {session_id}: {teardown_text}"
+            ),
+            "the tool error keeps its words"
+        );
+        let owed = ScheduledSessionUnready::from_materialization_error(&session_id, typed)
+            .into_delivery(&occurrence, &identity, None)
+            .map(|_| ());
+        assert!(
+            matches!(
+                owed,
+                Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+            ),
+            "the occurrence stays owed: {owed:?}"
+        );
+
+        // The same words with no typed fact: nothing is read from text.
+        let untyped = crate::materialization_claim_refusal(
+            &session_id,
+            meerkat_runtime::RuntimeBindingsError::PrepareFailed(session_id.clone(), teardown_text),
+        );
+        assert!(
+            untyped.refusal.is_none(),
+            "a text-only preparation failure carries no typed fact: {:?}",
+            untyped.refusal
+        );
+        let failed = ScheduledSessionUnready::from_materialization_error(&session_id, untyped)
+            .into_delivery(&occurrence, &identity, None)
+            .map(|_| ());
+        assert!(
+            matches!(failed, Err(ScheduleDomainError::Internal(_))),
+            "a refusal with no typed fact is an internal failure of the delivery: {failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn scheduled_actor_missing_redrive_uses_shared_resume_seam() {
         let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());

@@ -800,11 +800,12 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "mob_owner_bridge_cleanup_authority",
                     "MobMachine",
                     "crates/meerkat-mob-mcp/src/lib.rs",
-                    "MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner and implicit delegation requires owner invariants",
+                    "MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup",
                     CoverageClaims::none().invariants(&[
                         "owner_bridge_cleanup_requires_owner",
                         "implicit_delegation_requires_owner",
                         "implicit_delegation_requires_cleanup",
+                        "owner_archive_cleanup_cleared_requires_owed_cleanup",
                     ]),
                 ),
                 machine_anchor(
@@ -1354,11 +1355,12 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 ),
                 scenario(
                     "owner-bridge-cleanup",
-                    "bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup",
+                    "bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup; clear owner archive cleanup by the host, owner archive cleanup cleared requires owed cleanup, and recover owner archive cleanup cleared",
                     CoverageClaims::none().invariants(&[
                         "owner_bridge_cleanup_requires_owner",
                         "implicit_delegation_requires_owner",
                         "implicit_delegation_requires_cleanup",
+                        "owner_archive_cleanup_cleared_requires_owed_cleanup",
                     ]),
                 ),
                 scenario(

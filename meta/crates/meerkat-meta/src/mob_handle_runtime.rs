@@ -3129,6 +3129,97 @@ impl meerkat_core::AgentToolDispatcher for AutoWireParentMobToolDispatcher {
 }
 
 impl AutoWireParentMobToolDispatcher {
+    /// Whether the member list shows this caller a member under exactly
+    /// each of `ids`, in mob `mob_id`: the wrapped `mob_list_members` is
+    /// asked once for this caller, and its answer holds every id or does
+    /// not. A made-up id and the id of a member the caller is not shown are
+    /// both simply not in that answer. A list that refuses or cannot be
+    /// read shows nothing.
+    async fn member_list_shows(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        context: &meerkat_core::ToolDispatchContext,
+        mob_id: &str,
+        ids: &[String],
+    ) -> bool {
+        let Ok(list_args) = serde_json::value::RawValue::from_string(
+            serde_json::json!({ "mob_id": mob_id }).to_string(),
+        ) else {
+            return false;
+        };
+        let Ok(outcome) = self
+            .inner
+            .dispatch_with_context(
+                meerkat_core::types::ToolCallView {
+                    id: call.id,
+                    name: "mob_list_members",
+                    args: &list_args,
+                },
+                context,
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(listed) = serde_json::from_str::<Value>(&outcome.result.text_content()) else {
+            return false;
+        };
+        let Some(rows) = listed["members"].as_array() else {
+            return false;
+        };
+        ids.iter().all(|id| {
+            rows.iter()
+                .any(|row| row["agent_identity"].as_str() == Some(id.as_str()))
+        })
+    }
+
+    /// The refusal a call owes for a member argument in one of Meta's
+    /// reserved spellings, or `None` when it owes none: no argument is in
+    /// such a spelling, or the tool addresses an existing member through
+    /// the wrapped mob tools (`mob_check_member`, `mob_retire_member`,
+    /// `mob_wire`, `mob_unwire`) and every argument in such a spelling is
+    /// the roster id of a member the member list shows this caller
+    /// ([`Self::member_list_shows`]), which the list itself hands out for a
+    /// member whose name is not a plain word. Being listed only lets the
+    /// spelling through: every check of the call that follows still
+    /// decides. Any other call is refused in the one wording, which names
+    /// its first argument in a reserved spelling, whatever the arguments
+    /// name.
+    async fn reserved_member_spelling_refusal_owed(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        context: &meerkat_core::ToolDispatchContext,
+        args: &Value,
+    ) -> Option<meerkat_core::ToolError> {
+        let (field, alias) = reserved_raw_member_tool_argument(call.name, args)?;
+        let refusal = reserved_member_spelling_refusal(call.name, field, &alias);
+        if !matches!(
+            call.name,
+            "mob_check_member" | "mob_retire_member" | "mob_wire" | "mob_unwire"
+        ) {
+            return Some(refusal);
+        }
+        let Some(mob_id) = args.get("mob_id").and_then(Value::as_str) else {
+            return Some(refusal);
+        };
+        let reserved: Vec<String> = raw_member_tool_arguments(call.name, args)
+            .into_iter()
+            .map(|(_, value)| value)
+            .filter(|value| {
+                crate::member_comms_id::is_reserved_generated_alias(value)
+                    || crate::member_comms_id::uses_reserved_roster_marker(value)
+            })
+            .collect();
+        if self
+            .member_list_shows(call, context, mob_id, &reserved)
+            .await
+        {
+            None
+        } else {
+            Some(refusal)
+        }
+    }
+
     /// One call of the wrapped mob tools, with the plan the agent loop
     /// resolved for it when the call came with one.
     async fn dispatch_with_plan(
@@ -3177,7 +3268,15 @@ impl AutoWireParentMobToolDispatcher {
         }
         // A member private to a person the caller is not private to is
         // checked, read and retired as a name no member holds: nothing tells
-        // the caller it exists, and nothing is done to it.
+        // the caller it exists, and nothing is done to it. A member id in
+        // Meta's reserved spellings is judged first
+        // ([`Self::reserved_member_spelling_refusal_owed`]): it is refused,
+        // whatever it names, unless it is the roster id of a member the
+        // member list shows this caller, so the refusal reads alike for
+        // every other such id. A listed id is then judged like a plain
+        // name: a member hidden from the caller is a name no member holds.
+        // The inbox read takes no reserved spelling at all (the step above).
+        let mut reserved_spelling_judged = false;
         if matches!(
             call.name,
             "mob_check_member"
@@ -3190,6 +3289,13 @@ impl AutoWireParentMobToolDispatcher {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
             })?;
+            if let Some(refusal) = self
+                .reserved_member_spelling_refusal_owed(call, context, &args)
+                .await
+            {
+                return Err(refusal);
+            }
+            reserved_spelling_judged = true;
             if let (Some(mob_id), Some(member)) = (
                 args.get("mob_id").and_then(Value::as_str),
                 args.get("member_id").and_then(Value::as_str),
@@ -3222,11 +3328,14 @@ impl AutoWireParentMobToolDispatcher {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
             })?;
-            if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
-                return Err(meerkat_core::ToolError::invalid_arguments(
-                    call.name,
-                    reserved_member_namespace_refusal(field, &alias),
-                ));
+            // A reserved spelling is judged once for a call: here, unless
+            // the step above judged it.
+            if !reserved_spelling_judged
+                && let Some(refusal) = self
+                    .reserved_member_spelling_refusal_owed(call, context, &args)
+                    .await
+            {
+                return Err(refusal);
             }
             // Which identity a member is, is never a caller's to say: an
             // agent's spawn that supplies the `agent_identity` label is
@@ -3425,11 +3534,25 @@ fn reserved_raw_member_tool_argument(
         })
 }
 
+/// The refusal of a mob tool argument in Meta's reserved member spellings
+/// ([`reserved_raw_member_tool_argument`]).
+fn reserved_member_spelling_refusal(
+    tool_name: &str,
+    field: &str,
+    alias: &str,
+) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::invalid_arguments(
+        tool_name,
+        reserved_member_namespace_refusal(field, alias),
+    )
+}
+
 fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str, String)> {
     let mut candidates = Vec::new();
     match tool_name {
         "delegate"
         | "mob_spawn_member"
+        | "mob_check_member"
         | "mob_retire_member"
         | "mob_member_inbox"
         | "mob_member_input_cause"
@@ -8405,6 +8528,11 @@ pub struct MobBootstrapSpec {
     /// directory claim can open too), `None` for memory-backed runtimes
     /// (single-process by construction).
     pub(crate) workgraph_admission_sidecar: Option<PathBuf>,
+    /// The directory a persistent launch was composed over, where it keeps
+    /// what it stores on disk itself (its blob store among them). `None`
+    /// for a launch that was composed over no directory. It is the third
+    /// place of [`Self::hosted_mob_state`]'s rule.
+    pub(crate) persistent_store_dir: Option<PathBuf>,
     /// Whether bootstrap migrates member-bound attention bindings that
     /// predate meerkat's mob-realm rescoping (see
     /// [`crate::workgraph_realm::migrate_member_bindings_to_mob_realms`]).
@@ -8734,6 +8862,7 @@ impl MobBootstrapSpec {
             member_workgraph_tools,
             composition_release: CompositionRelease::default(),
             workgraph_admission_sidecar: None,
+            persistent_store_dir: None,
             workgraph_realm_migration: crate::workgraph_realm::WorkGraphRealmMigrationMode::default(
             ),
             resolved_storage: None,
@@ -8897,13 +9026,13 @@ impl MobBootstrapSpec {
     }
 
     /// Give the launch the host's blob stores by mob
-    /// ([`crate::host_blob_stores::HostBlobStores`]): the set whose Core
+    /// ([`crate::HostBlobStores`]): the set whose Core
     /// face the composition already gave its session service and runtime
     /// machine. The stores are told this launch's record of its mobs here,
     /// before the launch builds any mob, and a mob the host creates beside
     /// its launch mob then reads and writes a store of its own.
     #[must_use]
-    pub(crate) fn with_host_blob_stores(
+    pub fn with_host_blob_stores(
         mut self,
         stores: crate::host_blob_stores::HostBlobStores,
     ) -> Self {
@@ -9122,7 +9251,8 @@ impl MobBootstrapSpec {
     /// the state directory of the layout the launch was composed over
     /// ([`Self::with_meta_storage_layout`]) when that layout is not declared
     /// ephemeral; else the directory the launch declared for its WorkGraph
-    /// store ([`Self::with_workgraph_admission_sidecar`]); else nowhere.
+    /// store ([`Self::with_workgraph_admission_sidecar`]); else the
+    /// directory a persistent launch was composed over; else nowhere.
     pub(crate) fn hosted_mob_state(&self) -> Option<crate::hosted_mob_state::HostedMobState> {
         let state_dir = self
             .meta_storage_layout
@@ -9133,7 +9263,11 @@ impl MobBootstrapSpec {
             .workgraph_admission_sidecar
             .as_deref()
             .and_then(Path::parent);
-        crate::hosted_mob_state::HostedMobState::of_launch(state_dir, workgraph_dir)
+        crate::hosted_mob_state::HostedMobState::of_launch(
+            state_dir,
+            workgraph_dir,
+            self.persistent_store_dir.as_deref(),
+        )
     }
 
     /// Choose whether bootstrap migrates member-bound WorkGraph attention
@@ -10952,15 +11086,13 @@ impl MobBootstrapSpec {
             return Err(BlobStoreResolutionError::NonPersistentUndeclared.into());
         }
         // The launch's store, and beside it one store for each mob this
-        // host creates: below the state directory, in memory, or none where
-        // the embedder gave the store (such a mob is refused blob storage,
-        // never given the launch's). Every holder below is given this face.
+        // host creates: in the directory the launch keeps for that mob, in
+        // memory, or the one the embedder's store answers for that mob
+        // where the embedder gave the store. Every holder below is given
+        // this face.
         let host_blob_stores = match blob_durability {
             BlobDurability::PersistentDisk => {
-                crate::host_blob_stores::HostBlobStores::over_directory(
-                    blob_store,
-                    store_path.join(crate::memory::sqlite_store::HOSTED_MOBS_DIR),
-                )
+                crate::host_blob_stores::HostBlobStores::over_directory(blob_store)
             }
             BlobDurability::DeclaredEphemeral => {
                 crate::host_blob_stores::HostBlobStores::in_memory(blob_store)
@@ -11329,6 +11461,10 @@ impl MobBootstrapSpec {
         spec.runtime_adapter = Some(runtime_adapter);
         spec.binary_blob_store = Some(binary_blob_store);
         spec = spec.with_host_blob_stores(host_blob_stores);
+        // Where this launch keeps what it stores on disk itself: the place
+        // of the directories of the mobs it creates when it has neither a
+        // state directory of its own nor a WorkGraph store file.
+        spec.persistent_store_dir = Some(store_path.clone());
         spec.workgraph_service = workgraph_service;
         if let Some(slot) = workgraph_admission_slot {
             // SQLite- or provider-backed store: the backend is shareable
@@ -11503,8 +11639,8 @@ impl MobBootstrapSpec {
             )
         };
         // The launch's store, and beside it a store in memory for each mob
-        // this host creates; none where the embedder gave the store (such
-        // a mob is refused blob storage, never given the launch's).
+        // this host creates; the one the embedder's store answers for that
+        // mob where the embedder gave the store.
         let host_blob_stores = match blob_durability {
             BlobDurability::Custom { .. } => {
                 crate::host_blob_stores::HostBlobStores::over_injected(blob_store)
@@ -13572,6 +13708,12 @@ impl MobRuntime {
         let member_model_config = spec.member_model_config.clone();
         let binary_blob_store = spec.binary_blob_store.clone();
         let host_blob_stores = spec.host_blob_stores.clone();
+        if let Some(stores) = &host_blob_stores {
+            // A mob this launch creates keeps its blobs where the launch
+            // keeps that mob's other stores: the one answer is said here,
+            // before any such mob exists.
+            stores.keep_where_the_launch_keeps_a_mobs_stores(hosted_mob_state.clone());
+        }
         let agent_mob_mcp_state = spec.agent_mob_mcp_state.clone();
         let implicit_delegate_retirement_overrides =
             spec.implicit_delegate_retirement_overrides.clone();
@@ -18978,6 +19120,83 @@ mod tests {
             error
                 .to_string()
                 .contains("member_id 'lead' is owned by the attached IdentityRuntime")
+        );
+    }
+
+    /// `mob_check_member` reads a member and changes nothing: a check of a
+    /// member whose name an attached identity runtime owns reaches the
+    /// wrapped mob tools, as a check of a plain name it does not own does.
+    #[tokio::test]
+    async fn mob_check_member_of_a_name_an_identity_runtime_owns_reaches_the_wrapped_tools() {
+        use meerkat_core::AgentToolDispatcher;
+
+        let dispatcher = wrapper_with_overrides(ImplicitDelegateRetirementOverrides::default());
+        let identity_runtime = Arc::new(crate::identity_first::IdentityRuntime::new(
+            crate::identity_first::IdentityRuntimeConfig {
+                continuity_store: Arc::new(
+                    crate::identity_first::LocalContinuityStore::in_memory()
+                        .expect("continuity store"),
+                ),
+                lease_provider: Arc::new(crate::identity_first::LocalLeaseProvider::new()),
+                runtime_instance_id: "raw-check-test".to_string(),
+                has_runtime_store: true,
+                durability_policy: crate::identity_first::DurabilityPolicy::SyncWriteThrough,
+                bridge: None,
+                default_timeout: None,
+            },
+        ));
+        identity_runtime
+            .register(crate::identity_first::DurableAgentSpec {
+                identity: crate::identity_first::AgentIdentity::parse("lead")
+                    .expect("durable identity"),
+                profile: meerkat_mob::ProfileName::from("worker"),
+                addressability: crate::identity_first::AgentAddressability::Addressable,
+                display_name: None,
+                labels: BTreeMap::new(),
+                context: None,
+                additional_instructions: Vec::new(),
+                initial_message: None,
+                runtime_mode_override: None,
+                backend: None,
+                binding: None,
+                placement: None,
+            })
+            .await
+            .expect("the identity registers");
+        dispatcher
+            .identity_plane
+            .set_attached(Some(identity_runtime));
+
+        let check = async |member: &str| {
+            let args = serde_json::value::RawValue::from_string(
+                serde_json::json!({ "mob_id": "test-mob", "member_id": member }).to_string(),
+            )
+            .expect("raw args");
+            match dispatcher
+                .dispatch(meerkat_core::types::ToolCallView {
+                    id: "check-owned",
+                    name: "mob_check_member",
+                    args: &args,
+                })
+                .await
+            {
+                Ok(outcome) => format!("ok: {outcome:?}"),
+                Err(error) => format!("error: {error}"),
+            }
+            .replace(member, "<member>")
+        };
+        let owned = check("lead").await;
+        let free = check("nobody").await;
+        println!("ROW: a check of the owned name reads {owned}");
+        println!("ROW: a check of a name it does not own reads {free}");
+        assert_eq!(
+            owned, free,
+            "a check of a name the identity runtime owns reaches the wrapped tools, as a check \
+             of a name it does not own does"
+        );
+        assert!(
+            !owned.contains("owned by the attached IdentityRuntime"),
+            "{owned}"
         );
     }
 

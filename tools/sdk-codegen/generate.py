@@ -155,7 +155,21 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobReconcileResult",
     "MobListMembersMatchingParams",
     "MobListMembersMatchingResult",
+    # The row of `reporting_members`, listed before the two results that
+    # carry it. `MobRetireResult` is the released result of `mob/retire`,
+    # kept as it was released, and the one the method's contract names.
+    # `MobRetireMemberResult` types the whole answer of the call (with
+    # `reporting_members`); no contract entry names it, so this list is
+    # what emits it into the generated types.
+    "MobReportingMember",
     "MobRetireResult",
+    "MobRetireMemberResult",
+    # The release's request and the member that says why a keep was not
+    # recorded, listed before the result that carries it. The answer's two
+    # closed words are aliases (MOB_RPC_CONTRACT_ALIAS_TYPES).
+    "MobReleaseMemberParams",
+    "MobKeepNotRecorded",
+    "MobReleaseMemberResult",
     "MobRespawnParams",
     "MobRespawnResult",
     "MobWireParams",
@@ -814,6 +828,9 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "MobSpawnManyFailureCause",
     "MobSpawnManyResultStatus",
     "MobSpawnManyResultPayload",
+    # The closed words of the `mob/release_member` answer.
+    "MobReleaseOutcome",
+    "MobKeepNotRecordedReason",
     "MobCollectionPolicyInput",
     "MobConditionExprInput",
     "MobDependencyModeInput",
@@ -1062,6 +1079,12 @@ MOB_RPC_PROMOTED_SCHEMA_DEFS = frozenset(
         # A `mob/list` row's failure: keep it typed instead of widening it to
         # an opaque object map.
         "WireMobLifecycleFailure",
+        # A row of `reporting_members` in the `mob/retire` and
+        # `mob/release_member` answers: keep the rows typed.
+        "MobReportingMember",
+        # The member of the `mob/release_member` answer that says why a
+        # keep was not recorded: keep it typed.
+        "MobKeepNotRecorded",
         # The four counts of a `mob/standing` answer: keep `counts` typed.
         "WireMobStandingCounts",
         # The mark of a composed `mob/standing` answer: keep `composed`

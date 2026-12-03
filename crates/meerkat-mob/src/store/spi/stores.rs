@@ -360,6 +360,23 @@ impl MobEventStore for SpiMobEventStore {
             .await
     }
 
+    /// M: events appended (a host's record is an entry of the event group).
+    async fn append_record(
+        &self,
+        record: crate::event::NewMobJournalRecord,
+    ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+        self.bundle
+            .write(appended(), self.bundle.events.append_record(record))
+            .await
+    }
+
+    /// M: read.
+    async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+        self.bundle
+            .read(mob_read(), self.bundle.events.replay_journal())
+            .await
+    }
+
     /// M: read.
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
         self.bundle

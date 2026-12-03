@@ -475,6 +475,7 @@ rkat mob fork-helper <mob_id> <source_member> <prompt> --agent-identity <id> --r
 rkat mob member-status <mob_id> <agent_identity> [--json]
 rkat mob member-history <mob_id> <agent_identity> [--from-index N] [--limit N]
 rkat mob force-cancel <mob_id> <agent_identity>
+rkat mob release <mob_id> <agent_identity> [--expected-session <SESSION_ID>]
 rkat mob respawn <mob_id> <agent_identity> [--initial-message <MSG>]
 rkat mob wait-kickoff <mob_id> [--member <agent_identity>...] [--timeout-ms N] [--json]
 rkat mob grant <mob_id> <principal> --scope <scope>... [--expires-at-ms N | --expires-in DURATION]

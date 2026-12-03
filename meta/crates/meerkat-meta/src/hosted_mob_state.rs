@@ -185,13 +185,20 @@ impl HostedMobState {
     /// - else `workgraph_dir`, the directory the launch's own WorkGraph
     ///   store file stands in, for a launch that keeps no state directory
     ///   and gave its WorkGraph one;
+    /// - else `composed_over`, the directory a persistent launch was
+    ///   composed over and keeps its own blob store in, for a launch that
+    ///   has neither;
     /// - else nowhere (`None`): the launch keeps its stores in memory, and
     ///   so does each such mob.
     pub(crate) fn of_launch(
         state_dir: Option<&Path>,
         workgraph_dir: Option<&Path>,
+        composed_over: Option<&Path>,
     ) -> Option<Self> {
-        state_dir.or(workgraph_dir).map(Self::under)
+        state_dir
+            .or(workgraph_dir)
+            .or(composed_over)
+            .map(Self::under)
     }
 
     /// The directory of the mob `mob_id`. `None` for an empty id.
@@ -200,14 +207,6 @@ impl HostedMobState {
     }
 
     /// Where `piece` of the mob `mob_id` lies. `None` for an empty id.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "asked by each piece that keeps a store in the mob's directory; the pieces \
-                      are merged after this module"
-        )
-    )]
     pub(crate) fn path_of(
         &self,
         mob_id: &meerkat_mob::MobId,

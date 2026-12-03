@@ -33298,7 +33298,7 @@ impl MobActor {
                     agent_identity,
                     reply_tx,
                 } => {
-                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry_armed(&agent_identity)));
+                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry(&agent_identity)));
                 }
                 #[cfg(test)]
                 MobCommand::EmitKickoffNoticeForTest {

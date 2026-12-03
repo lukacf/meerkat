@@ -12,7 +12,11 @@ import pytest
 
 from meerkat import MeerkatClient
 from meerkat.errors import MeerkatError
-from meerkat.generated.types import JobsGetParams, JobsGetResult, WireProviderMeta
+from meerkat.generated.types import (
+    JobsGetParams,
+    MobMemberJobResult,
+    WireProviderMeta,
+)
 from meerkat.mob import Mob
 
 # Python 3.10's typing lacks Required, and its get_type_hints keeps the
@@ -235,14 +239,47 @@ async def test_member_job_issues_exact_literal_and_parses_a_job() -> None:
             {"member_ref": "member-ref-1", "job_id": "job-1"},
         )
     ]
-    assert isinstance(result, JobsGetResult)
+    assert isinstance(result, MobMemberJobResult)
     assert result.job.job_id == "job-1"
     assert result.job.phase == "succeeded"
     assert result.job.runner.name == "shell"
     assert result.job.terminal_result == {"kind": "succeeded"}
-    assert result == MeerkatClient._parse_job_get_result(
+    # The job is read as `jobs/get` reads it, and an answer that names no
+    # cause holds none.
+    assert result.job == MeerkatClient._parse_job_get_result(
         CANNED["mob/member_job"], "Invalid jobs/get response"
-    )
+    ).job
+    assert result.cancel_cause is None
+
+
+@pytest.mark.asyncio
+async def test_member_job_keeps_the_cancel_cause_as_it_came() -> None:
+    for cause in ("origin_session_archived", "a_later_cause"):
+        client = MeerkatClient()
+
+        async def fake_request(
+            method: str, params: dict[str, Any], cause: str = cause
+        ) -> dict[str, Any]:
+            return {**CANNED["mob/member_job"], "cancel_cause": cause}
+
+        client._request = fake_request  # type: ignore[assignment]
+        result = await Mob(client, "mob-1").member_job("member-ref-1", "job-1")
+        assert result.cancel_cause == cause
+        assert result.job.job_id == "job-1"
+
+
+@pytest.mark.asyncio
+async def test_member_job_rejects_a_cancel_cause_that_is_no_word() -> None:
+    client = MeerkatClient()
+
+    async def fake_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {**CANNED["mob/member_job"], "cancel_cause": ["x"]}
+
+    client._request = fake_request  # type: ignore[assignment]
+    with pytest.raises(MeerkatError) as exc_info:
+        await Mob(client, "mob-1").member_job("member-ref-1", "job-1")
+    assert exc_info.value.code == "INVALID_RESPONSE"
+    assert "cancel_cause" in str(exc_info.value)
 
 
 @pytest.mark.asyncio

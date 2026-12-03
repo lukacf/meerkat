@@ -496,18 +496,31 @@ pub enum RuntimeBindingsError {
     /// preparation failure and keep its wire form.
     #[error("runtime bindings for session {0} refused by session hosting: {1}")]
     Hosting(SessionId, meerkat_core::SessionError),
+    /// A teardown of the session's runtime is still in progress: an
+    /// unregister or a stop that outlived its caller's wait, or a
+    /// registration a settlement still holds. The typed retryable session
+    /// error ([`meerkat_core::SessionError::runtime_teardown_in_progress`])
+    /// is carried as is, so a caller can tell it from any other preparation
+    /// failure by the variant and try again later. Its text is the one
+    /// [`Self::PrepareFailed`] gave for it.
+    #[error("failed to prepare runtime bindings for session {0}: {1}")]
+    TeardownInProgress(SessionId, meerkat_core::SessionError),
 }
 
 impl RuntimeBindingsError {
     /// The bindings error for a driver error a preparation stopped at: a
-    /// hosting refusal keeps its typed session error; any other error stays a
-    /// preparation failure with its message.
+    /// hosting refusal and a teardown still in progress keep their typed
+    /// session errors; any other error stays a preparation failure with its
+    /// message.
     pub(crate) fn from_preparation_error(
         session_id: SessionId,
         error: &RuntimeDriverError,
     ) -> Self {
-        match error.hosting_session_error() {
-            Some(cause) => Self::Hosting(session_id, cause),
+        if let Some(cause) = error.hosting_session_error() {
+            return Self::Hosting(session_id, cause);
+        }
+        match error.teardown_in_progress_session_error() {
+            Some(cause) => Self::TeardownInProgress(session_id, cause),
             None => Self::PrepareFailed(session_id, error.to_string()),
         }
     }
@@ -518,8 +531,9 @@ impl RuntimeBindingsError {
     /// Both registration verdicts are returned only from checks that run
     /// before any mutation, so a caller may treat such a failed attempt as
     /// proven no-effect rather than as an unproven cleanup obligation. A
-    /// hosting refusal is not claimed as no-effect: a caller keeps its
-    /// cleanup open, as for any other preparation failure.
+    /// hosting refusal and a teardown in progress are not claimed as
+    /// no-effect: a caller keeps its cleanup open, as for any other
+    /// preparation failure.
     #[must_use]
     pub fn rejected_before_effect(&self) -> bool {
         matches!(

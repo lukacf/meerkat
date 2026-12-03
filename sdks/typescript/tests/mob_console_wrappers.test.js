@@ -252,6 +252,19 @@ describe("Mob console wrappers (phase 7)", () => {
     assert.deepEqual(await client.jobsGet({ job_id: "job-1" }), result);
   });
 
+  it("memberJob keeps the cancel cause, a word it does not know included", async () => {
+    for (const cause of ["origin_session_archived", "a_later_cause"]) {
+      const client = new MeerkatClient();
+      client.request = async () => ({
+        ...structuredClone(CANNED["mob/member_job"]),
+        cancel_cause: cause,
+      });
+      const result = await new Mob(client, "mob-1").memberJob("member-ref-1", "job-1");
+      assert.equal(result.cancel_cause, cause);
+      assert.deepEqual(result.job, CANNED["mob/member_job"].job);
+    }
+  });
+
   it("memberJob miss rejects as jobsGet rejects for an unknown job id", async () => {
     const client = new MeerkatClient();
     const methods = [];

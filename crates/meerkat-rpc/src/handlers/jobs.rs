@@ -142,7 +142,7 @@ pub async fn handle_member_job(
     };
     let jobs = runtime.detached_job_service();
     match member_job(&params.member_ref, &job_id, state, &jobs).await {
-        Some(job) => RpcResponse::success(id, JobsGetResult { job }),
+        Some(result) => RpcResponse::success(id, result),
         None => {
             // One line for every miss, with no id and no reason: the answer
             // keeps the cases apart from the caller, and a line that named
@@ -172,6 +172,13 @@ pub(crate) trait MemberJobReads: Send + Sync {
         reference: &meerkat::JobReference,
         session_id: &meerkat_core::SessionId,
     ) -> Result<bool, DetachedJobError>;
+
+    /// Why the cancel of the job `job_id` was requested, where its request
+    /// named a cause.
+    async fn cancel_cause(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobCancelCause>, DetachedJobError>;
 }
 
 #[cfg(feature = "mob")]
@@ -196,6 +203,13 @@ impl MemberJobReads for meerkat::DetachedJobService {
             Err(error) => Err(error),
         }
     }
+
+    async fn cancel_cause(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobCancelCause>, DetachedJobError> {
+        meerkat::DetachedJobService::cancel_cause(self, job_id).await
+    }
 }
 
 /// The job `job_id` when it is a job of the member `member_ref` names, and
@@ -208,7 +222,7 @@ pub(crate) async fn member_job(
     job_id: &JobId,
     state: &Arc<meerkat_mob_mcp::MobMcpState>,
     jobs: &dyn MemberJobReads,
-) -> Option<meerkat_contracts::JobSummary> {
+) -> Option<meerkat_contracts::MobMemberJobResult> {
     let (mob_id, identity) = member_ref.decode().ok()?;
     let realm_tag = meerkat_core::mob_realm_id(&mob_id).ok()?;
     let mob_id = meerkat_mob::MobId::from(mob_id);
@@ -235,7 +249,21 @@ pub(crate) async fn member_job(
     let reference = meerkat::JobReference::new(realm_tag.as_str(), job_id.clone()).ok()?;
     for session_id in &sessions {
         match jobs.started_by(&reference, session_id).await {
-            Ok(true) => return Some(meerkat::project_job_description(description)),
+            Ok(true) => {
+                // Why its cancel was requested is read last, for a job the
+                // mob's records already hold as this member's.
+                let cancel_cause = match jobs.cancel_cause(job_id).await {
+                    Ok(cause) => cause.map(meerkat::project_job_cancel_cause),
+                    Err(_) => {
+                        tracing::warn!("mob/member_job: the job store could not be read");
+                        return None;
+                    }
+                };
+                return Some(meerkat_contracts::MobMemberJobResult::new(
+                    meerkat::project_job_description(description),
+                    cancel_cause,
+                ));
+            }
             Ok(false) => {}
             Err(_) => {
                 tracing::warn!("mob/member_job: the job store could not be read");

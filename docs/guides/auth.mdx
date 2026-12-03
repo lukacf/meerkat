@@ -697,9 +697,9 @@ made, and no other route or credential is tried in its place:
 
 | What happened | Refusal |
 |---|---|
-| The account's model list does not name the model | `account model refused`: the credential does not offer the model, followed by the ids it offers |
-| The account's policy for the model is not `enabled` (`disabled`, `unconfigured` or another state) | `account model refused`: the credential lists the model with that policy state, not `enabled` |
-| The account lists the model with an empty endpoint list | `account model refused`: the credential lists the model with no endpoints |
+| The account's model list does not name the model | `account model refused`: the account behind the binding does not offer the model, followed by the ids it offers |
+| The account's policy for the model is not `enabled` (`disabled`, `unconfigured` or another state) | `account model refused`: the account lists the model with that policy state, not `enabled` |
+| The account lists the model with an empty endpoint list | `account model refused`: the account lists the model with no endpoints |
 | The account offers the model on no endpoint Meerkat speaks | `account model refused`: offered on no endpoint Meerkat speaks |
 | The account's model discovery failed | `account model refused`: the model list is not available; retry once it loads |
 | The account has no route for the model's protocol (explicit tables without it) | the credential account has no route for that provider |
@@ -714,12 +714,19 @@ error that names the state.
 #### An account that does not serve the model
 
 A model the account does not serve is the caller's choice of model, not a
-fault of the service. For a request that builds the session's client
-(creating a session, a new `rkat run`), the first four rows of the table are
-answered as an invalid request, for a model only the account defines and for
-a catalog model alike: `rkat run` exits 2, JSON-RPC answers `INVALID_PARAMS`
-(-32602) and REST 400. The error's data is typed, so a caller does not read
-the text:
+fault of the service. For a request that builds the session's client, the
+first four rows of the table are answered as an invalid request, for a model
+only the account defines and for a catalog model alike:
+
+- a new `rkat run` exits 2, and its failure document says `INVALID_PARAMS`;
+- REST answers `POST /sessions` with HTTP 400 `INVALID_PARAMS`;
+- the MCP server answers `meerkat_run` with a tool error of code -32602;
+- JSON-RPC answers `INVALID_PARAMS` (-32602) to the request that admitted
+  the turn which builds the session (a create stages the session; its first
+  turn builds it).
+
+The error's data is the same at each of them and is typed, so a caller does
+not read the text:
 
 ```json
 {
@@ -747,12 +754,21 @@ named one. `retryable` is `false`: the same request is refused again until
 another model is named or the account changes. A `reason` a caller does not
 know (from a newer server) is still this refusal; read `kind`.
 
-The text is the account's statement and keeps the ids it offers. For a
-catalog model the account is asked only after its route did not build its
-client, and the answer replaces that route's own error. The table's last two
-rows keep their answers: a model list that is not available is not the
-caller's choice (the error stays internal and says to retry once the list
-loads), and a missing route is the credential account's refusal.
+The text says what the account stated and keeps the ids it offers. It names
+the account by the binding the request named (`account model refused: the
+account behind global/copilot_openai does not offer model ...; it offers:
+...`), never by the credential's identity, and the typed data holds no
+credential identity either. For a catalog model the account is asked only
+after its route did not build its client, and the answer replaces that
+route's own error. The table's last two rows keep their answers: a model list
+that is not available is not the caller's choice (the error stays internal
+and says to retry once the list loads), and a missing route is the credential
+account's refusal.
+
+Over JSON-RPC the typed answer goes to the request that admitted the turn.
+The typed refusal is kept in the serving process for that request: a request
+that only waits on a turn another request admitted is answered with that
+turn's failure, which holds the sentence and no typed data.
 
 A `[models.<id>]` entry keeps owning its model: the account is never asked
 about it, and its `provider` still decides the route. To move from the

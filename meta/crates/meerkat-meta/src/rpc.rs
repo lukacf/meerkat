@@ -14340,7 +14340,9 @@ shell = true
     /// names a revision a later one superseded is refused invalid params
     /// with the same message; a forget of such a revision answers
     /// `deleted: true` and leaves the record recalled; a forget of the
-    /// active revision forgets the record. Every unmet fact is reported.
+    /// active revision forgets the record. An update by an id the caller's
+    /// scope holds no record of is refused as an id no record has, and a
+    /// forget by it withdraws nothing. Every unmet fact is reported.
     #[tokio::test]
     async fn unified_rpc_agent_memory_answers_a_released_request_as_released()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -14548,8 +14550,8 @@ shell = true
         }
 
         // An id no record has, and the id of another identity's record: the
-        // update is refused and the forget withdraws nothing, in the same
-        // words as before.
+        // update is refused in one and the same words, as an id no record
+        // has, and the forget withdraws nothing.
         let of_another_identity = written_as(
             &provider,
             REALM,
@@ -14565,13 +14567,7 @@ shell = true
             },
         )
         .await?;
-        for (memory_id, why) in [
-            ("mem-no-such-record".to_string(), "does not exist"),
-            (
-                of_another_identity,
-                "does not belong to the requested scope",
-            ),
-        ] {
+        for memory_id in ["mem-no-such-record".to_string(), of_another_identity] {
             let refused = agent_memory_call(
                 &runtime,
                 &identity_ctx,
@@ -14584,12 +14580,13 @@ shell = true
                     "code": -32602,
                     "message": format!(
                         "agent memory update failed: invalid agent memory record: record \
-                         '{memory_id}' {why}"
+                         '{memory_id}' does not exist"
                     ),
                 })
             {
                 unmet.push(format!(
-                    "an update of a record that {why} is not refused as released: {refused}"
+                    "an update by an id the scope holds no record of is not refused as an id \
+                     no record has: {refused}"
                 ));
             }
             let nothing = agent_memory_call(
@@ -14601,7 +14598,8 @@ shell = true
             .await?;
             if nothing["result"] != json!({"memory_id": memory_id, "deleted": false}) {
                 unmet.push(format!(
-                    "a forget of a record that {why} does not answer as released: {nothing}"
+                    "a forget by an id the scope holds no record of withdraws something: \
+                     {nothing}"
                 ));
             }
         }

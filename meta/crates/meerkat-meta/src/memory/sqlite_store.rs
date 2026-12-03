@@ -2075,12 +2075,19 @@ impl SqliteAgentMemoryStore {
         let gate = self.gate();
         let events = self.events();
         self.with_realm_conn(&realm, |conn| {
-            let existing = load_record(conn, &realm, prior)?.ok_or_else(|| {
-                AgentMemoryError::InvalidRecord(format!("record '{prior}' does not exist"))
-            })?;
-            if existing.scope != expected_scope {
+            // One refusal for an id no record has and for the id of a record
+            // of another scope: a caller learns nothing about a scope it did
+            // not name. The log line is the same constant for both: it names
+            // no id and says nothing of another scope.
+            let existing = load_record(conn, &realm, prior)?;
+            let in_the_scope =
+                matches!(&existing, Some(existing) if existing.scope == expected_scope);
+            if !in_the_scope {
+                tracing::debug!(
+                    "memory update refused: the requested scope holds no record of the id it names"
+                );
                 return Err(AgentMemoryError::InvalidRecord(format!(
-                    "record '{prior}' does not belong to the requested scope"
+                    "record '{prior}' does not exist"
                 )));
             }
             let batch = StagedMutationBatch {
@@ -6272,6 +6279,118 @@ mod tests {
             .remember("team", &id, new_memory("Fact", "Body"))
             .await?;
         assert_ne!(readded.memory_id, record.memory_id);
+        Ok(())
+    }
+
+    /// What a store call logs, kept for a row to compare.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> Result<String, Box<dyn Error>> {
+            let bytes = self.0.lock().map_err(|_| "the captured log is poisoned")?;
+            Ok(String::from_utf8(bytes.clone())?)
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("the captured log is poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// An update by id is refused in one and the same words for an id no
+    /// record has and for the id of a record of another scope, every line it
+    /// logs is the same for both and names neither id, and the other scope's
+    /// record is left as it was. Every id here is made up for this row, in a
+    /// store of its own.
+    #[tokio::test]
+    async fn supersede_refuses_an_id_of_another_scope_as_an_id_no_record_has()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let other = AgentIdentity::parse("identity:other-desk")
+            .map_err(|err| std::io::Error::other(format!("test identity should parse: {err}")))?;
+        // This write also opens the realm's connection, so neither refusal
+        // below is the store's first call.
+        let of_another_scope = store
+            .remember(
+                "team",
+                &other,
+                new_memory("Retro time", "The retro is on Fridays."),
+            )
+            .await?;
+        let scope = identity_scope("team")?;
+
+        let mut refusals = Vec::new();
+        let mut logs = Vec::new();
+        for id in ["mem-no-such-record", of_another_scope.memory_id.as_str()] {
+            // The store's own blocking call, on this thread, under a
+            // subscriber of this thread that keeps every line at every level.
+            let captured = CapturedLog::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(captured.clone())
+                .finish();
+            let outcome = tracing::subscriber::with_default(subscriber, || {
+                store.supersede_with_author_blocking(
+                    &scope,
+                    id,
+                    payload("Retro time", "Taken."),
+                    MemoryAuthor::Application,
+                )
+            });
+            match outcome {
+                Err(AgentMemoryError::InvalidRecord(message)) => {
+                    refusals.push(message.replace(id, "<id>"));
+                }
+                other => {
+                    return Err(format!(
+                        "an update by '{id}' is not refused as an invalid record: {other:?}"
+                    )
+                    .into());
+                }
+            }
+            logs.push(captured.text()?);
+        }
+        assert_eq!(
+            refusals,
+            vec!["record '<id>' does not exist".to_string(); 2],
+            "the two refusals are one text"
+        );
+        // The comparison is of lines that were written: a refusal that logged
+        // nothing would make it empty.
+        assert!(
+            logs[0].contains("memory update refused"),
+            "the refusal is logged: {logs:?}"
+        );
+        assert_eq!(logs[0], logs[1], "the two refusals log the same lines");
+        for id in ["mem-no-such-record", of_another_scope.memory_id.as_str()] {
+            assert!(!logs[0].contains(id), "a logged line names an id: {logs:?}");
+        }
+
+        let kept = store.recall(recall_all(other, "team")).await?;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].memory_id, of_another_scope.memory_id);
+        assert_eq!(kept[0].body, "The retro is on Fridays.");
         Ok(())
     }
 
